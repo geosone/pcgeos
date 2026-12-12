@@ -1,0 +1,242 @@
+/***********************************************************************
+ * prefcomp.goc -- the Computer module of Preferences (prefcomp.asm):
+ * the module's routines (its UI tree, its PrefModuleInfo), the extra
+ * memory items, which ask before a type the setup program found
+ * unsafe is chosen, and the interrupt levels of the parallel ports,
+ * read from and given to the parallel driver.  prefcompSerialValue.goc
+ * has the serial ports'.  Port32/ABI.md 13cl.
+ *
+ * prefcomp.gp imported the serial and parallel drivers ("driver
+ * serial", "driver parallel"): the module loads them here, at its
+ * library entry, and frees them when it goes.
+ ***********************************************************************/
+@include "prefcompInt.goh"
+@include "prefcompObjs.goh"
+#include <uDialog.h>
+#include <system.h>
+#include <string.h>
+
+@classdecl PrefCompMemItemClass;
+@classdecl PrefCompMemItemGroupClass;
+@classdecl PrefCompSerialValueClass;
+@classdecl PrefCompParallelItemGroupClass;
+
+/* the methods of prefcompSerialValue.goc */
+@extern method PrefCompSerialValueClass, MSG_META_LOAD_OPTIONS;
+@extern method PrefCompSerialValueClass, MSG_GEN_VALUE_GET_VALUE_TEXT;
+@extern method PrefCompSerialValueClass, MSG_GEN_VALUE_GET_TEXT_FILTER;
+@extern method PrefCompSerialValueClass, MSG_GEN_VALUE_SET_VALUE_FROM_TEXT;
+@extern method PrefCompSerialValueClass, MSG_GEN_VALUE_INCREMENT;
+@extern method PrefCompSerialValueClass, MSG_GEN_VALUE_DECREMENT;
+@extern method PrefCompSerialValueClass, MSG_GEN_RESET;
+@extern method PrefCompSerialValueClass, MSG_GEN_SAVE_OPTIONS;
+@extern method PrefCompSerialValueClass, MSG_PREF_HAS_STATE_CHANGED;
+
+GeodeHandle prefCompSerial, prefCompParallel;
+
+/*
+ * PrefCompEntry: the drivers prefcomp.gp imported, loaded from the
+ * SYSTEM directory with the module (a driver that is not there fails
+ * the module's load, as an import did).
+ */
+Boolean PrefCompEntry(LibraryCallType ty, GeodeHandle client)
+{
+    GeodeLoadError e;
+
+    (void) client;
+    switch (ty) {
+    case LCT_ATTACH:
+	FilePushDir();
+	FileSetStandardPath(SP_SYSTEM);
+	prefCompSerial = GeodeUseDriver("serial.geo", 0, 0, &e);
+	prefCompParallel = prefCompSerial ?
+	    GeodeUseDriver("parallel.geo", 0, 0, &e) : 0;
+	FilePopDir();
+	if (prefCompSerial && !prefCompParallel) {
+	    GeodeFreeDriver(prefCompSerial);
+	    prefCompSerial = 0;
+	}
+	return !prefCompSerial;
+    case LCT_DETACH:
+	if (prefCompParallel)
+	    GeodeFreeDriver(prefCompParallel);
+	if (prefCompSerial)
+	    GeodeFreeDriver(prefCompSerial);
+	prefCompSerial = prefCompParallel = 0;
+	return FALSE;
+    default:
+	return FALSE;
+    }
+}
+
+/* PrefCompGetPrefUITree: the root of the module's UI */
+optr _pascal PrefCompGetPrefUITree(void)
+{
+    return @PrefCompRoot;
+}
+
+/* PrefCompGetModuleInfo: hardware, all levels, its monikers, "PCOM" */
+void _pascal PrefCompGetModuleInfo(PrefModuleInfo *info)
+{
+    info->PMI_requiredFeatures = PMF_HARDWARE;
+    info->PMI_prohibitedFeatures = 0;
+    info->PMI_minLevel = UIIL_INTRODUCTORY;
+    info->PMI_maxLevel = UIIL_MAX_LEVEL;
+    info->PMI_monikerList = @CompMonikerList;
+    info->PMI_monikerToken.GT_chars[0] = 'P';
+    info->PMI_monikerToken.GT_chars[1] = 'C';
+    info->PMI_monikerToken.GT_chars[2] = 'O';
+    info->PMI_monikerToken.GT_chars[3] = 'M';
+    info->PMI_monikerToken.GT_manufID = MANUFACTURER_ID_APP_LOCAL;
+}
+
+/***********************************************************************
+ * PrefCompMemItemClass
+ ***********************************************************************/
+
+/* in the ini key (selected) if its driver is loaded */
+@method PrefCompMemItemClass, MSG_PREF_STRING_ITEM_CHECK_IF_IN_INIT_FILE_KEY
+{
+    (void) vars;
+    if (!pself->PCMII_driverName)
+	return FALSE;
+    return GeodeFind(LMemDeref(ConstructOptr(OptrToHandle(oself),
+					     pself->PCMII_driverName)),
+		     GEODE_NAME_SIZE, GA_DRIVER, 0) != 0;
+}
+
+/*
+ * PrefCompMemItemVerifySelectionOK: the item selected while the ini
+ * file's ATTR_PREF_COMP_MEM_ITEM_CHECK_KEY boolean (in the object's
+ * category) is true asks ATTR_PREF_COMP_MEM_ITEM_CHECK_MESSAGE; yes
+ * asks no more (the vardata goes), no deselects the item.
+ */
+@method PrefCompMemItemClass, MSG_PREF_COMP_MEM_ITEM_VERIFY_SELECTION_OK
+{
+    char category[INI_CATEGORY_BUFFER_SIZE];
+    Boolean set = FALSE;
+    char *key;
+    optr *msg;
+    word id;
+
+    key = ObjVarFindData(oself, ATTR_PREF_COMP_MEM_ITEM_CHECK_KEY);
+    if (!key)
+	return;
+    category[0] = 0;
+    @call oself::MSG_META_GET_INI_CATEGORY(category);
+    if (!category[0])
+	return;
+    key = ObjVarFindData(oself, ATTR_PREF_COMP_MEM_ITEM_CHECK_KEY);
+    if (InitFileReadBoolean(category, key, &set) || !set)
+	return;
+    id = ((GenItemInstance *) ObjDerefGen(oself))->GII_identifier;
+    if (!@call @genParent::MSG_GEN_ITEM_GROUP_IS_ITEM_SELECTED(id))
+	return;
+    msg = ObjVarFindData(oself, ATTR_PREF_COMP_MEM_ITEM_CHECK_MESSAGE);
+    EC_ERROR_IF(!msg, -1);
+    if (msg) {
+	optr m = *msg;
+	word answer;
+
+	MemLock(OptrToHandle(m));
+	answer = UserStandardDialog(NULL, NULL, NULL, NULL, LMemDeref(m),
+		(CDT_WARNING << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET));
+	MemUnlock(OptrToHandle(m));
+	if (answer == IC_YES) {
+	    ObjVarDeleteData(oself, ATTR_PREF_COMP_MEM_ITEM_CHECK_KEY);
+	    return;
+	}
+    }
+    id = ((GenItemInstance *) ObjDerefGen(oself))->GII_identifier;
+    @call @genParent::MSG_GEN_ITEM_GROUP_SET_ITEM_STATE(id, FALSE);
+}
+
+/***********************************************************************
+ * PrefCompMemItemGroupClass
+ ***********************************************************************/
+
+/* the items checked first (they may deselect themselves) */
+@method PrefCompMemItemGroupClass, MSG_PREF_HAS_STATE_CHANGED
+{
+    @send @genChildren::MSG_PREF_COMP_MEM_ITEM_VERIFY_SELECTION_OK();
+    return @callsuper();
+}
+
+/***********************************************************************
+ * PrefCompParallelItemGroupClass
+ ***********************************************************************/
+
+/*
+ * PrefCompParallelItemGroupLoadOptions: the port's interrupt level from
+ * the driver (DR_PARALLEL_STAT_PORT), the group enabled; a port the
+ * driver does not have disables it.  (Not the superclass's: the level
+ * is the driver's, not the ini file's.)
+ */
+@method PrefCompParallelItemGroupClass, MSG_META_LOAD_OPTIONS
+{
+    DriverInfoStruct *dis = GeodeInfoDriver(prefCompParallel);
+    DriverRegs r;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = pself->PCPIGI_portNum;
+    if (DriverCall(dis, DR_PARALLEL_STAT_PORT, &r)) {
+	@call oself::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	return;
+    }
+    @call oself::MSG_PREF_ITEM_GROUP_SET_ORIGINAL_SELECTION(
+				(word) (sword) (sbyte) (byte) r.DR_ax);
+    @call oself::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/*
+ * PrefCompPortError: the error of DR_SERIAL_DEFINE_PORT or
+ * DR_PARALLEL_SET_INTERRUPT, with the port's moniker for \1
+ */
+void PrefCompPortError(optr port, word error, Boolean parallel)
+{
+    ChunkHandle s, m;
+    char *text;
+
+    if (parallel && error == STREAM_INTERRUPT_TAKEN)
+	s = OptrToChunk(@ParallelIntTaken);
+    else if (error == STREAM_NO_DEVICE)
+	s = OptrToChunk(@SerialNoSuchDevice);
+    else {
+	EC_WARNING_IF(error != STREAM_DEVICE_IN_USE, -1);
+	s = OptrToChunk(@SerialDeviceInUse);
+    }
+    m = ((GenInstance *) ObjDerefGen(port))->GI_visMoniker;
+    EC_ERROR_IF(!m, -1);
+    text = m ? (char *) LMemDeref(ConstructOptr(OptrToHandle(port), m)) +
+	VMWT_text : "";
+    MemLock(OptrToHandle(@ParallelIntTaken));
+    (void) UserStandardDialog(NULL, NULL, NULL, text,
+		LMemDeref(ConstructOptr(OptrToHandle(@ParallelIntTaken), s)),
+		(CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(OptrToHandle(@ParallelIntTaken));
+}
+
+/*
+ * PrefCompParallelItemGroupSaveOptions: the level selected given to the
+ * driver (DR_PARALLEL_SET_INTERRUPT) and written to the ini key; an
+ * error the driver gives is shown instead
+ */
+@method PrefCompParallelItemGroupClass, MSG_GEN_SAVE_OPTIONS
+{
+    GenItemGroupInstance *g = ObjDerefGen(oself);
+    word sel = g->GIGI_selection;
+    DriverRegs r;
+
+    EC_ERROR_IF(g->GIGI_numSelections != 1, -1);
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = sel;
+    r.DR_bx = pself->PCPIGI_portNum;
+    if (DriverCall(GeodeInfoDriver(prefCompParallel),
+		   DR_PARALLEL_SET_INTERRUPT, &r)) {
+	PrefCompPortError(oself, (word) r.DR_ax, TRUE);
+	return;
+    }
+    InitFileWriteInteger(params->GOP_category, params->GOP_key, sel);
+}

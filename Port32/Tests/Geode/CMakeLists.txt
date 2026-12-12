@@ -169,6 +169,10 @@ geos_geode(rtcheck GP rtcheck.gp GOC rtcheck.goc)
 geos_geode(inkdbobj GP inkdbobj.gp GOC inkdbobj.goc)
 # the application of library.config: Pref objects, a PrefTimeDateControl
 geos_geode(cfgtest GP cfgtest.gp GOC cfgtest.goc)
+# the application of library.pref.<module>: a preference module of
+# SYSTEM/PREF loaded as PrefMgr does (video, mouse, lights out, computer,
+# background)
+geos_geode(pfmbtest GP pfmbtest.gp GOC pfmbtest.goc)
 # the flow object between the input manager and two geodes
 geos_geode(uiflow GP uiflow.gp GOC uiflow.goc)
 # the generic classes, built by a specific UI library of the test
@@ -203,3 +207,22 @@ geos_geode(impexobj GP impexobj.gp GOC impexobj.goc
 geos_geode(thwr thwr.c GP thwr.gp)
 # the parallel and serial port driver of library.spool.ports
 geos_geode(tport tport.c GP tport.gp)
+# the application of library.pref.intl and .font: the International and
+# Fonts modules of SYSTEM/PREF loaded as PrefMgr does, their dialogs
+# worked
+geos_geode(pmctest GP pmctest.gp GOC pmctest.goc)
+# the application of library.pref.configui: the Configure UI module of
+# SYSTEM/PREF loaded as PrefMgr does, its dialog worked
+geos_geode(cfuitest GP cfuitest.gp GOC cfuitest.goc)
+# the driver of app.prefmgr, as tetest the Text File Editor's: the
+# Preferences manager's objects (prefmgr32) and the keyboard module's
+# (prefkbd32)
+if(TARGET geode_prefmgr AND TARGET geode_prefkbd)
+  geos_geode(pmtest GP pmtest.gp GOC pmtest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Preferences/PrefMgr
+                      ${PROJECT_SOURCE_DIR}/CInclude/Internal
+                      ${CMAKE_BINARY_DIR}/Appl/Preferences/PrefMgr/uic
+                      ${CMAKE_BINARY_DIR}/Appl/Preferences/PrefMgr/goc/prefmgr32
+                      ${CMAKE_BINARY_DIR}/Library/Pref/Prefkbd/goc/prefkbd32)
+  add_dependencies(geode_pmtest geode_prefmgr geode_prefkbd)
+endif()

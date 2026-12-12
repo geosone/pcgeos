@@ -1,0 +1,1129 @@
+/***********************************************************************
+ * prefintlDialog.goc -- after prefintlDialog.asm: PrefIntlDialogClass,
+ * the International dialog.  A list of formats (currency, number,
+ * quotation marks, long date, short date, time) with examples; Edit
+ * brings up the gadgets of the format chosen, their values read from
+ * the localization (LocalGet*), the example updated as they change, OK
+ * writes them back (LocalSet*, which write the ini file) and, for the
+ * dates and times, the related formats made of the one edited (the
+ * long date's condensed and short ones, etc.).  Some of it takes effect
+ * only after a restart: Close offers one (MSG_PREF_DIALOG_REBOOT).
+ *
+ * The state is the asm's udata (the module is a single library): the
+ * format edited, the original and current values, the buffers.  The
+ * asm walked the format element gadgets and the examples by chunk
+ * handle arithmetic; here they are tables.  The Japanese parts
+ * (PZ_PCGEOS) are not built, as in the 16-bit product.
+ * Port32/ABI.md 13cm.
+ ***********************************************************************/
+@include "prefintlInt.goh"
+@include "prefintlObjs.goh"
+#include <Ansi/string.h>
+
+@classdecl PrefIntlDialogClass;
+@classdecl CustomSpinClass;
+
+@extern method CustomSpinClass, MSG_CUSTOM_SPIN_SET_VALUE;
+@extern method CustomSpinClass, MSG_CUSTOM_SPIN_GET_VALUE;
+@extern method CustomSpinClass, MSG_CUSTOM_SPIN_SET_MIN_VALUE;
+@extern method CustomSpinClass, MSG_CUSTOM_SPIN_SET_MAX_VALUE;
+@extern method CustomSpinClass, MSG_GEN_DYNAMIC_LIST_QUERY_ITEM_MONIKER;
+
+/* ---------------------------------------------------------------------
+ * The tables of prefintl.def
+ * ------------------------------------------------------------------- */
+
+/* the tokens by DateTimeTokens - 1 (dates, then the second blank and
+ * the times) */
+static const char tokenTable[TOKEN_COUNT * 2 + 1] =
+    "LW" "SW" "LD" "SD" "ZD" "PD" "LM" "SM" "NM" "ZM" "PM" "LY" "SY"
+    "\0\0"				/* the second blank token */
+    "ap" "AP" "HH" "ZH" "PH" "hh" "Zh" "Ph" "mm" "Zm" "Pm" "ss" "Zs" "Ps";
+#define TOKEN_PREFIX(i)	tokenTable[(i) * 2]
+#define TOKEN_SUFFIX(i)	tokenTable[(i) * 2 + 1]
+
+/* the ranges (minimum, maximum) of the four spins of each format */
+static const byte longValueTable[DATE_FORMAT_GADGET_PAIRS][2] = {
+    { DTT_LONG_WEEKDAY, DTT_SHORT_WEEKDAY },
+    { DTT_LONG_DATE, DTT_SHORT_YEAR },
+    { DTT_LONG_DATE, DTT_SHORT_YEAR },
+    { DTT_LONG_DATE, DTT_SHORT_YEAR }
+};
+static const byte shortValueTable[DATE_FORMAT_GADGET_PAIRS][2] = {
+    { DTT_LONG_DATE, DTT_SHORT_YEAR },
+    { DTT_LONG_DATE, DTT_SHORT_YEAR },
+    { DTT_LONG_DATE, DTT_SHORT_YEAR },
+    { DTT_BLANK, DTT_BLANK }
+};
+static const byte timeValueTable[DATE_FORMAT_GADGET_PAIRS][2] = {
+    { DTT_12HOUR, DTT_SPACE_PADDED_24HOUR },
+    { DTT_MINUTE, DTT_SPACE_PADDED_MINUTE },
+    { DTT_SECOND, DTT_SPACE_PADDED_SECOND },
+    { DTT_BLANK2, DTT_AM_PM_ALL_CAPS }
+};
+
+/* the offset of the placement spin by CFF_USE_NEGATIVE_SIGN,
+ * CFF_SYMBOL_BEFORE_NUMBER, CFF_NEGATIVE_SIGN_BEFORE_NUMBER,
+ * CFF_NEGATIVE_SIGN_BEFORE_SYMBOL */
+static const byte currFormatTable[16] = {
+    1, 1, 1, 1, 0, 0, 0, 0, 7, 6, 5, 5, 4, 4, 3, 2
+};
+
+/* the changes making each format of the one edited */
+static const FormatAdjustFlags formatModificationTable[DTF_HM_24HOUR + 1] = {
+    0,							/* DTF_LONG */
+    FAF_CONDENSE_DATE,					/* _CONDENSED */
+    FAF_REMOVE_WEEKDAY,					/* _NO_WEEKDAY */
+    FAF_CONDENSE_DATE | FAF_REMOVE_WEEKDAY,		/* _NO_WKDAY_COND */
+    0,							/* DTF_SHORT */
+    FAF_ZERO_PAD_DATE,					/* _ZERO_PADDED */
+    FAF_REMOVE_YEAR | FAF_CLEAN_UP_AFTER_FOUR_TOKENS,	/* DTF_MD_LONG */
+    FAF_REMOVE_WEEKDAY | FAF_REMOVE_YEAR |
+	FAF_CLEAN_UP_AFTER_FOUR_TOKENS,			/* _MD_LONG_NO_WKDAY */
+    FAF_REMOVE_YEAR | FAF_REMOVE_WEEKDAY |
+	FAF_CLEAN_UP_AFTER_FOUR_TOKENS,			/* DTF_MD_SHORT */
+    FAF_REMOVE_WEEKDAY | FAF_REMOVE_DAY |
+	FAF_CLEAN_UP_AFTER_FOUR_TOKENS,			/* DTF_MY_LONG */
+    FAF_REMOVE_WEEKDAY | FAF_REMOVE_DAY |
+	FAF_CLEAN_UP_AFTER_FOUR_TOKENS,			/* DTF_MY_SHORT */
+    FAF_REMOVE_WEEKDAY | FAF_REMOVE_DAY | FAF_REMOVE_MONTH |
+	FAF_CLEAN_UP_AFTER_FOUR_TOKENS | FAF_REMOVE_LEADING_TEXT, /* YEAR */
+    FAF_REMOVE_WEEKDAY | FAF_REMOVE_DAY | FAF_REMOVE_YEAR |
+	FAF_CLEAN_UP_AFTER_FOUR_TOKENS | FAF_REMOVE_LEADING_TEXT, /* MONTH */
+    FAF_REMOVE_WEEKDAY | FAF_REMOVE_YEAR | FAF_REMOVE_MONTH |
+	FAF_CLEAN_UP_AFTER_FOUR_TOKENS | FAF_REMOVE_LEADING_TEXT, /* DAY */
+    FAF_REMOVE_MONTH | FAF_REMOVE_DAY | FAF_REMOVE_YEAR |
+	FAF_CLEAN_UP_AFTER_FOUR_TOKENS | FAF_REMOVE_LEADING_TEXT, /* WEEKDAY */
+    FAF_CLEAN_UP_SPACES_AFTER_FOUR_TOKENS,		/* DTF_HMS */
+    FAF_REMOVE_SECONDS | FAF_CLEAN_UP_AFTER_THREE_TOKENS |
+	FAF_CLEAN_UP_SPACES_AFTER_FOUR_TOKENS,		/* DTF_HM */
+    FAF_REMOVE_SECONDS | FAF_REMOVE_MINUTES |
+	FAF_CLEAN_UP_AFTER_THREE_TOKENS |
+	FAF_CLEAN_UP_SPACES_AFTER_FOUR_TOKENS,		/* DTF_H */
+    FAF_REMOVE_HOURS | FAF_REMOVE_AM_PM |
+	FAF_CLEAN_UP_AFTER_THREE_TOKENS | FAF_CLEAN_UP_AFTER_FOUR_TOKENS |
+	FAF_USE_FIRST_TOKEN_IN_MINUTES,			/* DTF_MS */
+    FAF_REMOVE_AM_PM | FAF_CONVERT_TO_24_HOUR |
+	FAF_CLEAN_UP_SPACES_AFTER_FOUR_TOKENS,		/* DTF_HMS_24HOUR */
+    FAF_REMOVE_AM_PM | FAF_CONVERT_TO_24_HOUR | FAF_REMOVE_SECONDS |
+	FAF_CLEAN_UP_AFTER_THREE_TOKENS |
+	FAF_CLEAN_UP_SPACES_AFTER_FOUR_TOKENS		/* DTF_HM_24HOUR */
+};
+
+/* the formats made of the one edited (its own last), -1 ended */
+static const sbyte longFormats[] = {
+    DTF_LONG_CONDENSED, DTF_LONG_NO_WEEKDAY, DTF_LONG_NO_WEEKDAY_CONDENSED,
+    DTF_MD_LONG, DTF_MD_LONG_NO_WEEKDAY, DTF_MY_LONG, DTF_MONTH,
+    DTF_WEEKDAY, DTF_LONG, -1
+};
+static const sbyte shortFormats[] = {
+    DTF_ZERO_PADDED_SHORT, DTF_MD_SHORT, DTF_MY_SHORT, DTF_SHORT, -1
+};
+static const sbyte timeFormats[] = {
+    DTF_HM, DTF_H, DTF_MS, DTF_HMS_24HOUR, DTF_HM_24HOUR, DTF_HMS, -1
+};
+/* (one item: DoOtherExamples clears all examples by it) */
+static const sbyte otherFormats[] = { 0, -1 };
+
+/* ---------------------------------------------------------------------
+ * The asm's udata
+ * ------------------------------------------------------------------- */
+
+/* the numeric format: original and current (compared as bytes) */
+typedef struct {
+    byte	NS_leadingZero;
+    char	NS_thousandsSeparator[2];
+    char	NS_decimalSeparator[2];
+    char	NS_listSeparator[2];
+    byte	NS_decimalDigits;
+    byte	NS_measurementType;
+} NumericState;
+
+/* the currency format */
+typedef struct {
+    CurrencyFormatFlags	CS_flags;
+    byte		CS_digits;
+    char		CS_symbol[CURRENCY_SYMBOL_LENGTH];
+} CurrencyState;
+
+static Boolean formatsChanged;		/* TRUE if we need to reboot */
+static word formatToEdit;		/* DateTimeFormat or DTF_CURRENCY.. */
+static char formatOriginal[DATE_TIME_FORMAT_SIZE];
+static char formatCurrent[DATE_TIME_FORMAT_SIZE];
+static char parseBuffer[(MAX_SEPARATOR_LENGTH * TOKEN_LENGTH) + 1];
+static char otherExampleBuffer[DATE_TIME_BUFFER_SIZE];
+static char tempExampleBuffer[DATE_TIME_BUFFER_SIZE];
+static char exampleBuffer[DATE_TIME_BUFFER_SIZE];
+/* the four tokens of the last format made: [0] prefix, [1] suffix */
+static char tokens[DATE_FORMAT_GADGET_PAIRS][2];
+static NumericState numOriginal, numCurrent;
+static CurrencyState currOriginal, currCurrent;
+/* the quotes: single left, single right, double left, double right */
+static char quotesOriginal[4], quotesCurrent[4];
+/* the example of the quotes (exampleQuoteText of prefintl.def): "123"
+ * in single, "456" in double quotes, the quotes put in at these places */
+static char exampleQuoteText[] = " 123" "      " " 456" " ";
+#define EQ_SINGLE_LEFT	0
+#define EQ_SINGLE_RIGHT	4
+#define EQ_DOUBLE_LEFT	10
+#define EQ_DOUBLE_RIGHT	14
+
+/* the block of the dialog (the duplicated PrefIntlUI) */
+static MemHandle uiBlock;
+
+/* an object of PrefIntlUI in the dialog's block */
+static optr O(optr o)
+{
+    return ConstructOptr(uiBlock, OptrToChunk(o));
+}
+
+/* the text and spin gadgets of the date formats, in pairs */
+static optr FormatElement(int i)
+{
+    switch (i) {
+    case 0: return O(@FormatElement1);
+    case 1: return O(@FormatElement2);
+    case 2: return O(@FormatElement3);
+    case 3: return O(@FormatElement4);
+    case 4: return O(@FormatElement5);
+    case 5: return O(@FormatElement6);
+    case 6: return O(@FormatElement7);
+    default: return O(@FormatElement8);
+    }
+}
+
+/* the examples of the related formats in the list dialog */
+#define NUM_OTHER_EXAMPLES	6
+static optr OtherExample(int i)
+{
+    switch (i) {
+    case 0: return O(@IntlExample2);
+    case 1: return O(@IntlExample3);
+    case 2: return O(@IntlExample4);
+    case 3: return O(@IntlExample5);
+    case 4: return O(@IntlExample6);
+    default: return O(@IntlExample7);
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * The gadgets
+ * ------------------------------------------------------------------- */
+
+static void SetIt(optr o, Boolean usable)
+{
+    if (usable)
+	@call o::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    else
+	@call o::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+static void PrefIntlSetText(optr o, const char *text)
+{
+    @call o::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+}
+
+static void PrefIntlSetValue(optr o, word value)
+{
+    @call o::MSG_GEN_VALUE_SET_INTEGER_VALUE(value, FALSE);
+}
+
+/* the spin set, and marked modified */
+static void PrefIntlSetSpin(optr o, word value)
+{
+    @call o::MSG_CUSTOM_SPIN_SET_VALUE(value);
+    @call o::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+}
+
+static word PrefIntlGetValue(optr o)
+{
+    return (word) (@call o::MSG_GEN_VALUE_GET_VALUE() >> 16);
+}
+
+static word PrefIntlGetTextIntoBuffer(optr o, char *buf)
+{
+    return (word) @call o::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+}
+
+static word PrefIntlGetSpin(optr o)
+{
+    return @call o::MSG_CUSTOM_SPIN_GET_VALUE();
+}
+
+/* the first character of a text (0 if none) */
+static char GetTextIntoAL(optr o)
+{
+    (void) PrefIntlGetTextIntoBuffer(o, parseBuffer);
+    return parseBuffer[0];
+}
+
+static void SetTextFromAL(optr o, char c)
+{
+    parseBuffer[0] = c;
+    parseBuffer[1] = 0;
+    PrefIntlSetText(o, parseBuffer);
+}
+
+static void DoError(optr string)
+{
+    (void) UserStandardDialogOptr(NULL, NULL, NullOptr, NullOptr, string,
+	(CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+	(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+}
+
+/* TRUE if the user says yes */
+static Boolean ConfirmDialog(optr string)
+{
+    return UserStandardDialogOptr(NULL, NULL, NullOptr, NullOptr, string,
+	(CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+	(GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET)) == IC_YES;
+}
+
+static void MyDismissInteraction(optr o)
+{
+    (void) @call o::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+/* ---------------------------------------------------------------------
+ * The edit dialog's title and help
+ * ------------------------------------------------------------------- */
+
+static void SetFormatTitle(void)
+{
+    optr mkr;
+
+    switch (formatToEdit) {
+    case DTF_LONG:	mkr = @LongItemMkr; break;
+    case DTF_SHORT:	mkr = @ShortItemMkr; break;
+    case DTF_HMS:	mkr = @HMSItemMkr; break;
+    case DTF_CURRENCY:	mkr = @CurrencyItemMkr; break;
+    case DTF_DECIMAL:	mkr = @NumericItemMkr; break;
+    default:		mkr = @QuotesItemMkr; break;
+    }
+    @call O(@IntlEditTitle)::MSG_GEN_USE_VIS_MONIKER(OptrToChunk(mkr),
+						      VUM_NOW);
+}
+
+static void SetIntlEditHelpContext(void)
+{
+    const char *context;
+
+    switch (formatToEdit) {
+    case DTF_LONG:	context = "dbLongDate"; break;
+    case DTF_SHORT:	context = "dbShortDate"; break;
+    case DTF_HMS:	context = "dbTime"; break;
+    case DTF_CURRENCY:	context = "dbCurrency"; break;
+    case DTF_DECIMAL:	context = "dbNumber"; break;
+    default:		context = "dbQuoteMarks"; break;
+    }
+    @call O(@IntlEdit)::MSG_META_ADD_VAR_DATA(ATTR_GEN_HELP_CONTEXT,
+					       (word) (strlen(context) + 1),
+					       (void *) context);
+}
+
+/* ---------------------------------------------------------------------
+ * The examples
+ * ------------------------------------------------------------------- */
+
+/* Monday, 9 March 1994, 8:05:04, the asm's example */
+static void ExampleDate(TimerDateAndTime *dt)
+{
+    dt->TDAT_year = 1994;
+    dt->TDAT_month = 3;
+    dt->TDAT_day = 9;
+    dt->TDAT_dayOfWeek = 1;
+    dt->TDAT_hours = 8;
+    dt->TDAT_minutes = 5;
+    dt->TDAT_seconds = 4;
+}
+
+static const sbyte *GetRelatedFormatList(void)
+{
+    switch (formatToEdit) {
+    case DTF_LONG:	return longFormats;
+    case DTF_SHORT:	return shortFormats;
+    case DTF_HMS:	return timeFormats;
+    default:		return NULL;
+    }
+}
+
+/*
+ * DoOtherExamples: the related formats' examples in the list dialog,
+ * one example per format but for the month and weekday ones (whose
+ * examples stay as they are); after the last format, empty examples
+ */
+static void DoOtherExamples(void)
+{
+    const sbyte *list = GetRelatedFormatList();
+    TimerDateAndTime dt;
+    int ex = 0;
+
+    if (!list)
+	list = otherFormats;
+    for (;;) {
+	if (*list != DTF_MONTH && *list != DTF_WEEKDAY) {
+	    ExampleDate(&dt);
+	    (void) LocalFormatDateTime(otherExampleBuffer,
+				       (DateTimeFormat) *list, &dt);
+	    if (ex >= NUM_OTHER_EXAMPLES)
+		break;
+	    PrefIntlSetText(OtherExample(ex),
+			    list[1] == -1 ? "" : otherExampleBuffer);
+	}
+	if (list[1] != -1)
+	    list++;
+	ex++;
+    }
+}
+
+/* the currency example: the character (or with 0 the symbol) if the
+ * flags of set are set and those of clear clear */
+static char *AddToExampleIfNeeded(char *p, CurrencyFormatFlags set,
+				  CurrencyFormatFlags clear, char c)
+{
+    CurrencyFormatFlags f = currCurrent.CS_flags;
+
+    if ((f & set) != set || (~f & clear) != clear)
+	return p;
+    if (c) {
+	*p++ = c;
+    } else {
+	strcpy(p, currCurrent.CS_symbol);
+	p += strlen(p);
+    }
+    return p;
+}
+
+static void UpdateCurrencyExample(void)
+{
+    char *p = tempExampleBuffer;
+    word n;
+
+    p = AddToExampleIfNeeded(p, 0, CFF_USE_NEGATIVE_SIGN, '(');
+    p = AddToExampleIfNeeded(p, CFF_USE_NEGATIVE_SIGN |
+			     CFF_NEGATIVE_SIGN_BEFORE_NUMBER |
+			     CFF_NEGATIVE_SIGN_BEFORE_SYMBOL, 0, '-');
+    p = AddToExampleIfNeeded(p, CFF_SYMBOL_BEFORE_NUMBER, 0, 0);
+    p = AddToExampleIfNeeded(p, CFF_SYMBOL_BEFORE_NUMBER |
+			     CFF_SPACE_AROUND_SYMBOL, 0, ' ');
+    p = AddToExampleIfNeeded(p, CFF_USE_NEGATIVE_SIGN |
+			     CFF_NEGATIVE_SIGN_BEFORE_NUMBER,
+			     CFF_NEGATIVE_SIGN_BEFORE_SYMBOL, '-');
+    *p++ = '1';
+    *p++ = '3';
+    n = currCurrent.CS_digits;
+    if (n) {
+	*p++ = numCurrent.NS_decimalSeparator[0];
+	if (n > 10)			/* don't print too many digits */
+	    n = 10;
+	while (n--)
+	    *p++ = '2';
+    }
+    p = AddToExampleIfNeeded(p, CFF_USE_NEGATIVE_SIGN |
+			     CFF_NEGATIVE_SIGN_BEFORE_SYMBOL,
+			     CFF_NEGATIVE_SIGN_BEFORE_NUMBER, '-');
+    p = AddToExampleIfNeeded(p, CFF_SPACE_AROUND_SYMBOL,
+			     CFF_SYMBOL_BEFORE_NUMBER, ' ');
+    p = AddToExampleIfNeeded(p, 0, CFF_SYMBOL_BEFORE_NUMBER, 0);
+    p = AddToExampleIfNeeded(p, CFF_USE_NEGATIVE_SIGN,
+			     CFF_NEGATIVE_SIGN_BEFORE_NUMBER |
+			     CFF_NEGATIVE_SIGN_BEFORE_SYMBOL, '-');
+    p = AddToExampleIfNeeded(p, 0, CFF_USE_NEGATIVE_SIGN, ')');
+    *p = 0;
+}
+
+static void UpdateDecimalExample(void)
+{
+    char *p = tempExampleBuffer;
+    word n;
+    optr unit;
+
+    *p++ = '1';
+    *p++ = '3';
+    *p++ = numCurrent.NS_thousandsSeparator[0];
+    *p++ = '1';
+    *p++ = '4';
+    *p++ = '5';
+    n = numCurrent.NS_decimalDigits;
+    if (n) {
+	*p++ = numCurrent.NS_decimalSeparator[0];
+	if (n > 10)			/* don't print too many digits */
+	    n = 10;
+	while (n--)
+	    *p++ = '2';
+    }
+    *p++ = ' ';
+    unit = numCurrent.NS_measurementType ? @cmText : @inText;
+    MemLock(OptrToHandle(unit));
+    strcpy(p, LMemDeref(unit));
+    MemUnlock(OptrToHandle(unit));
+}
+
+/* ---------------------------------------------------------------------
+ * Currency, numbers, quotes
+ * ------------------------------------------------------------------- */
+
+static word CurrencyFlagsToOffset(CurrencyFormatFlags f)
+{
+    return currFormatTable[f & 0x0f];
+}
+
+/* the flags of the first entry of the offset */
+static CurrencyFormatFlags CurrencyOffsetToFlags(word offset)
+{
+    CurrencyFormatFlags i;
+
+    for (i = 0; i < sizeof(currFormatTable) - 1; i++)
+	if (currFormatTable[i] == offset)
+	    break;
+    return i;
+}
+
+static void UpdateCurrencyValues(void)
+{
+    currCurrent.CS_digits = (byte) PrefIntlGetValue(O(@CurrencyDigitsValue));
+    (void) PrefIntlGetTextIntoBuffer(O(@SymbolText), currCurrent.CS_symbol);
+    currCurrent.CS_flags = 0;
+    if (PrefIntlGetSpin(O(@CurrLeadingZeroSpin)) & 0xff)
+	currCurrent.CS_flags |= CFF_LEADING_ZERO;
+    if (PrefIntlGetSpin(O(@SpaceAroundSpin)) & 0xff)
+	currCurrent.CS_flags |= CFF_SPACE_AROUND_SYMBOL;
+    currCurrent.CS_flags |=
+	CurrencyOffsetToFlags(PrefIntlGetSpin(O(@PlacementSpin)) & 0xff);
+}
+
+static void UpdateDecimalValues(void)
+{
+    numCurrent.NS_decimalDigits = (byte) PrefIntlGetValue(O(@DecimalDigitsValue));
+    numCurrent.NS_leadingZero = (byte) PrefIntlGetSpin(O(@LeadingZeroSpin));
+    numCurrent.NS_measurementType = (byte) PrefIntlGetSpin(O(@MeasurementSpin));
+    (void) PrefIntlGetTextIntoBuffer(O(@ThousandsSepText),
+				     numCurrent.NS_thousandsSeparator);
+    (void) PrefIntlGetTextIntoBuffer(O(@DecimalSepText),
+				     numCurrent.NS_decimalSeparator);
+    (void) PrefIntlGetTextIntoBuffer(O(@ListSeparatorText),
+				     numCurrent.NS_listSeparator);
+}
+
+static void UpdateQuoteValues(void)
+{
+    quotesCurrent[1] = GetTextIntoAL(O(@LastSingleText));
+    quotesCurrent[0] = GetTextIntoAL(O(@FirstSingleText));
+    exampleQuoteText[EQ_SINGLE_LEFT] = quotesCurrent[0];
+    exampleQuoteText[EQ_SINGLE_RIGHT] = quotesCurrent[1];
+    quotesCurrent[3] = GetTextIntoAL(O(@LastDoubleText));
+    quotesCurrent[2] = GetTextIntoAL(O(@FirstDoubleText));
+    exampleQuoteText[EQ_DOUBLE_LEFT] = quotesCurrent[2];
+    exampleQuoteText[EQ_DOUBLE_RIGHT] = quotesCurrent[3];
+}
+
+static void SetupDecimal(void)
+{
+    LocalNumericFormat nf;
+
+    SetIt(O(@DecimalInteraction), TRUE);
+    LocalGetNumericFormat(&nf);
+    memset(&numOriginal, 0, sizeof(numOriginal));
+    numOriginal.NS_leadingZero = nf.numberFormatFlags;
+    numOriginal.NS_thousandsSeparator[0] = (char) nf.thousandsSeparator;
+    numOriginal.NS_decimalSeparator[0] = (char) nf.decimalSeparator;
+    numOriginal.NS_listSeparator[0] = (char) nf.listSeparator;
+    numOriginal.NS_decimalDigits = nf.decimalDigits;
+    numOriginal.NS_measurementType = LocalGetMeasurementType();
+    numCurrent = numOriginal;
+
+    PrefIntlSetValue(O(@DecimalDigitsValue), numOriginal.NS_decimalDigits);
+    PrefIntlSetSpin(O(@LeadingZeroSpin), numOriginal.NS_leadingZero);
+    PrefIntlSetSpin(O(@MeasurementSpin), numOriginal.NS_measurementType);
+    PrefIntlSetText(O(@ThousandsSepText), numCurrent.NS_thousandsSeparator);
+    PrefIntlSetText(O(@DecimalSepText), numCurrent.NS_decimalSeparator);
+    PrefIntlSetText(O(@ListSeparatorText), numCurrent.NS_listSeparator);
+    @call O(@PrefIntlRoot)::MSG_PREF_INTL_DIALOG_UPDATE_CURRENT();
+}
+
+static void SetupCurrency(void)
+{
+    LocalNumericFormat nf;
+    LocalCurrencyFormat cf;
+    CurrencyFormatFlags f;
+
+    SetIt(O(@CurrencyInteraction), TRUE);
+    /* the decimal point of the example (cbh 1/25/93) */
+    LocalGetNumericFormat(&nf);
+    numCurrent.NS_decimalSeparator[0] = (char) nf.decimalSeparator;
+    numCurrent.NS_decimalSeparator[1] = 0;
+
+    memset(&currOriginal, 0, sizeof(currOriginal));
+    LocalGetCurrencyFormat(&cf, currOriginal.CS_symbol);
+    currOriginal.CS_flags = cf.currencyFormatFlags;
+    currOriginal.CS_digits = cf.currencyDigits;
+    currCurrent = currOriginal;
+
+    PrefIntlSetValue(O(@CurrencyDigitsValue), currOriginal.CS_digits);
+    PrefIntlSetText(O(@SymbolText), currOriginal.CS_symbol);
+    f = currCurrent.CS_flags;
+    PrefIntlSetSpin(O(@CurrLeadingZeroSpin), (f & CFF_LEADING_ZERO) != 0);
+    PrefIntlSetSpin(O(@SpaceAroundSpin),
+		    (f & CFF_SPACE_AROUND_SYMBOL) != 0);
+    PrefIntlSetSpin(O(@PlacementSpin), CurrencyFlagsToOffset(f));
+    @call O(@PrefIntlRoot)::MSG_PREF_INTL_DIALOG_UPDATE_CURRENT();
+}
+
+static void SetupQuotes(void)
+{
+    LocalQuotes q;
+
+    SetIt(O(@QuotesInteraction), TRUE);
+    LocalGetQuotes(&q);
+    quotesOriginal[0] = (char) q.frontSingle;
+    quotesOriginal[1] = (char) q.endSingle;
+    quotesOriginal[2] = (char) q.frontDouble;
+    quotesOriginal[3] = (char) q.endDouble;
+    memcpy(quotesCurrent, quotesOriginal, sizeof(quotesCurrent));
+    exampleQuoteText[EQ_SINGLE_LEFT] = quotesOriginal[0];
+    exampleQuoteText[EQ_SINGLE_RIGHT] = quotesOriginal[1];
+    exampleQuoteText[EQ_DOUBLE_LEFT] = quotesOriginal[2];
+    exampleQuoteText[EQ_DOUBLE_RIGHT] = quotesOriginal[3];
+
+    SetTextFromAL(O(@FirstSingleText), quotesOriginal[0]);
+    SetTextFromAL(O(@LastSingleText), quotesOriginal[1]);
+    SetTextFromAL(O(@FirstDoubleText), quotesOriginal[2]);
+    SetTextFromAL(O(@LastDoubleText), quotesOriginal[3]);
+    @call O(@PrefIntlRoot)::MSG_PREF_INTL_DIALOG_UPDATE_CURRENT();
+}
+
+/* TRUE (the asm's carry) if the separators are the same */
+static Boolean ApplyDecimal(void)
+{
+    LocalNumericFormat nf;
+
+    if (!memcmp(&numOriginal, &numCurrent, sizeof(numCurrent)))
+	return FALSE;
+    if (numCurrent.NS_decimalSeparator[0] == numCurrent.NS_listSeparator[0]) {
+	DoError(@badSeparatorString);
+	return TRUE;
+    }
+    formatsChanged = TRUE;
+    nf.numberFormatFlags = numCurrent.NS_leadingZero;
+    nf.decimalDigits = numCurrent.NS_decimalDigits;
+    nf.thousandsSeparator = (byte) numCurrent.NS_thousandsSeparator[0];
+    nf.decimalSeparator = (byte) numCurrent.NS_decimalSeparator[0];
+    nf.listSeparator = (byte) numCurrent.NS_listSeparator[0];
+    LocalSetNumericFormat(&nf);
+    LocalSetMeasurementType(numCurrent.NS_measurementType);
+    return FALSE;
+}
+
+static void ApplyCurrency(void)
+{
+    LocalCurrencyFormat cf;
+
+    if (!memcmp(&currOriginal, &currCurrent, sizeof(currCurrent)))
+	return;
+    formatsChanged = TRUE;
+    memset(&cf, 0, sizeof(cf));
+    cf.currencyFormatFlags = currCurrent.CS_flags;
+    cf.currencyDigits = currCurrent.CS_digits;
+    LocalSetCurrencyFormat(&cf, currCurrent.CS_symbol);
+}
+
+/*
+ * ApplyQuotes: the quotes set in the localization.  (The asm compared
+ * them with the originals but wrote them whatever the result, its jz
+ * meant as a jnz; the flag of a restart is set only if one changed.)
+ */
+static void ApplyQuotes(void)
+{
+    LocalQuotes q;
+
+    if (memcmp(quotesCurrent, quotesOriginal, sizeof(quotesCurrent)))
+	formatsChanged = TRUE;
+    memcpy(quotesOriginal, quotesCurrent, sizeof(quotesOriginal));
+    q.frontSingle = (byte) quotesCurrent[0];
+    q.endSingle = (byte) quotesCurrent[1];
+    q.frontDouble = (byte) quotesCurrent[2];
+    q.endDouble = (byte) quotesCurrent[3];
+    LocalSetQuotes(&q);
+}
+
+/* ---------------------------------------------------------------------
+ * The date and time formats
+ * ------------------------------------------------------------------- */
+
+/*
+ * SetSpinMinMax: the range of a spin; a range of blanks only puts it
+ * and its text before it out of use
+ */
+static void SetSpinMinMax(int pair, const byte *range)
+{
+    Boolean usable = !(range[0] == DTT_BLANK && range[1] == DTT_BLANK);
+    optr spin = FormatElement(pair * 2 + 1);
+
+    SetIt(spin, usable);
+    SetIt(FormatElement(pair * 2), usable);
+    @call spin::MSG_CUSTOM_SPIN_SET_MIN_VALUE(range[0]);
+    @call spin::MSG_CUSTOM_SPIN_SET_MAX_VALUE(range[1]);
+}
+
+static void SetAllSpinsMinMax(void)
+{
+    const byte (*table)[2];
+    int i;
+
+    if (formatToEdit == DTF_LONG)
+	table = longValueTable;
+    else if (formatToEdit == DTF_SHORT)
+	table = shortValueTable;
+    else
+	table = timeValueTable;
+    for (i = 0; i < DATE_FORMAT_GADGET_PAIRS; i++)
+	SetSpinMinMax(i, table[i]);
+}
+
+/*
+ * ParseDateText: the text up to the next token (or the end) into the
+ * text gadget; a "|DD|" there stands for a '|'
+ */
+static const char *ParseDateText(const char *s, optr o)
+{
+    char *d = parseBuffer;
+    int n;
+
+    for (n = MAX_SEPARATOR_LENGTH; n > 0; n--) {
+	if (!*s)
+	    break;
+	if (*s == TOKEN_DELIMITER) {
+	    if (s[1] != 'D' || s[2] != 'D' || s[3] != TOKEN_DELIMITER)
+		break;			/* a token: the text ends */
+	    s += 4;
+	    *d++ = TOKEN_DELIMITER;
+	    continue;
+	}
+	*d++ = *s++;
+    }
+    *d = 0;
+    PrefIntlSetText(o, parseBuffer);
+    return s;
+}
+
+/*
+ * ParseDateToken: the token (if any) into the spin gadget, as its
+ * DateTimeTokens value; a token not followed by its '|' is none
+ */
+static const char *ParseDateToken(const char *s, optr o)
+{
+    word value = 0;
+    int i;
+
+    if (*s && s[1] && s[2]) {
+	/* (a token cut short by the end: none; the asm read on) */
+	s++;				/* the token delimiter */
+	for (i = 0; i < TOKEN_COUNT; i++)
+	    if (TOKEN_PREFIX(i) == s[0] && TOKEN_SUFFIX(i) == s[1] &&
+		TOKEN_PREFIX(i))
+		break;
+	s += 2;
+	if (i < TOKEN_COUNT) {
+	    value = (word) (i + 1);
+	    /* the trailing '|': if not the next character, no token */
+	    while (*s) {
+		if (*s++ == TOKEN_DELIMITER)
+		    break;
+		value = 0;
+	    }
+	}
+    }
+    PrefIntlSetSpin(o, value);
+    return s;
+}
+
+/* the current format the original one, parsed into the gadgets */
+static void ResetCurrentAndParse(void)
+{
+    const char *s = formatCurrent;
+    int i;
+
+    strcpy(formatCurrent, formatOriginal);
+    for (i = 0; i < DATE_FORMAT_GADGET_PAIRS; i++) {
+	s = ParseDateText(s, FormatElement(i * 2));
+	s = ParseDateToken(s, FormatElement(i * 2 + 1));
+    }
+}
+
+static void SetupTimeDateCommon(void)
+{
+    SetAllSpinsMinMax();
+    SetIt(O(@TimeDateInteraction), TRUE);
+    (void) LocalGetDateTimeFormat(formatOriginal,
+				  (DateTimeFormat) formatToEdit);
+    ResetCurrentAndParse();
+    @call O(@PrefIntlRoot)::MSG_PREF_INTL_DIALOG_UPDATE_CURRENT();
+}
+
+/*
+ * The modifications of a token for a related format: FALSE to keep the
+ * token (perhaps changed), TRUE to drop it.  tok[0] is the prefix
+ * (L, S, N, Z, P...), tok[1] the kind (W, D, M, Y, h, H, m, s, p, P).
+ */
+static char *outPtr;			/* the asm's di into formatCurrent */
+
+/* back over the text before, to the last token's '|' (not before the
+ * buffer: the asm had no limit there) */
+static void RemovePrecedingText(void)
+{
+    while (outPtr > formatCurrent) {
+	if (outPtr[-1] == TOKEN_DELIMITER) {
+	    if (outPtr - formatCurrent < 4 || outPtr[-2] != 'D' ||
+		outPtr[-3] != 'D')
+		return;			/* a real token: done */
+	    outPtr -= 3;		/* back over "|DD|" */
+	}
+	outPtr--;
+    }
+}
+
+static void RemovePrecedingSpaces(void)
+{
+    while (outPtr > formatCurrent && outPtr[-1] == ' ')
+	outPtr--;
+}
+
+static Boolean ModRemoveWeekday(char *tok)  { return tok[1] == 'W'; }
+static Boolean ModRemoveYear(char *tok)	    { return tok[1] == 'Y'; }
+static Boolean ModRemoveMonth(char *tok)    { return tok[1] == 'M'; }
+static Boolean ModRemoveDay(char *tok)	    { return tok[1] == 'D'; }
+static Boolean ModRemoveSeconds(char *tok)  { return tok[1] == 's'; }
+static Boolean ModRemoveMinutes(char *tok)  { return tok[1] == 'm'; }
+
+static Boolean ModRemoveHours(char *tok)
+{
+    return tok[1] == 'h' || tok[1] == 'H';
+}
+
+static Boolean ModRemoveAMPM(char *tok)
+{
+    if (tok[1] != 'p' && tok[1] != 'P')
+	return FALSE;
+    RemovePrecedingText();		/* and the text before it */
+    return TRUE;
+}
+
+static Boolean ModCondenseDate(char *tok)
+{
+    if (!(tok[0] == 'L' && tok[1] == 'Y') && tok[0] == 'L')
+	tok[0] = 'S';			/* long day, month, weekday: short */
+    return FALSE;
+}
+
+static Boolean ModZeroPadDate(char *tok)
+{
+    if ((tok[0] == 'N' && tok[1] == 'M') || (tok[0] == 'S' && tok[1] == 'D'))
+	tok[0] = 'Z';
+    return FALSE;
+}
+
+static Boolean ModConvertTo24Hour(char *tok)
+{
+    if (tok[1] == 'H') {		/* the 12 hour tokens */
+	tok[1] = 'h';
+	if (tok[0] == 'H')
+	    tok[0] = 'h';
+    }
+    return FALSE;
+}
+
+/* minutes padded as the hours of the first token */
+static Boolean ModUseFirstTokenInMinutes(char *tok)
+{
+    if (tok[1] == 'm') {
+	tok[0] = tokens[0][0];
+	if (tok[0] == 'h' || tok[0] == 'H')
+	    tok[0] = 'm';		/* not padded: "mm" */
+    }
+    return FALSE;
+}
+
+/* by the flags from the lowest bit on */
+static Boolean (*const modificationRoutines[])(char *) = {
+    ModRemoveWeekday,		/* FAF_REMOVE_WEEKDAY */
+    ModRemoveYear,		/* FAF_REMOVE_YEAR */
+    ModRemoveMonth,		/* FAF_REMOVE_MONTH */
+    ModRemoveDay,		/* FAF_REMOVE_DAY */
+    ModRemoveSeconds,		/* FAF_REMOVE_SECONDS */
+    ModRemoveMinutes,		/* FAF_REMOVE_MINUTES */
+    ModRemoveHours,		/* FAF_REMOVE_HOURS */
+    ModRemoveAMPM,		/* FAF_REMOVE_AM_PM */
+    ModCondenseDate,		/* FAF_CONDENSE_DATE */
+    ModZeroPadDate,		/* FAF_ZERO_PAD_DATE */
+    ModConvertTo24Hour,		/* FAF_CONVERT_TO_24_HOUR */
+    ModUseFirstTokenInMinutes	/* FAF_USE_FIRST_TOKEN_IN_MINUTES */
+};
+
+static Boolean CheckForFormatModifications(word format, char *tok)
+{
+    FormatAdjustFlags f = formatModificationTable[format] &
+	(FAF_REMOVE_WEEKDAY | FAF_REMOVE_YEAR | FAF_REMOVE_MONTH |
+	 FAF_REMOVE_DAY | FAF_REMOVE_SECONDS | FAF_REMOVE_MINUTES |
+	 FAF_REMOVE_HOURS | FAF_REMOVE_AM_PM | FAF_CONDENSE_DATE |
+	 FAF_ZERO_PAD_DATE | FAF_CONVERT_TO_24_HOUR |
+	 FAF_USE_FIRST_TOKEN_IN_MINUTES);
+    unsigned i;
+
+    for (i = 0; f; i++, f >>= 1)
+	if ((f & 1) && modificationRoutines[i](tok))
+	    return TRUE;
+    return FALSE;
+}
+
+/* the text of a gadget into the format, a '|' as "|DD|" */
+static void UpdateDateText(optr o)
+{
+    word n = PrefIntlGetTextIntoBuffer(o, parseBuffer);
+    const char *s = parseBuffer;
+
+    while (n--) {
+	if (*s == TOKEN_DELIMITER) {
+	    *outPtr++ = TOKEN_DELIMITER;
+	    *outPtr++ = 'D';
+	    *outPtr++ = 'D';
+	}
+	*outPtr++ = *s++;
+    }
+}
+
+/*
+ * UpdateDateToken: the token of the spin of pair into the format,
+ * modified for the format made.  TRUE (the asm's carry) if the token
+ * was dropped and the text after it should go too.
+ */
+static Boolean UpdateDateToken(optr o, int pair, word format)
+{
+    word v = PrefIntlGetSpin(o);
+    char tok[2] = { 0, 0 };
+    Boolean drop = FALSE;
+
+    if (v != 0 && v != TIME_TOKEN_START) {
+	tok[0] = TOKEN_PREFIX(v - 1);
+	tok[1] = TOKEN_SUFFIX(v - 1);
+	if (CheckForFormatModifications(format, tok)) {
+	    /* seconds dropped: the text after them stays */
+	    drop = tok[1] != 's';
+	} else {
+	    *outPtr++ = TOKEN_DELIMITER;
+	    *outPtr++ = tok[0];
+	    *outPtr++ = tok[1];
+	    *outPtr++ = TOKEN_DELIMITER;
+	}
+    }
+    /* all the tokens kept for the checks */
+    tokens[pair][0] = tok[0];
+    tokens[pair][1] = tok[1];
+    return drop;
+}
+
+/* the text before the third or fourth token trimmed, if the format
+ * wants that */
+static void CheckForTextTrimming(int pair, word format)
+{
+    FormatAdjustFlags f = formatModificationTable[format];
+
+    if (pair == DATE_FORMAT_GADGET_PAIRS - 1) {
+	if (!(f & FAF_CLEAN_UP_AFTER_FOUR_TOKENS)) {
+	    if (f & FAF_CLEAN_UP_SPACES_AFTER_FOUR_TOKENS)
+		RemovePrecedingSpaces();
+	    return;
+	}
+    } else if (pair != DATE_FORMAT_GADGET_PAIRS - 2 ||
+	       !(f & FAF_CLEAN_UP_AFTER_THREE_TOKENS)) {
+	return;
+    }
+    RemovePrecedingText();
+}
+
+/* the gadgets as the format in formatCurrent, modified for format */
+static void UpdateDateFormat(word format)
+{
+    Boolean skipText = (formatModificationTable[format] &
+			FAF_REMOVE_LEADING_TEXT) != 0;
+    int i;
+
+    outPtr = formatCurrent;
+    for (i = 0; i < DATE_FORMAT_GADGET_PAIRS; i++) {
+	if (!skipText)
+	    UpdateDateText(FormatElement(i * 2));
+	skipText = UpdateDateToken(FormatElement(i * 2 + 1), i, format);
+	CheckForTextTrimming(i, format);
+    }
+    *outPtr = 0;
+}
+
+/* TRUE (and an error box) if the tokens repeat a kind or a 12 hour
+ * time has no am/pm */
+static Boolean CheckForBadFormats(void)
+{
+    char a = tokens[0][1], b = tokens[1][1], c = tokens[2][1],
+	 d = tokens[3][1];
+    optr err = NullOptr;
+
+    if ((d && (d == a || d == b || d == c)) ||
+	(c && (c == a || c == b)) || a == b) {
+	err = @badFormatString;
+    } else if (a == 'H' && d != 'p' && d != 'P') {
+	err = @noAMPMString;
+    }
+    if (err) {
+	DoError(err);
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/* the related formats made of the gadgets and set in the localization */
+static void SetAllRelatedFormats(void)
+{
+    const sbyte *list = GetRelatedFormatList();
+
+    for (; list && *list >= 0; list++) {
+	UpdateDateFormat((word) *list);
+	LocalSetDateTimeFormat(formatCurrent, (DateTimeFormat) *list);
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * The methods
+ * ------------------------------------------------------------------- */
+
+/*
+ * PrefIntlDialogInit: nothing changed yet; the format selected set up
+ * and its example shown.  (The asm did not call the superclass.)
+ */
+@method PrefIntlDialogClass, MSG_PREF_INIT
+{
+    word sel;
+
+    (void) features;
+    (void) level;
+    uiBlock = OptrToHandle(oself);
+    formatsChanged = FALSE;
+    sel = @call O(@IntlList)::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    @call oself::MSG_PREF_INTL_DIALOG_SELECT_FORMAT(sel, 1, 0);
+    @call oself::MSG_PREF_INTL_DIALOG_UPDATE_CURRENT();
+}
+
+@method PrefIntlDialogClass, MSG_PREF_INTL_DIALOG_SELECT_FORMAT
+{
+    (void) numSelections;
+    (void) stateFlags;
+    uiBlock = OptrToHandle(oself);
+    formatToEdit = selection;
+    SetFormatTitle();
+    SetIntlEditHelpContext();
+
+    if (formatToEdit == DTF_CURRENCY)
+	SetupCurrency();
+    else
+	SetIt(O(@CurrencyInteraction), FALSE);
+    if (formatToEdit == DTF_DECIMAL)
+	SetupDecimal();
+    else
+	SetIt(O(@DecimalInteraction), FALSE);
+    if (formatToEdit == DTF_QUOTES) {
+	SetupQuotes();
+	SetIt(O(@TimeDateInteraction), FALSE);
+    } else {
+	SetIt(O(@QuotesInteraction), FALSE);
+	if (formatToEdit < DTF_END_DATE_FORMATS ||
+	    formatToEdit < DTF_END_TIME_FORMATS)
+	    SetupTimeDateCommon();
+	else
+	    SetIt(O(@TimeDateInteraction), FALSE);
+    }
+    /* the window redoes its size after all this */
+    @call O(@IntlEdit)::MSG_GEN_RESET_TO_INITIAL_SIZE(
+	VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+@method PrefIntlDialogClass, MSG_PREF_INTL_DIALOG_RESET
+{
+    uiBlock = OptrToHandle(oself);
+    @call oself::MSG_PREF_INTL_DIALOG_SELECT_FORMAT(formatToEdit, 1, 0);
+    @call oself::MSG_PREF_INTL_DIALOG_UPDATE_CURRENT();
+}
+
+/*
+ * PrefIntlUpdateCurrent: the current values read from the gadgets and
+ * the examples updated (in the edit dialog and the list dialog) if they
+ * changed
+ */
+@method PrefIntlDialogClass, MSG_PREF_INTL_DIALOG_UPDATE_CURRENT
+{
+    TimerDateAndTime dt;
+
+    uiBlock = OptrToHandle(oself);
+    if (formatToEdit == DTF_CURRENCY) {
+	UpdateCurrencyValues();
+	UpdateCurrencyExample();
+    } else if (formatToEdit == DTF_DECIMAL) {
+	UpdateDecimalValues();
+	UpdateDecimalExample();
+    } else if (formatToEdit == DTF_QUOTES) {
+	UpdateQuoteValues();
+	strcpy(tempExampleBuffer, exampleQuoteText);
+    } else {
+	UpdateDateFormat(formatToEdit);
+	ExampleDate(&dt);
+	(void) LocalCustomFormatDateTime(tempExampleBuffer, formatCurrent,
+					 &dt);
+    }
+    if (!LocalCmpStrings(tempExampleBuffer, exampleBuffer, 0))
+	return;
+    PrefIntlSetText(O(@ExampleText), tempExampleBuffer);
+    PrefIntlSetText(O(@IntlExample), tempExampleBuffer);
+    DoOtherExamples();
+    strcpy(exampleBuffer, tempExampleBuffer);
+}
+
+/*
+ * PrefIntlApply (OK of the edit dialog): the values written to the
+ * localization, the dialog dismissed (not after an error)
+ */
+@method PrefIntlDialogClass, MSG_PREF_INTL_EDIT_APPLY
+{
+    uiBlock = OptrToHandle(oself);
+    @call oself::MSG_PREF_INTL_DIALOG_UPDATE_CURRENT();
+    if (formatToEdit == DTF_CURRENCY) {
+	ApplyCurrency();
+    } else if (formatToEdit == DTF_DECIMAL) {
+	if (ApplyDecimal())
+	    return;
+    } else if (formatToEdit == DTF_QUOTES) {
+	ApplyQuotes();
+    } else if (LocalCmpStrings(formatCurrent, formatOriginal, 0)) {
+	if (CheckForBadFormats())
+	    return;
+	formatsChanged = TRUE;
+	SetAllRelatedFormats();
+	strcpy(formatOriginal, formatCurrent);
+	DoOtherExamples();
+    }
+    MyDismissInteraction(O(@IntlEdit));
+}
+
+/*
+ * PrefIntlDone (Close): after changes, a restart offered
+ */
+@method PrefIntlDialogClass, MSG_PREF_INTL_DIALOG_DONE
+{
+    if (formatsChanged && ConfirmDialog(@formatChangeConfirmation)) {
+	@call oself::MSG_PREF_DIALOG_REBOOT();
+	return;
+    }
+    MyDismissInteraction(oself);
+}
+
+/* (for the test: whether a restart would be offered) */
+Boolean _pascal
+PrefIntlFormatsChanged(void)
+{
+    return formatsChanged;
+}

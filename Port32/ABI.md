@@ -12727,6 +12727,313 @@ has the classes of `bannerConstants.def`, `banner32.gp` the parameters
   start beside the original's (keys of the QEMU monitor did not reach
   the original's text, so the preview is compared empty).
 
+## 13ck. Preferences manager (`Appl/Preferences`)
+
+PrefMgr (`prefmgr.app`, WORLD) and the modules Keyboard, Geos, Sound,
+Date & Time and Task Switcher (`Library/Pref/Prefkbd`, `Prefos`,
+`Prefsnd`, `Preftd`, `Prefts`; SYSTEM/PREF) in C beside the asm: one
+.goc per asm file, the classes of the .def files in `<x>Int.goh`, the
+UI by uic -g with a prolog `<x>UIClasses.goh`, the parameters in
+`<x>32.gp`.  `Appl/Preferences/Common` (`commonUtils.goc`,
+`prefPrinter.goc`) is built into PrefMgr.
+
+Modules.  PrefMgr scans SP_SYSTEM\PREF through the TOC library
+(`TocUpdateCategory`, the files' sorted name array; a new file's
+token and moniker come from `GeodeUseLibrary` and the module's entry
+`PMET_GET_MODULE_INFO`).  Each module's trigger is built at run time
+with the destination `ConstructOptr(process, moduleNumber)`: the
+process gets the module number as the chunk of `oself` (in the asm:
+`si`).  The kernel delivers a message to a process -- its core block,
+which owns itself -- to the process's class whatever the chunk
+(`KernelDeliver`).  Opening a module: `GeodeUseLibrary` of its file
+(path SYSTEM\PREF), `PMET_FETCH_UI` (`optr GetPrefUITree(void)`, entry
+0), the tree's block duplicated (`ObjDuplicateResource`, owner the
+process) and added as the application's last child, then
+`MSG_GEN_SET_USABLE`, `MSG_PREF_INIT`, `MSG_GEN_LOAD_OPTIONS` and
+`MSG_GEN_INTERACTION_INITIATE`.  Closing (the dialog's visibility
+notification): the block freed, then `MSG_PREF_MGR_FREE_LIBRARY`
+after the input queue was flushed (`MSG_META_OBJ_FLUSH_INPUT_QUEUE`),
+`GeodeFreeLibrary`.  The entries: `GetPrefUITree` first,
+`GetModuleInfo` (`void _pascal (PrefModuleInfo *)`) second, then the
+classes.  Port32 modules do not keep their file open, so removing a
+disk frees nothing.
+
+The module numbers are as wide as before (word); `PMF_OTHER` and
+`PMF_INTERNAL_1..3` are in `config.goh` now (the built-in Text, Modem
+and Printer dialogs).  The serial driver of the Modem dialog is loaded
+by name (`GeodeUseDriver("serial.geo")` in SP_SYSTEM) only when a port
+is set; the test never does.
+
+uic: a literal `0` member of a mapped class's data is an empty field
+(`PrefTocList`: `tocFlags`, `tokenChars 0 0`); `SBCS <...>` lines of
+string data are kept, `DBCS <...>` ones dropped.
+
+Kernel: a message to a process with a chunk goes to the process's class
+(`KernelDeliver`); `HandleModifyOwner` of a VM file gives its DOS file
+the new owner too (the UI's token database, created when PrefMgr defined
+the modules' tokens, was closed twice at the UI's exit).  A module's
+methods reach the objects of its dialog through `oself`'s block
+(`ConstructOptr(OptrToHandle(oself), OptrToChunk(@X))`): PrefMgr runs a
+duplicate of the UI resource, and `@X` is the template.
+
+Asm bugs fixed on the way: the module check of a file change compared
+only one word of the FileID; the dictionary list looped 65536 times
+with no dictionaries; the modem name locked a null block when empty;
+the printer dialog checked the wrong port item, deleted an edited
+printer before the new name was verified, freed stack it had not taken
+with no printers, and sent `MSG_PREF_SET_INIT_FILE_CATEGORY`
+asynchronously with a stack buffer; Sound left the thread's directory
+SYSTEM\SOUND and wrote stack garbage as driver names when the driver
+was not found.
+
+Test: `app.prefmgr` (Port32/Tests/Appl/test_prefmgr.c, driver
+Geode/pmtest.goc): its own geos.ini (`[prefmgr] features = 65280`,
+`[spool] hostPrinters = false`), GEOS_AUDIO=null; up with the 3
+built-in and 5 module triggers; each module loaded, its dialog up,
+closed, freed; the keyboard delay applied and `[keyboard]
+keyboardTypematic` read back from the kernel and from the file after
+the quit, the restart question
+answered No (the keyboard's own apply writes `keyboardTypematic` all
+the same, as in the asm); a change reset; the Text dialog; quit.
+`Port32/tools/prefref-cmp.sh` compares the main window and the
+Keyboard dialog with the 16-bit reference.
+
+## 13cm. Preference modules: international, PrefPntC, fonts
+
+`Library/Pref/Prefintl` (system/pref/prefintl.geo) is C beside the asm;
+`Library/Pref/Preffont` (preffont.geo, C already) builds for Port32;
+`Library/Pref/PrefPntC` is still asm only (see below).  Each has a
+`<mod>32.gp` beside the 16-bit `.gp` (the libraries of the asm's
+`UseLib` plus `ansic`) and a `CMakeLists.txt` (`TREE SYSTEM/PREF`,
+`PROTOCOL 2.0`: the .rev files have no protocol line, PrefMgr wants
+`PREF_MODULE_PROTO` 2.0 and `GeodeUseLibrary` checks it).
+
+- **International**: `prefintl.goc` (the module entries),
+  `prefintlDialog.goc` (`PrefIntlDialogClass`), `prefintlCustomSpin.goc`
+  (`CustomSpinClass`), the classes in `prefintlInt.goh`, the UI
+  `prefintl.ui` through `uic -g` (prolog `prefintlUIClasses.goh`).  The
+  Japanese parts (`DO_PIZZA`, Gengo) are not built, as in the product.
+  The asm's udata (the format edited, original and current values, the
+  buffers) are statics: the module is a single library.  Where the asm
+  walked `FormatElement1..8` and `IntlExample2..7` by chunk handle
+  arithmetic the port has tables; `CustomSpin` keeps it for its
+  monikers (`CS_firstMoniker + value * 2`: uic and goc keep the chunks
+  of a resource in their order, checked in the generated header).  The
+  values go through the kernel's `LocalGet/Set*` (numeric, currency,
+  quotes, measurement, date/time formats), which write `[localization]`
+  of the ini file (the separators and formats as data entries).
+  `PrefIntlFormatsChanged` (exported) tells whether Close would offer
+  the restart.
+- **Asm bugs fixed**: `RemovePrecedingText` walked back over the text
+  before a dropped token with no limit at the start of the buffer (it
+  stops there now); the token parser read past the end of a format
+  that ends in a cut-short token; `ApplyQuotes` set the restart flag
+  even when nothing changed (its `jz` meant as `jnz`; the quotes are
+  still written, as the asm did).
+- **Fonts**: `preffont.goc` as it was, with the Port32 pointer fixes: the
+  quick transfer region an optr (`ConstructOptr(region, 0)`, not a
+  `dword`), the font name moniker source `(VisMonikerSource)(uintptr_t)`
+  (both truncated pointers on amd64), and the warnings of the gcc build
+  (unused parameters and results, switch defaults, a fallthrough).
+- **uic**: a `data` chunk whose `byte` operand is a quoted string with C
+  escapes (`'...\r\rError Code: PR-04'`) came out as one multi-character
+  literal; `Tools/uic/outgoc.c` expands it character by character, an
+  escape as one byte, as Esp reads it (prefintl's error strings).
+- **Test**: `library.pref.intl` and `library.pref.font`
+  (`Port32/Tests/Appl/test_pref_intlfont.c`, driver
+  `Geode/pmctest.goc`): the module copied to `SYSTEM/PREF` of the test
+  tree (its own `geos.ini`) and brought up as PrefMgr does
+  (`GeodeUseLibrary`, `PMET_FETCH_UI`, the tree duplicated onto the
+  application's UI thread, added, usable, `MSG_PREF_INIT`, options
+  loaded, initiated).  International: currency example in both
+  dialogs; number format edited (thousands ".", decimal ",", list
+  ";", three digits, metric), OK: `LocalGetNumericFormat`,
+  `LocalGetMeasurementType` and the ini entry changed; the long date's
+  weekday made short then Cancel (reset: the gadgets and example back);
+  again with OK: the long format and the related ones (condensed, no
+  weekday) and the ini; the time made 24 hour without am/pm: the
+  related formats.  Fonts: the outline fonts listed (Cooper Black over
+  the TrueType driver), one put on the font menu, applied (`[system]
+  fontmenu` the font ID), deleted, reset from the ini.  The module is
+  freed when the application closes: freeing the duplicated block goes
+  through the queues with the module's classes.
+  The quit goes by a timer: a step that queued it could still be in the
+  application's code when the geode is gone.
+  `Port32/tools/prefcref-cmp.sh` shows both dialogs beside the
+  original's (16-bit PrefMgr in QEMU with only that module).  So far
+  the original did not get there: Return did not open International,
+  and Fonts started to come up and then failed under DOS ("too many
+  open files", geos.str not loadable), so only the port's side is
+  meaningful for now.
+- **PrefPntC open**: the KidGuard module needs `Library/ParentC`
+  (parentc.lib: `ParentalControlClass`, the URL lists), which is asm
+  only; it comes first (dependencies first), then the module.
+
+## 13cn. Preference module: ConfigUI
+
+`Library/Pref/ConfigUI` (`configui.geo` in `SYSTEM/PREF`, the
+"Configure UI" module) is C beside the asm, one `.goc` per asm file:
+`configui.goc` (the module entries, `ConfigUIDialogClass` with the
+apply of the specific UI, launcher, fonts, task bar and background
+options, the color scheme selector and sample, the font areas, the
+scheme list, the section list), `configuiProgList.goc` (the lists that
+keep their items in an array of their own, `ConfigUIListClass`, and
+the programs run on startup, `StartupListClass`), `configuiFileAssoc.goc`
+(the file manager's associations of `[fileManager] filenameTokens`,
+`FileAssocListClass`, and the token database's icons,
+`IconTokenListClass`) and `prefMinuteValue.goc` (a `PrefValue` in
+minutes whose ini entry is in seconds).  `configuiInt.goh` has the
+classes and constants of `configui.def`, `configui32.gp` the
+parameters (`geos ui config color text ansic`), `CMakeLists.txt`
+`TREE SYSTEM/PREF`, `PROTOCOL 2.0`.
+
+- **UI**: `configui.ui` (with its section files) through `uic -g`; the
+  prolog `configuiUIClasses.goh` includes `configuiInt.goh` and
+  `Internal/specUI.h` (the `DCO_*` constants) and defines
+  `UIExpressOptions` as its mask (`mask UIExpressOptions` names the
+  record, as GeoDraw's prolog).  `Tools/uic/outgoc.c`: a
+  `GenFilePath` of `<SP_APPLICATION, 0>` is the disk alone (an empty
+  path), and in a structure value outside a data macro a chunk of the
+  file is its handle (`PrefEnableData <TRUE, AutosaveSpin>` becomes
+  `OptrToChunk(@AutosaveSpin)`, Esp's value of a chunk);
+  `configuiAdvanced.ui` writes `PED_flags` (0, the same bytes for
+  Esp).
+- **Port32**: the objects of the module's tree are reached in its
+  duplicated block (`ConstructOptr(OptrToHandle(oself),
+  OptrToChunk(@X))`); the instance data of the `Pref*` subclasses are
+  in the Pref master part (`ObjDerefPref`, not `ObjDerefGen`); the
+  field's window comes from `MSG_SPEC_P32_GUP_QUERY(GUQT_FIELD)` (the
+  asm's `MSG_GEN_GUP_QUERY` with the window in bp); `LocalIsSpace` is
+  `isspace`, which `ansic` does not export: the association parser
+  tests blanks itself.
+- **Asm bugs fixed**: the scheme list's find loop ran one element too
+  many; the font sample's ranges were uninitialized (the whole text
+  now); `PrefMinuteValue` load passed the remainder of `div bl` in the
+  high byte (the quotient alone now); the associations' moniker past
+  the array kept the array locked; a startup program's moniker had no
+  room for its null; an association's mask longer than a DOS name
+  overflowed; an icon token shown as text was not null-terminated;
+  "Use Icon" with nothing selected stored what was in the registers;
+  an icon the token database has no moniker for replaced the moniker
+  with what was in di; the program names were looked for (and a
+  program's token read) with the thread left in WORLD or the program's
+  directory (`FilePushDir`/`FilePopDir` now); a new icon list leaked
+  the old one; an association without an icon was saved with the four
+  nulls of its token, which cut the line (it is not saved now).
+- **Test**: `library.pref.configui`
+  (`Port32/Tests/Appl/test_pref_configui.c`, driver
+  `Geode/cfuitest.goc`): `configui.geo` in `SYSTEM/PREF` of the test
+  tree (its own `geos.ini`), brought up as PrefMgr does.  The driver's
+  objects are run by its process thread, as PrefMgr's (`object`
+  resources): the module's copy is too, and adding it to the
+  application calls it back (the keyboard mnemonic path); with the
+  application on a UI thread the two threads would wait for each
+  other.  Loaded: launch model 2, autosave 300 s as 5 minutes, one
+  startup program, two associations sorted (a file name before a
+  mask).  Advanced section: launch model single, autosave 7 minutes,
+  the startup program removed (Remove enabled only with a selection).
+  File managers: `*.DOC` added between them, `*.TXT` selected (its
+  program shown by its token, no program of it in WORLD).  Apply asks
+  whether to restart (every setting wants one): the step queues the
+  apply, the test answers Yes from its own thread (`CFUAnswer`) while
+  the process waits in `UserDoDialog`; the C kernel's `SST_RESTART`
+  returns.  The ini file: `launchModel` 1, `autosaveTime` 420, no
+  `execOnStartup`, the associations with `*.DOC` left out (no icon).
+  Then the launch model changed in the Applications section and the
+  dialog reset (Cancel): the applied value back.  The reset goes through
+  the specific UI to the built sections only, as in GEOS.
+  `Port32/tools/cfuiref-cmp.sh` shows the dialog beside the original's
+  (PrefMgr with only this module, opened from the keyboard).
+
+## 13cl. Preference modules: video, mouse, look, computer, background
+
+`Library/Pref/Prefvid` (system/pref/prefvid.geo), `Prefmous`
+(prefmous.geo), `Prefcomp` (prefcomp.geo) and `Prefbg` (prefbg.geo) are
+C beside the asm, one `.goc` per asm file, the classes in
+`<mod>Int.goh`, the UI through `uic -g` (prolog `<mod>UIClasses.goh`),
+a `<mod>32.gp` (the asm's `UseLib` libraries plus `ansic`) and a
+`CMakeLists.txt` (`TREE SYSTEM/PREF`, `PROTOCOL 2.0`).  `Preflo`
+(Lights Out) is still asm only: it needs the saver library
+(`Library/Saver`, not ported yet).  Only the non-`GPC_VERSION` UI is
+built (no TV gadgets of `prefvidGadgets.asm`).
+
+- **The duplicated UI**: PrefMgr duplicates the module's UI resource;
+  the asm reached the module's objects by their offsets in `ds` (the
+  duplicate).  In C `@X` is the template resource, so the modules use
+  `MOBJ(@X)` (`<mod>Int.goh`): the chunk of `X` in the block of
+  `oself`.  Helpers that reach objects take an `optr oself`.
+- **Computer**: `prefcomp.goc` (module entries, the memory items, the
+  parallel ports), `prefcompSerialValue.goc` (`PrefCompSerialValueClass`,
+  the "Off"/"?" states of the asm).  The library loads `serial.geo` and
+  `parallel.geo` at its entry (`LCT_ATTACH`; gpgeode has no "driver"
+  imports) and frees them at `LCT_DETACH`; no driver: the load fails.
+  The ports go through `DR_SERIAL_DEFINE_PORT/STAT_PORT` and
+  `DR_PARALLEL_STAT_PORT/SET_INTERRUPT` (`DriverCall`).  On a non-DOS
+  host the serial driver's "base" is the unit (1..8), so the asm's I/O
+  bases (0x3f8 ...) do not define a port there.
+- **Video**: `PrefVidDialogClass` saves the large pointer at once; a new
+  device asks for the restart (`MSG_PREF_DIALOG_CONFIRM_REBOOT`), must
+  be there (`MSG_PREF_TOC_LIST_CHECK_DEVICE_AVAILABLE`), then the
+  driver is saved (`PrefSaveVideo`), `[system] continueSetup` and
+  `setupMode` = `MODE_AFTER_PM_VIDEO_CHANGE` (2) written and the system
+  restarted.  `PrefVidDeviceListClass` selects the default driver's
+  device when the ini file names none.  Port32: the video drivers have
+  no device table (`DEIS_resource` 0) and the TOC reads none from a
+  driver file (`Library/Config/Toc/tocCategory.goc`), so the list is
+  empty and nothing is selected; the module copes with it.
+- **Mouse**: the dialog sets the double-click time (`ImSetDoubleClick`)
+  and the acceleration (`DR_MOUSE_SET_ACCELERATION`) as they are
+  chosen; the driver dialog saves, unloads and loads the mouse driver
+  (`UserLoadExtendedDriver`, `SP_MOUSE_DRIVERS`) and has the user click
+  its test trigger (`UserDoDialog`), else the old driver comes back.
+  `[secondMouse]` in pen mode, as the asm.
+- **Background**: the dialog follows the clipboard (paste trigger),
+  pastes a graphics string into a new `USERDATA\BACKGRND` file (token
+  `BKGD`, `FieldBGMapBlock`, `backgrnd.h`) and has the field draw anew
+  (`MSG_GEN_FIELD_RESET_BG` through `MSG_GEN_GUP_CALL_OBJECT_OF_CLASS`);
+  the list converts a 1.X background (`ConvertGString` of the convert
+  library) before it is saved.  The asm converted on a thread of its
+  own and dispatched the UI's messages meanwhile; the port converts on
+  the UI thread.
+- **uic -g** (`Tools/uic/outgoc.c`): `EC <...>` data lines are left
+  out and `NEC <...>` kept (the port builds non-EC); a structure
+  component set by the object (ColorSelector's `color`) is written as
+  an initializer of its byte, word, dword and bit field components;
+  `char NAME,0` with `NAME` a string equate of the asm (`backgrnd.def`)
+  is the C header's string macro; `ATTR_PREF_TOC_LIST_EXTRA_ENTRY_*`
+  with fewer fields than `PrefTocExtraEntry` gets 0 for the rest; the
+  rule that writes a bare chunk name in angle brackets as
+  `OptrToChunk(@X)` does not apply inside a structure or gstring data
+  macro (`GOC_TextRunArrayHeader` wants the chunk name).
+- **goc**: a variable-sized vardata string must be declared
+  `@vardata char[] NAME;` (`char NAME[]` makes goc size the entry wrong:
+  `OVS_SIZE_OF_VAR_DATA_ENTRIES_GREATER_THAN_VAR_DATA_AREA`); fixed for
+  `ATTR_PREF_TOC_LIST_INFO_KEY` in `CInclude/config.goh`.
+- **Asm bugs fixed**: `PrefVidDeviceListLoadOptions` took the name
+  table's chunk handle for its address and selected whatever was in
+  `ax` when the name was not in the list; `PrefMousTriggerStartSelect`
+  returned no `MouseReturnFlags` for an ignored single click.
+- **Tests**: `library.pref.prefcomp`, `.prefvid`, `.prefmous`,
+  `.prefbg` (`Port32/Tests/Library/test_pref_mod.c`, the module the
+  argument) boot Motif with a private ini file and run
+  `Port32/Tests/Geode/pfmbtest.goc`, which loads the module from
+  `SYSTEM\PREF` as PrefMgr does (the UI duplicated for the
+  application's UI thread, `MSG_PREF_INIT`, `MSG_META_LOAD_OPTIONS`,
+  initiated), works its gadgets, applies (the ini file) and resets,
+  then removes the UI, frees the library when the application closes
+  and quits by a timer.  The parallel port is a file of the test tree;
+  the serial ports have no device; no real display switch, no driver
+  change.  `Port32/tools/prefbref-cmp.sh` puts Computer and Background
+  beside the original PrefMgr's (in QEMU the original stops with DOS'
+  "too many open files" while PrefMgr builds its table of contents, so
+  only the port's screens come out for now).
+- **Open**: Lights Out (the saver library first); the video device
+  list (device tables of the video drivers, the TOC reading them); a
+  typed "Off" in a serial value is not "modified" (the C `GenValue`
+  decides that by comparing values, not by the asm's carry); the
+  restart flows (video device, mouse driver test) are not covered by
+  the tests (they would need answers to the dialogs).
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

@@ -1,0 +1,110 @@
+/***********************************************************************
+ * prefbgChooseList.goc -- the list of background files of the
+ * Background module (prefbgChooseList.asm).  The first entry, the solid
+ * background, deletes the ini entry; a file of an older background
+ * protocol has its 1.X graphics string converted (the convert library)
+ * before it is saved; a file that cannot be read or converted is not
+ * chosen.  Port32/ABI.md 13cl.
+ ***********************************************************************/
+@include "prefbgInt.goh"
+@include "prefbgObjs.goh"
+#include <library.h>
+
+/*
+ * PrefBGConvertGString: the 1.X graphics string file/block converted
+ * within the file (the convert library loaded for it); the new block,
+ * or 0.  (The asm ran this on a thread of its own and dispatched the
+ * UI's messages until that thread exited; here the UI thread converts,
+ * the convert notice is up meanwhile all the same.)
+ */
+static VMBlockHandle PrefBGConvertGString(VMFileHandle vf, VMBlockHandle b)
+{
+    GeodeHandle lib;
+    ConvertGStringFunc *convert;
+    VMBlockHandle nb = 0;
+
+    FilePushDir();
+    if (!FileSetCurrentPath(CONVERT_LIB_DISK_HANDLE, CONVERT_LIB_DIR)) {
+	FilePopDir();
+	return 0;
+    }
+    lib = GeodeUseLibrary(CONVERT_LIB_PATH, CONVERT_PROTO_MAJOR,
+			  CONVERT_PROTO_MINOR, 0);
+    FilePopDir();
+    if (!lib)
+	return 0;
+    convert = (ConvertGStringFunc *)
+	ProcGetLibraryEntry(lib, CONVERT_ENTRY_GSTRING);
+    if (convert(vf, b, vf, GSCO_FREE_ORIG_GSTRING, &nb) != GSCS_NO_ERROR)
+	nb = 0;
+    GeodeFreeLibrary(lib);
+    return nb;
+}
+
+/*
+ * PrefBGChooseListUpgrade: the selected file brought to the current
+ * background protocol if it is older.  TRUE: the file cannot be used
+ * (not there, newer, not a graphics string or not convertible).
+ */
+static Boolean PrefBGChooseListUpgrade(optr oself)
+{
+    char name[FILE_LONGNAME_BUFFER_SIZE];
+    ProtocolNumber pn;
+    VMFileHandle vf;
+    FieldBGMapBlock *m;
+    MemHandle mem;
+    VMBlockHandle nb;
+    Boolean fail = TRUE;
+
+    FilePushDir();
+    (void) GenPathSetCurrentPathFromObjectPath(oself, ATTR_GEN_PATH_DATA,
+					TEMP_GEN_PATH_SAVED_DISK_HANDLE);
+    (void) @call oself::MSG_PREF_ITEM_GROUP_GET_SELECTED_ITEM_TEXT(name,
+								sizeof(name));
+    if (FileGetPathExtAttributes(name, FEA_PROTOCOL, &pn, sizeof(pn)))
+	goto done;
+    if (pn.PN_major > BG_PROTO_MAJOR)
+	goto done;
+    /* (BG_PROTO_MINOR is 0: a minor below it cannot be) */
+    if (pn.PN_major == BG_PROTO_MAJOR) {
+	fail = FALSE;
+	goto done;
+    }
+    @call MOBJ(@BackgroundConvertNotice)::MSG_GEN_INTERACTION_INITIATE();
+    vf = VMOpen(name, VMAF_USE_BLOCK_LEVEL_SYNCHRONIZATION |
+		VMAF_FORCE_DENY_WRITE | VMAF_FORCE_READ_WRITE, VMO_OPEN, 0);
+    if (vf) {
+	m = VMLock(vf, VMGetMapBlock(vf), &mem);
+	nb = m->FBGMB_type == FBGFT_STANDARD_GSTRING ? m->FBGMB_data : 0;
+	VMUnlock(mem);
+	if (nb)
+	    nb = PrefBGConvertGString(vf, nb);
+	if (nb) {
+	    m = VMLock(vf, VMGetMapBlock(vf), &mem);
+	    m->FBGMB_data = nb;
+	    VMDirty(mem);
+	    VMUnlock(mem);
+	    pn.PN_major = BG_PROTO_MAJOR;
+	    pn.PN_minor = BG_PROTO_MINOR;
+	    (void) FileSetHandleExtAttributes(vf, FEA_PROTOCOL, &pn,
+					      sizeof(pn));
+	    fail = FALSE;
+	}
+	VMClose(vf, TRUE);
+    }
+    (void) @call MOBJ(@BackgroundConvertNotice)::MSG_GEN_GUP_INTERACTION_COMMAND(
+								IC_DISMISS);
+done:
+    FilePopDir();
+    return fail;
+}
+
+@extern method PrefBGChooseListClass, MSG_GEN_SAVE_OPTIONS
+{
+    if (@call oself::MSG_GEN_ITEM_GROUP_GET_SELECTION() == 0 ||
+	PrefBGChooseListUpgrade(oself)) {
+	InitFileDeleteEntry(params->GOP_category, params->GOP_key);
+	return;
+    }
+    @callsuper();
+}

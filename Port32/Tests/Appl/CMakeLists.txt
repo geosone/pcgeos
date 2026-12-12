@@ -222,3 +222,38 @@ if(TARGET geode_dump)
                           dmptest compress berkeley)
   geos_add_test(app.dump test_dump DISPLAY)
 endif()
+# The preference modules International and Fonts (Library/Pref/Prefintl,
+# Preffont): each loaded from SYSTEM/PREF by Geode/pmctest.goc as PrefMgr
+# does, formats edited and applied (the localization, the ini file), an
+# edit cancelled; a font put on the font menu, applied, deleted, reset
+if(TARGET geode_prefintl AND TARGET geode_preffont)
+  geos_test_program(test_pref_intlfont
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          config pmctest ansic math berkeley truetype
+                          cooper prefintl preffont)
+  geos_add_test(library.pref.intl test_pref_intlfont DISPLAY intl)
+  geos_add_test(library.pref.font test_pref_intlfont DISPLAY font)
+endif()
+# The preference module Configure UI (Library/Pref/ConfigUI): loaded from
+# SYSTEM/PREF by Geode/cfuitest.goc as PrefMgr does, the launch model,
+# autosave, startup programs and file associations changed, applied (the
+# ini file), changed again and cancelled
+if(TARGET geode_configui)
+  geos_test_program(test_pref_configui
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          config cfuitest ansic math berkeley configui)
+  geos_add_test(library.pref.configui test_pref_configui DISPLAY)
+endif()
+# The Preferences manager (Appl/Preferences/PrefMgr) the same way,
+# driven by pmtest: up with the modules of SYSTEM/PREF (Keyboard, Geos,
+# Sound, Date & Time, Task Switcher) among the built-in triggers; each
+# module opened and freed; the keyboard delay changed and applied, the
+# .ini checked; a change reset; the Text dialog; quit
+if(TARGET geode_pmtest)
+  geos_test_program(test_prefmgr
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic spell config prefmgr pmtest
+                          prefkbd prefos prefsnd preftd prefts compress
+                          berkeley)
+  geos_add_test(app.prefmgr test_prefmgr DISPLAY)
+endif()

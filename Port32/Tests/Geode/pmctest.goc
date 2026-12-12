@@ -1,0 +1,445 @@
+/*
+ * pmctest.goc -- the application of the library.pref.* tests of the
+ * preference modules (Port32/Tests/Appl/test_pref_mods.c), "[ui]
+ * execOnStartup".  It brings up a module as PrefMgr does
+ * (prefmgrModule.asm, BringUpModuleUI and PrefMgrItemSelected): the
+ * library used from SYSTEM\PREF, its PMET_FETCH_UI tree duplicated and
+ * added to the application, set usable, MSG_PREF_INIT, the options
+ * loaded, initiated.  Then it does what the user would -- items
+ * selected, text typed, triggers pressed -- on the module's objects,
+ * found by their places in the generic tree.  The test calls PMTStep
+ * from its own thread; the step runs on the process thread and leaves
+ * what it saw in pmtState.
+ */
+@include <stdapp.goh>
+@include <config.goh>
+@include <Objects/vTextC.goh>
+#include <initfile.h>
+#include <localize.h>
+#include <timedate.h>
+#include <file.h>
+#include <library.h>
+#include <font.h>
+#include <Ansi/string.h>
+#include <stdarg.h>
+
+typedef struct {
+    GeodeHandle	PMTS_process;
+    word	PMTS_attached;
+    word	PMTS_checks, PMTS_fails, PMTS_failLine;
+    word	PMTS_failLines[32];
+    word	PMTS_vals[16];		/* of the last step, to print */
+    char	PMTS_text[3][64];	/* of the last step, to print */
+} PMTState;
+
+PMTState pmtState;
+
+#define CHECK(c) \
+    do { pmtState.PMTS_checks++; if (!(c)) { \
+	if (pmtState.PMTS_fails < 32) \
+	    pmtState.PMTS_failLines[pmtState.PMTS_fails] = __LINE__; \
+	pmtState.PMTS_fails++; \
+	if (!pmtState.PMTS_failLine) pmtState.PMTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(pmtState.PMTS_vals[i] = (word) (v))
+
+@class PMTProcessClass, GenProcessClass;
+    @message void MSG_PMT_STEP(word step);
+@endc
+@classdecl PMTProcessClass, neverSaved;
+
+@start AppResource;
+@object GenApplicationClass PmtApp = {
+    GI_visMoniker = "Preferences Test";
+    GI_comp = @PmtPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @PmtPrimary;
+}
+@end AppResource;
+
+@start Interface;
+@object GenPrimaryClass PmtPrimary = {
+    GI_visMoniker = "Preferences Test";
+    HINT_SIZE_WINDOW_AS_DESIRED;
+}
+@end Interface;
+
+/* the module in use and its dialog */
+static GeodeHandle module;
+static optr root;
+/* the items of the font menu list when it came up */
+static word menuItems;
+
+/* the n-th generic child of o, along a path ending with -1 */
+static optr Path(optr o, ...)
+{
+    va_list ap;
+    int n;
+
+    va_start(ap, o);
+    while ((n = va_arg(ap, int)) >= 0)
+	o = @call o::MSG_GEN_FIND_CHILD_AT_POSITION(n);
+    va_end(ap);
+    return o;
+}
+
+static void GetText(optr o, int i)
+{
+    char buf[256];
+
+    (void) @call o::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    strncpy(pmtState.PMTS_text[i], buf, sizeof(pmtState.PMTS_text[i]) - 1);
+    pmtState.PMTS_text[i][sizeof(pmtState.PMTS_text[i]) - 1] = 0;
+}
+
+/* text typed and applied, as by the user */
+static void TypeText(optr o, const char *text)
+{
+    @call o::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+    @call o::MSG_GEN_TEXT_SET_MODIFIED_STATE(TRUE);
+    @call o::MSG_GEN_APPLY();
+}
+
+/* an item chosen in a list (or spin), its status sent */
+static void Choose(optr o, word item)
+{
+    @call o::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(item, FALSE);
+    @call o::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(FALSE);
+}
+
+static void Press(optr trigger)
+{
+    @call trigger::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+}
+
+/* the value of a CustomSpin of the module: its selection from min */
+static word SpinValue(optr o, word min)
+{
+    return @call o::MSG_GEN_ITEM_GROUP_GET_SELECTION() + min;
+}
+
+static Boolean Usable(optr o)
+{
+    return @call o::MSG_GEN_GET_USABLE();
+}
+
+/* BringUpModuleUI and PrefMgrItemSelected: TRUE if up */
+static Boolean BringUp(const char *file)
+{
+    GeodeLoadError err;
+    optr (*fetch)(void);
+    optr tree;
+    AppFeaturesInfo afi;
+    /* run by the application's UI thread, as PrefMgr's dialogs (it
+     * duplicates them on that thread) */
+    ThreadHandle uiThread = (ThreadHandle) MemGetInfo(OptrToHandle(@PmtApp),
+						     MGIT_EXEC_THREAD);
+
+    FilePushDir();
+    FileSetStandardPath(SP_SYSTEM);
+    (void) FileSetCurrentPath(0, "PREF");
+    module = GeodeUseLibrary(file, PREF_MODULE_PROTO_MAJOR,
+			     PREF_MODULE_PROTO_MINOR, &err);
+    FilePopDir();
+    if (!module)
+	return FALSE;
+    fetch = (optr (*)(void)) ProcGetLibraryEntry(module, PMET_FETCH_UI);
+    tree = fetch();
+    root = ConstructOptr(ObjDuplicateResource(OptrToHandle(tree),
+					      GeodeGetProcessHandle(), uiThread),
+			 OptrToChunk(tree));
+    @call PmtApp::MSG_GEN_ADD_CHILD(root, CCO_LAST);
+    @call root::MSG_GEN_SET_USABLE(VUM_MANUAL);
+    afi = @call PmtApp::MSG_GEN_APPLICATION_GET_APP_FEATURES();
+    @call root::MSG_PREF_INIT((PrefMgrFeatures) (afi >> 16),
+			      (UIInterfaceLevel) (word) afi);
+    @call root::MSG_META_LOAD_OPTIONS();
+    @call root::MSG_GEN_INTERACTION_INITIATE();
+    return TRUE;
+}
+
+/* the dialog down, out of the tree, freed; the module stays in use
+ * until the application closes (the freeing of the block goes through
+ * the queues more than once, by the module's classes) */
+static void TakeDown(void)
+{
+    (void) @call root::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    @call root::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    @call PmtApp::MSG_GEN_REMOVE_CHILD(root, CCF_MARK_DIRTY);
+    @call root::MSG_META_BLOCK_FREE();
+}
+
+/* the example of the format in the localization */
+static void Example(char *buf, DateTimeFormat f)
+{
+    TimerDateAndTime dt = { 1994, 3, 9, 1, 8, 5, 4 };
+
+    (void) LocalFormatDateTime(buf, f, &dt);
+}
+
+/* ---------------------------------------------------------------------
+ * International (prefintl.geo): root IntlTitleGroup, IntlSubgroup
+ * (IntlList, IntlExampleGroup), IntlEdit (title, IntlEditInteraction
+ * (currency, decimal, quotes, time/date), ExampleText, OK, Cancel),
+ * IntlClose
+ * ------------------------------------------------------------------- */
+#define INTL_LIST	Path(root, 1, 0, -1)
+#define INTL_EXAMPLE(i)	Path(root, 1, 1, (i), -1)
+#define INTL_EDIT	Path(root, 2, -1)
+#define EDIT_PART(i)	Path(root, 2, 1, (i), -1)
+#define EDIT_EXAMPLE	Path(root, 2, 2, -1)
+#define EDIT_OK		Path(root, 2, 3, -1)
+#define EDIT_CANCEL	Path(root, 2, 4, -1)
+#define FORMAT_ELEMENT(i) Path(root, 2, 1, 3, 0, (i), -1)
+#define DTF_CURRENCY	(DTF_HM_24HOUR + 1)
+#define DTF_DECIMAL	(DTF_HM_24HOUR + 2)
+
+static void IntlStep(word step)
+{
+    LocalNumericFormat nf;
+    char buf[DATE_TIME_BUFFER_SIZE], fmt[DATE_TIME_FORMAT_SIZE];
+    word i;
+
+    switch (step) {
+    case 1:
+	/* up: currency first, its example in both dialogs */
+	VAL(0, BringUp("prefintl.geo"));
+	VAL(1, @call INTL_LIST::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	VAL(2, Usable(EDIT_PART(0)));		/* currency gadgets */
+	VAL(3, Usable(EDIT_PART(3)));		/* date gadgets */
+	GetText(INTL_EXAMPLE(0), 0);
+	GetText(EDIT_EXAMPLE, 1);
+	CHECK(pmtState.PMTS_vals[0]);
+	CHECK(pmtState.PMTS_vals[1] == DTF_CURRENCY);
+	CHECK(pmtState.PMTS_vals[2] && !pmtState.PMTS_vals[3]);
+	/* (the example is of a negative amount: US "($13.22)") */
+	CHECK(strstr(pmtState.PMTS_text[0], "$13.22") != NULL);
+	CHECK(!strcmp(pmtState.PMTS_text[1], pmtState.PMTS_text[0]));
+	break;
+    case 2:
+	/* the number format: edited, OK: the localization and geos.ini */
+	Choose(INTL_LIST, DTF_DECIMAL);
+	GetText(EDIT_EXAMPLE, 0);
+	CHECK(!strcmp(pmtState.PMTS_text[0], "13,145.22 in"));
+	@call INTL_EDIT::MSG_GEN_INTERACTION_INITIATE();
+	TypeText(Path(EDIT_PART(1), 0, -1), ".");	/* 1000 separator */
+	TypeText(Path(EDIT_PART(1), 1, -1), ",");	/* decimal */
+	TypeText(Path(EDIT_PART(1), 4, -1), ";");	/* list (not the decimal) */
+	@call Path(EDIT_PART(1), 2, -1)::MSG_GEN_VALUE_SET_INTEGER_VALUE(3,
+									 FALSE);
+	@call Path(EDIT_PART(1), 2, -1)::MSG_GEN_APPLY();
+	Choose(Path(EDIT_PART(1), 5, 0, -1), 1);	/* metric */
+	GetText(EDIT_EXAMPLE, 1);
+	CHECK(!strcmp(pmtState.PMTS_text[1], "13.145,222 cm"));
+	Press(EDIT_OK);
+	LocalGetNumericFormat(&nf);
+	VAL(0, nf.thousandsSeparator);
+	VAL(1, nf.decimalSeparator);
+	VAL(2, nf.decimalDigits);
+	VAL(3, LocalGetMeasurementType());
+	CHECK(nf.thousandsSeparator == '.' && nf.decimalSeparator == ',' &&
+	      nf.decimalDigits == 3 && LocalGetMeasurementType() == MEASURE_METRIC);
+	buf[0] = 0;
+	/* (the separators are data entries) */
+	(void) InitFileReadDataBuffer("localization", "decimalSeparator",
+				      buf, sizeof(buf), &i);
+	VAL(4, buf[0]);
+	CHECK(buf[0] == ',');
+	GetText(INTL_EXAMPLE(0), 2);
+	break;
+    case 3:
+	/* the long date: its format parsed into the gadgets; the weekday
+	 * made short, the example updated; Cancel (reset) brings back the
+	 * format of the localization */
+	Choose(INTL_LIST, DTF_LONG);
+	VAL(0, Usable(EDIT_PART(3)));
+	VAL(1, SpinValue(FORMAT_ELEMENT(1), 1));
+	GetText(EDIT_EXAMPLE, 0);
+	Example(buf, DTF_LONG);
+	CHECK(pmtState.PMTS_vals[0] && pmtState.PMTS_vals[1] == 1);
+	CHECK(!strcmp(pmtState.PMTS_text[0], buf));
+	@call INTL_EDIT::MSG_GEN_INTERACTION_INITIATE();
+	Choose(FORMAT_ELEMENT(1), 1);			/* short weekday (value 2) */
+	GetText(EDIT_EXAMPLE, 1);
+	CHECK(!strncmp(pmtState.PMTS_text[1], "Mon,", 4));
+	Press(EDIT_CANCEL);
+	VAL(2, SpinValue(FORMAT_ELEMENT(1), 1));
+	GetText(EDIT_EXAMPLE, 2);
+	CHECK(pmtState.PMTS_vals[2] == 1 && !strcmp(pmtState.PMTS_text[2], buf));
+	break;
+    case 4:
+	/* short weekday again, OK: the long format and those made of it
+	 * (condensed: short month too; without weekday) */
+	@call INTL_EDIT::MSG_GEN_INTERACTION_INITIATE();
+	Choose(FORMAT_ELEMENT(1), 1);
+	Press(EDIT_OK);
+	(void) LocalGetDateTimeFormat(fmt, DTF_LONG);
+	strncpy(pmtState.PMTS_text[0], fmt, 63);
+	Example(buf, DTF_LONG_CONDENSED);
+	strncpy(pmtState.PMTS_text[1], buf, 63);
+	CHECK(!strncmp(fmt, "|SW|", 4));
+	CHECK(!strcmp(buf, "Mon, Mar 9, 1994"));
+	Example(buf, DTF_LONG_NO_WEEKDAY);
+	strncpy(pmtState.PMTS_text[2], buf, 63);
+	CHECK(!strcmp(buf, "March 9th, 1994"));
+	buf[0] = 0;
+	(void) InitFileReadDataBuffer("localization", "longDate", buf,
+				      sizeof(buf), &i);
+	VAL(0, i);
+	CHECK(i >= strlen(fmt) && !strncmp(buf, fmt, strlen(fmt)));
+	break;
+    case 5:
+	/* the time: 24 hours, the related formats */
+	Choose(INTL_LIST, DTF_HMS);
+	@call INTL_EDIT::MSG_GEN_INTERACTION_INITIATE();
+	VAL(0, Usable(FORMAT_ELEMENT(7)));		/* am/pm spin */
+	Choose(FORMAT_ELEMENT(1), 21 - 17);		/* zero padded 24h (Zh) */
+	Choose(FORMAT_ELEMENT(7), 0);			/* no am/pm (value 14) */
+	GetText(EDIT_EXAMPLE, 0);
+	Press(EDIT_OK);
+	Example(buf, DTF_HM);
+	strncpy(pmtState.PMTS_text[1], buf, 63);
+	Example(buf, DTF_HMS);
+	strncpy(pmtState.PMTS_text[2], buf, 63);
+	CHECK(pmtState.PMTS_vals[0]);
+	CHECK(!strcmp(pmtState.PMTS_text[0], "08:05:04"));
+	CHECK(!strcmp(pmtState.PMTS_text[1], "08:05"));
+	CHECK(!strcmp(pmtState.PMTS_text[2], "08:05:04"));
+	break;
+    case 6:
+	TakeDown();
+	break;
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * Fonts (preffont.geo): root PFTitleGroup, PFFeedbackText, PFListGroup
+ * (PFPopupListGroup (PFPopupList, PFPopupDelete), PFPopupAddTrigger,
+ * PFAvailableFontsGroup (PFAvailableFonts, PFFontSample),
+ * PFMenuAddTrigger, PFMenuGroup (PFMenuList, PFMenuDelete)), PFSetAppBox
+ * ------------------------------------------------------------------- */
+#define PF_FEEDBACK	Path(root, 1, -1)
+#define PF_POPUP	Path(root, 2, 0, 0, -1)
+#define PF_POPUP_ADD	Path(root, 2, 1, -1)
+#define PF_AVAILABLE	Path(root, 2, 2, 0, -1)
+#define PF_SAMPLE	Path(root, 2, 2, 1, -1)
+#define PF_MENU_ADD	Path(root, 2, 3, -1)
+#define PF_MENU		Path(root, 2, 4, 0, -1)
+#define PF_MENU_DELETE	Path(root, 2, 4, 1, -1)
+
+static void FontStep(word step)
+{
+    FontEnumStruct fonts[8];
+    char buf[64];
+    word n, i;
+    optr item;
+
+    switch (step) {
+    case 1:
+	/* up: the outline fonts listed, the system's lists */
+	VAL(0, BringUp("preffont.geo"));
+	VAL(1, @call PF_AVAILABLE::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS());
+	n = GrEnumFonts(fonts, 8, FEF_OUTLINES | FEF_ALPHABETIZE, 0);
+	VAL(2, n);
+	menuItems = @call PF_MENU::MSG_GEN_COUNT_CHILDREN();
+	VAL(3, menuItems);
+	VAL(4, @call PF_MENU_ADD::MSG_GEN_GET_ENABLED());
+	GetText(PF_FEEDBACK, 0);
+	CHECK(pmtState.PMTS_vals[0] && n >= 1 && pmtState.PMTS_vals[1] == n);
+	CHECK(!pmtState.PMTS_vals[4]);
+	CHECK(!strcmp(pmtState.PMTS_text[0],
+		      "Configure font menus for: System Default."));
+	break;
+    case 2:
+	/* the first font chosen: the sample in it, Add enabled; added to
+	 * the menu list, applied: geos.ini */
+	n = GrEnumFonts(fonts, 8, FEF_OUTLINES | FEF_ALPHABETIZE, 0);
+	Choose(PF_AVAILABLE, 0);
+	VAL(0, @call PF_MENU_ADD::MSG_GEN_GET_ENABLED());
+	VAL(1, @call PF_SAMPLE::MSG_GEN_GET_ENABLED());
+	VAL(2, fonts[0].FES_ID);
+	CHECK(n >= 1 && pmtState.PMTS_vals[0] && pmtState.PMTS_vals[1]);
+	Press(PF_MENU_ADD);
+	VAL(3, @call PF_MENU::MSG_GEN_COUNT_CHILDREN());
+	VAL(4, @call PF_MENU_ADD::MSG_GEN_GET_ENABLED());
+	CHECK(pmtState.PMTS_vals[3] == menuItems + 1 && !pmtState.PMTS_vals[4]);
+	@call root::MSG_GEN_APPLY();
+	buf[0] = 0;
+	(void) InitFileReadStringBuffer("system", "fontmenu", buf,
+					sizeof(buf), &i);
+	strcpy(pmtState.PMTS_text[0], buf);
+	{
+	    char want[8];
+
+	    want[0] = "0123456789abcdef"[(fonts[0].FES_ID >> 12) & 15];
+	    want[1] = "0123456789abcdef"[(fonts[0].FES_ID >> 8) & 15];
+	    want[2] = "0123456789abcdef"[(fonts[0].FES_ID >> 4) & 15];
+	    want[3] = "0123456789abcdef"[fonts[0].FES_ID & 15];
+	    want[4] = 0;
+	    CHECK(LocalCmpStringsNoCase(buf, want, 0) == 0);
+	}
+	break;
+    case 3:
+	/* the font removed from the menu list; reset brings it back from
+	 * geos.ini */
+	item = @call PF_MENU::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+	Choose(PF_MENU, @call item::MSG_GEN_ITEM_GET_IDENTIFIER());
+	VAL(0, @call PF_MENU_DELETE::MSG_GEN_GET_ENABLED());
+	Press(PF_MENU_DELETE);
+	VAL(1, @call PF_MENU::MSG_GEN_COUNT_CHILDREN());
+	@call root::MSG_GEN_RESET();
+	VAL(2, @call PF_MENU::MSG_GEN_COUNT_CHILDREN());
+	item = @call PF_MENU::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+	VAL(3, item ? @call item::MSG_GEN_ITEM_GET_IDENTIFIER() : 0);
+	n = GrEnumFonts(fonts, 8, FEF_OUTLINES | FEF_ALPHABETIZE, 0);
+	CHECK(pmtState.PMTS_vals[0]);
+	CHECK(pmtState.PMTS_vals[1] == menuItems);
+	CHECK(n >= 1 && pmtState.PMTS_vals[3] == fonts[0].FES_ID);
+	break;
+    case 4:
+	TakeDown();
+	break;
+    }
+}
+
+@method PMTProcessClass, MSG_PMT_STEP
+{
+    (void) oself;
+    (void) message;
+    memset(pmtState.PMTS_vals, 0, sizeof(pmtState.PMTS_vals));
+    memset(pmtState.PMTS_text, 0, sizeof(pmtState.PMTS_text));
+    if (step == 90) {
+	word id;
+
+	/* quit a little later: the test's call must be back out of this
+	 * geode's code before it goes */
+	(void) TimerStart(TIMER_EVENT_ONE_SHOT, @PmtApp, 30, MSG_META_QUIT,
+			 0, &id);
+    } else if (step < 100)
+	IntlStep(step);
+    else
+	FontStep(step - 100);
+}
+
+/* the module given back (the libraries a geode used by hand are not
+ * freed with it: the UI would stay) */
+@method PMTProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    if (module)
+	GeodeFreeLibrary(module);
+    module = 0;
+    return @callsuper();
+}
+
+@method PMTProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    @callsuper();
+    pmtState.PMTS_process = GeodeGetProcessHandle();
+    pmtState.PMTS_attached = TRUE;
+}
+
+/* the test's step, run on the process thread */
+void PMTStep(word step)
+{
+    @call ConstructOptr(pmtState.PMTS_process, 0)::MSG_PMT_STEP(step);
+}

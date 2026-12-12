@@ -333,3 +333,15 @@ geos_test_program(test_config
                   EMBED ui motif hostvid vidmem styles text ruler color
                         config cfgtest ansic math berkeley)
 geos_add_test(library.config test_config DISPLAY)
+# The preference modules video, mouse, lights out, computer and
+# background (SYSTEM/PREF): each loaded by Geode/pfmbtest.goc as PrefMgr
+# does, its dialog brought up, settings changed, applied (the ini file)
+# and reset; one test per module (the argument).
+geos_test_program(test_pref_mod
+                  EMBED ui motif hostvid vidmem styles text ruler color
+                        config pfmbtest ansic math berkeley stream serial
+                        parallel prefcomp prefvid prefmous prefbg)
+geos_add_test(library.pref.prefcomp test_pref_mod DISPLAY prefcomp)
+geos_add_test(library.pref.prefvid test_pref_mod DISPLAY prefvid)
+geos_add_test(library.pref.prefmous test_pref_mod DISPLAY prefmous)
+geos_add_test(library.pref.prefbg test_pref_mod DISPLAY prefbg)

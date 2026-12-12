@@ -1,0 +1,252 @@
+/***********************************************************************
+ * prefcompSerialValue.goc -- the interrupt level of a serial port in
+ * the Computer module (prefcompSerialValue.asm): a value whose level
+ * comes from the serial driver (DR_SERIAL_STAT_PORT) and goes to it
+ * (DR_SERIAL_DEFINE_PORT) and to the ini file.  Besides its number it
+ * may be "Off" (the port not to be used: -1 in the ini file) or "?" (the
+ * driver does not know the level; nothing is saved then), its special
+ * value (PCSVS_SPECIAL_VALUE).  Off lies past the maximum and below
+ * PCSV_ACTUAL_MIN when stepping; the value is PCSV_HACK_OFF_VALUE then.
+ * Port32/ABI.md 13cl.
+ ***********************************************************************/
+@include "prefcompInt.goh"
+@include "prefcompObjs.goh"
+#include <system.h>
+#include <string.h>
+
+#define SPECIAL(st)	(((st) & PCSVS_SPECIAL_VALUE) >> \
+			 PCSVS_SPECIAL_VALUE_OFFSET)
+
+/*
+ * PCSVSetSpecialValue: the special value set; any but PCSVSV_KNOWN has
+ * the specific UI show its text (the value set again through
+ * GenValueClass)
+ */
+static void PCSVSetSpecialValue(optr o, PrefCompSerialValueSpecialValue v)
+{
+    PrefCompSerialValueInstance *p;
+
+    p = (PrefCompSerialValueInstance *)
+	ObjDerefPref(o);
+    p->PCSVI_state = (p->PCSVI_state & ~PCSVS_SPECIAL_VALUE) |
+	(byte) (v << PCSVS_SPECIAL_VALUE_OFFSET);
+    if (v != PCSVSV_KNOWN)
+	@callsuper o::GenValueClass::MSG_GEN_VALUE_SET_VALUE(
+		((GenValueInstance *) ObjDerefGen(o))->GVLI_value, FALSE);
+}
+
+/*
+ * PrefCompSerialValueLoadOptions: the ini file's (the superclass), the
+ * maximum by the interrupt controllers (7, 15 with a second one), then
+ * the driver's level: a level is the original value, no port Off, a
+ * level the driver does not know "?"; that is the special value to
+ * reset to
+ */
+@extern method PrefCompSerialValueClass, MSG_META_LOAD_OPTIONS
+{
+    DriverRegs r;
+    PrefCompSerialValueInstance *p;
+
+    @callsuper();
+    @call oself::MSG_GEN_VALUE_SET_MAXIMUM(
+	(WWFixedAsDWord) ((SysGetConfig() & SCF_2ND_IC) ? 15 : 7) << 16);
+    memset(&r, 0, sizeof(r));
+    p = ObjDerefPref(oself);
+    r.DR_bx = p->PCSVI_portNum;
+    if (DriverCall(GeodeInfoDriver(prefCompSerial), DR_SERIAL_STAT_PORT,
+		   &r))
+	PCSVSetSpecialValue(oself, PCSVSV_OFF);
+    else if ((byte) r.DR_ax == 0xff)
+	PCSVSetSpecialValue(oself, PCSVSV_UNKNOWN);
+    else {
+	PCSVSetSpecialValue(oself, PCSVSV_KNOWN);
+	@call oself::MSG_PREF_VALUE_SET_ORIGINAL_VALUE(
+			(word) (sword) (sbyte) (byte) r.DR_ax, FALSE);
+    }
+    p = ObjDerefPref(oself);
+    p->PCSVI_state = (p->PCSVI_state & ~PCSVS_ORIG_SPECIAL_VALUE) |
+	((p->PCSVI_state & PCSVS_SPECIAL_VALUE) >>
+	 (PCSVS_SPECIAL_VALUE_OFFSET - PCSVS_ORIG_SPECIAL_VALUE_OFFSET));
+}
+
+/* a string of the Strings resource copied (with its null) */
+static void CopyString(optr s, char *buffer)
+{
+    MemLock(OptrToHandle(s));
+    strcpy(buffer, LMemDeref(s));
+    MemUnlock(OptrToHandle(s));
+}
+
+/*
+ * PrefCompSerialValueGetValueText: the longest text is "Off"; Off's
+ * value is "Off", an unknown level the number with "?" after it
+ */
+@extern method PrefCompSerialValueClass, MSG_GEN_VALUE_GET_VALUE_TEXT
+{
+    PrefCompSerialValueSpecialValue v = SPECIAL(pself->PCSVI_state);
+
+    if (valueType == GVT_LONG ||
+	(valueType == GVT_VALUE && v == PCSVSV_OFF)) {
+	CopyString(@SerialValueOffString, buffer);
+	return;
+    }
+    @callsuper();
+    if (valueType == GVT_VALUE && v == PCSVSV_UNKNOWN)
+	CopyString(@SerialValueUnknownString, buffer + strlen(buffer));
+}
+
+/* letters and digits (for "Off"), no spaces or tabs */
+@extern method PrefCompSerialValueClass, MSG_GEN_VALUE_GET_TEXT_FILTER
+{
+    (void) pself;
+    return VTF_NO_SPACES | VTF_NO_TABS |
+	VTFC_ALPHA_NUMERIC;
+}
+
+/*
+ * PrefCompSerialValueSetValueFromText: "Off" (any case) is Off; a number
+ * the superclass takes is a known level
+ */
+@extern method PrefCompSerialValueClass, MSG_GEN_VALUE_SET_VALUE_FROM_TEXT
+{
+    WWFixedAsDWord old;
+    byte oldFlags;
+    int cmp;
+    GenValueInstance *g;
+
+    (void) pself;
+    if (valueType != GVT_VALUE) {
+	@callsuper();
+	return;
+    }
+    MemLock(OptrToHandle(@SerialValueOffString));
+    cmp = LocalCmpStringsNoCase(text, LMemDeref(@SerialValueOffString), 0);
+    MemUnlock(OptrToHandle(@SerialValueOffString));
+    if (!cmp) {
+	PCSVSetSpecialValue(oself, PCSVSV_OFF);
+	ObjMarkDirty(oself);
+	return;
+    }
+    g = ObjDerefGen(oself);
+    old = g->GVLI_value;
+    oldFlags = g->GVLI_stateFlags;
+    @callsuper();
+    g = ObjDerefGen(oself);
+    /* (the asm: the superclass's carry, its value or state changed) */
+    if (g->GVLI_value != old ||
+	((g->GVLI_stateFlags ^ oldFlags) &
+	 (GVSF_OUT_OF_DATE | GVSF_INDETERMINATE)))
+	PCSVSetSpecialValue(oself, PCSVSV_KNOWN);
+}
+
+/*
+ * PrefCompSerialValueIncrement: from Off to PCSV_ACTUAL_MIN, from "?"
+ * as the superclass, from the maximum to Off
+ */
+@extern method PrefCompSerialValueClass, MSG_GEN_VALUE_INCREMENT
+{
+    GenValueInstance *g;
+    WWFixedAsDWord v;
+
+    switch (SPECIAL(pself->PCSVI_state)) {
+    case PCSVSV_OFF:
+	PCSVSetSpecialValue(oself, PCSVSV_KNOWN);
+	v = ((GenValueInstance *) ObjDerefGen(oself))->GVLI_value;
+	if ((v >> 16) == PCSV_HACK_OFF_VALUE)
+	    v = (WWFixedAsDWord) PCSV_ACTUAL_MIN << 16;
+	@call oself::MSG_GEN_VALUE_SET_VALUE(v, FALSE);
+	return;
+    case PCSVSV_UNKNOWN:
+	PCSVSetSpecialValue(oself, PCSVSV_KNOWN);
+	break;
+    }
+    g = ObjDerefGen(oself);
+    if ((g->GVLI_value >> 16) == (g->GVLI_maximum >> 16)) {
+	PCSVSetSpecialValue(oself, PCSVSV_OFF);
+	@call oself::MSG_GEN_VALUE_SET_VALUE(
+		(WWFixedAsDWord) PCSV_HACK_OFF_VALUE << 16, FALSE);
+	return;
+    }
+    @callsuper();
+}
+
+/*
+ * PrefCompSerialValueDecrement: from Off to the maximum, from "?" as
+ * the superclass, from PCSV_ACTUAL_MIN to Off (the superclass's step
+ * to PCSV_HACK_OFF_VALUE)
+ */
+@extern method PrefCompSerialValueClass, MSG_GEN_VALUE_DECREMENT
+{
+    GenValueInstance *g;
+    WWFixedAsDWord v;
+
+    switch (SPECIAL(pself->PCSVI_state)) {
+    case PCSVSV_OFF:
+	PCSVSetSpecialValue(oself, PCSVSV_KNOWN);
+	g = ObjDerefGen(oself);
+	v = g->GVLI_value;
+	if ((v >> 16) == PCSV_HACK_OFF_VALUE)
+	    v = g->GVLI_maximum;
+	@call oself::MSG_GEN_VALUE_SET_VALUE(v, FALSE);
+	return;
+    case PCSVSV_UNKNOWN:
+	PCSVSetSpecialValue(oself, PCSVSV_KNOWN);
+	break;
+    }
+    g = ObjDerefGen(oself);
+    if ((g->GVLI_value >> 16) == PCSV_ACTUAL_MIN)
+	PCSVSetSpecialValue(oself, PCSVSV_OFF);
+    @callsuper();
+}
+
+/* the special value of the last load back */
+@extern method PrefCompSerialValueClass, MSG_GEN_RESET
+{
+    pself->PCSVI_state = (pself->PCSVI_state & ~PCSVS_SPECIAL_VALUE) |
+	((pself->PCSVI_state & PCSVS_ORIG_SPECIAL_VALUE) <<
+	 (PCSVS_SPECIAL_VALUE_OFFSET - PCSVS_ORIG_SPECIAL_VALUE_OFFSET));
+    @callsuper();
+}
+
+/*
+ * PrefCompSerialValueSaveOptions: the level (Off: -1) given to the
+ * driver (DR_SERIAL_DEFINE_PORT at the port's base) and written to the
+ * ini key; "?" saves nothing; an error of the driver is shown instead
+ */
+@extern method PrefCompSerialValueClass, MSG_GEN_SAVE_OPTIONS
+{
+    word level;
+    DriverRegs r;
+
+    switch (SPECIAL(pself->PCSVI_state)) {
+    case PCSVSV_KNOWN:
+	level = (word) (((GenValueInstance *) ObjDerefGen(oself))->
+			GVLI_value >> 16);
+	break;
+    case PCSVSV_OFF:
+	level = (word) -1;
+	break;
+    default:
+	return;
+    }
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = pself->PCSVI_portBase;
+    r.DR_bx = (word) -1;
+    r.DR_cx = level;
+    if (DriverCall(GeodeInfoDriver(prefCompSerial), DR_SERIAL_DEFINE_PORT,
+		   &r)) {
+	PrefCompPortError(oself, (word) r.DR_ax, FALSE);
+	return;
+    }
+    InitFileWriteInteger(params->GOP_category, params->GOP_key, level);
+}
+
+/* changed if the special value is not the one of the last load */
+@extern method PrefCompSerialValueClass, MSG_PREF_HAS_STATE_CHANGED
+{
+    if (((pself->PCSVI_state & PCSVS_ORIG_SPECIAL_VALUE) <<
+	 (PCSVS_SPECIAL_VALUE_OFFSET - PCSVS_ORIG_SPECIAL_VALUE_OFFSET)) !=
+	(pself->PCSVI_state & PCSVS_SPECIAL_VALUE))
+	return TRUE;
+    return @callsuper();
+}

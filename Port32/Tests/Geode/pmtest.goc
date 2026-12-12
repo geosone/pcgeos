@@ -1,0 +1,299 @@
+/*
+ * pmtest.goc -- the driver of the app.prefmgr test
+ * (Port32/Tests/Appl/test_prefmgr.c): a process of its own that sends
+ * the Preferences manager's objects (Appl/Preferences/PrefMgr, the
+ * application of "[ui] execOnStartup") and its modules' what the user
+ * would, as tetest.goc does the Text File Editor's.  The manager's
+ * objects are found by their resource and chunk (prefmgr32_res.h and
+ * prefmgr32_objs.h of its build directory), the keyboard module's by
+ * their chunk in the block of its duplicated UI (prefkbd32_objs.h).
+ * The checks made here count in pmtState, the test prints them.
+ */
+@include <stdapp.goh>
+@include <config.goh>
+#include <initfile.h>
+#include <Internal/kbdDr.h>
+@include "prefmgrInt.goh"
+#include "prefmgr32_res.h"
+#include "prefmgr32_objs.h"
+#include "prefkbd32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	PMTS_process;
+    word	PMTS_attached;
+    word	PMTS_checks, PMTS_fails, PMTS_failLine;
+    word	PMTS_failLines[32];
+    word	PMTS_vals[16];		/* of the last step, to print */
+    char	PMTS_text[64];		/* (unused; as the other drivers) */
+} PMTState;
+
+PMTState pmtState;
+
+#define CHECK(c) \
+    do { pmtState.PMTS_checks++; if (!(c)) { \
+	if (pmtState.PMTS_fails < 32) \
+	    pmtState.PMTS_failLines[pmtState.PMTS_fails] = __LINE__; \
+	pmtState.PMTS_fails++; \
+	if (!pmtState.PMTS_failLine) pmtState.PMTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(pmtState.PMTS_vals[i] = (word) (v))
+
+@class PMTProcessClass, GenProcessClass;
+    @message void MSG_PMT_STEP(word step);
+@endc
+@classdecl PMTProcessClass, neverSaved;
+
+/* the manager's geode */
+static GeodeHandle pm;
+
+/* an object of the manager's by its name in prefmgr.ui */
+#define PM(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(pm, __goc_xrs_##name), \
+		  __goc_xch_##name)
+/* the manager's process; a module's trigger's destination */
+#define PROCESS		ConstructOptr(pm, 0)
+
+@method PMTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    pmtState.PMTS_process = GeodeGetProcessHandle();
+    pmtState.PMTS_attached++;
+}
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the manager's queues worked off (its process and its UI thread) */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call PM(PrefMgrApp)::MSG_GEN_APPLICATION_GET_STATE();
+	@call PROCESS::MSG_META_DUMMY();
+	TimerSleep(2);
+    }
+}
+
+/* the module's UI: the application's last child, if not one of its own
+ * (the primary, the group of the built-in dialogs) */
+static optr ModuleUI(void)
+{
+    word n = @call PM(PrefMgrApp)::MSG_GEN_COUNT_CHILDREN();
+    optr o;
+
+    if (!n)
+	return 0;
+    o = @call PM(PrefMgrApp)::MSG_GEN_FIND_CHILD_AT_POSITION(n - 1);
+    return o == PM(PrefMgrPrimary) || o == PM(PrefMgrOtherDialogs) ? 0 : o;
+}
+
+/* the module triggers of the primary usable (the built-ins too) */
+static word UsableTriggers(void)
+{
+    word n = @call PM(PrefMgrDialogGroup)::MSG_GEN_COUNT_CHILDREN();
+    word i, u = 0;
+    optr o;
+
+    for (i = 0; i < n; i++) {
+	o = @call PM(PrefMgrDialogGroup)::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	if (@call o::MSG_GEN_GET_USABLE())
+	    u++;
+    }
+    return u;
+}
+
+/* the module geode in use */
+static GeodeHandle Module(const char *name)
+{
+    return GeodeFind(name, GEODE_NAME_SIZE, 0, 0);
+}
+
+/* the keyboard module's dialog (steps 3 to 8) */
+static optr kbdUI;
+
+/*
+ * AnswerNo: the question box (an affirmation, the application's child,
+ * while the process waits in UserDoDialog) answered No; TRUE if there
+ * was one
+ */
+static Boolean AnswerNo(void)
+{
+    optr c, next, found = 0;
+    GenInstance *gi;
+
+    /* (the application's thread is in UserDoDialog: its children read
+     * from its blocks, not asked) */
+    ObjLockObjBlock(OptrToHandle(PM(PrefMgrApp)));
+    c = ((GenInstance *) ObjDerefGen(PM(PrefMgrApp)))->GI_comp.CP_firstChild;
+    MemUnlock(OptrToHandle(PM(PrefMgrApp)));
+    while (c && !(OptrToChunk(c) & LP_IS_PARENT)) {
+	ObjLockObjBlock(OptrToHandle(c));
+	gi = ObjDerefGen(c);
+	next = gi->GI_link.LP_next;
+	if (c != kbdUI && c != PM(PrefMgrPrimary) &&
+	    c != PM(PrefMgrOtherDialogs) &&
+	    ObjIsObjectInClass(c, &GenInteractionClass) &&
+	    ((GenInteractionInstance *) gi)->GII_type == GIT_AFFIRMATION)
+	    found = c;
+	MemUnlock(OptrToHandle(c));
+	c = next;
+    }
+        if (found)
+	@send found::MSG_GEN_GUP_INTERACTION_COMMAND(IC_NO);
+    return found != 0;
+}
+
+static const char *const moduleNames[] = {
+    "prefkbd ", "prefos  ", "prefsnd ", "preftd  ", "prefts  "
+};
+
+@method PMTProcessClass, MSG_PMT_STEP
+{
+    optr ui, o;
+    word v, i;
+
+    memset(pmtState.PMTS_vals, 0, sizeof(pmtState.PMTS_vals));
+    if (!pm)
+	pm = GeodeFind("prefmgr ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* up: the primary on the screen, the triggers */
+	VAL(0, Realized(PM(PrefMgrPrimary)));
+	VAL(1, @call PM(PrefMgrDialogGroup)::MSG_GEN_COUNT_CHILDREN());
+	VAL(2, UsableTriggers());
+	break;
+    case 2:
+	/* each module opened (its trigger's message: the module's number
+	 * as the chunk of the destination), its dialog up, then closed:
+	 * the module freed.  VAL(i): bit 0 loaded, 1 UI up, 2 module
+	 * freed, 3 UI gone. */
+	for (i = 0; i < 5; i++) {
+	    word r = 0;
+	    int t;
+
+	    @call ConstructOptr(pm, i)::MSG_PREF_MGR_ITEM_SELECTED();
+	    Sync();
+	    if (Module(moduleNames[i]))
+		r |= 1;
+	    ui = ModuleUI();
+	    for (t = 0; t < 100 && ui && !Realized(ui); t++)
+		TimerSleep(2);
+	    if (ui && Realized(ui))
+		r |= 2;
+	    if (ui)
+		(void) @call ui::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	    for (t = 0; t < 20 && Module(moduleNames[i]); t++) {
+		Sync();
+		TimerSleep(2);
+	    }
+	    if (!Module(moduleNames[i]))
+		r |= 4;
+	    if (!ModuleUI())
+		r |= 8;
+	    VAL(i, r);
+	}
+	break;
+    case 3:
+	/* the keyboard module opened again */
+	@call ConstructOptr(pm, 0)::MSG_PREF_MGR_ITEM_SELECTED();
+	Sync();
+	ui = ModuleUI();
+	VAL(0, ui != 0 && Module("prefkbd "));
+	for (i = 0; i < 100 && ui && !Realized(ui); i++)
+	    TimerSleep(2);
+	VAL(1, ui && Realized(ui));
+	kbdUI = ui;
+	VAL(2, ui ? @call ConstructOptr(OptrToHandle(ui),
+					  __goc_xch_KeyboardDelayList)::
+			  MSG_GEN_ITEM_GROUP_GET_SELECTION() : 0xffff);
+	break;
+    case 4:
+	/* a long delay chosen and applied (OK), queued: it asks first */
+	ui = kbdUI;
+	CHECK(ui != 0);
+	if (!ui)
+	    break;
+	o = ConstructOptr(OptrToHandle(ui), __goc_xch_KeyboardDelayList);
+	@call o::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(KBD_DELAY_LONG,
+							 FALSE);
+	@call o::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	@call ui::MSG_GEN_MAKE_APPLYABLE();
+	@send ui::MSG_GEN_GUP_INTERACTION_COMMAND(IC_APPLY);
+	break;
+    case 7:
+	/* (polled) the question whether to restart now (all of the
+	 * keyboard's settings need one) answered No: the keyboard's own
+	 * apply still writes the delay */
+	VAL(0, AnswerNo());
+	break;
+    case 8:
+	/* the delay chosen, and the .ini */
+	Sync();
+	o = ConstructOptr(OptrToHandle(kbdUI), __goc_xch_KeyboardDelayList);
+	VAL(0, @call o::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	VAL(1, InitFileReadInteger("keyboard", "keyboardTypematic", &v) ?
+	    0xffff : v);
+	break;
+    case 5:
+	/* a short delay chosen, then reset: the original selection
+	 * back, the .ini unchanged; the dialog closed, the module freed */
+	ui = kbdUI;
+	CHECK(ui != 0);
+	if (!ui)
+	    break;
+	o = ConstructOptr(OptrToHandle(ui), __goc_xch_KeyboardDelayList);
+	@call o::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(KBD_DELAY_SHORT,
+							 FALSE);
+	@call o::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	@call ui::MSG_GEN_MAKE_APPLYABLE();
+	@send ui::MSG_GEN_GUP_INTERACTION_COMMAND(IC_RESET);
+	Sync();
+	VAL(0, @call o::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	VAL(1, InitFileReadInteger("keyboard", "keyboardTypematic", &v) ?
+	    0xffff : v);
+	(void) @call ui::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	for (i = 0; i < 100 && Module("prefkbd "); i++) {
+	    Sync();
+	    TimerSleep(2);
+	}
+	VAL(2, !Module("prefkbd ") && !ModuleUI());
+	break;
+    case 6:
+	/* the Text dialog (built in): up and closed */
+	@send PM(TextTrigger)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	Sync();
+	for (i = 0; i < 100 && !Realized(PM(TextDialog)); i++)
+	    TimerSleep(2);
+	VAL(0, Realized(PM(TextDialog)));
+	(void) @call PM(TextDialog)::MSG_GEN_GUP_INTERACTION_COMMAND(
+	    IC_DISMISS);
+	Sync();
+	VAL(1, !Realized(PM(TextDialog)));
+	break;
+    case 20:
+	/* quit */
+	@send PM(PrefMgrApp)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* the test's entry: run a step on the driver's thread */
+void PMTStep(word step)
+{
+    @call ConstructOptr(pmtState.PMTS_process, 0)::MSG_PMT_STEP(step);
+}

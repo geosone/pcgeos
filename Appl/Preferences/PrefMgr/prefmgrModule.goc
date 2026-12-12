@@ -1,0 +1,443 @@
+/***********************************************************************
+ * prefmgrModule.goc -- after prefmgrModule.asm: the modules of the
+ * PREF directory (SP_SYSTEM\PREF).
+ *
+ * The modules are the TOC file's category 'PREF', a sorted name array of
+ * PrefModuleElements (the module's file ID and PrefModuleInfo, then its
+ * name), updated by TocUpdateCategory with PrefMgrAddModuleCB, which
+ * loads each new module to get its PrefModuleInfo (entry 1,
+ * PMET_GET_MODULE_INFO) and its token's monikers.  A trigger is built
+ * for each module the features and the user level allow, its
+ * destination ^l(process):(module number) -- MSG_PREF_MGR_ITEM_SELECTED
+ * gets the number as the chunk of its optr -- placed among the built-in
+ * ones (Modem, Printer, Text) by the name of the moniker.  Selected, the
+ * module is loaded again and its UI tree (entry 0, PMET_FETCH_UI)
+ * duplicated and added to the application.  Port32/ABI.md 13ck.
+ ***********************************************************************/
+@include "prefmgrInt.goh"
+@include "prefmgrObjs.goh"
+
+typedef optr _pascal PrefModuleFetchUIFunc(void);
+typedef void _pascal PrefModuleGetInfoFunc(PrefModuleInfo *info);
+
+#define PREFMGR_TRIGGER_BLOCK_MAX_SIZE	4096
+
+/* the state of ScanForModulesLow its callbacks share (its locals) */
+typedef struct {
+    PrefMgrFeatures	appFeatures;
+    MemHandle		triggerBlock;
+    word		curModuleNum;
+    optr		moduleNameArray;	/* the names, sorted */
+} ScanVars;
+
+static void AddTokenToTokenDB(PrefModuleInfo *info);
+static GeodeHandle UseModule(word num);
+
+/*
+ * AddNameToModuleArray: put the name in its place among the names of the
+ * module name array (sorted); returns its position
+ */
+static word
+AddNameToModuleArray(ScanVars *sv, const char *name)
+{
+    word pos, count, size;
+    void *elt;
+
+    MemLock(OptrToHandle(sv->moduleNameArray));
+    count = ChunkArrayGetCount(sv->moduleNameArray);
+    for (pos = 0; pos < count; pos++) {
+	/* (NameCompareCallback: stop at the first name after it) */
+	if (LocalCmpStrings((const char *)
+			    ChunkArrayElementToPtr(sv->moduleNameArray, pos,
+						   &size), name, 0) > 0) {
+	    break;
+	}
+    }
+    size = (word) (strlen(name) + 1);
+    if (pos < count) {
+	elt = ChunkArrayInsertAt(sv->moduleNameArray,
+				 ChunkArrayElementToPtr(sv->moduleNameArray,
+							pos, NULL), size);
+    } else {
+	elt = ChunkArrayAppend(sv->moduleNameArray, size);
+    }
+    memcpy(elt, name, size);
+    MemUnlock(OptrToHandle(sv->moduleNameArray));
+    return pos;
+}
+
+/*
+ * InstallBuiltInModules: the names of the built-in modules (their text
+ * monikers) in the name array; each trigger moved to its position
+ */
+static void
+InstallBuiltInModules(ScanVars *sv)
+{
+    const optr triggers[] = {
+	@ModemTrigger, @PrinterTrigger, @TextTrigger
+    };
+    const optr names[] = {
+	@ModemTextMoniker, @PrinterTextMoniker, @TextTextMoniker
+    };
+    word i, pos;
+    char name[FILE_LONGNAME_BUFFER_SIZE];
+
+    for (i = 0; i < sizeof(triggers) / sizeof(triggers[0]); i++) {
+	MemLock(OptrToHandle(names[i]));
+	strncpy(name, (const char *) LMemDeref(names[i]) + VMWT_text,
+		sizeof(name) - 1);
+	name[sizeof(name) - 1] = '\0';
+	MemUnlock(OptrToHandle(names[i]));
+	pos = AddNameToModuleArray(sv, name);
+	if (pos != i) {
+	    @call triggers[i]::MSG_GEN_SET_NOT_USABLE(
+		VUM_DELAYED_VIA_APP_QUEUE);
+	    @call PrefMgrDialogGroup::MSG_GEN_MOVE_CHILD(triggers[i], pos);
+	    @call triggers[i]::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+	}
+    }
+}
+
+/*
+ * FindModulePosition: the position of the module's trigger, by the name
+ * of its token's text moniker (CCO_LAST if it has none)
+ */
+static word
+FindModulePosition(ScanVars *sv, const PrefModuleElement *el)
+{
+    TokenMonikerInfo tmi;
+    void *m;
+    word pos;
+
+    if (!TokenLookupMoniker(TOKEN_CHARS(el->PME_info.PMI_monikerToken.
+					GT_chars[0],
+					el->PME_info.PMI_monikerToken.
+					GT_chars[1],
+					el->PME_info.PMI_monikerToken.
+					GT_chars[2],
+					el->PME_info.PMI_monikerToken.
+					GT_chars[3]),
+			    el->PME_info.PMI_monikerToken.GT_manufID,
+			    (DisplayType) DC_TEXT, VMS_TEXT << VMSF_STYLE_OFFSET,
+			    &tmi)) {
+	return CCO_LAST;
+    }
+    m = TokenLockTokenMoniker(tmi);
+    pos = AddNameToModuleArray(sv, (const char *) m + VMWT_text);
+    TokenUnlockTokenMoniker(m);
+    return pos;
+}
+
+/*
+ * PrefMgrUseLibraryToGetMoniker: the module loaded to put its monikers
+ * in the token database (the token database lost them since the TOC
+ * file was made); FALSE if it could not be loaded
+ */
+static Boolean
+PrefMgrUseLibraryToGetMoniker(word num)
+{
+    GeodeHandle lib = UseModule(num);
+    PrefModuleInfo info;
+
+    if (!lib) {
+	return FALSE;
+    }
+    ((PrefModuleGetInfoFunc *)
+     ProcGetLibraryEntry(lib, PMET_GET_MODULE_INFO))(&info);
+    AddTokenToTokenDB(&info);
+    FreeModule(NullOptr);
+    return TRUE;
+}
+
+/* BuildModuleTriggersCB: a module's trigger, if it is to be shown */
+static Boolean _pascal
+BuildModuleTriggersCB(void *element, void *enumData)
+{
+    ScanVars *sv = enumData;
+    const PrefModuleElement *el = element;
+    PrefModuleInfo infoBuf = el->PME_info;
+    const PrefModuleInfo *info = &infoBuf;
+    MemHandle mh;
+    ChunkHandle ch, moniker;
+    optr trigger;
+    word pos;
+
+    if ((sv->appFeatures & info->PMI_requiredFeatures) !=
+	info->PMI_requiredFeatures ||
+	(sword) UserGetDefaultUILevel() < (sword) info->PMI_minLevel ||
+	(sv->appFeatures & info->PMI_prohibitedFeatures)) {
+	sv->curModuleNum++;
+	return FALSE;
+    }
+    if ((word) MemGetInfo(sv->triggerBlock, MGIT_SIZE) >=
+	PREFMGR_TRIGGER_BLOCK_MAX_SIZE) {
+	sv->triggerBlock = UserAllocObjBlock(0);
+    }
+    mh = sv->triggerBlock;
+    ch = ObjInstantiate(mh, (ClassStruct *) &PrefTriggerClass);
+    trigger = ConstructOptr(mh, ch);
+    @call trigger::MSG_META_SET_FLAGS(ch, OCF_IGNORE_DIRTY, 0);
+    @call trigger::MSG_GEN_TRIGGER_SET_DESTINATION(
+	ConstructOptr(GeodeGetProcessHandle(), sv->curModuleNum));
+    @call trigger::MSG_GEN_TRIGGER_SET_ACTION_MSG(
+	MSG_PREF_MGR_ITEM_SELECTED);
+    /* (the element is the TOC file's: copy what is needed, a module
+     * loaded on the way may move it) */
+    {
+	GeodeToken token = info->PMI_monikerToken;
+
+	moniker = ConfigBuildTitledMonikerUsingToken(&token, mh);
+	if (!moniker) {
+	    if (!PrefMgrUseLibraryToGetMoniker(sv->curModuleNum) ||
+		!(moniker = ConfigBuildTitledMonikerUsingToken(&token, mh))) {
+		@call trigger::MSG_META_OBJ_FREE();
+		sv->curModuleNum++;
+		return FALSE;
+	    }
+	}
+    }
+    pos = FindModulePosition(sv, el);
+    (void) @call trigger::MSG_GEN_REPLACE_VIS_MONIKER_OPTR(
+	ConstructOptr(mh, moniker), VUM_MANUAL);
+    @call PrefMgrDialogGroup::MSG_GEN_ADD_CHILD(trigger, pos);
+    @call trigger::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    sv->curModuleNum++;
+    return FALSE;
+}
+
+/*
+ * PrefMgrAddModuleCB: a module of the PREF directory added to the
+ * modules array (TocUpdateCategory's callback, the current directory
+ * PREF): its file ID, its PrefModuleInfo and its monikers in the token
+ * database.  Returns the element's number, CA_NULL_ELEMENT if the
+ * module cannot be loaded.
+ */
+static word _pascal
+PrefMgrAddModuleCB(const char *filename, VMBlockHandle array)
+{
+    FileID fileID;
+    PrefModuleInfo info;
+    GeodeHandle lib;
+    GeodeLoadError err;
+    word elem, size;
+    PrefModuleElement *el;
+
+    if (FileGetPathExtAttributes(filename, FEA_FILE_ID, &fileID,
+				 sizeof(fileID))) {
+	return CA_NULL_ELEMENT;
+    }
+    lib = GeodeUseLibrary(filename, PREF_MODULE_PROTO_MAJOR,
+			  PREF_MODULE_PROTO_MINOR, &err);
+    if (!lib) {
+	return CA_NULL_ELEMENT;
+    }
+    elem = TocSortedNameArrayAdd(array, filename, 0, NULL);
+    (void) HugeArrayLock(TocGetFileHandle(), array, elem, (void **) &el,
+			 &size);
+    EC_ERROR_IF(el == NULL, INVALID_ELEMENT_NUMBER);
+    el->PME_fileID = fileID;
+    ((PrefModuleGetInfoFunc *)
+     ProcGetLibraryEntry(lib, PMET_GET_MODULE_INFO))(&info);
+    AddTokenToTokenDB(&info);
+    GeodeFreeLibrary(lib);
+    /* (the moniker list was the module's: no use once it is gone) */
+    info.PMI_monikerList = NullOptr;
+    el->PME_info = info;
+    HugeArrayDirty(el);
+    HugeArrayUnlock(el);
+    return elem;
+}
+
+/*
+ * ScanForModulesLow: update the modules array and build a trigger for
+ * each module (the current directory PREF)
+ */
+void
+ScanForModulesLow(void)
+{
+    TocUpdateCategoryParams params;
+    TocCategoryStruct cat;
+    ScanVars sv;
+    MemHandle mh;
+
+    memset(&params, 0, sizeof(params));
+    memcpy(params.TUCP_tokenChars, "PREF", TOKEN_CHARS_LENGTH);
+    params.TUCP_flags = TUCF_CUSTOM_FILES | TUCF_ADD_CALLBACK;
+    params.TUCP_fileArrayElementSize = sizeof(PrefModuleElement);
+    params.TUCP_addCallback = PrefMgrAddModuleCB;
+    TocUpdateCategory(&params);
+
+    memset(&cat, 0, sizeof(cat));
+    memcpy(cat.TCS_tokenChars, "PREF", TOKEN_CHARS_LENGTH);
+    (void) TocFindCategory(&cat);
+    moduleArray = DBItemFromGroupAndItem(cat.TCS_files);
+
+    mh = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+    MemLock(mh);
+    sv.moduleNameArray = ConstructOptr(mh, ChunkArrayCreate(mh, 0, 0, 0));
+    MemUnlock(mh);
+    InstallBuiltInModules(&sv);
+
+    sv.appFeatures = (PrefMgrFeatures)
+	(@call PrefMgrApp::MSG_GEN_APPLICATION_GET_APP_FEATURES() >> 16);
+    sv.triggerBlock = UserAllocObjBlock(0);
+    sv.curModuleNum = 0;
+    (void) HugeArrayEnum(TocGetFileHandle(), moduleArray,
+			 BuildModuleTriggersCB, 0, (dword) -1, &sv);
+    MemFree(mh);
+    VMUpdate(TocGetFileHandle());
+}
+
+/*
+ * AddTokenToTokenDB: the module's monikers as its token's, unless the
+ * token is in the shared token database
+ */
+static void
+AddTokenToTokenDB(PrefModuleInfo *info)
+{
+    TokenMonikerInfo tmi;
+    const GeodeToken *t = &info->PMI_monikerToken;
+    dword chars = TOKEN_CHARS(t->GT_chars[0], t->GT_chars[1],
+			      t->GT_chars[2], t->GT_chars[3]);
+
+    if (TokenLookupMoniker(chars, t->GT_manufID,
+			   (DisplayType) (UserGetDisplayType() >> 8),
+			   (VMS_ICON << VMSF_STYLE_OFFSET) | VMSF_GSTRING,
+			   &tmi) &&
+	tmi.TMI_fileFlag == 0) {
+	return;
+    }
+    (void) TokenDefineToken(chars, t->GT_manufID, info->PMI_monikerList, 0);
+}
+
+/*
+ * UseModule: load the module of that number (freeing the one in use, if
+ * another); its handle, 0 if it cannot be loaded
+ */
+static GeodeHandle
+UseModule(word num)
+{
+    char name[FILE_LONGNAME_BUFFER_SIZE];
+    PrefModuleElement *el;
+    word size, len;
+    GeodeHandle lib;
+    GeodeLoadError err;
+
+    if (num == moduleNum) {
+	return moduleHandle;
+    }
+    FreeModule(NullOptr);
+    PrefMgrSetPath();
+    (void) HugeArrayLock(TocGetFileHandle(), moduleArray, num,
+			 (void **) &el, &size);
+    EC_ERROR_IF(el == NULL, ILLEGAL_MODULE);
+    len = size - PME_NAME_OFFSET;
+    if (len >= sizeof(name)) {
+	len = sizeof(name) - 1;
+    }
+    memcpy(name, (const char *) el + PME_NAME_OFFSET, len);
+    name[len] = '\0';
+    HugeArrayUnlock(el);
+    lib = GeodeUseLibrary(name, PREF_MODULE_PROTO_MAJOR,
+			  PREF_MODULE_PROTO_MINOR, &err);
+    if (lib) {
+	moduleNum = num;
+	moduleHandle = lib;
+    }
+    return lib;
+}
+
+/*
+ * BringUpModuleUI: the module's UI tree, duplicated and added to the
+ * application; NullOptr if the module cannot be loaded or its UI is up
+ * already
+ */
+static optr
+BringUpModuleUI(word num)
+{
+    GeodeHandle lib = UseModule(num);
+    optr root;
+
+    if (!lib || moduleUI) {
+	return NullOptr;
+    }
+    root = ((PrefModuleFetchUIFunc *)
+	    ProcGetLibraryEntry(lib, PMET_FETCH_UI))();
+    /* (the asm discarded the module's resource first, to duplicate it as
+     * it is in the file; the resources of Port32's modules are the
+     * image's) */
+    moduleUI = ConstructOptr(ObjDuplicateResource(OptrToHandle(root),
+						  GeodeGetProcessHandle(), 0),
+			     OptrToChunk(root));
+    @send PrefMgrApp::MSG_GEN_ADD_CHILD(moduleUI, CCO_LAST);
+    return moduleUI;
+}
+
+/* PrefMgrItemSelected: run the module whose number is our chunk */
+@extern method PrefMgrClass, MSG_PREF_MGR_ITEM_SELECTED
+{
+    optr ui;
+    PrefMgrFeatures features;
+
+    @call application::MSG_GEN_APPLICATION_MARK_BUSY();
+    ui = BringUpModuleUI(OptrToChunk(oself));
+    if (ui) {
+	@send ui::MSG_GEN_SET_ATTRS(GA_NOTIFY_VISIBILITY, 0);
+	@send ui::MSG_GEN_SET_USABLE(VUM_MANUAL);
+	features = (PrefMgrFeatures)
+	    (@call application::MSG_GEN_APPLICATION_GET_APP_FEATURES() >> 16);
+	@send ui::MSG_PREF_INIT(features, UserGetDefaultUILevel());
+	@send ui::MSG_META_LOAD_OPTIONS();
+	@send ui::MSG_GEN_INTERACTION_INITIATE();
+    }
+    @call application::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+}
+
+/* PrefMgrSetPath: the current directory SP_SYSTEM\PREF */
+void
+PrefMgrSetPath(void)
+{
+    Boolean failed = FileSetCurrentPath(SP_SYSTEM, "PREF") == 0;
+
+    EC_ERROR_IF(failed, NO_PREF_MODULE_DIRECTORY);
+    (void) failed;
+}
+
+/* FreeModuleUI: the module's UI destroyed */
+static void
+FreeModuleUI(void)
+{
+    optr ui = moduleUI;
+
+    moduleNum = (word) -1;
+    moduleUI = NullOptr;
+    if (ui) {
+	@send ui::MSG_GEN_DESTROY_AND_FREE_BLOCK();
+    }
+}
+
+/*
+ * FreeModule: the module and its UI freed, the library once the input
+ * queue is flushed (the UI's messages handled); ackOD (if any) gets
+ * MSG_META_ACK when the module is gone
+ */
+void
+FreeModule(optr ackOD)
+{
+    GeodeHandle lib;
+    EventHandle ev;
+
+    FreeModuleUI();
+    lib = moduleHandle;
+    moduleHandle = 0;
+    if (lib) {
+	ev = @record process::MSG_PREF_MGR_FREE_LIBRARY(lib,
+						       OptrToHandle(ackOD),
+						       OptrToChunk(ackOD));
+	@call process::MSG_META_OBJ_FLUSH_INPUT_QUEUE(ev, OFIQNS_SYSTEM_INPUT_OBJ,
+						      GeodeGetProcessHandle());
+    } else if (ackOD) {
+	@send ackOD::MSG_META_ACK(0, ConstructOptr(GeodeGetProcessHandle(),
+						   0));
+    }
+}

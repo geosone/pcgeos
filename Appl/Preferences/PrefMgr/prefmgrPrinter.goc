@@ -1,0 +1,710 @@
+/***********************************************************************
+ * prefmgrPrinter.goc -- after prefmgrPrinter.asm: the printer dialog
+ * (MULTIPLE_PRINTER_DRIVER_TYPES: printers, plotters, fax, camera and
+ * other output devices), the install/edit dialog, the test page and the
+ * default page size.
+ *
+ * The installed list's items are the spooler's devices (all types);
+ * the default printer is a number among the printers only
+ * (ConvertToPrinterNumber, ConvertToDeviceNumber).  The port list's
+ * identifiers are the ports' numbers in printerPortInfo[] (the asm's
+ * offsets of their structures).  Port32/ABI.md 13ck.
+ ***********************************************************************/
+@include "prefmgrInt.goh"
+@include "prefmgrObjs.goh"
+
+#define COLOR_TEST_COLS		8
+#define COLOR_TEST_ROWS		4
+#define COLOR_TEST_CUBE_SIZE	40
+
+static void UpdateDefaultPrinterUI(void);
+static void PrinterSetSerialStatus(void);
+static void PrinterStuffName(void);
+
+/* the item of each port of the port list (printerPortHandles) */
+static optr
+PortItem(word port)
+{
+    switch (port) {
+	case lpt1Info_OFFSET:	return @Lpt1Item;
+	case lpt2Info_OFFSET:	return @Lpt2Item;
+	case lpt3Info_OFFSET:	return @Lpt3Item;
+	case com1Info_OFFSET:	return @Com1Item;
+	case com2Info_OFFSET:	return @Com2Item;
+	case com3Info_OFFSET:	return @Com3Item;
+	case com4Info_OFFSET:	return @Com4Item;
+	case fileInfo_OFFSET:	return @FileItem;
+	default:		return @UnknownItem;
+    }
+}
+
+/* the name of each port (PPPI_string) */
+static optr
+PortString(word port)
+{
+    switch (port) {
+	case lpt1Info_OFFSET:	return @lpt1String;
+	case lpt2Info_OFFSET:	return @lpt2String;
+	case lpt3Info_OFFSET:	return @lpt3String;
+	case com1Info_OFFSET:	return @com1String;
+	case com2Info_OFFSET:	return @com2String;
+	case com3Info_OFFSET:	return @com3String;
+	case com4Info_OFFSET:	return @com4String;
+	case fileInfo_OFFSET:	return @fileString;
+	default:		return @nothingString;
+    }
+}
+
+/* the port selected (an invalid one is "nothing") */
+static PrefPrinterPortInfo *
+CurPort(void)
+{
+    EC_ERROR_IF(printerPort >= NUM_PRINTER_PORTS, ILLEGAL_VALUE);
+    return &printerPortInfo[printerPort < NUM_PRINTER_PORTS ?
+			    printerPort : nothingInfo_OFFSET];
+}
+
+/* ---------------------------------------------------------------------
+ * Basic utilities
+ * ------------------------------------------------------------------- */
+
+static void
+PrinterSetSelection(optr o, word sel)
+{
+    @call o::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sel, FALSE);
+}
+
+static void
+PrinterSetSelectionSendStatus(optr o, word sel)
+{
+    PrinterSetSelection(o, sel);
+    @call o::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(FALSE);
+}
+
+static word
+PrinterGetSelection(optr o)
+{
+    return @call o::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+}
+
+/* PrinterEnableDisable: enabled unless sel is GIGS_NONE */
+static void
+PrinterEnableDisable(optr o, word sel)
+{
+    if (sel == GIGS_NONE) {
+	@send o::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    } else {
+	@send o::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    }
+}
+
+/* IsPrinter: is the device a printer?  (buffer for its name) */
+static Boolean
+IsPrinter(word device)
+{
+    PrinterStringInfo psi;
+
+    if (SpoolGetPrinterString(&psi, device)) {
+	return FALSE;
+    }
+    return psi.PSI_driverType == PDT_PRINTER;
+}
+
+/* ConvertToPrinterNumber: a device's number among the printers */
+static word
+ConvertToPrinterNumber(word device)
+{
+    word i, num = device;
+
+    for (i = 0; i < device; i++) {
+	if (!IsPrinter(i)) {
+	    num--;
+	}
+    }
+    return num;
+}
+
+/*
+ * ConvertToDeviceNumber: a printer's number among the devices.  (The
+ * asm, without devices, freed stack space it had not taken.)
+ */
+static word
+ConvertToDeviceNumber(word printer)
+{
+    word count = SpoolGetNumPrinters(PDT_ALL_LOCAL_AND_NETWORK, FALSE);
+    word i, num = printer;
+
+    for (i = 0; i < count; i++) {
+	if (!IsPrinter(i) && i <= num) {
+	    num++;
+	}
+    }
+    return num;
+}
+
+/* ---------------------------------------------------------------------
+ * The main dialog
+ * ------------------------------------------------------------------- */
+
+/* PrinterSetListSelection: the first device, none if there is none */
+static void
+PrinterSetListSelection(void)
+{
+    PrinterSetSelectionSendStatus(@PrinterInstalledList,
+				  printerNumInstalled ? 0 : GIGS_NONE);
+}
+
+/* VisOpenPrinter: the installed devices listed */
+void
+VisOpenPrinter(void)
+{
+    printerNumInstalled = SpoolGetNumPrinters(PDT_ALL_LOCAL_AND_NETWORK,
+					      FALSE);
+    @send PrinterInstalledList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(
+	printerNumInstalled);
+    PrinterSetListSelection();
+    UpdateDefaultPrinterUI();
+}
+
+@extern method PrefMgrClass, MSG_PRINTER_REQUEST_MONIKER
+{
+    PrinterStringInfo psi;
+
+    if (SpoolGetPrinterString(&psi, item)) {
+	psi.PSI_stringBuf[0] = '\0';
+    }
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item,
+						       psi.PSI_stringBuf);
+}
+
+/*
+ * PrefMgrPrinterSelected: the test's printer; "default" for a printer
+ * only, "test" not for a fax, edit and delete for a device
+ */
+@extern method PrefMgrClass, MSG_PRINTER_SELECTED
+{
+    PrinterStringInfo psi;
+    PrinterDriverType type = PDT_PRINTER;
+    word sel = selection;
+
+    (void) numSelections;
+    (void) stateFlags;
+    @send PrinterTest::MSG_PRINT_CONTROL_SET_DEFAULT_PRINTER(selection);
+    if (sel != GIGS_NONE) {
+	if (SpoolGetPrinterString(&psi, selection) == 0) {
+	    type = psi.PSI_driverType;
+	}
+	if (type != PDT_PRINTER) {
+	    sel = GIGS_NONE;
+	}
+    }
+    PrinterEnableDisable(@PrinterDefault, sel);
+    PrinterEnableDisable(@PrinterTest, type == PDT_FACSIMILE ? GIGS_NONE :
+			 selection);
+    sel = selection;
+    if (sel != GIGS_NONE && sel >= SpoolGetNumPrinters(PDT_ALL, FALSE)) {
+	sel = GIGS_NONE;
+    }
+    PrinterEnableDisable(@PrinterEdit, sel);
+    PrinterEnableDisable(@PrinterDelete, sel);
+}
+
+/* PrefMgrPrinterInitiateInstallEdit: the install/edit dialog */
+static void
+PrefMgrPrinterInitiateInstallEdit(ChunkHandle moniker);
+
+@extern method PrefMgrClass, MSG_PRINTER_ATTEMPT_INSTALL
+{
+    printerState |= PS_INSTALL;
+    PrefMgrPrinterInitiateInstallEdit(OptrToChunk(@PrinterNewMoniker));
+}
+
+@extern method PrefMgrClass, MSG_PRINTER_ATTEMPT_EDIT
+{
+    printerState &= ~PS_INSTALL;
+    PrefMgrPrinterInitiateInstallEdit(OptrToChunk(@PrinterEditMoniker));
+}
+
+/* PrefMgrPrinterDelete: the selected device deleted */
+static void
+PrinterDeleteSelected(void)
+{
+    word sel = PrinterGetSelection(@PrinterInstalledList);
+
+    if (sel == GIGS_NONE) {
+	return;
+    }
+    SpoolDeletePrinter(sel);
+    printerNumInstalled--;
+    @send PrinterInstalledList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(
+	printerNumInstalled);
+    PrinterSetListSelection();
+    UpdateDefaultPrinterUI();
+}
+
+@extern method PrefMgrClass, MSG_PRINTER_DELETE
+{
+    PrinterDeleteSelected();
+}
+
+/* PrefMgrPrinterMakeDefault: the selected printer the default */
+@extern method PrefMgrClass, MSG_PRINTER_MAKE_DEFAULT
+{
+    word sel = PrinterGetSelection(@PrinterInstalledList);
+
+    if (sel == GIGS_NONE) {
+	return;
+    }
+    if (sel) {
+	sel = ConvertToPrinterNumber(sel);
+    }
+    SpoolSetDefaultPrinter(sel);
+    UpdateDefaultPrinterUI();
+}
+
+/*
+ * UpdateDefaultPrinterUI: the default printer shown (with more than one
+ * device)
+ */
+static void
+UpdateDefaultPrinterUI(void)
+{
+    PrinterStringInfo psi;
+
+    if (printerNumInstalled <= 1) {
+	@send PrinterDefaultText::MSG_GEN_SET_NOT_USABLE(
+	    VUM_DELAYED_VIA_UI_QUEUE);
+	@send PrinterDefault::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+	return;
+    }
+    @send PrinterDefaultText::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    @send PrinterDefault::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    @send PrinterInstalledList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(FALSE);
+    if (SpoolGetPrinterString(&psi,
+			      ConvertToDeviceNumber(SpoolGetDefaultPrinter()))) {
+	psi.PSI_stringBuf[0] = '\0';
+    }
+    SetText(@PrinterDefaultText, psi.PSI_stringBuf);
+}
+
+/* ---------------------------------------------------------------------
+ * Test printing
+ * ------------------------------------------------------------------- */
+
+/* CheckSpoolEmpty: TRUE if nothing is printing on the port */
+static Boolean
+CheckSpoolEmpty(void)
+{
+    PrintPortInfo ppi;
+    SpoolInfoParams sip;
+    const PrefPrinterPortInfo *p = CurPort();
+    SpoolOpStatus st;
+
+    memset(&ppi, 0, sizeof(ppi));
+    if (p->PPPI_type & PC_RS232C) {
+	ppi.PPI_type = PPT_SERIAL;
+    } else if (p->PPPI_type & PC_CENTRONICS) {
+	ppi.PPI_type = PPT_PARALLEL;
+    } else {
+	ppi.PPI_type = PPT_FILE;
+    }
+    ppi.PPI_params.PP_serial.SPP_portNum = p->PPPI_portNum;
+    memset(&sip, 0, sizeof(sip));
+    sip.SIP_queueParams.SIQP_activityQuery = TRUE;
+    sip.SIP_queueParams.SIQP_portInfo = &ppi;
+    st = SpoolInfo(SIT_QUEUE_INFO, &sip);
+    return st == SPOOL_QUEUE_EMPTY || st == SPOOL_QUEUE_NOT_FOUND;
+}
+
+/* PrefMgrPrintStartPrinting: the test page */
+@extern method PrefMgrClass, MSG_PRINT_START_PRINTING
+{
+    word width, sel, i, j;
+    sword x, y;
+    PrinterStringInfo psi;
+
+    if (!CheckSpoolEmpty()) {
+	DoError(@spoolBusyString, NULL, NULL);
+	@send printCtrlOD::MSG_PRINT_CONTROL_PRINTING_CANCELLED();
+	return;
+    }
+    width = PrintTestDrawCornerMarks(printCtrlOD, gstate);
+    sel = PrinterGetSelection(@PrinterInstalledList);
+    MemLock(OptrToHandle(@testPrinterString1));
+    PrintTestDrawCenteredString(gstate, width, 150,
+				LMemDeref(@testPrinterString1));
+    PrintTestDrawCenteredString(gstate, width, 200,
+				LMemDeref(@testPrinterString2));
+    MemUnlock(OptrToHandle(@testPrinterString1));
+    GrSetFont(gstate, FID_DTC_URW_ROMAN, MakeWWFixed(24));
+    if (SpoolGetPrinterString(&psi, sel)) {
+	psi.PSI_stringBuf[0] = '\0';
+    }
+    PrintTestDrawCenteredString(gstate, width, 250, psi.PSI_stringBuf);
+    /* the colors, 8 by 4 */
+    x = (sword) (width - COLOR_TEST_COLS * COLOR_TEST_CUBE_SIZE) / 2;
+    y = 350;
+    for (j = 0; j < COLOR_TEST_ROWS; j++) {
+	for (i = 0; i < COLOR_TEST_COLS; i++) {
+	    sword cx = x + i * COLOR_TEST_CUBE_SIZE;
+	    sword cy = y + j * COLOR_TEST_CUBE_SIZE;
+
+	    GrSetAreaColor(gstate, CF_INDEX, j * COLOR_TEST_COLS + i, 0, 0);
+	    GrFillRect(gstate, cx, cy, cx + COLOR_TEST_CUBE_SIZE,
+		       cy + COLOR_TEST_CUBE_SIZE);
+	}
+    }
+    GrDrawRect(gstate, x, y, x + COLOR_TEST_CUBE_SIZE * COLOR_TEST_COLS,
+	       y + COLOR_TEST_CUBE_SIZE * COLOR_TEST_ROWS);
+    GrNewPage(gstate, PEC_FORM_FEED);
+    @send printCtrlOD::MSG_PRINT_CONTROL_PRINTING_COMPLETED();
+}
+
+@extern method PrefMgrClass, MSG_PRINT_GET_DOC_NAME
+{
+    MemLock(OptrToHandle(@printDocNameString));
+    @call printCtrlOD::MSG_PRINT_CONTROL_SET_DOC_NAME(
+	LMemDeref(@printDocNameString));
+    MemUnlock(OptrToHandle(@printDocNameString));
+}
+
+/* ---------------------------------------------------------------------
+ * The install/edit dialog
+ * ------------------------------------------------------------------- */
+
+/* PrinterGetPortStatus: can the device use the port's item? */
+static Boolean
+PrinterGetPortStatus(optr item, PrinterConnections dev,
+		     PrinterConnections port)
+{
+    if (!(dev & port)) {
+	return FALSE;
+    }
+    if (port & ~(PC_RS232C | PC_CENTRONICS)) {
+	return TRUE;
+    }
+    return @call item::MSG_PREF_PORT_ITEM_GET_STATUS() != 0;
+}
+
+/*
+ * PrinterSetPortsStatus: the ports the selected device can use
+ * enabled; returns the first of them (nothing if none), *dev the
+ * device's connections
+ */
+static word
+PrinterSetPortsStatus(PrinterConnections *dev)
+{
+    word info = 0, i, first = (word) -1;
+
+    (void) @call PrinterList::MSG_PREF_TOC_LIST_GET_SELECTED_ITEM_INFO(
+	&info);
+    *dev = (PrinterConnections) info;
+    for (i = 0; i < NUM_PRINTER_PORTS; i++) {
+	optr item = PortItem(i);
+
+	if (PrinterGetPortStatus(item, *dev, printerPortInfo[i].PPPI_type)) {
+	    @send item::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+	    if (first == (word) -1) {
+		first = i;
+	    }
+	} else {
+	    @send item::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+	}
+    }
+    return first == (word) -1 ? nothingInfo_OFFSET : first;
+}
+
+/*
+ * PrinterSetThingsForInstalledPrinter: the install/edit dialog (and
+ * the serial options) set for the selected device
+ */
+static void
+PrinterSetThingsForInstalledPrinter(void)
+{
+    PrinterStringInfo psi;
+    PrinterConnections dev;
+    word sel = PrinterGetSelection(@PrinterInstalledList);
+
+    if (sel == GIGS_NONE || SpoolGetPrinterString(&psi, sel)) {
+	return;
+    }
+    PrinterSetSelectionSendStatus(@PrinterTypeList, psi.PSI_driverType);
+    /* (the asm sent these, the name on its stack) */
+    @call PrinterInstallEditDialog::MSG_PREF_SET_INIT_FILE_CATEGORY(
+	psi.PSI_stringBuf);
+    @call PrinterInstallEditDialog::MSG_META_LOAD_OPTIONS();
+    @call PrinterConnectedItemGroup::MSG_META_LOAD_OPTIONS();
+    SerialSetOptionsCategory(psi.PSI_stringBuf);
+    SerialLoadOptions();
+    SetText(@PrinterNameText, psi.PSI_stringBuf);
+    (void) PrinterSetPortsStatus(&dev);
+    PrinterSetSerialStatus();
+}
+
+static void
+PrefMgrPrinterInitiateInstallEdit(ChunkHandle moniker)
+{
+    @send PrinterInstallEditDialog::MSG_GEN_USE_VIS_MONIKER(
+	moniker, VUM_DELAYED_VIA_UI_QUEUE);
+    if (printerState & PS_INSTALL) {
+	/* PrinterInitEditList */
+	PrinterSetSelectionSendStatus(@PrinterTypeList, PDT_PRINTER);
+	PrinterSetSelection(@PrinterList, 0);
+	@send PrinterList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	@send PrinterList::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(FALSE);
+    } else {
+	PrinterSetThingsForInstalledPrinter();
+    }
+    MyInitiateInteraction(@PrinterInstallEditDialog);
+}
+
+/* PrefMgrPrinterChangeDriverType: the devices of that type listed */
+@extern method PrefMgrClass, MSG_PRINTER_CHANGE_DRIVER_TYPE
+{
+    static const char driverTypeTable[][TOKEN_CHARS_LENGTH] = {
+	{ 'P', 'R', 'D', 'R' }, { 'P', 'L', 'D', 'R' },
+	{ 'F', 'X', 'D', 'R' }, { 'C', 'A', 'D', 'R' },
+	{ 'O', 'T', 'D', 'R' }
+    };
+    TokenChars chars;
+
+    (void) numSelections;
+    (void) stateFlags;
+    printerDevice = (PrinterDriverType) selection;
+    if ((byte) selection >= sizeof(driverTypeTable) /
+	sizeof(driverTypeTable[0])) {
+	return;
+    }
+    memcpy(chars, driverTypeTable[(byte) selection], TOKEN_CHARS_LENGTH);
+    @call PrinterList::MSG_PREF_TOC_LIST_SET_TOKEN_CHARS(&chars);
+    @send PrinterList::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+}
+
+/*
+ * PrefMgrPrinterDeviceSelected: a new name if the user chose the
+ * device; the port the device cannot use changed to one it can.  (The
+ * asm asked the port item last enabled or disabled, not the selected
+ * port's, whether the port is there.)
+ */
+@extern method PrefMgrClass, MSG_PRINTER_DEVICE_SELECTED
+{
+    PrinterConnections dev;
+    word first;
+
+    (void) selection;
+    (void) numSelections;
+    if (stateFlags & GIGSF_MODIFIED) {
+	PrinterStuffName();
+    }
+    first = PrinterSetPortsStatus(&dev);
+    if (PrinterGetPortStatus(PortItem(printerPort), dev,
+			     CurPort()->PPPI_type)) {
+	return;
+    }
+    PrinterSetSelectionSendStatus(@PrinterPortList, first);
+}
+
+@extern method PrefMgrClass, MSG_PRINTER_PORT_SELECTED
+{
+    (void) numSelections;
+    printerPort = selection;
+    PrinterSetSerialStatus();
+    if (stateFlags & GIGSF_MODIFIED) {
+	PrinterStuffName();
+    }
+}
+
+/* PrinterSetSerialStatus: the serial options for a serial port only */
+static void
+PrinterSetSerialStatus(void)
+{
+    if (CurPort()->PPPI_type & PC_RS232C) {
+	@call SerialPortOptions::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@call SerialPortOptions::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+/* PrinterLockAndCopy: a string of the strings resource appended */
+static char *
+PrinterLockAndCopy(char *dest, const char *end, optr str)
+{
+    const char *s;
+
+    MemLock(OptrToHandle(str));
+    s = LMemDeref(str);
+    while (*s && dest < end - 1) {
+	*dest++ = *s++;
+    }
+    *dest = '\0';
+    MemUnlock(OptrToHandle(str));
+    return dest;
+}
+
+/*
+ * PrinterCreateName: "<device> on <port>" (a file: "<device><port>"),
+ * or that there is no device
+ */
+static void
+PrinterCreateName(char *buf, word size)
+{
+    word len;
+    char *p, *end = buf + size;
+
+    len = @call PrinterList::MSG_PREF_ITEM_GROUP_GET_SELECTED_ITEM_TEXT(
+	buf, size);
+    if (!len) {
+	(void) PrinterLockAndCopy(buf, end, @noPrinterNameString);
+	return;
+    }
+    p = buf + strlen(buf);
+    if (!(CurPort()->PPPI_type & PC_FILE)) {
+	p = PrinterLockAndCopy(p, end, @printerOnString);
+    }
+    (void) PrinterLockAndCopy(p, end, PortString(printerPort));
+}
+
+/* PrinterStuffName: the made-up name the printer's (and its options') */
+static void
+PrinterStuffName(void)
+{
+    PrinterCreateName(printerNameBuf, sizeof(printerNameBuf));
+    SetText(@PrinterNameText, printerNameBuf);
+    SerialSetOptionsCategory(printerNameBuf);
+}
+
+/*
+ * VerifyPortSelection: the port verified (SpoolVerifyPrinterPort);
+ * installing, with the status box, and asked whether to install
+ * anyway.  TRUE to go on.
+ */
+static Boolean
+VerifyPortSelection(Boolean installing)
+{
+    PrintPortInfo ppi;
+    const PrefPrinterPortInfo *p = CurPort();
+    SpoolOpStatus st;
+    Boolean ok;
+
+    memset(&ppi, 0, sizeof(ppi));
+    ppi.PPI_type = p->PPPI_port;
+    ppi.PPI_params.PP_parallel.PPP_portNum = p->PPPI_portNum;
+    if (p->PPPI_port == PPT_SERIAL) {
+	SerialObtainSettings(p->PPPI_portNum, &ppi);
+    }
+    if (installing) {
+	@call VerifyStatusBox::MSG_GEN_INTERACTION_INITIATE();
+    }
+    st = SpoolVerifyPrinterPort(&ppi);
+    if (installing) {
+	(void) @call VerifyStatusBox::MSG_GEN_GUP_INTERACTION_COMMAND(
+	    IC_DISMISS);
+    }
+    if (st == SPOOL_OPERATION_SUCCESSFUL) {
+	return TRUE;
+    }
+    if (!installing) {
+	return FALSE;
+    }
+    MemLock(OptrToHandle(@VerifyErrorString));
+    ok = PrefMgrUserStandardDialog(CDBF_SYSTEM_MODAL |
+				   (CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+				   (GIT_AFFIRMATION <<
+				    CDBF_INTERACTION_TYPE_OFFSET),
+				   LMemDeref(@VerifyErrorString), NULL,
+				   NULL) == IC_YES;
+    if (ok) {
+	(void) PrefMgrUserStandardDialog(CDBF_SYSTEM_MODAL |
+					 (CDT_NOTIFICATION <<
+					  CDBF_DIALOG_TYPE_OFFSET) |
+					 (GIT_NOTIFICATION <<
+					  CDBF_INTERACTION_TYPE_OFFSET),
+					 LMemDeref(@VerifyInstallBadString),
+					 NULL, NULL);
+    }
+    MemUnlock(OptrToHandle(@VerifyErrorString));
+    return ok;
+}
+
+/* PrefMgrPrinterInitiateTest: the test page, if the port is there */
+@extern method PrefMgrClass, MSG_PRINTER_INITIATE_TEST
+{
+    PrinterSetThingsForInstalledPrinter();
+    if (CurPort()->PPPI_type & PC_RS232C) {
+	SerialLoadOptions();
+    }
+    if (!VerifyPortSelection(FALSE)) {
+	return;
+    }
+    @send PrinterTest::MSG_PRINT_CONTROL_INITIATE_OUTPUT_UI(PDT_ALL);
+}
+
+/*
+ * PrefMgrPrinterInstallEditApply: the device installed (an edited one
+ * deleted and installed anew) with its name, driver, device and port.
+ * (The asm deleted an edited device before the port was verified: one
+ * not installed after all was gone.)
+ */
+@extern method PrefMgrClass, MSG_PRINTER_INSTALL_EDIT_APPLY
+{
+    word info, len, n, i;
+    MemHandle mh;
+    char *name;
+
+    if (@call PrinterList::MSG_PREF_TOC_LIST_GET_SELECTED_ITEM_INFO(&info)) {
+	DoError(@PrinterNotSelectedErrorString, NULL, NULL);
+	return;
+    }
+    mh = MyGetText(@PrinterNameText, &len);
+    if (mh) {
+	name = MemLock(mh);
+	/* (a character past 0x80 counted twice, as in the .ini file) */
+	for (n = 0, i = 0; i < len; i++) {
+	    n += ((byte) name[i] > 0x80) ? 2 : 1;
+	}
+	if (n >= MAX_INITFILE_CATEGORY_LENGTH) {
+	    DoError(@PrinterNameTooLongErrorString, name, NULL);
+	    MemFree(mh);
+	    return;
+	}
+    } else {
+	mh = MemAlloc(1, HF_DYNAMIC, HAF_ZERO_INIT | HAF_LOCK);
+	name = MemDeref(mh);
+    }
+    if (!VerifyPortSelection(TRUE)) {
+	MemFree(mh);
+	return;
+    }
+    if (!(printerState & PS_INSTALL)) {
+	PrinterDeleteSelected();
+    }
+    n = SpoolCreatePrinter(name, printerDevice);
+    if (n == (word) -1) {
+	DoError(@PrinterNameExistsErrorString, name, NULL);
+	MemFree(mh);
+	return;
+    }
+    printerNumInstalled++;
+    @call PrinterInstallEditDialog::MSG_PREF_SET_INIT_FILE_CATEGORY(name);
+    @call PrinterInstallComp1::MSG_META_SAVE_OPTIONS();
+    @call PrinterConnectedItemGroup::MSG_META_SAVE_OPTIONS();
+    if (CurPort()->PPPI_port == PPT_SERIAL) {
+	SerialSetOptionsCategory(name);
+	SerialSaveOptions();
+    }
+    @send PrinterInstalledList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(
+	printerNumInstalled);
+    PrinterSetSelectionSendStatus(@PrinterInstalledList, n);
+    UpdateDefaultPrinterUI();
+    MemFree(mh);
+}
+
+/* PrefMgrPrinterSetDefaultSize: the page size the spooler's default */
+@extern method PrefMgrClass, MSG_PRINTER_SET_DEFAULT_SIZE
+{
+    PageSizeReport psr;
+
+    @call PrinterSizeSummons::MSG_GEN_APPLY();
+    @call PSPageSizeControl::MSG_PZC_GET_PAGE_SIZE(&psr);
+    SpoolSetDefaultPageSizeInfo(&psr);
+}

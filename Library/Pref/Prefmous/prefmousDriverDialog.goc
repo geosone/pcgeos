@@ -1,0 +1,171 @@
+/***********************************************************************
+ * prefmousDriverDialog.goc -- the dialog of the mouse driver of the
+ * Mouse module (prefmousDriverDialog.asm).  Its apply saves the choice,
+ * loads the new driver and has the user click its test trigger; no
+ * click (or the driver will not load): the old choice comes back.  The
+ * port of a non-serial mouse leaves the ini file.
+ * Port32/ABI.md 13cl.
+ ***********************************************************************/
+@include "prefmousInt.goh"
+@include "prefmousObjs.goh"
+#include <uDialog.h>
+
+/* the user clicked the test trigger (the asm's dgroup byte) */
+byte mouseClicked;
+
+/* the pointer shown or hidden by the default video driver */
+static void VideoPointer(word fn)
+{
+    GeodeHandle vid = GeodeGetDefaultDriver(GDDT_VIDEO);
+    DriverRegs r;
+
+    if (!vid)
+	return;
+    memset(&r, 0, sizeof(r));
+    (void) DriverCall(GeodeInfoDriver(vid), fn, &r);
+}
+
+/*
+ * PrefMousLoadMouseDriver: (oself: an object of the module) the chosen
+ * mouse driver loaded (none chosen:
+ * nothing, *drv 0), the default mouse driver if there is none, the
+ * pointer shown then.  TRUE if it would not load.
+ */
+Boolean PrefMousLoadMouseDriver(optr oself, GeodeHandle *drv)
+{
+    const char *category;
+    GeodeLoadError err;
+
+    *drv = 0;
+    if (@call MOBJ(@MouseList)::MSG_GEN_ITEM_GROUP_GET_SELECTION() == 0)
+	return FALSE;
+    /* (the dialog's category: [mouse], or [secondMouse] in pen mode;
+     * the module's objects are one block, run by this thread) */
+    category = ObjVarFindData(MOBJ(@MouseDriverSummons),
+			      ATTR_GEN_INIT_FILE_CATEGORY);
+    if (!category)
+	return TRUE;
+    *drv = UserLoadExtendedDriver(category, SP_MOUSE_DRIVERS,
+				  MOUSE_PROTO_MAJOR, MOUSE_PROTO_MINOR, 0,
+				  &err);
+    if (!*drv)
+	return TRUE;
+    if (!GeodeGetDefaultDriver(GDDT_MOUSE)) {
+	GeodeSetDefaultDriver(GDDT_MOUSE, *drv);
+	VideoPointer(DR_VID_SHOWPTR);
+    }
+    return FALSE;
+}
+
+/* PrefMousUnloadMouseDriver: the mouse driver freed (no longer the
+ * default, the pointer hidden) */
+void PrefMousUnloadMouseDriver(void)
+{
+    GeodeHandle drv = PrefMousGetMouseDriver();
+
+    if (!drv)
+	return;
+    if (GeodeGetDefaultDriver(GDDT_MOUSE) == drv) {
+	GeodeSetDefaultDriver(GDDT_MOUSE, 0);
+	VideoPointer(DR_VID_HIDEPTR);
+    }
+    GeodeFreeDriver(drv);
+}
+
+@extern method PrefMousDriverDialogClass, MSG_GEN_INTERACTION_INITIATE
+{
+    pself->PMDDI_onScreen = TRUE;
+    @call oself::MSG_PREF_SET_ORIGINAL_STATE();
+    @callsuper();
+}
+
+/* the old choice back: reset, saved, its driver loaded */
+static void ResetMouse(optr oself)
+{
+    GeodeHandle drv;
+
+    @call MOBJ(@MouseDriverSummons)::MSG_GEN_RESET();
+    @call MOBJ(@MouseDriverSummons)::MSG_META_SAVE_OPTIONS();
+    (void) PrefMousLoadMouseDriver(oself, &drv);
+}
+
+/*
+ * PrefMousDriverDialogPreApply: (on the screen only) the choice saved,
+ * the driver changed and tested: the test dialog applied after a click
+ * keeps it; else the old driver comes back and the apply stops (TRUE).
+ */
+@extern method PrefMousDriverDialogClass, MSG_GEN_PRE_APPLY
+{
+    GeodeHandle drv;
+
+    if (!pself->PMDDI_onScreen)
+	return FALSE;
+    @call oself::MSG_META_SAVE_OPTIONS();
+    PrefMousUnloadMouseDriver();
+    if (PrefMousLoadMouseDriver(oself, &drv)) {
+	MemLock(OptrToHandle(@ErrorLoadingMouse));
+	(void) UserStandardDialog(NULL, NULL, NULL, NULL,
+	    LMemDeref(@ErrorLoadingMouse),
+	    (CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+	    (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+	MemUnlock(OptrToHandle(@ErrorLoadingMouse));
+	ResetMouse(oself);
+	return TRUE;
+    }
+    if (!drv)
+	return FALSE;
+    mouseClicked = 0;
+    if (UserDoDialog(MOBJ(@TestMouseDialog)) == IC_APPLY && mouseClicked)
+	return FALSE;
+    PrefMousUnloadMouseDriver();
+    ResetMouse(oself);
+    return TRUE;
+}
+
+/* the test trigger clicked (once): a notify sound, the test dialog may
+ * be applied */
+@extern method PrefMousDriverDialogClass,
+		MSG_PREF_MOUS_DRIVER_DIALOG_CLICK_TEST
+{
+    (void) pself;
+    if (mouseClicked)
+	return;
+    mouseClicked = 0xff;
+    UserStandardSound(SST_NOTIFY);
+    @call MOBJ(@TestMouseDialog)::MSG_GEN_MAKE_APPLYABLE();
+}
+
+/* not dismissed by the completion of its interaction (its apply
+ * dismisses it) */
+@extern method PrefMousDriverDialogClass, MSG_GEN_GUP_INTERACTION_COMMAND
+{
+    (void) pself;
+    if (command == IC_INTERACTION_COMPLETE)
+	return TRUE;
+    return @callsuper();
+}
+
+@extern method PrefMousDriverDialogClass, MSG_GEN_APPLY
+{
+    if (!pself->PMDDI_onScreen)
+	return;
+    @callsuper();
+    (void) @callsuper oself::PrefMousDriverDialogClass::
+	MSG_GEN_GUP_INTERACTION_COMMAND(IC_INTERACTION_COMPLETE);
+}
+
+@extern method PrefMousDriverDialogClass, MSG_VIS_CLOSE
+{
+    pself->PMDDI_onScreen = FALSE;
+    @callsuper();
+}
+
+/* the port of a mouse that has none (the port list disabled) out of
+ * the ini file */
+@extern method PrefMousDriverDialogClass, MSG_META_SAVE_OPTIONS
+{
+    (void) pself;
+    @callsuper();
+    if (!@call MOBJ(@MousePortList)::MSG_GEN_GET_ENABLED())
+	InitFileDeleteEntry("mouse", "port");
+}

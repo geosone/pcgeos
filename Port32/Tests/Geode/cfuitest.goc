@@ -1,0 +1,367 @@
+/*
+ * cfuitest.goc -- the application of the library.pref.configui test
+ * (Port32/Tests/Appl/test_pref_configui.c), "[ui] execOnStartup".  It
+ * brings up the Configure UI module (configui.geo) as PrefMgr does
+ * (prefmgrModule.asm, BringUpModuleUI and PrefMgrItemSelected): the
+ * library used from SYSTEM\PREF, its PMET_FETCH_UI tree duplicated and
+ * added to the application, set usable, MSG_PREF_INIT, the options
+ * loaded, initiated.  Then it does what the user would -- sections and
+ * items selected, text typed, triggers pressed -- on the module's
+ * objects, found by their places in the generic tree.  The test calls
+ * CFUStep from its own thread; the step runs on the process thread and
+ * leaves what it saw in cfuState.  Apply asks whether to restart
+ * (every setting of the module wants a restart): the step only queues
+ * the apply, and the test answers the question with CFUAnswer from its
+ * own thread while the process thread waits in UserDoDialog.
+ */
+@include <stdapp.goh>
+@include <config.goh>
+@include <Objects/vTextC.goh>
+#include <initfile.h>
+#include <file.h>
+#include <library.h>
+#include <Ansi/string.h>
+#include <stdarg.h>
+
+typedef struct {
+    GeodeHandle	CFUS_process;
+    word	CFUS_attached;
+    word	CFUS_checks, CFUS_fails, CFUS_failLine;
+    word	CFUS_failLines[32];
+    word	CFUS_vals[16];		/* of the last step, to print */
+    char	CFUS_text[4][64];	/* of the last step, to print */
+} CFUState;
+
+CFUState cfuState;
+
+#define CHECK(c) \
+    do { cfuState.CFUS_checks++; if (!(c)) { \
+	if (cfuState.CFUS_fails < 32) \
+	    cfuState.CFUS_failLines[cfuState.CFUS_fails] = __LINE__; \
+	cfuState.CFUS_fails++; \
+	if (!cfuState.CFUS_failLine) cfuState.CFUS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(cfuState.CFUS_vals[i] = (word) (v))
+#define V(i)		(cfuState.CFUS_vals[i])
+
+@class CFUProcessClass, GenProcessClass;
+    @message void MSG_CFU_STEP(word step);
+@endc
+@classdecl CFUProcessClass, neverSaved;
+
+@start AppResource;
+@object GenApplicationClass CfuApp = {
+    GI_visMoniker = "Configure UI Test";
+    GI_comp = @CfuPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @CfuPrimary;
+}
+@end AppResource;
+
+@start Interface;
+@object GenPrimaryClass CfuPrimary = {
+    GI_visMoniker = "Configure UI Test";
+    HINT_SIZE_WINDOW_AS_DESIRED;
+}
+@end Interface;
+
+/* the module in use and its dialog */
+static GeodeHandle module;
+static optr root;
+
+/* the n-th generic child of o, along a path ending with -1 */
+static optr Path(optr o, ...)
+{
+    va_list ap;
+    int n;
+
+    va_start(ap, o);
+    while ((n = va_arg(ap, int)) >= 0)
+	o = @call o::MSG_GEN_FIND_CHILD_AT_POSITION(n);
+    va_end(ap);
+    return o;
+}
+
+/* the sections of the section list (configuiInt.goh CUIS_*) */
+#define CUIS_APPLICATIONS_ID	0
+#define CUIS_ADVANCED_ID	3
+#define CUIS_FILE_MGRS_ID	4
+#define CUIS_APPEARANCE_ID	5
+
+/* the module's objects (configui.ui and its parts) */
+#define SECTION_LIST	Path(root, 1, 0, -1)
+#define SECTION(n)	Path(root, 1, 1, (n), -1)	/* holder's order */
+#define S_APPEARANCE	0
+#define S_APP		1
+#define S_ADVANCED	4
+#define S_DRIVE		5
+#define LAUNCH_MODEL	Path(SECTION(S_APP), 1, -1)
+#define AUTOSAVE_SPIN	Path(SECTION(S_ADVANCED), 0, 1, 1, -1)
+#define STARTUP_LIST	Path(SECTION(S_ADVANCED), 1, 0, 0, -1)
+#define REMOVE_APP	Path(SECTION(S_ADVANCED), 1, 0, 1, 1, -1)
+#define FILE_TYPES	Path(SECTION(S_DRIVE), 1, 0, 0, -1)
+#define ADD_TYPE_ENTRY	Path(SECTION(S_DRIVE), 1, 0, 1, 0, 0, -1)
+#define ADD_TYPE	Path(SECTION(S_DRIVE), 1, 0, 1, 0, 1, -1)
+#define REMOVE_TYPE	Path(SECTION(S_DRIVE), 1, 0, 1, 1, -1)
+#define PROG_ENTRY	Path(SECTION(S_DRIVE), 1, 1, 1, 0, -1)
+
+/* an item chosen in a list, its status sent */
+static void Choose(optr o, word item)
+{
+    @call o::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(item, FALSE);
+    @call o::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(FALSE);
+}
+
+static void Press(optr trigger)
+{
+    @call trigger::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+}
+
+/* the moniker of an item of a list of the module, to print */
+static void ItemName(optr list, word item, int i)
+{
+    char buf[64];
+
+    buf[0] = 0;
+    (void) @call list::MSG_PREF_ITEM_GROUP_GET_ITEM_MONIKER(buf, sizeof(buf),
+							     item);
+    strcpy(cfuState.CFUS_text[i], buf);
+}
+
+/* the sections of an ini key, joined with '|' */
+static void IniSections(const char *cat, const char *key, int i)
+{
+    char buf[64], *d = cfuState.CFUS_text[i];
+    word n, size;
+
+    *d = 0;
+    for (n = 0; n < 8; n++) {
+	if (InitFileReadStringSectionBuffer(cat, key, n, buf, sizeof(buf),
+					    &size))
+	    break;
+	if (n)
+	    strcat(d, "|");
+	if (strlen(d) + strlen(buf) < sizeof(cfuState.CFUS_text[i]) - 1)
+	    strcat(d, buf);
+    }
+}
+
+static word IniInt(const char *cat, const char *key)
+{
+    word v = 0xffff;
+
+    (void) InitFileReadInteger(cat, key, &v);
+    return v;
+}
+
+/* BringUpModuleUI and PrefMgrItemSelected: TRUE if up */
+static Boolean BringUp(const char *file)
+{
+    GeodeLoadError err;
+    optr (*fetch)(void);
+    optr tree;
+    AppFeaturesInfo afi;
+
+    FilePushDir();
+    FileSetStandardPath(SP_SYSTEM);
+    (void) FileSetCurrentPath(0, "PREF");
+    module = GeodeUseLibrary(file, PREF_MODULE_PROTO_MAJOR,
+			     PREF_MODULE_PROTO_MINOR, &err);
+    FilePopDir();
+    if (!module)
+	return FALSE;
+    fetch = (optr (*)(void)) ProcGetLibraryEntry(module, PMET_FETCH_UI);
+    tree = fetch();
+    root = ConstructOptr(ObjDuplicateResource(OptrToHandle(tree), 0, 0),
+			 OptrToChunk(tree));
+    @call CfuApp::MSG_GEN_ADD_CHILD(root, CCO_LAST);
+    @call root::MSG_GEN_SET_USABLE(VUM_MANUAL);
+    afi = @call CfuApp::MSG_GEN_APPLICATION_GET_APP_FEATURES();
+    @call root::MSG_PREF_INIT((PrefMgrFeatures) (afi >> 16),
+			      (UIInterfaceLevel) (word) afi);
+    @call root::MSG_META_LOAD_OPTIONS();
+    @call root::MSG_GEN_INTERACTION_INITIATE();
+    return TRUE;
+}
+
+/* the dialog down, out of the tree, the module freed (FreeModuleUI) */
+static void TakeDown(void)
+{
+    (void) @call root::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    @call root::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    @call CfuApp::MSG_GEN_REMOVE_CHILD(root, CCF_MARK_DIRTY);
+    @call root::MSG_META_BLOCK_FREE();
+    GeodeFreeLibrary(module);
+    module = 0;
+}
+
+@method CFUProcessClass, MSG_META_ATTACH_PROCESS
+{
+    @callsuper();
+    cfuState.CFUS_process = GeodeGetProcessHandle();
+    cfuState.CFUS_attached++;
+}
+
+@method CFUProcessClass, MSG_CFU_STEP
+{
+    optr o;
+    word timerID;
+
+    memset(cfuState.CFUS_vals, 0, sizeof(cfuState.CFUS_vals));
+    memset(cfuState.CFUS_text, 0, sizeof(cfuState.CFUS_text));
+    switch (step) {
+    case 1:
+	/* up, the ini file's settings loaded: launch model 2 (multiple
+	 * instances), autosave 300 seconds, one program run on startup, two associations
+	 * (a file name sorted before a mask) */
+	VAL(0, BringUp("configui.geo"));
+	if (!V(0))
+	    break;
+	VAL(1, @call LAUNCH_MODEL::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	VAL(2, @call AUTOSAVE_SPIN::MSG_GEN_VALUE_GET_INTEGER_VALUE());
+	VAL(3, @call STARTUP_LIST::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS());
+	VAL(4, @call FILE_TYPES::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS());
+	VAL(5, @call root::MSG_PREF_HAS_STATE_CHANGED());
+	VAL(6, @call SECTION_LIST::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	VAL(7, @call SECTION(S_APPEARANCE)::MSG_GEN_GET_USABLE());
+	ItemName(STARTUP_LIST, 0, 0);
+	ItemName(FILE_TYPES, 0, 1);
+	ItemName(FILE_TYPES, 1, 2);
+	CHECK(V(1) == UILM_MULTIPLE_INSTANCES && V(2) == 5 && V(3) == 1 &&
+	      V(4) == 2);
+	CHECK(!V(5) && V(6) == CUIS_APPEARANCE_ID && V(7));
+	CHECK(!strcmp(cfuState.CFUS_text[0], "cfuitest"));
+	CHECK(!strcmp(cfuState.CFUS_text[1], "README"));
+	CHECK(!strcmp(cfuState.CFUS_text[2], "*.TXT"));
+	break;
+    case 2:
+	/* the Advanced section: the launch model single, autosave 7
+	 * minutes, the program removed from the startup list */
+	Choose(SECTION_LIST, CUIS_ADVANCED_ID);
+	VAL(0, @call SECTION(S_ADVANCED)::MSG_GEN_GET_USABLE());
+	VAL(1, @call SECTION(S_APPEARANCE)::MSG_GEN_GET_USABLE());
+	Choose(LAUNCH_MODEL, UILM_SINGLE_INSTANCE);
+	@call AUTOSAVE_SPIN::MSG_GEN_VALUE_SET_INTEGER_VALUE(7, FALSE);
+	o = STARTUP_LIST;
+	VAL(2, @call REMOVE_APP::MSG_GEN_GET_ENABLED());
+	Choose(o, 0);
+	VAL(3, @call REMOVE_APP::MSG_GEN_GET_ENABLED());
+	Press(REMOVE_APP);
+	VAL(4, @call o::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS());
+	VAL(5, @call REMOVE_APP::MSG_GEN_GET_ENABLED());
+	VAL(6, @call root::MSG_PREF_HAS_STATE_CHANGED());
+	CHECK(V(0) && !V(1) && !V(2) && V(3) && !V(4) && !V(5) && V(6));
+	break;
+    case 3:
+	/* the File Managers section: *.DOC added (sorted between the
+	 * file name and *.TXT); *.TXT selected: its program shown (no
+	 * program of that token in WORLD: its token's characters) */
+	Choose(SECTION_LIST, CUIS_FILE_MGRS_ID);
+	VAL(0, @call SECTION(S_DRIVE)::MSG_GEN_GET_USABLE());
+	@call ADD_TYPE_ENTRY::MSG_VIS_TEXT_REPLACE_ALL_PTR("*.DOC", 0);
+	Press(ADD_TYPE);
+	o = FILE_TYPES;
+	VAL(1, @call o::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS());
+	ItemName(o, 0, 0);
+	ItemName(o, 1, 1);
+	ItemName(o, 2, 2);
+	Choose(o, 2);
+	VAL(2, @call REMOVE_TYPE::MSG_GEN_GET_ENABLED());
+	{
+	    char buf[64];
+
+	    buf[0] = 0;
+	    (void) @call PROG_ENTRY::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+	    strcpy(cfuState.CFUS_text[3], buf);
+	}
+	CHECK(V(0) && V(1) == 3 && V(2));
+	CHECK(!strcmp(cfuState.CFUS_text[0], "README"));
+	CHECK(!strcmp(cfuState.CFUS_text[1], "*.DOC"));
+	CHECK(!strcmp(cfuState.CFUS_text[2], "*.TXT"));
+	CHECK(!strcmp(cfuState.CFUS_text[3], "TEDT"));
+	break;
+    case 4:
+	/* Apply: queued (it asks whether to restart; CFUAnswer) */
+	@send ,forceQueue root::MSG_GEN_APPLY();
+	break;
+    case 5:
+	/* applied: the ini file */
+	VAL(0, IniInt("uiFeatures", "launchModel"));
+	VAL(1, IniInt("ui", "autosaveTime"));
+	VAL(2, @call root::MSG_GEN_INTERACTION_GET_TYPE());
+	IniSections("ui", "execOnStartup", 0);
+	IniSections("fileManager", "filenameTokens", 1);
+	{
+	    char buf[64];
+	    word size;
+
+	    buf[0] = 0;
+	    (void) InitFileReadStringBuffer("ui", "specific", buf,
+					    sizeof(buf), &size);
+	    strcpy(cfuState.CFUS_text[2], buf);
+	}
+	CHECK(V(0) == UILM_SINGLE_INSTANCE && V(1) == 420);
+	CHECK(!cfuState.CFUS_text[0][0]);
+	/* (*.DOC has no icon yet: not written) */
+	CHECK(strstr(cfuState.CFUS_text[1], "README=\"FILE\",0") != NULL);
+	CHECK(strstr(cfuState.CFUS_text[1],
+		     "*.TXT=\"FILE\",0,\"TEDT\",0") != NULL);
+	CHECK(!strstr(cfuState.CFUS_text[1], "*.DOC"));
+	break;
+    case 6:
+	/* changed again in the Applications section, then Cancel (reset:
+	 * through the specific UI, to the built sections only, as in
+	 * GEOS): the applied settings back, the ini file as applied */
+	@call root::MSG_GEN_INTERACTION_INITIATE();
+	Choose(SECTION_LIST, CUIS_APPLICATIONS_ID);
+	Choose(LAUNCH_MODEL, UILM_GURU);
+	VAL(0, @call root::MSG_PREF_HAS_STATE_CHANGED());
+	@call root::MSG_GEN_RESET();
+	(void) @call root::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	VAL(1, @call LAUNCH_MODEL::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	VAL(2, @call AUTOSAVE_SPIN::MSG_GEN_VALUE_GET_INTEGER_VALUE());
+	VAL(3, @call STARTUP_LIST::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS());
+	VAL(4, @call FILE_TYPES::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS());
+	VAL(5, IniInt("uiFeatures", "launchModel"));
+	VAL(6, IniInt("ui", "autosaveTime"));
+	CHECK(V(0) && V(1) == UILM_SINGLE_INSTANCE && V(2) == 7);
+	CHECK(V(3) == 0 && V(4) == 2);
+	CHECK(V(5) == UILM_SINGLE_INSTANCE && V(6) == 420);
+	break;
+    case 20:
+	TakeDown();
+	/* (half a second later: the test's thread is still in CFUStep,
+	 * code of this geode, when this step returns) */
+	(void) TimerStart(TIMER_EVENT_ONE_SHOT, @CfuApp, 30, MSG_META_QUIT,
+			  0, &timerID);
+	break;
+    }
+}
+
+void CFUStep(word step)
+{
+    @call ConstructOptr(cfuState.CFUS_process, 0)::MSG_CFU_STEP(step);
+}
+
+/*
+ * CFUAnswer: from the test's thread, while the process thread waits in
+ * UserDoDialog: the question box (an affirmation, the application's
+ * child) answered Yes or No; TRUE if there was one
+ */
+Boolean CFUAnswer(word yes)
+{
+    optr app = @CfuApp, c;
+    word n = @call app::MSG_GEN_COUNT_CHILDREN(), i;
+
+    for (i = 0; i < n; i++) {
+	c = @call app::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	if (OptrToHandle(c) && c != root &&
+	    ObjIsObjectInClass(c, &GenInteractionClass) &&
+	    @call c::MSG_GEN_INTERACTION_GET_TYPE() == GIT_AFFIRMATION) {
+	    @send c::MSG_GEN_GUP_INTERACTION_COMMAND(
+		yes ? IC_YES : IC_NO);
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}

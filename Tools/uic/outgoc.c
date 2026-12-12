@@ -223,7 +223,8 @@ ChunkSym(const char *name, int len)
     return NullSymbol;
 }
 
-/* the operands of a GenFilePath: only the disk, as <disk> or <disk,> */
+/* the operands of a GenFilePath: only the disk, as <disk> or <disk,>
+ * (or <disk, 0>: the path an empty string) */
 static int
 GfpDiskOnly(const char *args, int alen)
 {
@@ -233,7 +234,8 @@ GfpDiskOnly(const char *args, int alen)
 	return 1;
     }
     for (comma++; comma < args + alen; comma++) {
-	if (!isspace((unsigned char)*comma) && *comma != '>') {
+	if (!isspace((unsigned char)*comma) && *comma != '>' &&
+	    *comma != '0') {
 	    return 0;
 	}
     }
@@ -259,6 +261,10 @@ GfpDiskOnly(const char *args, int alen)
  *		    < a, b >	    { a, b } (a structure's values)
  *		    the rest as it is
  ***********************************************************************/
+/* set while a data chunk's structure macro is made (GOC_X(...)): its
+ * chunks stay bare names, which the macro takes (GOCR_SCHUNK) */
+static int espDataMacro = 0;
+
 static void
 EspExprTo(Str *out, const char *in, int len)
 {
@@ -271,6 +277,8 @@ EspExprTo(Str *out, const char *in, int len)
     const char	*p = in, *end = in + (len < 0 ? (int)strlen(in) : len);
     int	    	pending = 0;	/* 1: after "offset", 2: after "size",
 				 * 3: after "length" (of an array type) */
+    int	    	angles = 0;	/* the "<" not yet closed: in a structure
+				 * value, a chunk of this file is its handle */
 
     while (p < end) {
 	unsigned char c = *p;
@@ -335,6 +343,13 @@ EspExprTo(Str *out, const char *in, int len)
 		StrAdd(out, ") / sizeof(**(", -1);
 		StrAdd(out, start, n);
 		StrAdd(out, " *) 0))", -1);
+	    } else if (angles > 0 && !espDataMacro &&
+		       ChunkSym(start, n) != NullSymbol) {
+		/* (in a structure value, as PrefEnableData <TRUE, X>:
+		 * Esp's value of a chunk is its handle) */
+		StrAdd(out, "OptrToChunk(@", -1);
+		StrAdd(out, start, n);
+		StrAdd(out, ")", 1);
 	    } else {
 		StrAdd(out, start, n);
 	    }
@@ -399,9 +414,13 @@ EspExprTo(Str *out, const char *in, int len)
 	    StrAdd(out, start, p - start);
 	} else if (c == '<') {
 	    StrAdd(out, "{", 1);
+	    angles++;
 	    p++;
 	} else if (c == '>') {
 	    StrAdd(out, "}", 1);
+	    if (angles > 0) {
+		angles--;
+	    }
 	    p++;
 	} else {
 	    StrAdd(out, (const char *)p, 1);
@@ -818,6 +837,45 @@ EspData(const char *in, int *count, int bytes)
 		break;
 	    }
 	}
+	{
+	    /* "EC <...>", "NEC <...>": a line of the error-checking or
+	     * of the non-EC build (Esp's macros); Port32 builds the
+	     * non-EC geodes: NEC's text is the line, an EC line none */
+	    const char *t = p, *e = eol;
+	    int ec = 0;
+
+	    if (e - t > 2 && t[0] == 'E' && t[1] == 'C' &&
+		(isspace((unsigned char)t[2]) || t[2] == '<')) {
+		ec = 1, t += 2;
+	    } else if (e - t > 3 && strncmp(t, "NEC", 3) == 0 &&
+		       (isspace((unsigned char)t[3]) || t[3] == '<')) {
+		ec = 2, t += 3;
+	    } else if (e - t > 4 && strncmp(t, "DBCS", 4) == 0 &&
+		       (isspace((unsigned char)t[4]) || t[4] == '<')) {
+		/* "DBCS <...>", "SBCS <...>": Port32 is SBCS (prefmgr.ui's
+		 * parameterChangeConfirmation) */
+		ec = 1, t += 4;
+	    } else if (e - t > 4 && strncmp(t, "SBCS", 4) == 0 &&
+		       (isspace((unsigned char)t[4]) || t[4] == '<')) {
+		ec = 2, t += 4;
+	    }
+	    while (ec && t < e && isspace((unsigned char)*t)) {
+		t++;
+	    }
+	    while (ec && e > t && isspace((unsigned char)e[-1])) {
+		e--;
+	    }
+	    if (ec && e - t >= 2 && *t == '<' && e[-1] == '>') {
+		if (ec == 1) {
+		    for (p = eol; *p != '\0' && *p != '\n'; p++) {
+		    }
+		    continue;
+		}
+		for (p = t + 1; p < e - 1 && isspace((unsigned char)*p); p++) {
+		}
+		eol = e - 1;
+	    }
+	}
 	word = p;
 	while (p < eol && !isspace((unsigned char)*p) && *p != '<') {
 	    p++;
@@ -1095,7 +1153,9 @@ EspData(const char *in, int *count, int bytes)
 		    StrAdd(&s, word, wlen);
 		    StrAdd(&s, "(", 1);
 		    StrAdd(&a, "", 0);
+		    espDataMacro = 1;
 		    EspExprTo(&a, op, olen);
+		    espDataMacro = 0;
 		    /* (a structure's values are the macro's arguments) */
 		    for (i = 0; i < a.len; i++) {
 			if (a.text[i] == '{' || a.text[i] == '}') {
@@ -1128,7 +1188,9 @@ EspData(const char *in, int *count, int bytes)
 		StrAdd(&s, word, wlen);
 		StrAdd(&s, "(", 1);
 		StrAdd(&a, "", 0);
+		espDataMacro = 1;
 		EspExprTo(&a, args, alen);
+		espDataMacro = 0;
 		if (wlen > 7 && strncmp(word, "GS", 2) == 0 &&
 		    strncmp(word + wlen - 7, "Pattern", 7) == 0 &&
 		    memchr(a.text, ',', a.len) != NULL) {
@@ -1498,20 +1560,28 @@ EspData(const char *in, int *count, int bytes)
 		    } else if (isPlain && width == 1 && olen > 3 &&
 			       *op == '\'' && op[olen - 1] == '\'' &&
 			       memchr(op + 1, '\'', olen - 2) == NULL &&
-			       memchr(op + 1, '\\', olen - 2) == NULL) {
-			/* byte 'LAUN': Esp's bytes of the characters */
-			int i;
+			       (op[olen - 2] != '\\' ||
+				(olen > 3 && op[olen - 3] == '\\'))) {
+			/*
+			 * byte 'LAUN': Esp's bytes of the characters; a
+			 * C escape (\r, \") one byte, as Esp reads it
+			 */
+			int i, m = 0;
 
 			for (i = 1; i < olen - 1; i++) {
-			    if (i > 1) {
+			    if (m++ > 0) {
 				StrAdd(&s, ", ", 2);
 			    }
 			    StrAdd(&s, "'", 1);
-			    StrAdd(&s, op + i, 1);
+			    if (op[i] == '\\' && i + 1 < olen - 1) {
+				StrAdd(&s, op + i++, 2);
+			    } else {
+				StrAdd(&s, op + i, 1);
+			    }
 			    StrAdd(&s, "'", 1);
 			}
 			if (bytes) {
-			    off += olen - 3;	/* (one counted above) */
+			    off += m - 1;	/* (one counted above) */
 			}
 		    } else if (bytes && isPlain && width == 2 &&
 			       ChunkSym(op, olen) != NullSymbol) {
@@ -2008,12 +2078,69 @@ OutputComp(Symbol *class, Symbol *comp, Symbol *object, int index,
 	    break;
 	case STRUCTURE_COMP_SYM:
 	    /* the class's default is goc's (ColorSelector's color,
-	     * VisText's washColor); a value of the object is not written
-	     * yet */
+	     * VisText's washColor); a value of the object: an initializer
+	     * of the structure's components in order, each the object's
+	     * value or the component's default (byte, word, dword and bit
+	     * field components only, as ColorQuad's) */
 	    if (explicit && field != NullObjectField) {
-		uicerror(object, "uic -g: component <%s> of %s: a structure "
-			 "set by the object is not written as goc yet",
-			 comp->name, class->name);
+		Symbol *stype = comp->data.symStructureComp.structureType;
+		Symbol *sf;
+		ObjectField *of, *tf;
+		int first = 1;
+
+		for (sf = stype->data.symStructure.firstField;
+		     sf != NullSymbol; sf = sf->data.symByteComp.next) {
+		    if (sf->type != BYTE_COMP_SYM &&
+			sf->type != WORD_COMP_SYM &&
+			sf->type != DWORD_COMP_SYM &&
+			sf->type != BIT_FIELD_COMP_SYM) {
+			uicerror(object, "uic -g: component <%s> of %s: a "
+				 "structure of other than byte, word, "
+				 "dword and bit field components is not "
+				 "written as goc yet", comp->name, class->name);
+			return;
+		    }
+		}
+		OutputFieldName(class, index, count);
+		Output("{");
+		for (sf = stype->data.symStructure.firstField;
+		     sf != NullSymbol; sf = sf->data.symByteComp.next) {
+		    of = NullObjectField;
+		    if (!(sf->flags & SYM_STATIC)) {
+			for (tf = field->data.fieldStructure.firstValue;
+			     tf != NullObjectField; tf = tf->next) {
+			    if (tf->type == sf) {
+				of = tf;
+			    }
+			}
+		    }
+		    if (of == NullObjectField) {
+			of = sf->data.symByteComp.defaultValue;
+		    }
+		    if (sf->type == BIT_FIELD_COMP_SYM) {
+			ObjectField *d = sf->data.symByteComp.defaultValue;
+			int v = d != NullObjectField ?
+			    d->data.fieldBitField.value : 0;
+
+			if (of != NullObjectField && of != d) {
+			    if (of->data.fieldBitField.modifiesDefault) {
+				v &= ~of->data.fieldBitField.maskOut;
+				v |= of->data.fieldBitField.value;
+			    } else {
+				v = of->data.fieldBitField.value;
+			    }
+			}
+			Output("%s 0x%x", first ? "" : ",", v);
+			first = 0;
+			continue;
+		    }
+		    Output("%s %s", first ? "" : ",",
+			   of != NullObjectField &&
+			   of->data.fieldByte.value != NULL ?
+			   EspExpr(of->data.fieldByte.value) : "0");
+		    first = 0;
+		}
+		Output(" };\n");
 	    }
 	    break;
 	case HINT_COMP_SYM:
@@ -2092,6 +2219,9 @@ static const CompMap compMaps[] = {
 			      "dialogOpenDefaultMoniker", "dialogImportMoniker",
 			      "dialogOpenMoniker", "dialogUserLevelMoniker",
 			      NULL } },
+    /* (PTLI_tocInfo: a TocCategoryStruct, the token chars and the two
+     * static dwords of the .uih) */
+    { "PrefTocList", { "tocFlags", "tokenChars 0 0", NULL } },
     { "GrObjBody", { "boundsLeft boundsTop boundsRight boundsBottom", "",
 		     "", "", "", "", "", "", "", "defaultOptions", "", "",
 		     "bodyFlags", "drawFlags", "fileStatus", "", "head", "oam",
@@ -2215,6 +2345,14 @@ OutputMappedClassData(Symbol *class, Symbol *object)
 	while (*s != '\0' && n < 8) {
 	    int l = (int) strcspn(s, " ");
 
+	    if (l == 1 && *s == '0') {
+		/* "0": a member no component stands for (PrefTocList's
+		 * TCS_files and TCS_devices: static components) */
+		members[n++] = NullSymbol;
+		s += l;
+		s += strspn(s, " ");
+		continue;
+	    }
 	    members[n] = MapComp(class, s, l);
 	    if (members[n] == NullSymbol) {
 		uicerror(object, "uic -g: %s has no component %.*s",
@@ -2232,6 +2370,9 @@ OutputMappedClassData(Symbol *class, Symbol *object)
 	for (j = 0; j < n; j++) {
 	    int explicit;
 
+	    if (members[j] == NullSymbol) {
+		continue;
+	    }
 	    (void) CompValue(members[j], object, &explicit);
 	    any |= explicit;
 	}
@@ -2243,6 +2384,10 @@ OutputMappedClassData(Symbol *class, Symbol *object)
 	for (j = 0; j < n; j++) {
 	    if (j) {
 		Output(", ");
+	    }
+	    if (members[j] == NullSymbol) {
+		Output("0");
+		continue;
 	    }
 	    OutputMember(class, members[j], object);
 	}
@@ -2569,6 +2714,47 @@ OutputVarData(Symbol *object)
 		    Output("    %s = 0;\n", name);
 		    free(c);
 		    continue;
+		}
+		if (n == 1 && AllBraced(c) &&
+		    strncmp(name, "ATTR_PREF_TOC_LIST_EXTRA_ENTRY_", 31) == 0) {
+		    /* PrefTocExtraEntry <item[, driver[, info]]>: the
+		     * fields the .ui leaves out are 0 (config.goh's three
+		     * words) */
+		    const char *p;
+		    int		fields = 1, d = 0;
+		    char	*end = strrchr(c, '}');
+
+		    for (p = c; *p != '\0'; p++) {
+			d += *p == '{' || *p == '(';
+			d -= *p == '}' || *p == ')';
+			fields += *p == ',' && d == 1;
+		    }
+		    *end = '\0';
+		    Output("    %s = %s", name, c);
+		    for (; fields < 3; fields++) {
+			Output(", 0");
+		    }
+		    Output("};\n");
+		    free(c);
+		    continue;
+		}
+		if (n == 2) {
+		    /* char NAME,0 with NAME a string equate of the asm
+		     * (backgrnd.def's BACKGROUND_CATEGORY): its string
+		     * macro of the C header (backgrnd.h) */
+		    const char *d = hint->data.fieldHintEntry.data;
+		    size_t	il = strspn(c, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+					    "_0123456789");
+
+		    d += strspn(d, " \t\r\n");
+		    if (strncmp(d, "char", 4) == 0 &&
+			isspace((unsigned char) d[4]) && il > 0 &&
+			!isdigit((unsigned char) c[0]) &&
+			strcmp(c + il, ", 0") == 0) {
+			Output("    %s = %.*s;\n", name, (int) il, c);
+			free(c);
+			continue;
+		    }
 		}
 		if (AllBraced(c) &&
 		    (n > 1 || strcmp(name,

@@ -193,6 +193,12 @@ void HandleModifyOwner(Handle h, GeodeHandle owner)
 	    return;
     }
     he->HE_owner = owner;
+    /* a VM file: its DOS file too (in the asm they are one handle; the
+     * token database the UI keeps open after the application that
+     * created it exited) */
+    if (he->HE_type == SIG_VM && he->HE_addr &&
+	((KVMFile *) he->HE_addr)->VF_file)
+	HandleEntryOf(((KVMFile *) he->HE_addr)->VF_file)->HE_owner = owner;
 }
 
 void MemModifyOtherInfo(MemHandle mh, dword otherInfo)

@@ -1,0 +1,259 @@
+/***********************************************************************
+ * configuiProgList.goc -- configuiProgList.asm in C: the lists of the
+ * Configure UI module that keep their items in an array of their own
+ * (ConfigUIListClass: CUILI_array, a chunk array in a block of its
+ * own, made by MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY), and the programs
+ * run on startup (StartupListClass: "[ui] execOnStartup", a name
+ * array).  Port32/ABI.md 13cn.
+ *
+ * Changes to the asm (marked "asm:"):
+ *  - an item's moniker needs room for its null.
+ ***********************************************************************/
+@include "configuiInt.goh"
+@include "configuiObjs.goh"
+#include <Ansi/string.h>
+
+static const char startupKey[] = "execOnStartup";
+
+/***********************************************************************
+ *		LockArrayForList
+ ***********************************************************************
+ * The list's array (built if there is none yet), its block locked.
+ */
+static optr LockArrayForList(optr list)
+{
+    ConfigUIListInstance *p = ObjDerefPref(list);
+
+    if (!OptrToHandle(p->CUILI_array)) {
+	@call list::MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY();
+	p = ObjDerefPref(list);
+    }
+    MemLock(OptrToHandle(p->CUILI_array));
+    return p->CUILI_array;
+}
+
+/***********************************************************************
+ *		ConfigUIListInitUI
+ ***********************************************************************
+ * The list shows the array's items, none selected.
+ */
+@extern method ConfigUIListClass, MSG_CUIL_INIT_UI
+{
+    optr arr = LockArrayForList(oself);
+    word n = ChunkArrayGetCount(arr);
+
+    (void) pself;
+    MemUnlock(OptrToHandle(arr));
+    @call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(n);
+    @call oself::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+    @call oself::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(FALSE);
+}
+
+@extern method ConfigUIListClass, MSG_CUIL_MARK_DIRTY
+{
+    (void) oself;
+    pself->CUILI_dirty = TRUE;
+}
+
+@extern method ConfigUIListClass, MSG_CUIL_MARK_NOT_DIRTY
+{
+    (void) oself;
+    pself->CUILI_dirty = FALSE;
+}
+
+/***********************************************************************
+ *		ConfigUIListReset
+ ***********************************************************************
+ * The array thrown away and built again from the ini file.
+ */
+@extern method ConfigUIListClass, MSG_GEN_RESET
+{
+    MemHandle mh = OptrToHandle(pself->CUILI_array);
+
+    pself->CUILI_array = NullOptr;
+    if (mh)
+	MemFree(mh);
+    @call oself::MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY();
+}
+
+@extern method ConfigUIListClass, MSG_PREF_HAS_STATE_CHANGED
+{
+    (void) oself;
+    return pself->CUILI_dirty != 0;
+}
+
+/* ---------------------------------------------------------------------
+ *	StartupListClass
+ * ------------------------------------------------------------------- */
+
+/* a program of "execOnStartup" into the name array */
+static Boolean _pascal StartupListBuildCallback(const char *section,
+					       word sectionNum,
+					       void *enumData)
+{
+    (void) sectionNum;
+    (void) NameArrayAdd(*(optr *) enumData, section, 0, 0, NULL);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		StartupListBuildArray
+ ***********************************************************************
+ * The name array of the programs of "[ui] execOnStartup".
+ */
+@extern method StartupListClass, MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY
+{
+    MemHandle mh = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+    optr arr;
+
+    (void) pself;
+    MemLock(mh);
+    arr = ConstructOptr(mh, NameArrayCreate(mh, 0, 0, 0));
+    (void) InitFileEnumStringSection(configUICategory, startupKey,
+				     IFCC_INTACT, StartupListBuildCallback,
+				     &arr);
+    MemUnlock(mh);
+    pself = ObjDerefPref(oself);
+    pself->CUILI_array = arr;
+    @call oself::MSG_CUIL_INIT_UI();
+    @call oself::MSG_CUIL_MARK_NOT_DIRTY();
+}
+
+/***********************************************************************
+ *		StartupListGetMoniker
+ ***********************************************************************
+ * A program's name.
+ */
+@extern method StartupListClass, MSG_PREF_ITEM_GROUP_GET_ITEM_MONIKER
+{
+    optr arr = LockArrayForList(oself);
+    word size = 0;
+    byte *p;
+
+    (void) pself;
+    if (identifier < ChunkArrayGetCount(arr)) {
+	p = ChunkArrayElementToPtr(arr, identifier, &size);
+	size -= sizeof(NameArrayElement);
+	/* asm: (size > bufSize) the null did not fit */
+	if (size < bufSize) {
+	    memcpy(buffer, p + sizeof(NameArrayElement), size);
+	    buffer[size] = 0;
+	} else
+	    size = 0;
+    }
+    MemUnlock(OptrToHandle(arr));
+    return size;
+}
+
+/***********************************************************************
+ *		StartupListProgramSelected
+ ***********************************************************************
+ * "Remove" only with a program selected.
+ */
+@extern method StartupListClass, MSG_SL_STARTUP_PROGRAM_SELECTED
+{
+    optr remove = ConstructOptr(OptrToHandle(oself),
+				OptrToChunk(@RemoveAppTrigger));
+
+    (void) pself; (void) selection; (void) stateFlags;
+    if (numSelections)
+	@call remove::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@call remove::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/***********************************************************************
+ *		StartupListDeleteProgram
+ ***********************************************************************
+ * The selected program out of the list.
+ */
+@extern method StartupListClass, MSG_SL_DELETE_PROGRAM
+{
+    word sel = @call oself::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    optr arr;
+
+    (void) pself;
+    if (sel == GIGS_NONE)
+	return;
+    arr = LockArrayForList(oself);
+    ChunkArrayDeleteRange(arr, sel, 1);
+    MemUnlock(OptrToHandle(arr));
+    @call oself::MSG_CUIL_INIT_UI();
+    @call oself::MSG_CUIL_MARK_DIRTY();
+    @call oself::MSG_SL_STARTUP_PROGRAM_SELECTED(0, 0, 0);
+}
+
+/***********************************************************************
+ *		StartupListAddProgram
+ ***********************************************************************
+ * The program of the file selector into the list: a path below WORLD
+ * (or SYSAPPL) as it is, else the full path.
+ */
+@extern method StartupListClass, MSG_SL_ADD_PROGRAM
+{
+    MemHandle blk = OptrToHandle(oself);
+    char tailBuffer[PATH_BUFFER_SIZE + FILE_LONGNAME_BUFFER_SIZE];
+    char pathBuffer[PATH_BUFFER_SIZE + FILE_LONGNAME_BUFFER_SIZE];
+    char *path = tailBuffer;
+    dword r;
+    DiskHandle disk;
+    optr arr;
+
+    (void) pself;
+    @call ConstructOptr(blk, OptrToChunk(@AddAppDialog))::
+	MSG_GEN_INTERACTION_ACTIVATE_COMMAND(IC_DISMISS);
+    tailBuffer[0] = 0;
+    r = @call ConstructOptr(blk, OptrToChunk(@AddAppSelector))::
+	MSG_GEN_FILE_SELECTOR_GET_FULL_SELECTION_PATH(tailBuffer);
+    if (GFS_GET_ENTRY_TYPE(GFS_GET_ENTRY_FLAGS(r)) != GFSET_FILE)
+	return;
+    disk = GFS_GET_FULL_SELECTION_PATH_DISK_HANDLE(r);
+    if (disk == SP_APPLICATION || disk == SP_SYS_APPLICATION) {
+	if (*path == '\\')
+	    path++;
+    } else {
+	char *p = pathBuffer;
+
+	(void) FileConstructFullPath(&p, sizeof(pathBuffer), disk,
+				     tailBuffer, TRUE);
+	path = pathBuffer;
+    }
+    arr = LockArrayForList(oself);
+    (void) NameArrayAdd(arr, path, 0, 0, NULL);
+    MemUnlock(OptrToHandle(arr));
+    @call oself::MSG_CUIL_INIT_UI();
+    @call oself::MSG_CUIL_MARK_DIRTY();
+}
+
+/***********************************************************************
+ *		StartupListSaveOptions
+ ***********************************************************************
+ * The programs to "[ui] execOnStartup" (the entry written anew); the
+ * array freed (built again when needed).
+ */
+@extern method StartupListClass, MSG_META_SAVE_OPTIONS
+{
+    MemHandle mh = OptrToHandle(pself->CUILI_array);
+    optr arr = pself->CUILI_array;
+    char pathBuffer[PATH_BUFFER_SIZE + FILE_LONGNAME_BUFFER_SIZE];
+    word i, n, size;
+    byte *p;
+
+    (void) oself;
+    pself->CUILI_array = NullOptr;
+    if (!mh)
+	return;
+    InitFileDeleteEntry(configUICategory, startupKey);
+    MemLock(mh);
+    n = ChunkArrayGetCount(arr);
+    for (i = 0; i < n; i++) {
+	p = ChunkArrayElementToPtr(arr, i, &size);
+	size -= sizeof(NameArrayElement);
+	if (size >= sizeof(pathBuffer))
+	    size = sizeof(pathBuffer) - 1;
+	memcpy(pathBuffer, p + sizeof(NameArrayElement), size);
+	pathBuffer[size] = 0;
+	InitFileWriteStringSection(configUICategory, startupKey, pathBuffer);
+    }
+    MemFree(mh);
+}

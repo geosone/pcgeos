@@ -1,0 +1,474 @@
+/*
+ * pfmbtest.goc -- the application of the library.pref.* tests of the
+ * preference modules video, mouse, lights out, computer and background
+ * (Port32/Tests/Library/test_pref_mod.c), "[ui] execOnStartup".  It
+ * loads the module named in pfmState from SYSTEM/PREF as PrefMgr does
+ * (prefmgrModule.asm, UseModule and BringUpModuleUI): the library at
+ * PREF_MODULE_PROTO_MAJOR/MINOR, its PMET_FETCH_UI routine's tree
+ * duplicated and added to the application, made usable, MSG_PREF_INIT,
+ * MSG_META_LOAD_OPTIONS and initiated.  The module's steps find its
+ * objects by their monikers (the tree is the module's) and work them:
+ * a setting changed and applied (the ini file has it), one changed and
+ * reset.  The test calls PFMStep from its own thread; the step runs on
+ * the process thread and leaves what it saw in pfmState.
+ */
+@include <stdapp.goh>
+@include <config.goh>
+@include <Objects/vTextC.goh>
+#include <initfile.h>
+#include <library.h>
+#include <resource.h>
+#include <Internal/im.h>
+#include <string.h>
+
+/* (prefmousInt.goh) */
+#define MOUSE_DOUBLE_CLICK_SLOW		30
+#define MOUSE_DOUBLE_CLICK_MEDIUM	20
+#define MOUSE_DOUBLE_CLICK_FAST		12
+#include <file.h>
+#include <stddef.h>
+#include <Ansi/string.h>
+
+typedef struct {
+    GeodeHandle	PMS_process;
+    word	PMS_attached;
+    word	PMS_checks, PMS_fails, PMS_failLine;
+    word	PMS_failLines[32];
+    word	PMS_vals[16];		/* of the last step, to print */
+    char	PMS_text[64];		/* of the last step, to print */
+    char	PMS_module[16];		/* set by the test: "prefcomp.geo" */
+} PFMState;
+
+PFMState pfmState;
+
+#define CHECK(c) \
+    do { pfmState.PMS_checks++; if (!(c)) { \
+	if (pfmState.PMS_fails < 32) \
+	    pfmState.PMS_failLines[pfmState.PMS_fails] = __LINE__; \
+	pfmState.PMS_fails++; \
+	if (!pfmState.PMS_failLine) pfmState.PMS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(pfmState.PMS_vals[i] = (word) (v))
+
+@class PFMProcessClass, GenProcessClass;
+    @message void MSG_PFM_STEP(word step);
+@endc
+@classdecl PFMProcessClass, neverSaved;
+
+@start AppResource;
+@object GenApplicationClass PfmApp = {
+    GI_visMoniker = "Pref Module Test";
+}
+@end AppResource;
+
+static GeodeHandle module;	/* the module library */
+static optr root;		/* its UI tree, duplicated */
+
+@method PFMProcessClass, MSG_META_ATTACH_PROCESS
+{
+    @callsuper();
+    pfmState.PMS_process = GeodeGetProcessHandle();
+    pfmState.PMS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the UI thread's queue worked off */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call PfmApp::MSG_GEN_APPLICATION_GET_STATE();
+	TimerSleep(2);
+    }
+}
+
+/* o's moniker is a text moniker of this text */
+static Boolean HasMoniker(optr o, const char *text)
+{
+    ChunkHandle m;
+    VisMoniker *vm;
+    Boolean r = FALSE;
+
+    ObjLockObjBlock(OptrToHandle(o));
+    m = ((GenInstance *) ObjDerefGen(o))->GI_visMoniker;
+    if (m) {
+	vm = LMemDeref(ConstructOptr(OptrToHandle(o), m));
+	if (!(vm->VM_type & (VMT_GSTRING | VMT_MONIKER_LIST)))
+	    r = !strcmp((char *) vm + VMWT_text, text);
+    }
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the generic object under o (o too) with the text moniker, depth
+ * first */
+static optr Find(optr o, const char *text)
+{
+    word n, i;
+    optr c, f;
+
+    if (HasMoniker(o, text))
+	return o;
+    n = @call o::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++) {
+	c = @call o::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	if (c && (f = Find(c, text)) != NullOptr)
+	    return f;
+    }
+    return NullOptr;
+}
+
+/* the object of the module's tree with this moniker (checked) */
+static optr Obj(const char *text)
+{
+    optr o = Find(root, text);
+
+    CHECK(o != NullOptr);
+    return o;
+}
+
+/* a value's text (GVT_VALUE) */
+static void ValueText(optr o, char *buf)
+{
+    buf[0] = 0;
+    @call o::MSG_GEN_VALUE_GET_VALUE_TEXT(buf, GVT_VALUE);
+}
+
+static sword IniInt(const char *cat, const char *key, sword dflt)
+{
+    word v;
+
+    return InitFileReadInteger(cat, key, &v) ? dflt : (sword) v;
+}
+
+/* the selection of an item group as the user makes it: selected,
+ * modified, its status message */
+static void UserSelect(optr group, word id)
+{
+    @call group::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(id, FALSE);
+    @call group::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+    @call group::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(TRUE);
+}
+
+/* ---------------------------------------------------------------------
+ * The module brought up as PrefMgr does
+ * ------------------------------------------------------------------- */
+
+typedef optr _pascal FetchUIRoutine(void);
+typedef void _pascal ModuleInfoRoutine(PrefModuleInfo *info);
+
+static void BringUp(void)
+{
+    GeodeLoadError e = 0;
+    PrefModuleInfo info;
+    optr r;
+
+    FilePushDir();
+    FileSetStandardPath(SP_SYSTEM);
+    (void) FileSetCurrentPath(0, "PREF");
+    module = GeodeUseLibrary(pfmState.PMS_module, PREF_MODULE_PROTO_MAJOR,
+			     PREF_MODULE_PROTO_MINOR, &e);
+    FilePopDir();
+    VAL(0, module != 0);
+    VAL(1, module ? 0 : e);
+    CHECK(module != 0);
+    if (!module)
+	return;
+    memset(&info, 0, sizeof(info));
+    ((ModuleInfoRoutine *) ProcGetLibraryEntry(module,
+					       PMET_GET_MODULE_INFO))(&info);
+    VAL(2, info.PMI_requiredFeatures);
+    VAL(3, info.PMI_monikerList != NullOptr);
+    memcpy(pfmState.PMS_text, info.PMI_monikerToken.GT_chars, 4);
+    pfmState.PMS_text[4] = 0;
+    r = ((FetchUIRoutine *) ProcGetLibraryEntry(module, PMET_FETCH_UI))();
+    CHECK(r != NullOptr);
+    /* run by the application's thread, as PrefMgr's UI duplicates it */
+    root = ConstructOptr(ObjDuplicateResource(OptrToHandle(r),
+					      GeodeGetProcessHandle(),
+				(ThreadHandle) MemGetInfo(OptrToHandle(@PfmApp),
+							   MGIT_EXEC_THREAD)),
+			 OptrToChunk(r));
+    @call PfmApp::MSG_GEN_ADD_CHILD(root, CCO_LAST);
+    @call root::MSG_GEN_SET_ATTRS(GA_NOTIFY_VISIBILITY, 0);
+    @call root::MSG_GEN_SET_USABLE(VUM_MANUAL);
+    @call root::MSG_PREF_INIT(PMF_HARDWARE | PMF_SYSTEM | PMF_USER,
+			      UIIL_ADVANCED);
+    @call root::MSG_META_LOAD_OPTIONS();
+    @call root::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* the dialog's Apply (the module's settings saved, the ini file
+ * committed) */
+static void Apply(void)
+{
+    @call root::MSG_GEN_APPLY();
+    Sync();
+}
+
+/* ---------------------------------------------------------------------
+ * Computer (prefcomp.geo)
+ * ------------------------------------------------------------------- */
+
+static void CompStep(word step)
+{
+    optr lpt1, lpt2, com1, com2, mem;
+    char buf[32];
+
+    lpt1 = Obj("LPT1:");
+    lpt2 = Obj("LPT2:");
+    com1 = Obj("COM1:");
+    com2 = Obj("COM2:");
+    mem = Obj("Extra Memory Types");
+    switch (step) {
+    case 11:
+	/* loaded: LPT1's level from the driver, LPT2 (no device)
+	 * disabled; the serial ports have no device: Off; no memory
+	 * driver: None */
+	VAL(0, @call lpt1::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	VAL(1, @call lpt1::MSG_GEN_GET_ENABLED());
+	VAL(2, @call lpt2::MSG_GEN_GET_ENABLED());
+	VAL(3, @call mem::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	ValueText(com1, pfmState.PMS_text);
+	CHECK(pfmState.PMS_vals[1] && !pfmState.PMS_vals[2]);
+	CHECK(pfmState.PMS_vals[3] == 0);
+	CHECK(!strcmp(pfmState.PMS_text, "Off"));
+	break;
+    case 12:
+	/* COM2 stepped up: from Off to its level; then reset: Off */
+	@call com2::MSG_GEN_VALUE_INCREMENT();
+	ValueText(com2, buf);
+	VAL(0, @call com2::MSG_PREF_HAS_STATE_CHANGED());
+	strcpy(pfmState.PMS_text, buf);
+	CHECK(strcmp(buf, "Off") != 0);
+	CHECK(pfmState.PMS_vals[0]);
+	@call root::MSG_GEN_RESET();
+	ValueText(com2, buf);
+	VAL(1, @call com2::MSG_PREF_HAS_STATE_CHANGED());
+	strcat(pfmState.PMS_text, ", ");
+	strcat(pfmState.PMS_text, buf);
+	CHECK(!strcmp(buf, "Off"));
+	CHECK(!pfmState.PMS_vals[1]);
+	break;
+    case 13:
+	/* LPT1 (level 7 from the driver) to level 5, applied: the
+	 * driver has it, the ini file too */
+	UserSelect(lpt1, 5);
+	Apply();
+	VAL(0, IniInt("parallel", "port1", -1));
+	@call root::MSG_META_LOAD_OPTIONS();
+	VAL(1, @call lpt1::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	CHECK(pfmState.PMS_vals[0] == 5);
+	CHECK(pfmState.PMS_vals[1] == 5);
+	break;
+    }
+}
+
+/* the generic parent of o */
+static optr Parent(optr o)
+{
+    return o ? @call o::MSG_GEN_FIND_PARENT() : NullOptr;
+}
+
+static void IniStr(const char *cat, const char *key, char *buf, word size)
+{
+    word n;
+
+    buf[0] = 0;
+    if (InitFileReadStringBuffer(cat, key, buf, size, &n))
+	buf[0] = 0;
+}
+
+/* ---------------------------------------------------------------------
+ * Video (prefvid.geo)
+ * ------------------------------------------------------------------- */
+
+static void VidStep(word step)
+{
+    optr list = @call Obj("Type of video adapter")::
+	MSG_GEN_FIND_CHILD_AT_POSITION(0);
+    char dev[64];
+
+    switch (step) {
+    case 21:
+	/* loaded: the list of the video drivers of SYSTEM\VIDEO.  Port32:
+	 * the drivers are listed without their devices (the TOC reads no
+	 * device table of a driver file yet, Config/Toc/tocCategory.goc;
+	 * ABI.md 13cl), so the list is empty */
+	VAL(0, @call list::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS());
+	VAL(1, @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	(void) @call list::MSG_PREF_ITEM_GROUP_GET_SELECTED_ITEM_TEXT(
+	    pfmState.PMS_text, sizeof(pfmState.PMS_text));
+	CHECK(pfmState.PMS_vals[0] == 0);
+	break;
+    case 22:
+	/* no device in the ini file: the default driver's own device
+	 * (prefvidDeviceList.goc); the host driver has no device table
+	 * yet: none selected, nothing breaks */
+	IniStr("screen 0", "device", dev, sizeof(dev));
+	InitFileDeleteEntry("screen 0", "device");
+	@call list::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+	@call list::MSG_META_LOAD_OPTIONS();
+	VAL(0, @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	(void) @call list::MSG_PREF_ITEM_GROUP_GET_SELECTED_ITEM_TEXT(
+	    pfmState.PMS_text, sizeof(pfmState.PMS_text));
+	InitFileWriteString("screen 0", "device", dev);
+	CHECK(pfmState.PMS_vals[0] == GIGS_NONE);
+	break;
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * Mouse (prefmous.geo)
+ * ------------------------------------------------------------------- */
+
+static void MousStep(word step)
+{
+    optr dc = Parent(Obj("Fast"));
+    word t, d;
+
+    switch (step) {
+    case 31:
+	/* loaded: the double-click time of the ini file (none: slow) */
+	VAL(0, @call dc::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	CHECK(pfmState.PMS_vals[0] == MOUSE_DOUBLE_CLICK_SLOW);
+	break;
+    case 32:
+	/* fast chosen: the input manager has it at once; applied: the
+	 * ini file too */
+	UserSelect(dc, MOUSE_DOUBLE_CLICK_FAST);
+	ImInfoDoubleClick(&t, &d);
+	VAL(0, t);
+	Apply();
+	VAL(1, IniInt("input", "doubleClickTime", -1));
+	CHECK(pfmState.PMS_vals[0] == MOUSE_DOUBLE_CLICK_FAST);
+	CHECK(pfmState.PMS_vals[1] == MOUSE_DOUBLE_CLICK_FAST);
+	break;
+    case 33:
+	/* medium chosen, the dialog reset: the selection of the load
+	 * (slow: the original state is the loaded one, as the asm's
+	 * PrefItemGroup); the input manager keeps medium (the reset
+	 * sends no status message, as in the asm) */
+	UserSelect(dc, MOUSE_DOUBLE_CLICK_MEDIUM);
+	@call root::MSG_GEN_RESET();
+	VAL(0, @call dc::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	ImInfoDoubleClick(&t, &d);
+	VAL(1, t);
+	CHECK(pfmState.PMS_vals[0] == MOUSE_DOUBLE_CLICK_SLOW);
+	break;
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * Background (prefbg.geo)
+ * ------------------------------------------------------------------- */
+
+static void BgStep(word step)
+{
+    optr attr = Parent(Obj("Tile graphic to fill screen"));
+    optr list = Obj("Backgrounds Available:");
+
+    switch (step) {
+    case 41:
+	/* loaded: no background (the solid one, entry 0), tiled */
+	VAL(0, @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	VAL(1, @call attr::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	CHECK(pfmState.PMS_vals[0] == 0);
+	CHECK(pfmState.PMS_vals[1] == 2);
+	break;
+    case 42:
+	/* centered, applied: [ui] backgroundattr = center; the solid
+	 * background leaves no [ui] background */
+	UserSelect(attr, 1);
+	Apply();
+	IniStr("ui", "backgroundattr", pfmState.PMS_text,
+	       sizeof(pfmState.PMS_text));
+	VAL(0, IniInt("ui", "background", 12345) == 12345);
+	CHECK(!strcmp(pfmState.PMS_text, "center"));
+	CHECK(pfmState.PMS_vals[0]);
+	break;
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * The steps
+ * ------------------------------------------------------------------- */
+
+@method PFMProcessClass, MSG_PFM_STEP
+{
+    memset(pfmState.PMS_vals, 0, sizeof(pfmState.PMS_vals));
+    if (step == 1) {
+	BringUp();
+	return;
+    }
+    if (step == 2) {
+	/* up: the dialog on the screen */
+	Sync();
+	VAL(0, root && Realized(root));
+	return;
+    }
+    if (step == 3) {
+	/* the dialog closed */
+	(void) @call root::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	Sync();
+	VAL(0, Realized(root));
+	/* the module's UI off the application and freed; the library
+	 * when the application closes (MSG_GEN_PROCESS_CLOSE_APPLICATION:
+	 * the UI thread is through with the block then) */
+	@call root::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@call PfmApp::MSG_GEN_REMOVE_CHILD(root, CCF_MARK_DIRTY);
+	@call root::MSG_META_BLOCK_FREE();
+	root = NullOptr;
+	return;
+    }
+    if (step == 90) {
+	word id;
+
+	/* by a timer: the test thread is out of this geode's code (PFMStep)
+	 * before the application goes and is unloaded */
+	(void) TimerStart(TIMER_EVENT_ONE_SHOT, @PfmApp, 30, MSG_META_QUIT,
+			  0, &id);
+	return;
+    }
+    if (!root)
+	return;
+    if (!strcmp(pfmState.PMS_module, "prefcomp.geo"))
+	CompStep(step);
+    else if (!strcmp(pfmState.PMS_module, "prefvid.geo"))
+	VidStep(step);
+    else if (!strcmp(pfmState.PMS_module, "prefmous.geo"))
+	MousStep(step);
+    else if (!strcmp(pfmState.PMS_module, "prefbg.geo"))
+	BgStep(step);
+}
+
+/* the module library freed as the application closes */
+@method PFMProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    if (module)
+	GeodeFreeLibrary(module);
+    module = 0;
+    return @callsuper();
+}
+
+void PFMStep(word step)
+{
+    @call ConstructOptr(pfmState.PMS_process, 0)::MSG_PFM_STEP(step);
+}

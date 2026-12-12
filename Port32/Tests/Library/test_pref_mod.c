@@ -1,0 +1,315 @@
+/*
+ * test_pref_mod.c -- the preference modules video, mouse, lights out,
+ * computer and background (Library/Pref/Prefvid, Prefmous, Preflo,
+ * Prefcomp, Prefbg; Port32/ABI.md 13cl).  Booted with the Motif
+ * specific UI on the host video driver, "[ui] execOnStartup =
+ * pfmbtest" (Geode/pfmbtest.goc), which loads the module given as the
+ * argument from SYSTEM/PREF as PrefMgr does and works its dialog.  The
+ * ini file is the test tree's own (PFMTOP); no host setting is touched:
+ * the parallel port is a file of the tree, the serial ports have no
+ * device, the video and mouse drivers are only listed.
+ *
+ *	test_pref_mod <module>		(prefcomp, prefvid, ...)
+ *
+ * PREFMOD_SHOT=<file with %d>: the screen (640x480) as a PPM with the
+ * dialog up (step 2).
+ */
+#define _GNU_SOURCE		/* (setenv) */
+#include "kernelC.h"
+#include <initfile.h>
+#include <system.h>
+#include <sysstats.h>
+#include "ghal.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define PM_EMBEDDED(X) \
+    X(ui) X(motif) X(hostvid) X(vidmem) X(styles) X(text) X(ruler) \
+    X(color) X(config) X(pfmbtest) X(ansic) X(math)
+#define PM_FILES(X) \
+    X(stream) X(serial) X(parallel) X(prefcomp) X(prefvid) X(prefmous) \
+    X(prefbg)
+#define PM_DECL(n) extern const unsigned char n##_geode[]; \
+    extern const unsigned long n##_geode_size;
+PM_EMBEDDED(PM_DECL)
+PM_FILES(PM_DECL)
+extern const unsigned char berkeley_fnt[];
+extern const unsigned long berkeley_fnt_size;
+
+/* as pfmbtest.goc */
+typedef struct {
+    GeodeHandle	PMS_process;
+    word	PMS_attached;
+    word	PMS_checks, PMS_fails, PMS_failLine;
+    word	PMS_failLines[32];
+    word	PMS_vals[16];
+    char	PMS_text[64];
+    char	PMS_module[16];
+} PFMState;
+static int fails;
+
+static void Check(int ok, int line, const char *what)
+{
+    if (!ok) {
+	fails++;
+	printf("FAIL line %d: %s\n", line, what);
+    }
+}
+#define CHECK(c) Check(!!(c), __LINE__, #c)
+
+#define WAIT_FOR(cond) \
+    do { int n_; for (n_ = 0; n_ < 500 && !(cond); n_++) TimerSleep(1); \
+    } while (0)
+
+static char top[260], sep = '/';
+
+static void Put(const char *rel, const void *data, unsigned long size)
+{
+    char path[300], *p;
+    ghal_file *f;
+    size_t done = 0;
+
+    snprintf(path, sizeof(path), "%s%c%s", top, sep, rel);
+    for (p = path; *p; p++)
+	if (*p == '/')
+	    *p = sep;
+    if (!size) {
+	ghal_fs_mkdir(path);
+	return;
+    }
+    CHECK(ghal_fs_open(path, GHAL_FS_WRITE | GHAL_FS_CREATE |
+				 GHAL_FS_TRUNCATE, &f) == GHAL_OK);
+    ghal_fs_write(f, data, size, &done);
+    CHECK(done == size);
+    ghal_fs_close(f);
+}
+
+/* the files of an earlier run gone from a directory of the top */
+static void ClearDir(const char *dirName)
+{
+    char path[300], name[260], file[600];
+    ghal_dir *dir;
+    ghal_fs_info info;
+
+    snprintf(path, sizeof(path), "%s%c%s", top, sep, dirName);
+    if (ghal_fs_opendir(path, &dir) != GHAL_OK)
+	return;
+    while (ghal_fs_readdir(dir, name, sizeof(name), &info) == GHAL_OK) {
+	if (name[0] == '.')
+	    continue;
+	snprintf(file, sizeof(file), "%s%c%s", path, sep, name);
+	(void) ghal_fs_delete(file);
+    }
+    ghal_fs_closedir(dir);
+}
+
+static GeodeHandle Find(const char *name)
+{
+    return GeodeFind(name, GEODE_NAME_SIZE, 0, 0);
+}
+
+/* the geodes still loaded (a geode that does not go) */
+static Boolean _pascal ListOne(GeodeHandle gh, void *data)
+{
+    char n[GEODE_NAME_SIZE + 1];
+
+    (void) data;
+    memset(n, 0, sizeof(n));
+    GeodeGetInfo(gh, GGIT_PERM_NAME_ONLY, n);
+    printf(" %s", n);
+    return FALSE;
+}
+
+static void ListGeodes(void)
+{
+    printf("still loaded:");
+    (void) GeodeForEach(0, ListOne, NULL);
+    printf("\n");
+}
+
+static void Shot(int step)
+{
+    const char *f = getenv("PREFMOD_SHOT");
+    char name[400];
+    FILE *o;
+    int x, y, w = 640, h = 480;
+
+    if (!f)
+	return;
+    TimerSleep(30);
+    snprintf(name, sizeof(name), f, step);
+    o = fopen(name, "wb");
+    if (!o)
+	return;
+    fprintf(o, "P6\n%d %d\n255\n", w, h);
+    for (y = 0; y < h; y++)
+	for (x = 0; x < w; x++) {
+	    unsigned long p = ghal_display_read_back(x, y);
+
+	    fputc((int) (p >> 16) & 0xff, o);
+	    fputc((int) (p >> 8) & 0xff, o);
+	    fputc((int) p & 0xff, o);
+	}
+    fclose(o);
+}
+
+int main(int argc, char **argv)
+{
+    static const char ini0[] =
+	"[ui]\r\ngeneric = ui\r\nspecific = motif\r\n"
+	"execOnStartup = pfmbtest\r\n"
+	"[screen 0]\r\ndriver = hostvid\r\n"
+	"device = Host Display: 640x480\r\n"
+	"[input]\r\nkeyboardOnly = false\r\n"
+	"[uiFeatures]\r\nexpressOptions = 4041\r\n"
+	"launchModel = 2\r\nlaunchLevel = 3\r\nwindowOptions = 2048\r\n"
+	"helpOptions = 0\r\n"
+	"[motif options]\r\ntaskBarEnabled = false\r\n";
+    char ini[2048], mod[16];
+    GeodeLoadError e;
+    char *slash;
+    GeodeHandle app;
+    PFMState *st;
+    void (*step)(word);
+    int i;
+    const char *m = argc > 1 ? argv[1] : "prefcomp";
+
+    setvbuf(stdout, NULL, _IONBF, 0);
+#ifdef __linux__
+    setenv("GEOS_DISPLAY", "window", 1);
+#endif
+    strncpy(top, argv[0], sizeof(top) - 8);
+    top[sizeof(top) - 8] = 0;
+    slash = strrchr(top, '/');
+    if (!slash || (strrchr(top, '\\') && strrchr(top, '\\') > slash))
+	slash = strrchr(top, '\\');
+    if (slash) {
+	sep = *slash;
+	strcpy(slash + 1, "PFMTOP");
+    } else
+	strcpy(top, "PFMTOP");
+    ghal_fs_mkdir(top);
+    {
+	char path[300];
+
+	snprintf(path, sizeof(path), "%s%cGEOS_ACT.IVE", top, sep);
+	remove(path);
+    }
+    snprintf(mod, sizeof(mod), "%.8s.geo", m);
+    /* the ini file: the parallel port LPT1 a file of the tree */
+    snprintf(ini, sizeof(ini), "%s[parallel]\r\ndevice1 = %s%clpt1.prn\r\n",
+	     ini0, top, sep);
+    Put("SYSTEM", NULL, 0);
+    Put("SYSTEM/PREF", NULL, 0);
+    ClearDir("SYSTEM/PREF");
+    Put("SYSTEM/VIDEO", NULL, 0);
+    Put("SYSTEM/VIDEO/vidmem.geo", vidmem_geode, vidmem_geode_size);
+    Put("SYSTEM/VIDEO/hostvid.geo", hostvid_geode, hostvid_geode_size);
+    Put("SYSTEM/MOUSE", NULL, 0);
+#define PM_PUT(n) Put(!strncmp(#n, "pref", 4) ? "SYSTEM/PREF/" #n ".geo" : \
+		      "SYSTEM/" #n ".geo", n##_geode, n##_geode_size);
+    PM_FILES(PM_PUT)
+    Put("PRIVDATA", NULL, 0);
+    Put("PRIVDATA/PREF", NULL, 0);
+    ClearDir("PRIVDATA/PREF");
+    Put("PRIVDATA/STATE", NULL, 0);
+    ClearDir("PRIVDATA/STATE");
+    Put("USERDATA", NULL, 0);
+    Put("USERDATA/FONT", NULL, 0);
+    Put("USERDATA/FONT/Berkeley.fnt", berkeley_fnt, berkeley_fnt_size);
+    Put("WORLD", NULL, 0);
+    Put("DOCUMENT", NULL, 0);
+    Put("geos.ini", ini, strlen(ini));
+#define PM_REG(n) GeodeRegisterImage(#n, n##_geode, n##_geode_size);
+    PM_EMBEDDED(PM_REG)
+    CHECK(KernelBoot(top, "", &e) == 0 && e == GLE_OK);
+    WAIT_FOR(Find("pfmbtest"));
+    app = Find("pfmbtest");
+    CHECK(app != 0);
+    if (!app) {
+	GeodeLoad("pfmbtest", GA_PROCESS, 0, 0, 0, &e);
+	printf("pfmbtest not up: GeodeLoad error %d\n", (int) e);
+	return 1;
+    }
+    st = ProcGetLibraryEntry(app, 0);
+    step = (void (*)(word)) ProcGetLibraryEntry(app, 1);
+    WAIT_FOR(st->PMS_attached);
+    strcpy(st->PMS_module, mod);
+#define POLL(s, cond) \
+    do { step(s); for (i = 0; i < 200 && !(cond); i++) { \
+	TimerSleep(5); step(s); } } while (0)
+#define V(i)	(st->PMS_vals[i])
+
+    /* 1. the module loaded, its dialog brought up */
+    step(1);
+    printf("%s: loaded %u (error %u), features %#x, monikers %u, token "
+	   "\"%s\"\n", mod, V(0), V(1), V(2), V(3), st->PMS_text);
+    CHECK(V(0));
+    if (!V(0))
+	return 1;
+    /* 2. on the screen */
+    POLL(2, V(0));
+    printf("up: dialog realized %u\n", V(0));
+    CHECK(V(0));
+    Shot(2);
+
+    if (!strcmp(m, "prefcomp")) {
+	step(11);
+	printf("load: LPT1 level %u enabled %u, LPT2 enabled %u, memory %u, "
+	       "COM1 \"%s\"\n", V(0), V(1), V(2), V(3), st->PMS_text);
+	step(12);
+	printf("COM2 stepped, reset: \"%s\" (changed %u, then %u)\n",
+	       st->PMS_text, V(0), V(1));
+	step(13);
+	printf("LPT1 to 5, applied: ini port1 %u, loaded again %u\n",
+	       V(0), V(1));
+    }
+    if (!strcmp(m, "prefvid")) {
+	step(21);
+	printf("load: %u devices, selected %u \"%s\"\n", V(0), V(1),
+	       st->PMS_text);
+	step(22);
+	printf("no device in the ini file: selected %u \"%s\"\n", V(0),
+	       st->PMS_text);
+    }
+    if (!strcmp(m, "prefmous")) {
+	step(31);
+	printf("load: double-click time %u\n", V(0));
+	step(32);
+	printf("fast: input manager %u, applied: ini %u\n", V(0), V(1));
+	step(33);
+	printf("medium, reset: selected %u, input manager %u\n", V(0),
+	       V(1));
+    }
+    if (!strcmp(m, "prefbg")) {
+	step(41);
+	printf("load: background %u, attribute %u\n", V(0), V(1));
+	step(42);
+	printf("centered, applied: backgroundattr \"%s\", no background "
+	       "%u\n", st->PMS_text, V(0));
+    }
+
+    /* 3. closed */
+    step(3);
+    printf("closed: realized %u\n", V(0));
+    CHECK(!V(0));
+
+    printf("geode checks: %u, failed %u (first at pfmbtest.goc line %u)\n",
+	   st->PMS_checks, st->PMS_fails, st->PMS_failLine);
+    for (i = 0; i < st->PMS_fails && i < 32; i++)
+	printf("  failed: pfmbtest.goc line %u\n", st->PMS_failLines[i]);
+    CHECK(!st->PMS_fails);
+
+    /* 90. quit: the application goes, the UI after it */
+    step(90);
+    WAIT_FOR(!Find("pfmbtest"));
+    CHECK(!Find("pfmbtest"));
+    WAIT_FOR(!Find("ui      "));
+    if (Find("ui      "))
+	ListGeodes();
+    CHECK(!Find("ui      "));
+    printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+    return fails != 0;
+}

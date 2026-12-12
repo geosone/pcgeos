@@ -1,0 +1,1053 @@
+/***********************************************************************
+ * configui.goc -- configui.asm in C: the Configure UI preference module
+ * (configui.lib in SYSTEM/PREF, Port32/ABI.md 13cn).  Its entry
+ * routines (the UI tree, the module info), the dialog
+ * (ConfigUIDialogClass: the specific UI's items it disables, the apply
+ * of the look and feel and the reset of the state files, the UI colors
+ * written after the apply), the color selector of the UI colors and
+ * its sample (PrefColorsSampleClass), the font sizes
+ * (ConfigUIFontAreaClass), the color schemes (ConfigUICSchemeListClass)
+ * and the section tabs (SectionsPrefClass).
+ *
+ * The objects are those of the dialog's block, a duplicate of
+ * ConfigUIUI (PrefMgr's ObjDuplicateResource): CUI_OBJ makes their optr
+ * in the block of the object at hand, as the asm's offsets in ds.
+ *
+ * Changes to the asm (marked "asm:"):
+ *  - the scheme list's find compares the 20 schemes; the asm's loop
+ *    count was the string's segment or its length;
+ *  - the font and point size of the font sample are set on its whole
+ *    text; the asm left the range of the parameters on the stack unset.
+ ***********************************************************************/
+@include "configuiInt.goh"
+@include "configuiObjs.goh"
+@include <Internal/specC.goh>
+#include <Ansi/string.h>
+
+@classdecl ConfigUIDialogClass;
+@classdecl ConfigUIListClass;
+@classdecl StartupListClass;
+@classdecl FileAssocListClass;
+@classdecl IconTokenListClass;
+@classdecl ConfigUICColorSelectorClass;
+@classdecl PrefColorsSampleClass;
+@classdecl PrefMinuteValueClass;
+@classdecl ConfigUIFontAreaClass;
+@classdecl ConfigUICSchemeListClass;
+@classdecl SectionsPrefClass;
+
+/* configuiProgList.goc */
+@extern method ConfigUIListClass, MSG_CUIL_INIT_UI;
+@extern method ConfigUIListClass, MSG_CUIL_MARK_DIRTY;
+@extern method ConfigUIListClass, MSG_CUIL_MARK_NOT_DIRTY;
+@extern method ConfigUIListClass, MSG_GEN_RESET;
+@extern method ConfigUIListClass, MSG_PREF_HAS_STATE_CHANGED;
+@extern method StartupListClass, MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY;
+@extern method StartupListClass, MSG_PREF_ITEM_GROUP_GET_ITEM_MONIKER;
+@extern method StartupListClass, MSG_SL_STARTUP_PROGRAM_SELECTED;
+@extern method StartupListClass, MSG_SL_DELETE_PROGRAM;
+@extern method StartupListClass, MSG_SL_ADD_PROGRAM;
+@extern method StartupListClass, MSG_META_SAVE_OPTIONS;
+
+/* configuiFileAssoc.goc */
+@extern method FileAssocListClass, MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY;
+@extern method FileAssocListClass, MSG_PREF_ITEM_GROUP_GET_ITEM_MONIKER;
+@extern method FileAssocListClass, MSG_FAL_FILE_ASSOC_SELECTED;
+@extern method FileAssocListClass, MSG_FAL_DELETE_ASSOCIATION;
+@extern method FileAssocListClass, MSG_FAL_SORT;
+@extern method FileAssocListClass, MSG_FAL_ADD_ASSOCIATION;
+@extern method FileAssocListClass, MSG_FAL_CHANGE_ICON;
+@extern method FileAssocListClass, MSG_FAL_CHANGE_PROGRAM;
+@extern method FileAssocListClass, MSG_FAL_GET_PROGRAM_NAMES;
+@extern method FileAssocListClass, MSG_META_SAVE_OPTIONS;
+@extern method IconTokenListClass, MSG_ITL_INIT_LIST;
+@extern method IconTokenListClass, MSG_ITL_GET_MONIKER;
+@extern method IconTokenListClass, MSG_ITL_GET_SELECTED_TOKEN;
+
+/* prefMinuteValue.goc */
+@extern method PrefMinuteValueClass, MSG_GEN_LOAD_OPTIONS;
+@extern method PrefMinuteValueClass, MSG_GEN_SAVE_OPTIONS;
+
+/* the object <name> of the block blk (a duplicate of ConfigUIUI) */
+#define CUI_OBJ(blk, o)	ConstructOptr((blk), OptrToChunk(o))
+
+/* ---------------------------------------------------------------------
+ *	VARIABLES (idata)
+ * ------------------------------------------------------------------- */
+
+Color configUIColors[CUIC_COUNT] = {
+    C_UNUSED_0, C_UNUSED_0, C_UNUSED_0, C_UNUSED_0, C_UNUSED_0,
+    C_UNUSED_0, C_UNUSED_0
+};
+word configUIFontSizes[CUIFA_COUNT];
+
+const char configUICategory[] = "ui";
+
+static const char specificKey[] = "specific";
+static const char kbdAccModeKey[] = "kbdAcceleratorMode";
+static const char resetKey[] = "deleteStateFilesAfterCrash";
+static const char forceResetKey[] = "forceDeleteStateFilesOnceOnly";
+static const char optionsCatString[] = "motif options";
+static const char taskBarEnabledKeyString[] = "taskBarEnabled";
+
+#if ERROR_CHECK
+static const char ISUIGeode[] = "isuiec.geo";
+#else
+static const char ISUIGeode[] = "isui.geo";
+#endif
+
+/***********************************************************************
+ *		ConfigUIGetPrefUITree
+ ***********************************************************************
+ * The root of the UI tree for PrefMgr (PMET_FETCH_UI).
+ */
+optr _pascal ConfigUIGetPrefUITree(void)
+{
+    return @ConfigUIRoot;
+}
+
+/***********************************************************************
+ *		ConfigUIGetModuleInfo
+ ***********************************************************************
+ * Fill in the PrefModuleInfo with which PrefMgr decides whether to show
+ * this module's button (PMET_GET_MODULE_INFO).
+ */
+void _pascal ConfigUIGetModuleInfo(PrefModuleInfo *info)
+{
+    info->PMI_requiredFeatures = PMF_SYSTEM;
+    info->PMI_prohibitedFeatures = 0;
+    info->PMI_minLevel = 1;
+    info->PMI_maxLevel = UIIL_MAX_LEVEL;	/* UIInterfaceLevel-1 */
+    info->PMI_monikerList = @ConfigUIMonikerList;
+    info->PMI_monikerToken.GT_chars[0] = 'P';
+    info->PMI_monikerToken.GT_chars[1] = 'F';
+    info->PMI_monikerToken.GT_chars[2] = 'T';
+    info->PMI_monikerToken.GT_chars[3] = 'w';
+    info->PMI_monikerToken.GT_manufID = MANUFACTURER_ID_APP_LOCAL;
+}
+
+/* the display's class (DisplayClass) */
+static byte DisplayClassOf(void)
+{
+    return (byte) (UserGetDisplayType() & DT_DISP_CLASS);
+}
+
+/***********************************************************************
+ *		RunningISUI
+ ***********************************************************************
+ * TRUE if the specific UI of the ini file is ISUI (its long name or
+ * isui.geo).
+ */
+static Boolean RunningISUI(void)
+{
+    char spuiBuf[FILE_LONGNAME_BUFFER_SIZE];
+    word size;
+    Boolean is;
+
+    spuiBuf[0] = 0;
+    (void) InitFileReadStringBuffer(configUICategory, specificKey, spuiBuf,
+				    sizeof(spuiBuf), &size);
+    MemLock(OptrToHandle(@ISUIName));
+    is = LocalCmpStrings(spuiBuf, LMemDeref(@ISUIName), 0) == 0;
+    MemUnlock(OptrToHandle(@ISUIName));
+    if (!is)
+	is = LocalCmpStringsNoCase(spuiBuf, ISUIGeode, 0) == 0;
+    return is;
+}
+
+/***********************************************************************
+ *		DisableSpecificUIItems
+ ***********************************************************************
+ * Disable the items the running specific UI does not have (ISUI's or
+ * Motif's), and those of the task bar (on or off), then point the
+ * option lists of uiFeatures at their category.
+ */
+static void DisableList(MemHandle blk, const optr *list, word n)
+{
+    word i;
+
+    for (i = 0; i < n; i++)
+	@call ConstructOptr(blk, OptrToChunk(list[i]))::
+	    MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+static void DisableSpecificUIItems(MemHandle blk)
+{
+    static const char uiFeaturesCat[] = "uiFeatures";
+    const optr ISUIDisableList[] = {
+	@EOExitToDOS, @EOWorldApps, @EOWorldSubdirs, @EOControlPanel,
+	@EOUtilities, @ESOWorldAppsSubmenu, @ESOOtherSubmenu,
+	@AOLConfirmShutdown, @UIO1WinMenu, @ScrollbarSizeGroup,
+	@UIO3Blinky, @EODocumentsList
+    };
+    const optr motifDisableList[] = {
+	@EO2SmallIcons, @UIO3RightClickHelp
+    };
+    const optr taskbarDisabledDisableList[] = {
+	@UIO3AutohideTaskbar, @UIO3TaskbarMovable
+    };
+    const optr taskbarEnabledDisableList[] = {
+	@EOGotoGeoManager, @ESORunningApps, @EORunningApps
+    };
+    Boolean taskBar = TRUE;
+
+    if (RunningISUI())
+	DisableList(blk, ISUIDisableList,
+		    sizeof(ISUIDisableList) / sizeof(optr));
+    else
+	DisableList(blk, motifDisableList,
+		    sizeof(motifDisableList) / sizeof(optr));
+    (void) InitFileReadBoolean(optionsCatString, taskBarEnabledKeyString,
+			       &taskBar);
+    if (!taskBar)
+	DisableList(blk, taskbarDisabledDisableList,
+		    sizeof(taskbarDisabledDisableList) / sizeof(optr));
+    else
+	DisableList(blk, taskbarEnabledDisableList,
+		    sizeof(taskbarEnabledDisableList) / sizeof(optr));
+    @call CUI_OBJ(blk, @UIOptionsLists)::
+	MSG_PREF_SET_INIT_FILE_CATEGORY(uiFeaturesCat);
+    @call CUI_OBJ(blk, @ExpressOptions)::
+	MSG_PREF_SET_INIT_FILE_CATEGORY(uiFeaturesCat);
+    @call CUI_OBJ(blk, @AppOptions1)::
+	MSG_PREF_SET_INIT_FILE_CATEGORY(uiFeaturesCat);
+}
+
+/***********************************************************************
+ *		ConfigUIDialogInitiate
+ ***********************************************************************
+ * The dialog opens: disable what the specific UI does not have, on 16
+ * colors no RGB part in the color selector, load the sections' options,
+ * show the font sizes, fill the icon list and reset the section tabs.
+ */
+@method ConfigUIDialogClass, MSG_GEN_INTERACTION_INITIATE
+{
+    MemHandle blk = OptrToHandle(oself);
+
+    (void) pself;
+    DisableSpecificUIItems(blk);
+    if (DisplayClassOf() <= DC_COLOR_4) {
+	word *prohibit = ObjVarFindData(CUI_OBJ(blk, @ColorList),
+					ATTR_GEN_CONTROL_PROHIBIT_UI);
+
+	if (prohibit)
+	    *prohibit = (word) ~CSF_INDEX;
+    }
+    @callsuper();
+    @call CUI_OBJ(blk, @ExpressSettings)::MSG_META_LOAD_OPTIONS();
+    @call CUI_OBJ(blk, @InterfaceSettings)::MSG_META_LOAD_OPTIONS();
+    @call CUI_OBJ(blk, @AdvancedSettings)::MSG_META_LOAD_OPTIONS();
+    @call CUI_OBJ(blk, @DriveSettings)::MSG_META_LOAD_OPTIONS();
+    @call CUI_OBJ(blk, @AppearanceSettings)::MSG_META_LOAD_OPTIONS();
+    @call CUI_OBJ(blk, @AppSettings)::MSG_META_LOAD_OPTIONS();
+    @call CUI_OBJ(blk, @FontSizeArea)::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(
+	FALSE);
+    @call CUI_OBJ(blk, @ChangeTokenList)::MSG_ITL_INIT_LIST();
+    @call CUI_OBJ(blk, @SectionList)::MSG_GEN_RESET();
+}
+
+/* ---------------------------------------------------------------------
+ *	The look and feel (UICombo)
+ * ------------------------------------------------------------------- */
+
+typedef struct {
+    const char	*UIC_specific;
+    const char	*UIC_launcher;
+    const char	*UIC_font;	/* (a font's name, as the asm's) */
+    Boolean	UIC_hasTaskbar;
+    Boolean	UIC_disBGRender;
+} UICombo;
+
+#if ERROR_CHECK
+#define MOTIF_STR	"motifec.geo"
+#define ISUI_STR	"isuiec.geo"
+#define GEOMANAGER_STR	"EC GeoManager"
+#define ISDESK_STR	"EC ISDesk"
+#else
+#define MOTIF_STR	"motif.geo"
+#define ISUI_STR	"isui.geo"
+#define GEOMANAGER_STR	"GeoManager"
+#define ISDESK_STR	"ISDesk"
+#endif
+
+static const UICombo uicombos[] = {
+    { MOTIF_STR, GEOMANAGER_STR, "Berkeley", FALSE, FALSE },	/* MOTIF */
+    { ISUI_STR, ISDESK_STR, "Esquire", TRUE, TRUE },		/* ISUI */
+    { MOTIF_STR, ISDESK_STR, "Berkeley", TRUE, TRUE }		/* REDUX */
+};
+
+/***********************************************************************
+ *		SetUIOptions
+ ***********************************************************************
+ * The ini file's entries of a look and feel (ConfigUICombo): the
+ * specific UI, the launcher, the fonts, the task bar and the field's
+ * background.
+ */
+static void SetUIOptions(word combo)
+{
+    const UICombo *c;
+
+    if (combo >= sizeof(uicombos) / sizeof(uicombos[0]))
+	return;
+    c = &uicombos[combo];
+    InitFileWriteString(configUICategory, specificKey, c->UIC_specific);
+    InitFileWriteString("uiFeatures", "defaultLauncher", c->UIC_launcher);
+    InitFileWriteString(configUICategory, "fontid", c->UIC_font);
+    InitFileWriteString(configUICategory, "editableTextFontID",
+			c->UIC_font);
+    InitFileWriteString("system", "editableTextFontID", c->UIC_font);
+    InitFileWriteBoolean(optionsCatString, "taskBarEnabled",
+			 c->UIC_hasTaskbar);
+    InitFileWriteBoolean(configUICategory, "backgroundDisabledOnField",
+			 c->UIC_disBGRender);
+}
+
+/***********************************************************************
+ *		ConfigUIDialogApply
+ ***********************************************************************
+ * A new look and feel (or new file manager options) resets the state
+ * files once; the sections apply their options; then the keyboard
+ * accelerator mode and the state files' reset after a crash.
+ */
+@method ConfigUIDialogClass, MSG_GEN_APPLY
+{
+    MemHandle blk = OptrToHandle(oself);
+    Boolean doReset = FALSE;
+    word b;
+
+    (void) pself;
+    if (@call CUI_OBJ(blk, @UIList)::MSG_GEN_ITEM_GROUP_IS_MODIFIED()) {
+	word sel = @call CUI_OBJ(blk, @UIList)::
+	    MSG_GEN_ITEM_GROUP_GET_SELECTION();
+
+	if (sel != GIGS_NONE)
+	    SetUIOptions(sel);
+	doReset = TRUE;
+    } else if (@call CUI_OBJ(blk, @FileMgrOptions)::
+	       MSG_GEN_BOOLEAN_GROUP_GET_MODIFIED_BOOLEANS())
+	doReset = TRUE;
+    if (doReset)
+	InitFileWriteBoolean(configUICategory, forceResetKey, TRUE);
+
+    @call CUI_OBJ(blk, @AppSettings)::MSG_GEN_APPLY();
+    @call CUI_OBJ(blk, @ExpressSettings)::MSG_GEN_APPLY();
+    @call CUI_OBJ(blk, @InterfaceSettings)::MSG_GEN_APPLY();
+    @call CUI_OBJ(blk, @AdvancedSettings)::MSG_GEN_APPLY();
+    @call CUI_OBJ(blk, @DriveSettings)::MSG_GEN_APPLY();
+    @call CUI_OBJ(blk, @AppearanceSettings)::MSG_GEN_APPLY();
+
+    /* accelerators on unless "Turn Off Keyboard Accelerators" */
+    b = @call CUI_OBJ(blk, @UIOptions1)::
+	MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    b = (b ^ (UIWO_KBD_NAVIGATION << 8)) & (UIWO_KBD_NAVIGATION << 8);
+    InitFileWriteBoolean(configUICategory, kbdAccModeKey, b != 0);
+
+    b = @call CUI_OBJ(blk, @AdvancedOptionsList)::
+	MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    InitFileWriteBoolean(configUICategory, resetKey,
+			 (b & CUIA_AUTO_RESET) != 0);
+
+    @callsuper();
+}
+
+/* ---------------------------------------------------------------------
+ *	The UI colors
+ * ------------------------------------------------------------------- */
+
+static const char motifOptsCategory[] = "motif options";
+static const char *const colorKeys[CUIC_COUNT] = {
+    "activeTitleBarColor", "titleBarGradient", "darkColor", "lightColor",
+    "fileMgrColor", "helpbgColor", "selectColor"
+};
+
+/* the schemes' colors, by ConfigUIColor (the order of SchemeStrings) */
+static const Color defaultColorLists[PUIDCS_COUNT][CUIC_COUNT] = {
+    /* Motif */
+    { C_DARK_GRAY, C_DARK_GRAY, C_DARK_GRAY, C_LIGHT_GRAY, C_WHITE,
+      C_WHITE, C_DARK_GRAY },
+    /* ISUI */
+    { C_BLUE, C_BLUE, C_DARK_GRAY, C_LIGHT_GRAY, C_WHITE, C_LIGHT_GRAY,
+      C_BLUE },
+    /* Cyan */
+    { C_BLACK, C_BLACK, C_BLACK, C_CYAN, C_WHITE, C_WHITE, C_DARK_GRAY },
+    /* Earth */
+    { C_R2_G3_B2, C_R2_G3_B2, C_DARK_GRAY, C_LIGHT_GRAY, C_R2_G3_B3,
+      C_R5_G5_B4, C_DARK_GRAY },
+    { 113, 194, 114, 163, 162, 248, 114 },	/* Merlot */
+    { 43, 41, 8, 27, 15, 253, 43 },		/* Corporate */
+    { 46, 95, 47, 132, 30, 254, 47 },		/* Forest */
+    { 191, 112, 154, 247, 240, 254, 154 },	/* Sedona */
+    { 24, 20, 19, 27, 7, 25, 20 },		/* Stainless */
+    { 0, 0, 0, 30, 15, 15, 0 },			/* Contrast */
+    { 48, 41, 46, 140, 183, 146, 78 },		/* Ocean */
+    { 9, 11, 8, 69, 177, 146, 87 },		/* Blue Sky */
+    { 0, 2, 8, 60, 133, 254, 24 },		/* Emerald City */
+    { 3, 10, 8, 61, 133, 254, 25 },		/* Teal */
+    { 0, 99, 8, 62, 134, 254, 51 },		/* Swimming Pool */
+    { 48, 15, 19, 28, 27, 7, 99 },		/* Grey Sky */
+    { 160, 211, 24, 211, 203, 254, 155 },	/* Cuppa Joe */
+    { 185, 7, 24, 27, 205, 254, 192 },		/* Grey & Red */
+    { 67, 8, 8, 25, 27, 254, 60 },		/* Grey & Green */
+    /* Meadows */
+    { 8, 8, C_DARK_GRAY, C_LIGHT_GRAY, C_WHITE, 254, 135 }
+};
+#define defaultMotifColors	defaultColorLists[PUIDCS_DEFAULT]
+
+/* the ini file's color of an area (else Motif's default) */
+static Color GetINIColor(word area)
+{
+    word c = defaultMotifColors[area];
+
+    (void) InitFileReadInteger(motifOptsCategory, colorKeys[area], &c);
+    return (Color) c;
+}
+
+/* the color of an area: the user's, else the ini file's */
+static Color GetCurrentColor(word area)
+{
+    Color c = configUIColors[area];
+
+    return c != C_UNUSED_0 ? c : GetINIColor(area);
+}
+
+/***********************************************************************
+ *		PrefUICDialogPostApply
+ ***********************************************************************
+ * After the apply: the colors the user changed to the ini file.
+ */
+@method ConfigUIDialogClass, MSG_GEN_POST_APPLY
+{
+    word i;
+
+    (void) pself;
+    for (i = 0; i < CUIC_COUNT; i++)
+	if (configUIColors[i] != C_UNUSED_0 &&
+	    configUIColors[i] != GetINIColor(i))
+	    InitFileWriteInteger(motifOptsCategory, colorKeys[i],
+				 configUIColors[i]);
+    @callsuper();
+}
+
+/* the area selected in AreaList (GIGS_NONE if none) */
+static word GetSelectedArea(MemHandle blk)
+{
+    return @call CUI_OBJ(blk, @AreaList)::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+}
+
+/* the color selector shows a color (an index) */
+static void UpdateColor(MemHandle blk, Color c)
+{
+    ColorQuad q;
+
+    q.CQ_redOrIndex = c;
+    q.CQ_info = CF_INDEX;
+    q.CQ_green = 0;
+    q.CQ_blue = 0;
+    @call CUI_OBJ(blk, @ColorList)::MSG_COLOR_SELECTOR_UPDATE_COLOR(q, FALSE);
+}
+
+/***********************************************************************
+ *		PrefUICDialogAreaChanged
+ ***********************************************************************
+ * Another area: the color selector shows its color.
+ */
+@method ConfigUIDialogClass, MSG_CUID_AREA_CHANGED
+{
+    (void) pself; (void) numSelections; (void) stateFlags;
+    if (selection >= CUIC_COUNT)
+	return;
+    UpdateColor(OptrToHandle(oself), GetCurrentColor(selection));
+}
+
+/* the font of the specific UI selected: Berkeley, ISUI's 555 */
+static FontID GetSPUIFont(MemHandle blk)
+{
+    return @call CUI_OBJ(blk, @UIList)::MSG_GEN_ITEM_GROUP_GET_SELECTION() ==
+	CUIC_ISUI ? (FontID) 555 : FID_BERKELEY;
+}
+
+static void UpdateSampleFont(MemHandle blk);
+
+/***********************************************************************
+ *		PrefUICDialogSPUIChanged
+ ***********************************************************************
+ * Another look and feel: the sample redrawn, the font sample in its
+ * font.
+ */
+@method ConfigUIDialogClass, MSG_CUID_SPUI_CHANGED
+{
+    MemHandle blk = OptrToHandle(oself);
+
+    (void) pself; (void) selection; (void) numSelections; (void) stateFlags;
+    @call CUI_OBJ(blk, @ColorSample)::MSG_VIS_REDRAW_ENTIRE_OBJECT();
+    UpdateSampleFont(blk);
+}
+
+/***********************************************************************
+ *		PrefUICSetDefaultColor
+ ***********************************************************************
+ * A scheme chosen: its colors, the first area selected and shown.
+ */
+@method ConfigUIDialogClass, MSG_CUID_SET_DEFAULT_COLORS
+{
+    word i;
+
+    (void) pself; (void) numSelections; (void) stateFlags;
+    if (selection == GIGS_NONE || selection >= PUIDCS_COUNT)
+	return;
+    for (i = 0; i < CUIC_COUNT; i++)
+	configUIColors[i] = defaultColorLists[selection][i];
+    @call CUI_OBJ(OptrToHandle(oself), AreaList)::
+	MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+    @call oself::MSG_CUID_AREA_CHANGED(0, 1, 0);
+}
+
+/***********************************************************************
+ *		PrefUICDialogInit
+ ***********************************************************************
+ * No colors on a monochrome display; no 18 point font on a field lower
+ * than 600 pixels.
+ */
+@method ConfigUIDialogClass, MSG_PREF_INIT
+{
+    MemHandle blk = OptrToHandle(oself);
+    GenReturnParams field;
+    Rectangle r;
+
+    (void) pself;
+    if (DisplayClassOf() <= DC_GRAY_1)
+	@call CUI_OBJ(blk, @ColorGroup)::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    /* (the field's window: Port32 answers MSG_SPEC_P32_GUP_QUERY, the
+     * asm's GUQT_FIELD query with the window in bp) */
+    memset(&field, 0, sizeof(field));
+    if (@call GeodeGetAppObject(0)::MSG_SPEC_P32_GUP_QUERY(&field,
+							    GUQT_FIELD)
+	&& field.GRP_bp) {
+	WinGetWinScreenBounds((WindowHandle) field.GRP_bp, &r);
+	if ((word) (r.R_bottom - r.R_top + 1) < 600)
+	    @call CUI_OBJ(blk, @FSL18)::MSG_GEN_SET_NOT_ENABLED(
+		VUM_DELAYED_VIA_APP_QUEUE);
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		ConfigUICColorSelectorStateChanged
+ ***********************************************************************
+ * Changed if a color the user picked is not the ini file's.
+ */
+@method ConfigUICColorSelectorClass, MSG_PREF_HAS_STATE_CHANGED
+{
+    word i;
+
+    (void) pself;
+    for (i = 0; i < CUIC_COUNT; i++)
+	if (configUIColors[i] != C_UNUSED_0 &&
+	    configUIColors[i] != GetINIColor(i))
+	    return TRUE;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		ConfigUICColorSelectorReset
+ ***********************************************************************
+ * The user's colors forgotten; the selected area's color the ini
+ * file's.
+ */
+@method ConfigUICColorSelectorClass, MSG_GEN_RESET
+{
+    word i, area;
+
+    (void) pself;
+    for (i = 0; i < CUIC_COUNT; i++)
+	configUIColors[i] = C_UNUSED_0;
+    @callsuper();
+    area = GetSelectedArea(OptrToHandle(oself));
+    if (area != GIGS_NONE && area < CUIC_COUNT)
+	UpdateColor(OptrToHandle(oself), GetINIColor(area));
+}
+
+/***********************************************************************
+ *		ConfigUICColorChanged
+ ***********************************************************************
+ * The user picked a color: an index is the selected area's (the sample
+ * redrawn); a scheme it is not part of is no longer selected.
+ */
+@method ConfigUICColorSelectorClass, MSG_COLOR_SELECTOR_SET_COLOR
+{
+    MemHandle blk = OptrToHandle(oself);
+    word area, scheme;
+
+    (void) pself;
+    @callsuper();
+    if (!indeterminateFlag && colorQuad.CQ_info == CF_INDEX) {
+	area = GetSelectedArea(blk);
+	if (area == GIGS_NONE || area >= CUIC_COUNT)
+	    return;
+	configUIColors[area] = colorQuad.CQ_redOrIndex;
+	@call CUI_OBJ(blk, @ColorSample)::MSG_VIS_REDRAW_ENTIRE_OBJECT();
+	scheme = @call CUI_OBJ(blk, @SchemesList)::
+	    MSG_GEN_ITEM_GROUP_GET_SELECTION();
+	if (scheme == GIGS_NONE || scheme >= PUIDCS_COUNT ||
+	    colorQuad.CQ_redOrIndex == defaultColorLists[scheme][area])
+	    return;
+    }
+    @call CUI_OBJ(blk, @SchemesList)::
+	MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(TRUE);
+}
+
+/* ---------------------------------------------------------------------
+ *	PrefColorsSampleClass: a window in the colors
+ * ------------------------------------------------------------------- */
+
+#define TITLE_BAR_POINTSIZE	10
+#define TITLE_BAR_INSET		2
+#define TITLE_BAR_HEIGHT	16
+#define TITLE_BAR_TEXT_Y_OFFSET	(TITLE_BAR_INSET + 2)
+#define TITLE_BAR_RIGHT_INSET	0
+#define BUTTON_WIDTH		10
+#define BUTTON_HEIGHT		10
+#define BUTTON_INSET		3
+#define WINDOW_TOP		(TITLE_BAR_HEIGHT + TITLE_BAR_INSET + 2)
+#define WINDOW_INSET		3
+#define HELP_TOP		12
+#define HELP_WIDTH		50
+#define HELP_RIGHT		(BUTTON_WIDTH + BUTTON_INSET + 5)
+#define SELECTION_INSET		(WINDOW_INSET + 5)
+#define SELECTION_HEIGHT	TITLE_BAR_HEIGHT
+#define SELECTION_ADDED_WIDTH	6
+
+/* a WBFixed as the asm's: 8 bits of fraction */
+typedef sdword WBFix;
+
+typedef struct {
+    WBFix	CAS_cur;
+    WBFix	CAS_step;
+} CurAndStep;
+
+/* the start and the step of a color component over the width */
+static void CalcStep(CurAndStep *cas, byte start, byte end, sword width)
+{
+    WWFixedAsDWord step = 0;
+    sword diff = (sword) end - (sword) start;
+
+    cas->CAS_cur = (WBFix) start << 8;
+    if (diff != 0 && width != 0)
+	step = GrSDivWWFixed((WWFixedAsDWord) ((sdword) diff << 16),
+			     (WWFixedAsDWord) ((sdword) width << 16));
+    /* rndwwbf: the lower byte of the fraction rounds (0x80 up but for a
+     * negative value) */
+    if ((step & 0xff) > 0x80 || ((step & 0xff) == 0x80 && (sdword) step >= 0))
+	step += 0x100;
+    cas->CAS_step = (sdword) step >> 8;
+}
+
+/* the title bar in a gradient from one color to the other */
+static void DrawGradient(GStateHandle gstate, const Rectangle *b,
+			 Color from, Color to)
+{
+    RGBColorAsDWord c1 = GrMapColorIndex(gstate, from);
+    RGBColorAsDWord c2 = GrMapColorIndex(gstate, to);
+    CurAndStep red, green, blue;
+    sword width = b->R_right - b->R_left, x;
+
+    CalcStep(&red, RGB_RED(c1), RGB_RED(c2), width);
+    CalcStep(&green, RGB_GREEN(c1), RGB_GREEN(c2), width);
+    CalcStep(&blue, RGB_BLUE(c1), RGB_BLUE(c2), width);
+    for (x = b->R_left + TITLE_BAR_INSET;
+	 (word) x <= (word) (b->R_right - TITLE_BAR_RIGHT_INSET); x++) {
+	sword top = b->R_top + TITLE_BAR_INSET;
+
+	GrSetAreaColor(gstate, CF_RGB, (byte) (red.CAS_cur >> 8),
+		       (byte) (green.CAS_cur >> 8), (byte) (blue.CAS_cur >> 8));
+	GrFillRect(gstate, x, top, x + 2, top + TITLE_BAR_HEIGHT);
+	red.CAS_cur += red.CAS_step;
+	green.CAS_cur += green.CAS_step;
+	blue.CAS_cur += blue.CAS_step;
+    }
+}
+
+/***********************************************************************
+ *		PrefColorsSampleDraw
+ ***********************************************************************
+ * A window in the colors chosen: its title bar (in a gradient if the
+ * two colors differ), the close button, the folder, a help box and a
+ * selection.
+ */
+@method PrefColorsSampleClass, MSG_VIS_DRAW
+{
+    MemHandle blk = OptrToHandle(oself);
+    Rectangle b;
+    Color title, title2;
+    const char *s;
+    sword ax, bx, cx, dx;
+    word w;
+    Boolean isui;
+
+    (void) pself; (void) drawFlags;
+    b = ((VisInstance *) ObjDerefVis(oself))->VI_bounds;
+    GrSaveState(gstate);
+    isui = @call CUI_OBJ(blk, @UIList)::MSG_GEN_ITEM_GROUP_GET_SELECTION() ==
+	CUIC_ISUI;
+
+    GrSetAreaColor(gstate, CF_INDEX, GetCurrentColor(CUIC_LIGHT_ITEMS), 0,
+		   0);
+    GrFillRect(gstate, b.R_left, b.R_top, b.R_right, b.R_bottom);
+
+    /* the title bar */
+    title = GetCurrentColor(CUIC_TITLE_BARS);
+    GrSetAreaColor(gstate, CF_INDEX, title, 0, 0);
+    title2 = GetCurrentColor(CUIC_TITLE_BAR_GRADIENT);
+    if (title2 != title)
+	DrawGradient(gstate, &b, title, title2);
+    else
+	GrFillRect(gstate, b.R_left + TITLE_BAR_INSET,
+		   b.R_top + TITLE_BAR_INSET,
+		   b.R_right - TITLE_BAR_RIGHT_INSET,
+		   b.R_top + TITLE_BAR_INSET + TITLE_BAR_HEIGHT);
+    GrSetTextColor(gstate, CF_INDEX, C_WHITE, 0, 0);
+    GrSetFont(gstate, GetSPUIFont(blk), (WWFixedAsDWord) TITLE_BAR_POINTSIZE << 16);
+    s = LMemDeref(CUI_OBJ(blk, @SampleText));
+    w = GrTextWidth(gstate, s, 0);
+    ax = b.R_left + TITLE_BAR_INSET * 2;
+    if (isui)
+	/* (centered between the inset and the button) */
+	ax += (word) (b.R_right - ax - BUTTON_WIDTH - w) >> 1;
+    bx = b.R_top + TITLE_BAR_TEXT_Y_OFFSET;
+    if (!isui)
+	GrSetTextStyle(gstate, TS_BOLD, 0);
+    GrDrawText(gstate, ax, bx, s, 0);
+    GrSetTextStyle(gstate, 0, TS_BOLD);
+
+    /* the light edges of the window */
+    GrSetLineColor(gstate, CF_INDEX, C_WHITE, 0, 0);
+    GrDrawHLine(gstate, b.R_left, b.R_top, b.R_right);
+    GrDrawVLine(gstate, b.R_left, b.R_top, b.R_bottom);
+
+    /* the close button */
+    GrSetAreaColor(gstate, CF_INDEX, C_LIGHT_GRAY, 0, 0);
+    cx = b.R_right - BUTTON_INSET;
+    ax = cx - BUTTON_WIDTH;
+    bx = b.R_top + BUTTON_INSET;
+    dx = bx + BUTTON_HEIGHT;
+    GrFillRect(gstate, ax, bx, cx, dx);
+    GrDrawHLine(gstate, ax, bx, cx);
+    GrDrawVLine(gstate, ax, bx, dx);
+    GrSetLineColor(gstate, CF_INDEX, GetCurrentColor(CUIC_DARK_ITEMS), 0, 0);
+    GrDrawVLine(gstate, cx, bx, dx);
+    GrDrawHLine(gstate, ax, dx, cx);
+    /* the dark right edge of the window */
+    GrDrawVLine(gstate, b.R_right, b.R_top, b.R_bottom);
+
+    /* the folder */
+    GrSetAreaColor(gstate, CF_INDEX, GetCurrentColor(CUIC_FILE_MGR), 0, 0);
+    GrFillRect(gstate, b.R_left + WINDOW_INSET, b.R_top + WINDOW_TOP,
+	       b.R_right - WINDOW_INSET, b.R_bottom);
+
+    /* the help box */
+    GrSetLineColor(gstate, CF_INDEX, GetCurrentColor(CUIC_LIGHT_ITEMS), 0,
+		   0);
+    GrSetAreaColor(gstate, CF_INDEX, GetCurrentColor(CUIC_HELP_BG), 0, 0);
+    cx = b.R_right - HELP_RIGHT;
+    ax = cx - HELP_WIDTH;
+    bx = b.R_top + HELP_TOP;
+    GrFillRect(gstate, ax, bx, cx, b.R_bottom);
+    GrDrawRect(gstate, ax, bx, cx, b.R_bottom);
+
+    /* the selection */
+    GrSetAreaColor(gstate, CF_INDEX, GetCurrentColor(CUIC_SELECTIONS), 0,
+		   0);
+    s = LMemDeref(CUI_OBJ(blk, @SelectionSampleText));
+    w = GrTextWidth(gstate, s, 0) + SELECTION_ADDED_WIDTH;
+    bx = b.R_top + WINDOW_TOP + 4;
+    dx = bx + SELECTION_HEIGHT;
+    ax = b.R_left + SELECTION_INSET;
+    cx = ax + w;
+    GrFillRect(gstate, ax, bx, cx, dx);
+    GrDrawText(gstate, ax + SELECTION_ADDED_WIDTH / 2, bx + 2, s, 0);
+    GrRestoreState(gstate);
+}
+
+/***********************************************************************
+ *		PrefColorsSampleRecalcSize
+ ***********************************************************************
+ * Always its fixed size.
+ */
+@method PrefColorsSampleClass, MSG_VIS_RECALC_SIZE
+{
+    (void) pself; (void) width; (void) height;
+    return MAKE_SIZE_DWORD(PREF_COLORS_SAMPLE_WIDTH,
+			   PREF_COLORS_SAMPLE_HEIGHT);
+}
+
+/* ---------------------------------------------------------------------
+ *	ConfigUIFontAreaClass: the font sizes of the areas
+ * ------------------------------------------------------------------- */
+
+typedef struct {
+    const char	*FA_category;
+    const char	*FA_key;
+    word	FA_default;
+    FontID	FA_font;	/* 0: the specific UI's */
+} FontArea;
+
+static const FontArea fontAreas[CUIFA_COUNT] = {
+    { "ui", "fontsize", 10, 0 },		/* menus and dialogs */
+    { "ui", "editableTextFontsize", 10, 0 },	/* editable text */
+    { "file manager", "fontsize", 9, FID_UNIVERSITY }	/* folders */
+};
+
+/* the ini file's font size of an area */
+static word GetINIFontSize(word area)
+{
+    word v = fontAreas[area].FA_default;
+
+    (void) InitFileReadInteger(fontAreas[area].FA_category,
+			       fontAreas[area].FA_key, &v);
+    return v;
+}
+
+/* the font sample in the selected area's font (asm: on its whole
+ * text) */
+static void UpdateSampleFont(MemHandle blk)
+{
+    word area = @call CUI_OBJ(blk, @FontSizeArea)::
+	MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    FontID f = area < CUIFA_COUNT ? fontAreas[area].FA_font : 0;
+
+    if (!f)
+	f = GetSPUIFont(blk);
+    @call CUI_OBJ(blk, @FontSample)::MSG_VIS_TEXT_SET_FONT_ID(f,
+						TEXT_ADDRESS_PAST_END, 0);
+}
+
+/* the font sample in a point size (asm: on its whole text) */
+static void UpdateSampleSize(MemHandle blk, word size)
+{
+    WWFixed ps;
+
+    ps.WWF_frac = 0;
+    ps.WWF_int = size;
+    @call CUI_OBJ(blk, @FontSample)::MSG_VIS_TEXT_SET_POINT_SIZE(ps,
+						TEXT_ADDRESS_PAST_END, 0);
+}
+
+/***********************************************************************
+ *		ConfigUIFontAreaFontAreaChanged
+ ***********************************************************************
+ * Another area: its size (the user's, else the ini file's) selected,
+ * the sample in its font and size.
+ */
+@method ConfigUIFontAreaClass, MSG_CUIFA_FONT_AREA_CHANGED
+{
+    MemHandle blk = OptrToHandle(oself);
+    word size;
+
+    (void) pself; (void) numSelections; (void) stateFlags;
+    if (selection >= CUIFA_COUNT)
+	return;
+    size = configUIFontSizes[selection];
+    if (!size)
+	size = GetINIFontSize(selection);
+    @call CUI_OBJ(blk, @FontSizeList)::
+	MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(size, FALSE);
+    UpdateSampleFont(blk);
+    UpdateSampleSize(blk, size);
+}
+
+/***********************************************************************
+ *		ConfigUIFontAreaFontSizeChanged
+ ***********************************************************************
+ * The user picked a size: the selected area's.
+ */
+@method ConfigUIFontAreaClass, MSG_CUIFA_FONT_SIZE_CHANGED
+{
+    word area = ((GenItemGroupInstance *) ObjDerefGen(oself))->GIGI_selection;
+
+    (void) pself; (void) numSelections; (void) stateFlags;
+    if (area < CUIFA_COUNT)
+	configUIFontSizes[area] = selection;
+    UpdateSampleSize(OptrToHandle(oself), selection);
+}
+
+/***********************************************************************
+ *		ConfigUIFontAreaReset
+ ***********************************************************************
+ * The user's sizes forgotten; the area shown again.
+ */
+@method ConfigUIFontAreaClass, MSG_GEN_RESET
+{
+    word i;
+
+    (void) pself;
+    @callsuper();
+    for (i = 0; i < CUIFA_COUNT; i++)
+	configUIFontSizes[i] = 0;
+    @call oself::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(FALSE);
+}
+
+/***********************************************************************
+ *		ConfigUIFontAreaApply
+ ***********************************************************************
+ * The sizes the user picked to the ini file.
+ */
+@method ConfigUIFontAreaClass, MSG_GEN_APPLY
+{
+    word i;
+
+    (void) pself;
+    @callsuper();
+    for (i = 0; i < CUIFA_COUNT; i++)
+	if (configUIFontSizes[i])
+	    InitFileWriteInteger(fontAreas[i].FA_category,
+				 fontAreas[i].FA_key, configUIFontSizes[i]);
+}
+
+/***********************************************************************
+ *		ConfigUIFontAreaGetRebootInfo
+ ***********************************************************************
+ * A new font size needs a restart.
+ */
+@method ConfigUIFontAreaClass, MSG_PREF_GET_REBOOT_INFO
+{
+    (void) pself;
+    if (configUIFontSizes[CUIFA_MENUS] | configUIFontSizes[CUIFA_EDITABLE] |
+	configUIFontSizes[CUIFA_FOLDERS])
+	return @ConfigUIFontRebootString;
+    return NullOptr;
+}
+
+/* ---------------------------------------------------------------------
+ *	ConfigUICSchemeListClass: the color schemes
+ * ------------------------------------------------------------------- */
+
+/* the scheme's name (SchemeStrings, locked) */
+static const char *SchemeName(word i)
+{
+    optr names[PUIDCS_COUNT];
+
+    names[0] = @SLDI1; names[1] = @SLDI2; names[2] = @SLDI3;
+    names[3] = @SLDI4; names[4] = @SLDI5; names[5] = @SLDI6;
+    names[6] = @SLDI7; names[7] = @SLDI8; names[8] = @SLDI9;
+    names[9] = @SLDI10; names[10] = @SLDI11; names[11] = @SLDI12;
+    names[12] = @SLDI13; names[13] = @SLDI14; names[14] = @SLDI15;
+    names[15] = @SLDI16; names[16] = @SLDI17; names[17] = @SLDI18;
+    names[18] = @SLDI19; names[19] = @SLDI20;
+    return LMemDeref(names[i]);
+}
+
+/***********************************************************************
+ *		ConfigUICInitSchemeList
+ ***********************************************************************
+ * The schemes: all of them, 3 on a display of 16 colors or less.
+ */
+@method ConfigUICSchemeListClass, MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY
+{
+    (void) pself;
+    @call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(
+	DisplayClassOf() > DC_COLOR_4 ? PUIDCS_COUNT : 3);
+}
+
+/***********************************************************************
+ *		ConfigUICFindSchemeItem
+ ***********************************************************************
+ * The scheme of a name (no case; only its length if ignoreCase, the
+ * asm's bp); FALSE if found (the asm's carry).
+ */
+@method ConfigUICSchemeListClass, MSG_PREF_DYNAMIC_LIST_FIND_ITEM
+{
+    word i, len = ignoreCase ? (word) strlen(str) : 0;
+    Boolean found = FALSE;
+
+    (void) pself;
+    MemLock(OptrToHandle(@SLDI1));
+    /* asm: the loop counted the string's segment (or length) */
+    for (i = 0; i < PUIDCS_COUNT; i++)
+	if (LocalCmpStringsNoCase(SchemeName(i), str, len) == 0) {
+	    found = TRUE;
+	    break;
+	}
+    MemUnlock(OptrToHandle(@SLDI1));
+    *itemPtr = found ? i : 0;
+    return !found;
+}
+
+/***********************************************************************
+ *		ConfigUICGetSchemeMoniker
+ ***********************************************************************
+ * A scheme's name.
+ */
+@method ConfigUICSchemeListClass, MSG_PREF_ITEM_GROUP_GET_ITEM_MONIKER
+{
+    const char *n;
+    word len;
+
+    (void) pself;
+    if (identifier >= PUIDCS_COUNT || !bufSize)
+	return 0;
+    MemLock(OptrToHandle(@SLDI1));
+    n = SchemeName(identifier);
+    len = (word) strlen(n);
+    if (len >= bufSize)
+	len = bufSize - 1;
+    memcpy(buffer, n, len);
+    buffer[len] = 0;
+    MemUnlock(OptrToHandle(@SLDI1));
+    return len;
+}
+
+/* ---------------------------------------------------------------------
+ *	SectionsPrefClass: the section tabs
+ * ------------------------------------------------------------------- */
+
+/***********************************************************************
+ *		SectionsPrefChanged
+ ***********************************************************************
+ * Changed if a section was changed when the tabs switched.
+ */
+@method SectionsPrefClass, MSG_PREF_HAS_STATE_CHANGED
+{
+    return pself->SPI_changed != 0;
+}
+
+/***********************************************************************
+ *		SectionsPrefSectionChanged
+ ***********************************************************************
+ * Another tab: its section usable, the others not (whether one of them
+ * was changed remembered).
+ */
+@method SectionsPrefClass, MSG_SP_SECTION_CHANGED
+{
+    MemHandle blk = OptrToHandle(oself);
+    optr sections[CUIS_COUNT];
+    word i;
+
+    (void) numSelections; (void) stateFlags;
+    sections[CUIS_APPLICATIONS] = CUI_OBJ(blk, @AppSettings);
+    sections[CUIS_EXPRESS_MENU] = CUI_OBJ(blk, @ExpressSettings);
+    sections[CUIS_INTERFACE] = CUI_OBJ(blk, @InterfaceSettings);
+    sections[CUIS_ADVANCED] = CUI_OBJ(blk, @AdvancedSettings);
+    sections[CUIS_FILE_MGRS] = CUI_OBJ(blk, @DriveSettings);
+    sections[CUIS_APPEARANCE] = CUI_OBJ(blk, @AppearanceSettings);
+    for (i = 0; i < CUIS_COUNT; i++) {
+	if (@call sections[i]::MSG_PREF_HAS_STATE_CHANGED()) {
+	    pself = ObjDerefPref(oself);
+	    pself->SPI_changed = TRUE;
+	}
+	if (i == selection)
+	    @call sections[i]::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+	else
+	    @call sections[i]::MSG_GEN_SET_NOT_USABLE(
+		VUM_DELAYED_VIA_APP_QUEUE);
+    }
+}
+
+/***********************************************************************
+ *		SectionsPrefReset
+ ***********************************************************************
+ * Nothing changed (the tab stays; the asm calls no superclass).
+ */
+@method SectionsPrefClass, MSG_GEN_RESET
+{
+    pself->SPI_changed = FALSE;
+}

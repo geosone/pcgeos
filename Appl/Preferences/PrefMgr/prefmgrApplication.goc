@@ -1,0 +1,309 @@
+/***********************************************************************
+ * prefmgrApplication.goc -- after prefmgrApplication.asm: the
+ * application object.  It scans the PREF directory for modules when
+ * attached and again when a module is added or removed (file change
+ * notification), frees the module when its dialog goes off the screen,
+ * and runs a module named by IACP.  (The express menu parts are the
+ * asm's USE_EXPRESS_MENU, the debug dialogs its GPC_ONLY: not built.)
+ ***********************************************************************/
+@include "prefmgrInt.goh"
+@include "prefmgrObjs.goh"
+
+/* (FileChangeNotificationType of file.def beyond FCNT_BATCH: the disk
+ * field is the StandardPath; the Port32 kernel does not send them) */
+#define FCNT_ADD_SP_DIRECTORY		9
+#define FCNT_DELETE_SP_DIRECTORY	10
+
+/* PrefMgrAppDetach: the module freed before the application goes */
+@extern method PrefMgrApplicationClass, MSG_META_DETACH
+{
+    GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_FILE_SYSTEM);
+    if (!moduleHandle) {
+	@callsuper();
+	return;
+    }
+    ObjInitDetach(MSG_META_DETACH, oself, callerID, caller);
+    ObjIncDetach(oself);
+    FreeModule(oself);
+    @callsuper();
+    ObjEnableDetach(oself);
+}
+
+/* PrefMgrAppLoadOptions: the features ([prefmgr] features) */
+@extern method PrefMgrApplicationClass, MSG_GEN_LOAD_OPTIONS
+{
+    word features;
+
+    if (!InitFileReadInteger(params->GOP_category, params->GOP_key,
+			     &features)) {
+	pself->GAI_appFeatures = features;
+	ObjMarkDirty(oself);
+    }
+}
+
+/*
+ * PrefMgrAppAttach: at the introductory level the primary in the middle
+ * and not movable; the modules scanned, the internal ones the features
+ * do not have hidden
+ */
+@extern method PrefMgrApplicationClass, MSG_META_ATTACH_OBJECT
+{
+    const struct {
+	PrefMgrFeatures flag;
+	optr object;
+    } internalModuleTable[] = {
+	{ PMF_INTERNAL_1, @TextTrigger },
+	{ PMF_INTERNAL_2, @ModemTrigger },
+	{ PMF_INTERNAL_3, @PrinterTrigger }
+    };
+    word i, features;
+
+    if (UserGetDefaultUILevel() == UIIL_INTRODUCTORY) {
+	SpecWinSizePair p;
+	word pct = PCT_25;
+
+	if (((UserGetDisplayType() >> 8) & DT_DISP_SIZE) !=
+	    (DS_STANDARD << DT_DISP_SIZE_OFFSET)) {
+	    pct = PCT_30;
+	}
+	p.SWSP_x = SWSS_RATIO | pct;
+	p.SWSP_y = SWSS_RATIO | pct;
+	@call PrefMgrPrimary::MSG_META_ADD_VAR_DATA(
+	    HINT_POSITION_WINDOW_AT_RATIO_OF_PARENT, sizeof(p), &p);
+	@call PrefMgrPrimary::MSG_META_ADD_VAR_DATA(HINT_NOT_MOVABLE, 0,
+						     NULL);
+    }
+    @callsuper();
+    @call oself::MSG_PREF_MGR_APPLICATION_SCAN_FOR_MODULES();
+    GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_FILE_SYSTEM);
+    pself = (PrefMgrApplicationInstance *) ObjDerefGen(oself);
+    features = pself->GAI_appFeatures;
+    for (i = 0; i < sizeof(internalModuleTable) /
+	     sizeof(internalModuleTable[0]); i++) {
+	if (!(features & internalModuleTable[i].flag)) {
+	    @send internalModuleTable[i].object::MSG_GEN_SET_NOT_USABLE(
+		VUM_DELAYED_VIA_APP_QUEUE);
+	}
+    }
+}
+
+/*
+ * PrefMgrAppScanForModules: the module triggers destroyed, the IDs of
+ * the PREF directory noted (for the file change notifications), the
+ * modules scanned anew
+ */
+@extern method PrefMgrApplicationClass,
+	MSG_PREF_MGR_APPLICATION_SCAN_FOR_MODULES
+{
+    EventHandle ev;
+    ChunkHandle ids, old;
+
+    /* (the built-in triggers are PrefTitledTriggers: they ignore it) */
+    ev = @record GenTriggerClass::MSG_GEN_DESTROY(VUM_DELAYED_VIA_APP_QUEUE,
+						  0);
+    @send PrefMgrDialogGroup::MSG_GEN_SEND_TO_CHILDREN(ev);
+    PrefMgrSetPath();
+    ids = FileGetCurrentPathIDs(OptrToHandle(oself));
+    ObjMarkDirty(oself);
+    pself = (PrefMgrApplicationInstance *) ObjDerefGen(oself);
+    old = pself->PMAI_pathIDs;
+    pself->PMAI_pathIDs = ids;
+    if (old) {
+	LMemFree(ConstructOptr(OptrToHandle(oself), old));
+    }
+    ScanForModulesLow();
+}
+
+/*
+ * PrefMgrAppForwardFileChangeToCurrentModule: a create, delete, rename
+ * or batch notification to the module's UI if the module is prefappl
+ * (its list of applications)
+ */
+static void
+ForwardFileChangeToCurrentModule(FileChangeNotificationType type,
+				 MemHandle data)
+{
+    char name[GEODE_NAME_SIZE + 1];
+
+    if (type != FCNT_CREATE && type != FCNT_DELETE && type != FCNT_RENAME &&
+	type != FCNT_BATCH) {
+	return;
+    }
+    if (!moduleHandle || !moduleUI) {
+	return;
+    }
+    (void) GeodeGetInfo(moduleHandle, GGIT_PERM_NAME_ONLY, name);
+    name[GEODE_NAME_SIZE] = '\0';
+    if (strncmp(name, "prefappl", GEODE_NAME_SIZE) != 0) {
+	return;
+    }
+    /* (the block is the notification's; the asm sent it on as it is) */
+    @send moduleUI::MSG_NOTIFY_FILE_CHANGE(type, data);
+}
+
+/* PrefMgrAppCheckIDIsOurs: the ID one of the PREF directory's? */
+static Boolean
+CheckIDIsOurs(optr app, FileID id, DiskHandle disk)
+{
+    ChunkHandle ids = ((PrefMgrApplicationInstance *) ObjDerefGen(app))->PMAI_pathIDs;
+    FilePathID *p, *end;
+
+    if (!ids) {
+	return FALSE;
+    }
+    p = LMemDeref(ConstructOptr(OptrToHandle(app), ids));
+    end = (FilePathID *) ((byte *) p +
+			  LMemGetChunkSize(ConstructOptr(OptrToHandle(app),
+							 ids)));
+    for (; p < end; p++) {
+	if (p->FPID_id == id && p->FPID_disk == disk) {
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/* PrefMgrAppCheckModuleCB: the file one of the modules? */
+static Boolean _pascal
+CheckModuleCB(void *element, void *enumData)
+{
+    /* (the asm took a module whose ID's high word or low word was the
+     * file's -- and its HugeArrayEnum lost the low word -- for it) */
+    return ((const PrefModuleElement *) element)->PME_fileID ==
+	*(const FileID *) enumData;
+}
+
+/* PrefMgrAppCheckModuleIDs: a module's file? (any disk) */
+static Boolean
+CheckModuleIDs(FileID id)
+{
+    return HugeArrayEnum(TocGetFileHandle(), moduleArray, CheckModuleCB, 0,
+			 (dword) -1, &id);
+}
+
+/* PrefMgrAppNotifyFileChangeLow: does the change call for a rescan? */
+static Boolean
+NotifyFileChangeLow(optr app, FileChangeNotificationType type,
+		    DiskHandle disk, FileID id, const byte *data)
+{
+    switch ((word) type) {
+	case FCNT_CREATE:
+	    return CheckIDIsOurs(app, id, disk);
+	case FCNT_DELETE:
+	case FCNT_RENAME:
+	    return CheckModuleIDs(id);
+	case FCNT_ADD_SP_DIRECTORY:
+	case FCNT_DELETE_SP_DIRECTORY:
+	    return disk == SP_SYSTEM || disk == SP_TOP;
+	case FCNT_BATCH: {
+	    const FileChangeBatchNotificationData *b =
+		(const FileChangeBatchNotificationData *) data;
+	    const byte *p = (const byte *) b->FCBND_notifications;
+	    const byte *end = data + b->FCBND_end;
+
+	    while (p < end) {
+		const FileChangeBatchNotificationItem *it =
+		    (const FileChangeBatchNotificationItem *) p;
+
+		if (NotifyFileChangeLow(app, it->FCBNI_type, it->FCBNI_disk,
+					it->FCBNI_id, NULL)) {
+		    return TRUE;
+		}
+		p += (it->FCBNI_type <= FCNT_RENAME) ?
+		    sizeof(FileChangeBatchNotificationItem) :
+		    offsetof(FileChangeBatchNotificationItem, FCBNI_name);
+	    }
+	    return FALSE;
+	}
+	default:
+	    return FALSE;
+    }
+}
+
+/* PrefMgrAppNotifyFileChange: a rescan if a module came or went */
+@extern method PrefMgrApplicationClass, MSG_NOTIFY_FILE_CHANGE
+{
+    const byte *d;
+    Boolean rescan;
+
+    ForwardFileChangeToCurrentModule(notifyType, data);
+    d = MemLock(data);
+    if (notifyType == FCNT_BATCH) {
+	rescan = NotifyFileChangeLow(oself, notifyType, 0, 0, d);
+    } else {
+	const FileChangeNotificationData *n =
+	    (const FileChangeNotificationData *) d;
+
+	rescan = NotifyFileChangeLow(oself, notifyType, n->FCND_disk,
+				     n->FCND_id, d);
+    }
+    if (rescan) {
+	@send, forceQueue, checkDuplicate
+	    oself::MSG_PREF_MGR_APPLICATION_SCAN_FOR_MODULES();
+    }
+    MemUnlock(data);
+    @callsuper();
+}
+
+/*
+ * PrefMgrAppRemovingDisk: the asm freed the module if it kept its file
+ * open (GA_KEEP_FILE_OPEN) and the file was on the disk.  A Port32
+ * module is an image loaded whole, its file not kept open: nothing
+ * but the superclass.
+ */
+@extern method PrefMgrApplicationClass, MSG_META_REMOVING_DISK
+{
+    (void) pself;
+    @callsuper();
+}
+
+/* PrefMgrApplicationResolveVariant: Pref is GenApplication here */
+@extern method PrefMgrApplicationClass,
+	MSG_META_RESOLVE_VARIANT_SUPERCLASS
+{
+    (void) pself;
+    if (MasterOffset == word_offsetof(PrefBase, Pref_offset)) {
+	return (ClassStruct *) &GenApplicationClass;
+    }
+    return @callsuper();
+}
+
+/*
+ * PrefMgrAppVisibilityNotification: the module's dialog closed: the
+ * module freed (and the application quit if it was started for it)
+ */
+@extern method PrefMgrApplicationClass,
+	MSG_GEN_APPLICATION_VISIBILITY_NOTIFICATION
+{
+    (void) pself;
+    if (opening || obj != moduleUI) {
+	return;
+    }
+    @send, forceQueue oself::MSG_PREF_MGR_APPLICATION_FREE_MODULE();
+    if (singleModuleMode) {
+	@send, forceQueue oself::MSG_META_QUIT();
+    }
+}
+
+@extern method PrefMgrApplicationClass,
+	MSG_PREF_MGR_APPLICATION_FREE_MODULE
+{
+    (void) pself;
+    FreeModule(NullOptr);
+}
+
+/* PMAMetaIacpNewConnection: the module named by the data file */
+@extern method PrefMgrApplicationClass, MSG_META_IACP_NEW_CONNECTION
+{
+    AppLaunchBlock *alb;
+
+    @callsuper();
+    if (justLaunched) {
+	return;
+    }
+    alb = MemLock(appLaunchBlock);
+    if (alb->ALB_dataFile[0] != '\0') {
+	(void) SwitchToModuleByName(alb->ALB_dataFile);
+    }
+    MemUnlock(appLaunchBlock);
+}

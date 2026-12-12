@@ -1,0 +1,276 @@
+/***********************************************************************
+ * prefbgDialog.goc -- the dialog of the Background module
+ * (prefbgDialog.asm): it follows the clipboard (the paste trigger is
+ * enabled for a graphics string or text), pastes a graphics string of
+ * the clipboard into a new background file of USERDATA\BACKGRND under
+ * the name the user gives, and makes the field draw its background
+ * anew after an apply.  Port32/ABI.md 13cl.
+ ***********************************************************************/
+@include "prefbgInt.goh"
+@include "prefbgObjs.goh"
+#include <uDialog.h>
+#include <localize.h>
+
+static const GeodeToken backgroundFileToken = {
+    {'B', 'K', 'G', 'D'}, MANUFACTURER_ID_GEOWORKS
+};
+static const ProtocolNumber backgroundFileProtocol = {
+    BG_PROTO_MAJOR, BG_PROTO_MINOR
+};
+
+#define BG_VM_FLAGS (VMAF_USE_BLOCK_LEVEL_SYNCHRONIZATION | \
+		     VMAF_FORCE_DENY_WRITE)
+
+/* PrefBGResetField: the field draws its background anew */
+void PrefBGResetField(optr o)
+{
+    EventHandle ev = @record GenFieldClass::MSG_GEN_FIELD_RESET_BG();
+
+    (void) o;
+    @call GeodeGetAppObject(0)::MSG_GEN_GUP_CALL_OBJECT_OF_CLASS(ev);
+}
+
+/* the dialog follows the clipboard while it is open */
+@extern method PrefBGDialogClass, MSG_VIS_OPEN
+{
+    ClipboardAddToNotificationList(oself);
+    @callsuper();
+}
+
+@extern method PrefBGDialogClass, MSG_VIS_CLOSE
+{
+    ClipboardRemoveFromNotificationList(oself);
+    @callsuper();
+}
+
+@extern method PrefBGDialogClass, MSG_GEN_APPLY
+{
+    @callsuper();
+    PrefBGResetField(oself);
+}
+
+/* an error of the Strings resource, system modal */
+static word PrefBGDialog(optr s, CustomDialogBoxFlags flags,
+			 const char *arg)
+{
+    word r;
+
+    MemLock(OptrToHandle(s));
+    r = UserStandardDialog(NULL, NULL, NULL, (char *) arg,
+			   LMemDeref(s), flags);
+    MemUnlock(OptrToHandle(s));
+    return r;
+}
+
+static void PrefBGError(optr s)
+{
+    (void) PrefBGDialog(s, CDBF_SYSTEM_MODAL |
+	(CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+	(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET), NULL);
+}
+
+/*
+ * GoToBackgroundDir: USERDATA\BACKGRND the current directory, made if
+ * it is not there locally.  FALSE if that fails.
+ */
+static Boolean GoToBackgroundDir(void)
+{
+    DirPathInfo info;
+
+    FileSetStandardPath(SP_USER_DATA);
+    if (FileGetPathExtAttributes(BACKGROUND_DIR, FEA_PATH_INFO, &info,
+				 sizeof(info)) == 0 &&
+	(info & DPI_EXISTS_LOCALLY) &&
+	FileSetCurrentPath(0, BACKGROUND_DIR))
+	return TRUE;
+    if (FileCreateDir(BACKGROUND_DIR) != 0)
+	return FALSE;
+    return FileSetCurrentPath(0, BACKGROUND_DIR) != 0;
+}
+
+/*
+ * OverwriteVMFile: the file truncated.  In use: if it is the current
+ * background, the background goes back to none (the field lets go of
+ * the file) and the file is truncated then.  0 or the error.
+ */
+static VMFileHandle OverwriteVMFile(optr oself, char *name, word *err)
+{
+    VMFileHandle vf;
+    char cur[FILE_LONGNAME_BUFFER_SIZE];
+    word size;
+
+    vf = VMOpen(name, BG_VM_FLAGS, VMO_CREATE_TRUNCATE, 0);
+    if (vf)
+	return vf;
+    *err = ThreadGetError();
+    if (*err != VM_SHARING_DENIED)
+	return 0;
+    if (InitFileReadStringBuffer(BACKGROUND_CATEGORY, BACKGROUND_NAME_KEY,
+				 cur, sizeof(cur), &size) || !size ||
+	LocalCmpStrings(cur, name, 0) != 0)
+	return 0;
+    @call MOBJ(@ChooseBackgroundList)::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+								0, FALSE);
+    @call MOBJ(@ChooseBackgroundList)::MSG_META_SAVE_OPTIONS();
+    PrefBGResetField(oself);
+    vf = VMOpen(name, BG_VM_FLAGS, VMO_CREATE_TRUNCATE, 0);
+    if (!vf)
+	*err = ThreadGetError();
+    return vf;
+}
+
+/*
+ * PrefBGDialogCreateVMFile: the user names the file (until a name is
+ * given or the box is cancelled), the file is made (or overwritten on
+ * the user's word), with the background token and protocol and its map
+ * block for a graphics string of width x height.  0: nothing made.
+ */
+static VMFileHandle PrefBGDialogCreateVMFile(optr oself, Handle gstring,
+					     word width, word height,
+					     char *name)
+{
+    VMFileHandle vf;
+    VMBlockHandle map;
+    FieldBGMapBlock *m;
+    MemHandle mem;
+    Rectangle r;
+    word err;
+
+    for (;;) {
+	@call MOBJ(@BackgroundPasteFilename)::MSG_VIS_TEXT_SELECT_ALL();
+	if (UserDoDialog(MOBJ(@BackgroundPasteGetFilenameBox)) != IC_OK)
+	    return 0;
+	if (!@call MOBJ(@BackgroundPasteFilename)::MSG_VIS_TEXT_GET_ALL_PTR(name)) {
+	    PrefBGError(@noFilenameString);
+	    continue;
+	}
+	vf = VMOpen(name, BG_VM_FLAGS, VMO_CREATE_ONLY, 0);
+	if (vf)
+	    break;
+	err = ThreadGetError();
+	if (err == VM_SHARING_DENIED || err == VM_FILE_EXISTS) {
+	    word a = PrefBGDialog(@overwriteString,
+		(CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET), name);
+
+	    if (a == IC_NO)
+		continue;
+	    if (a != IC_YES)
+		return 0;
+	    vf = OverwriteVMFile(oself, name, &err);
+	    if (vf)
+		break;
+	}
+	PrefBGError(err == VM_SHARING_DENIED ? @sharingDeniedString :
+		    err == ERROR_SHORT_READ_WRITE ? @fullDiskString :
+		    @dosErrorString);
+	return 0;
+    }
+    (void) FileSetHandleExtAttributes(vf, FEA_TOKEN, &backgroundFileToken,
+				      sizeof(backgroundFileToken));
+    (void) FileSetHandleExtAttributes(vf, FEA_PROTOCOL,
+				      &backgroundFileProtocol,
+				      sizeof(backgroundFileProtocol));
+    map = VMAlloc(vf, sizeof(FieldBGMapBlock), 0);
+    VMSetMapBlock(vf, map);
+    m = VMLock(vf, map, &mem);
+    VMDirty(mem);
+    m->FBGMB_width = width;
+    m->FBGMB_height = height;
+    (void) GrGetGStringBounds(gstring, 0, 0, &r);
+    m->FBGMB_xOffset = r.R_left;
+    m->FBGMB_yOffset = r.R_top;
+    m->FBGMB_type = FBGFT_STANDARD_GSTRING;
+    m->FBGMB_data = 0;
+    VMUnlock(mem);
+    return vf;
+}
+
+/*
+ * PrefBGDialogPaste: a graphics string of the clipboard into a new
+ * background file (text there: an error); its name becomes the
+ * background, the list is built anew and shows it.
+ */
+@extern method PrefBGDialogClass, MSG_PREF_BG_DIALOG_PASTE
+{
+    ClipboardQueryArgs q;
+    ClipboardRequestArgs ra;
+    Handle gstring;
+    GStateHandle dest;
+    VMFileHandle vf;
+    VMBlockHandle block;
+    FieldBGMapBlock *m;
+    MemHandle mem;
+    Rectangle r;
+    char name[FILE_LONGNAME_BUFFER_SIZE];
+
+    if (!GoToBackgroundDir())
+	return;
+    ClipboardQueryItem(0, &q);
+    if (!q.CQA_numFormats)
+	goto done;
+    if (!ClipboardTestItemFormat(q.CQA_header,
+	    FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+					    CIF_GRAPHICS_STRING))) {
+	if (ClipboardTestItemFormat(q.CQA_header,
+		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+						CIF_TEXT)))
+	    PrefBGError(@badPasteString);
+	goto done;
+    }
+    ClipboardRequestItemFormat(
+	FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+					CIF_GRAPHICS_STRING),
+	q.CQA_header, &ra);
+    gstring = GrLoadGString(ra.CRA_file, GST_VMEM,
+			    VMCHAIN_GET_VM_BLOCK(ra.CRA_data));
+    (void) GrGetGStringBounds(gstring, 0, 0, &r);
+    vf = PrefBGDialogCreateVMFile(oself, gstring, r.R_right - r.R_left,
+				  r.R_bottom - r.R_top, name);
+    if (vf) {
+	@call GeodeGetAppObject(0)::MSG_GEN_APPLICATION_MARK_BUSY();
+	dest = GrCreateGString(vf, GST_VMEM, &block);
+	m = VMLock(vf, VMGetMapBlock(vf), &mem);
+	m->FBGMB_data = block;
+	VMDirty(mem);
+	VMUnlock(mem);
+	(void) GrCopyGString(gstring, dest, 0);
+	GrEndGString(dest);
+	GrDestroyGString(dest, 0, GSKT_LEAVE_DATA);
+	VMClose(vf, TRUE);
+	if (@call MOBJ(@BackgroundPasteFilename)::MSG_VIS_TEXT_GET_ALL_PTR(name)) {
+	    InitFileWriteString(BACKGROUND_CATEGORY, BACKGROUND_NAME_KEY,
+				name);
+	    InitFileCommit();
+	    PrefBGResetField(oself);
+	}
+	@call GeodeGetAppObject(0)::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+	@call MOBJ(@ChooseBackgroundList)::MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY();
+	@call MOBJ(@ChooseBackgroundList)::MSG_META_LOAD_OPTIONS();
+    }
+    GrDestroyGString(gstring, 0, GSKT_LEAVE_DATA);
+done:
+    ClipboardDoneWithItem(q.CQA_header);
+}
+
+/* the paste trigger: enabled for a graphics string or text */
+@extern method PrefBGDialogClass,
+		MSG_META_CLIPBOARD_NOTIFY_NORMAL_TRANSFER_ITEM_CHANGED
+{
+    ClipboardQueryArgs q;
+    Boolean on = FALSE;
+
+    ClipboardQueryItem(0, &q);
+    if (q.CQA_numFormats)
+	on = ClipboardTestItemFormat(q.CQA_header,
+		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+						CIF_GRAPHICS_STRING)) ||
+	     ClipboardTestItemFormat(q.CQA_header,
+		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+						CIF_TEXT));
+    ClipboardDoneWithItem(q.CQA_header);
+    if (on)
+	@call MOBJ(@BackgroundPasteTrigger)::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@call MOBJ(@BackgroundPasteTrigger)::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}

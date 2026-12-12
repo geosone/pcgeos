@@ -1,0 +1,375 @@
+/***********************************************************************
+ * prefmgrText.goc -- after prefmgrText.asm: the text dialog's spell
+ * check language.  The languages are the dictionary information files
+ * (SP_PUBLIC_DATA\DICTS\*.GDI): each an entry after the other, five
+ * lines ended by CR (LF ignored), in Latin-1: the dictionary's file
+ * name, the language's name (64 characters at most), its description
+ * (256), the StandardLanguage and the dialect (decimal).  Applied, a
+ * changed language is [text] language, dialect, languageName and
+ * dictionary, and the system restarts.
+ ***********************************************************************/
+@include "prefmgrInt.goh"
+@include "prefmgrObjs.goh"
+
+#define MAX_DICTIONARIES	20
+
+static const char TextCategory[] = "text";
+static const char LanguageNameKey[] = "languageName";
+static const char LanguageKey[] = "language";
+static const char DialectKey[] = "dialect";
+static const char DictionaryNameKey[] = "dictionary";
+
+/* PrefMgrTextApply: a changed language written, the system restarted */
+@extern method PrefMgrClass, MSG_TEXT_APPLY
+{
+    DictionaryInfoStruct *dis;
+
+    if (newDictionaryInfo == oldDictionaryInfo) {
+	@send TextDialog::MSG_GEN_GUP_INTERACTION_COMMAND(IC_APPLY);
+	@send TextDialog::MSG_GEN_GUP_INTERACTION_COMMAND(
+	    IC_INTERACTION_COMPLETE);
+	return;
+    }
+    if (!ConfirmDialog(@parameterChangeConfirmation,
+		       @dictionaryChangeString)) {
+	return;
+    }
+    dis = (DictionaryInfoStruct *) MemLock(dictionaryData) +
+	newDictionaryInfo;
+    InitFileWriteInteger(TextCategory, LanguageKey, dis->DIS_language);
+    InitFileWriteInteger(TextCategory, DialectKey, dis->DIS_dialect);
+    InitFileWriteString(TextCategory, LanguageNameKey, dis->DIS_languageName);
+    InitFileWriteString(TextCategory, DictionaryNameKey, dis->DIS_dictName);
+    MemUnlock(dictionaryData);
+    @send TextDialog::MSG_META_SAVE_OPTIONS();
+    InitFileCommit();
+    @send TextDialog::MSG_PREF_DIALOG_REBOOT();
+}
+
+/*
+ * GetLanguageName: [text] languageName, else the default dictionary's
+ * name (DefaultDictionaryName)
+ */
+static void
+GetLanguageName(char *buf)
+{
+    word size;
+
+    if (!InitFileReadStringBuffer(TextCategory, LanguageNameKey, buf,
+				  IFCC_INTACT | (MAX_LANGUAGE_NAME_LENGTH + 1),
+				  &size)) {
+	return;
+    }
+    MemLock(OptrToHandle(@DefaultDictionaryName));
+    strncpy(buf, LMemDeref(@DefaultDictionaryName),
+	    MAX_LANGUAGE_NAME_LENGTH + 1);
+    buf[MAX_LANGUAGE_NAME_LENGTH + 1] = '\0';
+    MemUnlock(OptrToHandle(@DefaultDictionaryName));
+}
+
+/* PrefMgrTextReset: the dialog reset, the dictionaries read anew */
+@extern method PrefMgrClass, MSG_TEXT_RESET
+{
+    @send TextDialog::MSG_GEN_RESET();
+    VisOpenText();
+}
+
+/*
+ * SetChooseDictionaryList: the list's selection the new dictionary (the
+ * description shown through the status message)
+ */
+static void
+SetChooseDictionaryList(void)
+{
+    if (newDictionaryInfo == GIGS_NONE) {
+	@send ChooseDictionaryList::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(
+	    FALSE);
+    } else {
+	@send ChooseDictionaryList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+	    newDictionaryInfo, FALSE);
+    }
+    @send ChooseDictionaryList::MSG_GEN_ITEM_GROUP_SEND_STATUS_MSG(FALSE);
+}
+
+/*
+ * CopyCRTerminatedString: a line (up to CR, LF skipped) of the file, at
+ * most max characters (the rest skipped), from Latin-1; FALSE if the
+ * data ended first
+ */
+static Boolean
+CopyCRTerminatedString(const byte **p, char *dest, word max)
+{
+    const byte *s = *p;
+    byte c;
+
+    for (;;) {
+	c = *s++;
+	if (c == '\r') {
+	    break;
+	}
+	if (c == '\n') {
+	    continue;
+	}
+	if (c == '\0') {
+	    *p = s - 1;
+	    *dest = '\0';
+	    return FALSE;
+	}
+	if (max) {
+	    *dest++ = (char) LocalCodePageToGeosChar(c, CODE_PAGE_LATIN_1,
+						     '_');
+	    max--;
+	}
+    }
+    *dest = '\0';
+    *p = s;
+    return TRUE;
+}
+
+/*
+ * ReadCRTerminatedDigit: a decimal number of a line (other characters
+ * skipped), in a byte; FALSE if the data ended first
+ */
+static Boolean
+ReadCRTerminatedDigit(const byte **p, byte *value)
+{
+    const byte *s = *p;
+    byte c, v = 0;
+
+    for (;;) {
+	c = *s++;
+	if (c == '\n') {
+	    continue;
+	}
+	if (c == '\r') {
+	    break;
+	}
+	if (c == '\0') {
+	    *p = s - 1;
+	    *value = v;
+	    return FALSE;
+	}
+	if (c >= '0' && c <= '9') {
+	    v = (byte) (v * 10 + (c - '0'));
+	}
+    }
+    if (*s == '\n') {
+	s++;
+    }
+    *p = s;
+    *value = v;
+    return TRUE;
+}
+
+/*
+ * ReadDictionaryInfoFile: the entries of the file appended to the
+ * DictionaryInfoStructs of the block (*count of them there already);
+ * returns how many it read
+ */
+static word
+ReadDictionaryInfoFile(MemHandle dest, word count, const char *name)
+{
+    FileHandle fh;
+    dword fsize;
+    MemHandle mh = 0;
+    byte *buf;
+    const byte *p;
+    word n = 0, len;
+    DictionaryInfoStruct *dis;
+    byte v;
+
+    fh = FileOpen(name, FILE_ACCESS_R | FILE_DENY_NONE);
+    if (!fh) {
+	return 0;
+    }
+    fsize = FileSize(fh);
+    if (fsize > 8000) {
+	goto done;
+    }
+    mh = MemAlloc((word) fsize + 1, HF_DYNAMIC, HAF_LOCK);
+    if (!mh) {
+	goto done;
+    }
+    buf = MemDeref(mh);
+    len = (word) FileRead(fh, buf, (word) fsize, FALSE);
+    buf[len] = '\0';
+    p = buf;
+    do {
+	if (!MemReAlloc(dest, (word) ((count + n + 1) *
+				      sizeof(DictionaryInfoStruct)),
+			HAF_ZERO_INIT)) {
+	    break;
+	}
+	dis = (DictionaryInfoStruct *) MemDeref(dest) + count + n;
+	if (!CopyCRTerminatedString(&p, dis->DIS_dictName,
+				    DOS_DOT_FILE_NAME_LENGTH) ||
+	    !CopyCRTerminatedString(&p, dis->DIS_languageName,
+				    MAX_LANGUAGE_NAME_LENGTH) ||
+	    !CopyCRTerminatedString(&p, dis->DIS_description,
+				    MAX_LANGUAGE_DESCRIPTION_LENGTH)) {
+	    break;
+	}
+	if (!ReadCRTerminatedDigit(&p, &v)) {
+	    dis->DIS_language = v;
+	    break;
+	}
+	dis->DIS_language = v;
+	/* (the last number may end the data: the entry is read) */
+	(void) ReadCRTerminatedDigit(&p, &v);
+	dis->DIS_dialect = v;
+	n++;
+    } while (*p != '\0');
+done:
+    FileClose(fh, FALSE);
+    if (mh) {
+	MemFree(mh);
+    }
+    return n;
+}
+
+/*
+ * LoadDictionaryListSetting: the dictionary of [text] language and
+ * dialect (both new and old), the list initialized
+ */
+static void
+LoadDictionaryListSetting(void)
+{
+    word language = SL_DEFAULT, dialect = LD_DEFAULT, i, v;
+    const DictionaryInfoStruct *dis = MemDeref(dictionaryData);
+    word sel = GIGS_NONE;
+
+    if (!InitFileReadInteger(TextCategory, LanguageKey, &v)) {
+	language = (byte) v;
+    }
+    if (!InitFileReadInteger(TextCategory, DialectKey, &v)) {
+	dialect = (byte) v;
+    }
+    /* (the asm's loop ran 65536 times with no dictionaries) */
+    for (i = 0; i < numDictionaries; i++) {
+	if (dis[i].DIS_language == language && dis[i].DIS_dialect == dialect) {
+	    sel = i;
+	    break;
+	}
+    }
+    oldDictionaryInfo = newDictionaryInfo = sel;
+    @send ChooseDictionaryList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(
+	numDictionaries);
+    SetChooseDictionaryList();
+}
+
+/*
+ * VisOpenText: the current language shown; the dictionaries read (the
+ * spell group disabled if there are none)
+ */
+void
+VisOpenText(void)
+{
+    char name[MAX_LANGUAGE_NAME_LENGTH + 2];
+    FileEnumParams fep;
+    MemHandle names = 0;
+    word count, i;
+    const char *n;
+
+    GetLanguageName(name);
+    SetText(@TextCurrentDictionary, name);
+    TextCloseEditBox();
+    numDictionaries = 0;
+    FilePushDir();
+    if (FileSetCurrentPath(SP_PUBLIC_DATA, "DICTS") == 0) {
+	goto noItems;
+    }
+    memset(&fep, 0, sizeof(fep));
+    fep.FEP_searchFlags = FESF_NON_GEOS | FESF_CALLBACK;
+    fep.FEP_returnAttrs = (FileExtAttrDesc *) FESRT_NAME;
+    fep.FEP_returnSize = sizeof(FileLongName);
+    fep.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
+    fep.FEP_callback = (void *) FESC_WILDCARD;
+    fep.FEP_cbData1 = (uintptr_t) "*.GDI";
+    fep.FEP_cbData2 = TRUE;
+    count = FileEnum(&fep, &names, NULL);
+    if (!count) {
+	if (names) {
+	    MemFree(names);
+	}
+	goto noItems;
+    }
+    dictionaryData = MemAlloc(sizeof(DictionaryInfoStruct), HF_DYNAMIC,
+			      HAF_NO_ERR | HAF_LOCK);
+    n = MemLock(names);
+    for (i = 0; i < count; i++, n += sizeof(FileLongName)) {
+	numDictionaries += ReadDictionaryInfoFile(dictionaryData,
+						  numDictionaries, n);
+    }
+    LoadDictionaryListSetting();
+    MemUnlock(dictionaryData);
+    MemFree(names);
+    FilePopDir();
+    return;
+noItems:
+    @send TextSpellGroup::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    FilePopDir();
+}
+
+/*
+ * VisOpenChooseDictionary: the list as the text dialog has it (the
+ * sub-dialog closed and opened again)
+ */
+void
+VisOpenChooseDictionary(void)
+{
+    SetChooseDictionaryList();
+}
+
+/* SetTextObjectToFieldInDIS: a field of a dictionary into the text */
+static void
+SetTextObjectToFieldInDIS(optr text, word index, word fieldOffset)
+{
+    if (!dictionaryData) {
+	return;
+    }
+    SetText(text, (const char *) ((DictionaryInfoStruct *)
+				  MemLock(dictionaryData) + index) +
+	    fieldOffset);
+    MemUnlock(dictionaryData);
+}
+
+/* TextUpdateDictionaryDescription: the selected dictionary's */
+@extern method PrefMgrClass, MSG_TEXT_UPDATE_DICTIONARY_DESCRIPTION
+{
+    (void) numSelections;
+    (void) stateFlags;
+    if (selection == GIGS_NONE || selection >= numDictionaries) {
+	SetText(@ChooseDictionaryDescription, "");
+    } else {
+	SetTextObjectToFieldInDIS(@ChooseDictionaryDescription, selection,
+				  offsetof(DictionaryInfoStruct,
+					   DIS_description));
+    }
+}
+
+/* TextSetDictionary: the chosen dictionary the new one */
+@extern method PrefMgrClass, MSG_TEXT_SET_DICTIONARY
+{
+    (void) numSelections;
+    (void) stateFlags;
+    if (selection == GIGS_NONE) {
+	return;
+    }
+    newDictionaryInfo = selection;
+    SetTextObjectToFieldInDIS(@TextCurrentDictionary, selection,
+			      offsetof(DictionaryInfoStruct,
+				       DIS_languageName));
+    @send TextCurrentDictionary::MSG_GEN_MAKE_APPLYABLE();
+}
+
+/* TextCloseEditBox: the dictionaries freed (read again when opened) */
+void
+TextCloseEditBox(void)
+{
+    MemHandle mh = dictionaryData;
+
+    dictionaryData = 0;
+    if (mh) {
+	MemFree(mh);
+    }
+}

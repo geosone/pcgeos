@@ -113,7 +113,11 @@ void KernelDeliver(optr dest, Message msg, const void *params, void *reply)
     Handle h = OptrToHandle(dest);
     HandleEntry *he = HandleEntryOf(h);
 
-    if (OptrToChunk(dest) == 0 || he->HE_type != HT_MEM) {
+    /* (a process -- its core block, which owns itself -- with any chunk:
+     * the asm passed si along to the process's method; PrefMgr's module
+     * triggers send it their module number so) */
+    if (OptrToChunk(dest) == 0 || he->HE_type != HT_MEM ||
+	he->HE_owner == h) {
 	ObjCallClassLow(ThreadClass(), dest, 0, msg, params, reply);
 	return;
     }
