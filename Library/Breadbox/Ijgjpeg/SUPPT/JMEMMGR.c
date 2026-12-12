@@ -171,7 +171,7 @@ struct jvirt_sarray_control {
   boolean pre_zero;		/* pre-zero mode requested? */
   boolean dirty;		/* do current buffer contents need written? */
   boolean b_s_open;		/* is backing-store data valid? */
-  jmemmgr_sarray_ptr * next; /* link to next virtual sarray control block */
+  jmemmgr_sarray_ptr next;  /* link to next virtual sarray control block */
   backing_store_info b_s_info;	/* System-dependent control info */
 
   MemHandle store;
@@ -191,7 +191,7 @@ struct jvirt_barray_control {
   boolean pre_zero;		/* pre-zero mode requested? */
   boolean dirty;		/* do current buffer contents need written? */
   boolean b_s_open;		/* is backing-store data valid? */
-  jmemmgr_barray_ptr * next;    /* link to next virtual barray control block */
+  jmemmgr_barray_ptr next;     /* link to next virtual barray control block */
   backing_store_info b_s_info;	/* System-dependent control info */
 
   MemHandle store;

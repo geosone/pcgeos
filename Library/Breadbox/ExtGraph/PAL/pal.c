@@ -7,6 +7,7 @@
 #include <vm.h>
 
 #include "extgraph.h"
+#include "../hugebm.h"
 
 /*========================================================================*/
 
@@ -39,6 +40,38 @@ palGStringColElement(byte *elm, GStateHandle gstate, MemHandle mem);
 void _pascal _export
 My_GrParseGString(GStateHandle gstate,GStateHandle gstring,
 		  word flags,MemHandle h_global);
+
+#ifdef GEOS_PORT32
+/* The asm thunk MY_GRPARSEGSTRING (ASMTOOLS/asmtoolsManager.asm) in C:
+   GrParseGString hands the callback the element only, the gstate and
+   the palette block of the parse go beside it (one parse at a time, as
+   PalParseGString runs it start to end). */
+static GStateHandle palParseGState;
+static MemHandle palParseMem;
+
+static dword
+palReadDWord(const byte *p)
+{
+	return (dword) p[0] | ((dword) p[1] << 8) | ((dword) p[2] << 16) |
+	       ((dword) p[3] << 24);
+}
+
+static Boolean
+palParseCallback(void *element)
+{
+	return palGStringColElement((byte *) element, palParseGState,
+				    palParseMem);
+}
+
+void
+My_GrParseGString(GStateHandle gstate, GStateHandle gstring,
+		  word flags, MemHandle h_global)
+{
+	palParseGState = gstate;
+	palParseMem = h_global;
+	GrParseGString(gstate, gstring, flags, palParseCallback);
+}
+#endif
 
 /*------------------------------------------------------------------------*/
 
@@ -131,7 +164,13 @@ palGStringColElement(byte *elm, GStateHandle gstate, MemHandle mem)
 			if(*elm == 0x52)
 			{
 				/* bitmap at optr */
+#ifdef GEOS_PORT32
+				/* Port32: the optr is 8 bytes, chunk dword first */
+				obj = ((optr) palReadDWord(&elm[9]) << 32) |
+				      palReadDWord(&elm[5]);
+#else
 				obj = (dword) *(&elm[5]);
+#endif
 				ptr = MemLock(HandleOf(obj));
 
 				if(ptr == 0)
@@ -147,8 +186,14 @@ palGStringColElement(byte *elm, GStateHandle gstate, MemHandle mem)
 				if(*elm == 0x53)
 				{
 				/* bitmap at ptr */
+#ifdef GEOS_PORT32
+				/* Port32: an offset into the gstring's own memory,
+				   which the callback does not see: no colors */
+				stat = FALSE;
+#else
 				ptr = (byte*) *(&elm[5]);
 				stat = palAddBitmapPal(mem, ptr);
+#endif
 				}
 
 	return stat;   /* FALSE if no error accures */
@@ -639,15 +684,16 @@ PalGStateCreateBmpPalette(GStateHandle gstate,
 
 	if(bmptr)
 	{
-		bmtype = bmptr[0x1f];
+		bmtype = bmptr[HB_TYPE];
 
 		if((((bmtype & BMT_FORMAT) > BMF_MONO)
 			&& ((bmtype & BMT_FORMAT) < BMF_24BIT)) &&
 			(bmtype & BMT_PALETTE))
 		{
-			offset = *((word*)(&bmptr[0x28]));
-			palsize = *((word*)(&bmptr[offset + 0x1a]));
-			bmpalptr = (RGBValue*) (&bmptr[offset + 0x1a]);
+			offset = *((word*)(&bmptr[HB_PALETTE]));
+			palsize = *((word*)(&bmptr[offset + HB_BITMAP]));
+			/* the entries after their count (the count was taken as the first) */
+			bmpalptr = (RGBValue*) (&bmptr[offset + HB_BITMAP + 2]);
 
 			gspalsize = GrCreatePalette(gstate);
 

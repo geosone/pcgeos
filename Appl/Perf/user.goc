@@ -1,0 +1,182 @@
+/***********************************************************************
+ * user.goc -- after user.asm: the Performance Meter's handling of user
+ * input (the PerfUIHandlingCode resource): clicks on the graphs, the
+ * settings dialog's lists, the graph colors, CPU Speed.
+ * Port32/ABI.md 13ch.
+ ***********************************************************************/
+@include "perfInt.goh"
+
+@extern object PerfView;
+@extern object PerfPrimary;
+@extern chunk CPUSpeedText;
+
+static void PerfForceEventualViewUpdate(void);
+
+/***********************************************************************
+ *		MSG_META_START_SELECT
+ ***********************************************************************
+ * SYNOPSIS:	A click into the view: the graph under it is the one
+ *		the color selector sets.
+ ***********************************************************************/
+@extern method PerfProcessClass, MSG_META_START_SELECT
+{
+    sword st;
+
+    (void) yPosition;
+    if (inputState & (UIFA_SELECT << 8)) {
+	/* for each chart which is displayed, from the right */
+	for (st = ST_AFTER_LAST_STAT_TYPE - 1; st > 0; st--)
+	    if ((sword) graphXPositions[st] <= xPosition)
+		break;
+	/* we have found the right graph: set the list */
+	currentGraph = (word) st;
+	PerfSetGraphColorsChooseMeter((StatType) st);
+	/* a double-click brought up the help window: 2.0 BUSTED */
+    }
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		MSG_PERF_SET_GRAPH_MODE
+ ***********************************************************************
+ * SYNOPSIS:	The meters the user enabled (the first StatType the
+ *		highest bit); the view sized to them eventually.
+ ***********************************************************************/
+@extern method PerfProcessClass, MSG_PERF_SET_GRAPH_MODE
+{
+    word bits = selectedBooleans;
+    StatType st;
+
+    (void) indeterminateBooleans;
+    (void) modifiedBooleans;
+    EC_ERROR_IF(bits & 0x0003, PERF_ERROR_BAD_UI_ARGUMENTS);
+    for (st = 0; st < ST_AFTER_LAST_STAT_TYPE; st++, bits <<= 1)
+	graphModes[st] = (bits & 0x8000) ? 1 : 0;
+    PerfCalcNumGraphs();		/* in FixedCommonCode resource */
+    PerfForceEventualViewUpdate();
+}
+
+/***********************************************************************
+ *		PerfForceEventualViewUpdate
+ ***********************************************************************
+ * SYNOPSIS:	Send ourselves, via the queue, the message to size the
+ *		view.
+ ***********************************************************************/
+static void PerfForceEventualViewUpdate(void)
+{
+    @send, forceQueue ConstructOptr(GeodeGetProcessHandle(), 0)::
+	MSG_PERF_SIZE_VIEW_ACCORDING_TO_GRAPHS();
+}
+
+/***********************************************************************
+ *		MSG_PERF_SIZE_VIEW_ACCORDING_TO_GRAPHS
+ ***********************************************************************
+ * SYNOPSIS:	The document bounds of the view as the graphs, values
+ *		and captions shown; the primary to its size.
+ ***********************************************************************/
+@extern method PerfProcessClass, MSG_PERF_SIZE_VIEW_ACCORDING_TO_GRAPHS
+{
+    word width, height;
+
+    width = (word) ((GRAPH_WIDTH + GRAPH_SPACING) * curNumGraphs);
+    width++;				/* in case there are none */
+    if (width != 1)
+	width += LEFT_MARGIN + RIGHT_MARGIN - GRAPH_SPACING - 1;
+    /* total height */
+    height = TOP_MARGIN + BOTTOM_MARGIN + GRAPH_HEIGHT;
+    if (displayOptions & PDO_SHOW_CAPTIONS)
+	height += CAPTION_HEIGHT;
+    /* and add room for values drawn below */
+    if (displayOptions & PDO_SHOW_VALUES)
+	height += EXTRA_MARGIN_FOR_VALUES_BELOW_GRAPH;
+    @send, forceQueue PerfView::MSG_GEN_VIEW_SET_DOC_BOUNDS(
+	(sdword) (word) (height - 1), (sdword) (word) (width - 1), 0, 0);
+    @call PerfPrimary::MSG_GEN_RESET_TO_INITIAL_SIZE(VUM_NOW);
+    PerfEraseViewWindow();		/* redrawCaptions = 1 */
+}
+
+/***********************************************************************
+ *		MSG_PERF_SET_DISPLAY_OPTIONS
+ ***********************************************************************/
+@extern method PerfProcessClass, MSG_PERF_SET_DISPLAY_OPTIONS
+{
+    (void) indeterminateBooleans;
+    EC_ERROR_IF(selectedBooleans & 0x000f, PERF_ERROR_BAD_UI_ARGUMENTS);
+    displayOptions = (PerfDisplayOptions) selectedBooleans;
+    if (modifiedBooleans & (PDO_SHOW_CAPTIONS | PDO_SHOW_VALUES))
+	PerfForceEventualViewUpdate();
+}
+
+/***********************************************************************
+ *		MSG_PERF_SET_ON_OFF_STATE
+ ***********************************************************************/
+@extern method PerfProcessClass, MSG_PERF_SET_ON_OFF_STATE
+{
+    (void) numSelections;
+    (void) stateFlags;
+    onOffState = selection;		/* save the new state */
+    PerfSetTimerInterval();		/* (in FixedCommonCode resource) */
+}
+
+/***********************************************************************
+ *		MSG_META_COLORED_OBJECT_SET_COLOR
+ ***********************************************************************
+ * SYNOPSIS:	The color of the current graph (an index; RGB mapped
+ *		to one).
+ ***********************************************************************/
+@extern method PerfProcessClass, MSG_META_COLORED_OBJECT_SET_COLOR
+{
+    word color;
+    Color index;
+
+    EC_ERROR_IF(currentGraph >= ST_AFTER_LAST_STAT_TYPE, PERF_ERROR);
+    if (colorQuad.CQ_info == CF_INDEX)
+	color = *(word *) &colorQuad;	/* CQ_redOrIndex, CQ_info */
+    else {
+	(void) GrMapColorRGB(0, colorQuad.CQ_redOrIndex, colorQuad.CQ_green,
+			     colorQuad.CQ_blue, &index);
+	color = index;
+    }
+    graphColors[currentGraph] = color;
+    InitialGraphColors[currentGraph] = color;
+}
+
+/***********************************************************************
+ *		PerfEraseViewWindow
+ ***********************************************************************
+ * SYNOPSIS:	The view white (not when iconified); the captions
+ *		drawn again.
+ ***********************************************************************/
+void PerfEraseViewWindow(void)
+{
+    GStateHandle gs = viewWinGState;
+
+    if (!gs)
+	return;				/* skip if is iconified... */
+    GrSetAreaColor(gs, CF_INDEX, OVERALL_BACKGROUND_COLOR, 0, 0);
+    GrFillRect(gs, 0, 0, MAX_DOC_WIDTH - 1, MAX_DOC_HEIGHT - 1);
+    redrawCaptions = 1;			/* force a redraw of captions */
+}
+
+/***********************************************************************
+ *		MSG_PERF_DISPLAY_CPU_SPEED
+ ***********************************************************************
+ * SYNOPSIS:	"This CPU is 999.9 times faster than a base XT."
+ ***********************************************************************/
+@extern method PerfProcessClass, MSG_PERF_DISPLAY_CPU_SPEED
+{
+    char buffer[20];
+    word len;
+
+    len = UtilHex32ToAscii(buffer, tonyIndexTimes10, UHTAF_NULL_TERMINATE);
+    /* the last digit after a decimal point */
+    buffer[len + 1] = 0;
+    buffer[len] = buffer[len - 1];
+    buffer[len - 1] = '.';
+    (void) MemLock(OptrToHandle(@CPUSpeedText));
+    (void) UserStandardDialog(0, 0, 0, buffer, LMemDeref(@CPUSpeedText),
+			      (CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) |
+			      (GIT_NOTIFICATION <<
+			       CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(OptrToHandle(@CPUSpeedText));
+}

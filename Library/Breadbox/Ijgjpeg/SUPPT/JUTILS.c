@@ -189,7 +189,9 @@ Boolean fancyUpsample = TRUE;
 Boolean blockSmooth = TRUE;
 Boolean twoPassQuant = TRUE;
 
+#ifndef GEOS_PORT32
 #pragma argsused
+#endif
 Boolean _pascal _export IJGJPEGENTRY(LibraryCallType ty, GeodeHandle client)
 {
     static char catName[] = "ijgjpeg";

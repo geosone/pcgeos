@@ -269,7 +269,8 @@ EspExprTo(Str *out, const char *in, int len)
 	{NULL, NULL}
     };
     const char	*p = in, *end = in + (len < 0 ? (int)strlen(in) : len);
-    int	    	pending = 0;	/* 1: after "offset", 2: after "size" */
+    int	    	pending = 0;	/* 1: after "offset", 2: after "size",
+				 * 3: after "length" (of an array type) */
 
     while (p < end) {
 	unsigned char c = *p;
@@ -290,6 +291,9 @@ EspExprTo(Str *out, const char *in, int len)
 		continue;
 	    } else if (WordIs(start, n, "size")) {
 		pending = 2;
+		continue;
+	    } else if (WordIs(start, n, "length")) {
+		pending = 3;
 		continue;
 	    }
 	    for (i = 0; ops[i].esp != NULL; i++) {
@@ -324,6 +328,13 @@ EspExprTo(Str *out, const char *in, int len)
 		StrAdd(out, "sizeof(", -1);
 		StrAdd(out, start, n);
 		StrAdd(out, ")", 1);
+	    } else if (pending == 3) {
+		/* the elements of an array type */
+		StrAdd(out, "(sizeof(", -1);
+		StrAdd(out, start, n);
+		StrAdd(out, ") / sizeof(**(", -1);
+		StrAdd(out, start, n);
+		StrAdd(out, " *) 0))", -1);
 	    } else {
 		StrAdd(out, start, n);
 	    }
@@ -764,6 +775,7 @@ EspData(const char *in, int *count, int bytes)
     const char	*lastWord = NULL;
     int	    	lastWlen = 0;
     int		lastComma = 0;	/* the line before ended with a comma */
+    int		afterHandle = 0;	/* the word before was "handle X" */
     int	    	off = 0, part = 0;	/* the bytes (bytes != 0) */
     int	    	i;
     /* Esp's if/elif/else/endif: for each level, whether its lines are
@@ -1179,7 +1191,8 @@ EspData(const char *in, int *count, int bytes)
 		}
 		if (WordIs(word, wlen, "specwidth") ||
 		    WordIs(word, wlen, "specheight") ||
-		    WordIs(word, wlen, "specsizespec")) {
+		    WordIs(word, wlen, "specsizespec") ||
+		    WordIs(word, wlen, "specchildcount")) {
 		    /* a record that is a word in C: its fields or'ed */
 		    const char *a = args, *e = args + alen;
 		    int	       parts = 0;
@@ -1216,13 +1229,15 @@ EspData(const char *in, int *count, int bytes)
 		    StrAdd(&s, ")", 1);
 		} else if ((WordIs(word, wlen, "keyboardshortcut") ||
 			    WordIs(word, wlen, "vistextdefaultcharattr") ||
-			    WordIs(word, wlen, "vistextdefaultparaattr")) &&
+			    WordIs(word, wlen, "vistextdefaultparaattr") ||
+			    WordIs(word, wlen, "tscfeatures")) &&
 			   alen > 0) {
 		    /* a record that is a word in C, of fields of several
 		     * widths: GOC_<Type> puts them together
 		     * (GOC_KeyboardShortcut in input.h,
 		     * GOC_VisTextDefaultCharAttr and GOC_VisTextDefaultParaAttr in
-		     * Objects/Text/tCommon.h) */
+		     * Objects/Text/tCommon.h,
+		     * GOC_TSCFeatures in Objects/Text/tCtrlC.goh) */
 		    const char *a = args, *e = args + alen;
 
 		    if (a < e && *a == '<') {
@@ -1236,6 +1251,21 @@ EspData(const char *in, int *count, int bytes)
 		    StrAdd(&s, "(", 1);
 		    EspExprTo(&s, a, e - a);
 		    StrAdd(&s, ")", 1);
+		} else if (WordIs(word, wlen, "wwfix") && alen > 0) {
+		    /* WWFix 1.5: a WWFixed, { fraction, integer } (the
+		     * fraction rounded to 1/65536) */
+		    char   num[64];
+		    char   wbuf[48];
+		    double d;
+		    long   v;
+
+		    snprintf(num, sizeof(num), "%.*s", alen < 63 ? alen : 63,
+			     args);
+		    d = strtod(num, NULL) * 65536.0;
+		    v = (long) (d < 0 ? d - 0.5 : d + 0.5);
+		    snprintf(wbuf, sizeof(wbuf), "{ %lu, %ld }",
+			     (unsigned long) (v & 0xffff), v >> 16);
+		    StrAdd(&s, wbuf, -1);
 		} else if (alen == 0) {
 		    StrAdd(&s, "{0}", 3);
 		} else if (WordIs(word, wlen, "genfilepath") &&
@@ -1368,6 +1398,25 @@ EspData(const char *in, int *count, int bytes)
 			 * with the segment) */
 			continue;
 		    }
+		    if (!bytes && WordIs(word, wlen, "word") && olen > 7 &&
+			strncmp(op, "handle", 6) == 0 &&
+			isspace((unsigned char)op[6])) {
+			/* word handle X, word offset X: the optr of X (one
+			 * optr in C, OptrWordArgs and the like) */
+			const char *c = op + 7;
+
+			while (isspace((unsigned char)*c)) {
+			    c++;
+			}
+			if (n++ > 0) {
+			    StrAdd(&s, ", ", 2);
+			}
+			StrAdd(&s, "@", 1);
+			StrAdd(&s, c, op + olen - c);
+			afterHandle = 1;
+			afterProcess = 0;
+			continue;
+		    }
 		    if (!bytes && isOptr && olen == 7 &&
 			strncmp(op, "process", 7) == 0) {
 			/* (UN_OPTR process[, 0]: the geode's process) */
@@ -1382,6 +1431,14 @@ EspData(const char *in, int *count, int bytes)
 			afterProcess = 0;	/* (its chunk) */
 			continue;
 		    }
+		    if (afterHandle && !bytes && olen > 7 &&
+			strncmp(op, "offset", 6) == 0 &&
+			isspace((unsigned char)op[6])) {
+			/* (word handle X, word offset X: had as the optr) */
+			afterHandle = 0;
+			continue;
+		    }
+		    afterHandle = 0;
 		    afterProcess = 0;
 		    if (n++ > 0) {
 			StrAdd(&s, ", ", 2);
@@ -2468,7 +2525,10 @@ OutputVarData(Symbol *object)
 			free(c);
 			c = w;
 		    }
-		    if (n == 2) {
+		    if (n == 2 && c[strspn(c, " ")] == '@') {
+			/* (word handle X, word offset X, word Y) */
+			name = "ATTR_GEN_TRIGGER_ACTION_OPTR_AND_WORD";
+		    } else if (n == 2) {
 			name = "ATTR_GEN_TRIGGER_ACTION_TWO_WORDS";
 		    } else if (n == 3) {
 			name = "ATTR_GEN_TRIGGER_ACTION_THREE_WORDS";
@@ -2498,6 +2558,15 @@ OutputVarData(Symbol *object)
 		     * (ATTR_GEN_TEXT_SET_OBJECT_ENABLED_WHEN_TEXT_EXISTS) */
 		    Output("    %s = @%.*s;\n", name, (int)(strlen(c) - 17),
 			   c + 13);
+		    free(c);
+		    continue;
+		}
+		if (n == 2 && strspn(c, "0, ") == strlen(c) &&
+		    strlen(name) > 7 &&
+		    strcmp(name + strlen(name) - 7, "_OBJECT") == 0) {
+		    /* word 0, 0 for an object (an optr, a scalar in C:
+		     * ATTR_GEN_INTERACTION_PEN_MODE_KEYBOARD_OBJECT) */
+		    Output("    %s = 0;\n", name);
 		    free(c);
 		    continue;
 		}

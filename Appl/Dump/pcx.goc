@@ -1,0 +1,253 @@
+/***********************************************************************
+ * pcx.goc -- PCX dumps (pcx.asm in C): the 128-byte header, then each
+ * slice run-length encoded line by line; a 4-bit slice is first made
+ * four bit planes per line.  Mono and 4-bit screens only.  The bytes
+ * written are the asm's (the asm's quirks kept: the header's
+ * resolution is the screen's size, the fragment byte of a plane line
+ * carries the source bits left in the register).
+ * Port32/ABI.md 13ci.
+ ***********************************************************************/
+@include "dumpInt.goh"
+
+#include <string.h>
+
+#define PCX_V3		5
+#define PCX_RLE		1
+#define PCX_COLOR_BW	1
+#define PCX_MAX_RUN	63
+#define PCX_RUN		0xc0
+#define PCX_HEADER_SIZE	128
+
+static Boolean PCXPrologue(FileHandle file, word width, word height,
+			   BMFormat format);
+static Boolean PCXSlice(FileHandle file, MemHandle bitmap, word size);
+static Boolean PCXEpilogue(FileHandle file);
+
+const DumpProcs PCXProcs = {
+    NULL, PCXPrologue, PCXSlice, PCXEpilogue,
+    { 'p', 'c', 'x' },
+    DUI_DESTDIR | DUI_BASENAME | DUI_DUMPNUMBER | DUI_ANNOTATION
+};
+
+/* the 16 colours of the header's palette, red, green, blue */
+static const byte pcxPalette[16 * 3] = {
+    0x00, 0x00, 0x00,	0x00, 0x00, 0xaa,	0x00, 0xaa, 0x00,
+    0x00, 0xaa, 0xaa,	0xaa, 0x00, 0x00,	0xaa, 0x00, 0xaa,
+    0xaa, 0x55, 0x00,	0xaa, 0xaa, 0xaa,	0x55, 0x55, 0x55,
+    0x55, 0x55, 0xff,	0x55, 0xff, 0x55,	0x55, 0xff, 0xff,
+    0xff, 0x55, 0x55,	0xff, 0x55, 0xff,	0xff, 0xff, 0x55,
+    0xff, 0xff, 0xff
+};
+
+static word pcxBytesPerPlane;	/* the header's, rounded to a word */
+static word pcxRealBPP;		/* the source's bytes a line */
+
+static void
+PCXPutWord(byte *p, word w)
+{
+    p[0] = (byte) w;
+    p[1] = (byte) (w >> 8);
+}
+
+/***********************************************************************
+ *		PCXPrologue
+ ***********************************************************************
+ * SYNOPSIS:	The header.
+ * RETURN:	TRUE on error (the screen is neither mono nor 4-bit)
+ ***********************************************************************/
+static Boolean
+PCXPrologue(FileHandle file, word width, word height, BMFormat format)
+{
+    byte hdr[PCX_HEADER_SIZE];
+
+    if (format != BMF_MONO && format != BMF_4BIT)
+	return TRUE;
+    memset(hdr, 0, sizeof(hdr));
+    hdr[0] = 0x0a;
+    hdr[1] = PCX_V3;
+    hdr[2] = PCX_RLE;
+    hdr[3] = vidDriver->VDI_nBits;
+    PCXPutWord(hdr + 8, (word) (width - 1));
+    PCXPutWord(hdr + 10, (word) (height - 1));
+    PCXPutWord(hdr + 12, vidDriver->VDI_pageW);	/* (sic) */
+    PCXPutWord(hdr + 14, vidDriver->VDI_pageH);
+    memcpy(hdr + 16, pcxPalette, sizeof(pcxPalette));
+    hdr[65] = vidDriver->VDI_nPlanes;
+    pcxRealBPP = (word) ((width + 7) >> 3);
+    pcxBytesPerPlane = (word) ((pcxRealBPP + 1) & ~1);
+    PCXPutWord(hdr + 66, pcxBytesPerPlane);
+    PCXPutWord(hdr + 68, PCX_COLOR_BW);
+    return (Boolean) (FileWrite(file, hdr, sizeof(hdr), FALSE) !=
+		      sizeof(hdr));
+}
+
+/***********************************************************************
+ *		ConvertScanLine
+ ***********************************************************************
+ * SYNOPSIS:	One bit of each pixel of a 4-bit line, packed eight to a
+ *		byte and inverted.  The asm's registers are followed:
+ *		ax holds the bits built (in ah) and the source byte
+ *		shifted (in al); the fragment at the end is ax shifted.
+ ***********************************************************************/
+static byte *
+ConvertScanLine(const byte *src, byte *dst, word plane, word lineBytes,
+		word ax)
+{
+    byte al = (byte) ax, ah = (byte) (ax >> 8);
+    byte cl = (byte) (4 - plane);
+    word pairs = 4, cf;
+
+    for (; lineBytes; lineBytes--) {
+	al = *src++;
+	cf = (word) ((al >> (8 - cl)) & 1);	/* shl al, cl */
+	al = (byte) (al << cl);
+	ah = (byte) ((ah << 1) | cf);		/* rcl ah */
+	cf = (word) ((al >> 4) & 1);		/* shl al, 4 */
+	al = (byte) (al << 4);
+	ah = (byte) ((ah << 1) | cf);
+	if (--pairs == 0) {
+	    al = (byte) ~ah;
+	    *dst++ = al;
+	    pairs = 4;
+	}
+    }
+    cl = (byte) (8 - 2 * pairs);
+    if (cl) {
+	ax = (word) ((((word) ah << 8) | al) >> cl);
+	*dst++ = (byte) ~ax;
+    }
+    return dst;
+}
+
+/***********************************************************************
+ *		ConvertToBitPlanes
+ ***********************************************************************
+ * SYNOPSIS:	A 4-bit slice made a mono bitmap four times as high,
+ *		each line its four planes (low bit first).  The asm
+ *		took the height from a register not set (dx); it is
+ *		the slice's here, and the block is zeroed (the asm's
+ *		padding bytes were what was in it).
+ * RETURN:	the new block, the slice freed; 0 if out of memory
+ ***********************************************************************/
+static MemHandle
+ConvertToBitPlanes(MemHandle bitmap)
+{
+    const Bitmap *bm = MemDeref(bitmap);
+    word height = bm->B_height, srcBytes, i, plane;
+    word bpp = pcxBytesPerPlane;
+    MemHandle mh;
+    byte *dst;
+    const byte *src;
+    Bitmap *nb;
+
+    pcxRealBPP = bpp;
+    mh = MemAlloc((word) (bpp * 4 * height + sizeof(Bitmap)), HF_DYNAMIC,
+		  HAF_LOCK | HAF_ZERO_INIT);
+    if (!mh)
+	return 0;
+    nb = MemDeref(mh);
+    *nb = *bm;
+    nb->B_height = (word) (height << 2);
+    srcBytes = (word) ((bm->B_width + 1) >> 1);
+    src = (const byte *) bm + sizeof(Bitmap);
+    dst = (byte *) nb + sizeof(Bitmap);
+    for (i = 0; i < height; i++, src += srcBytes)
+	for (plane = 0; plane < 4; plane++, dst += bpp)
+	    (void) ConvertScanLine(src, dst, plane, srcBytes, bpp);
+    MemFree(bitmap);
+    return mh;
+}
+
+/***********************************************************************
+ *		PCXSlice
+ ***********************************************************************
+ * SYNOPSIS:	Each line (bytesPerPlane bytes, inverted): runs as
+ *		0xc0 | count (to 63) and the byte, single bytes as they
+ *		are, with 0xc1 before one that looks like a count.
+ *		The asm read past the end of the slice on its last mono
+ *		line when the line was rounded up; 0 is taken there.
+ * RETURN:	TRUE if a write failed
+ ***********************************************************************/
+typedef struct {
+    FileHandle file;
+    byte buf[1024];
+    word ptr;
+} PCXOut;
+
+static Boolean
+PCXWrite(PCXOut *o, byte b)
+{
+    word n;
+
+    o->buf[o->ptr++] = b;
+    if (o->ptr != sizeof(o->buf))
+	return FALSE;
+    n = o->ptr;
+    o->ptr = 0;
+    return (Boolean) (FileWrite(o->file, o->buf, n, FALSE) != n);
+}
+
+static Boolean
+PCXSlice(FileHandle file, MemHandle bitmap, word size)
+{
+    PCXOut o;
+    const byte *data;
+    const Bitmap *bm;
+    word lines, line, left, run, n, pos, limit;
+    byte b;
+    Boolean error = FALSE;
+
+    o.file = file;
+    o.ptr = 0;
+    bm = MemLock(bitmap);
+    limit = (word) (size - sizeof(Bitmap));
+    if ((bm->B_type & BMT_FORMAT) != BMF_MONO) {
+	bitmap = ConvertToBitPlanes(bitmap);
+	if (!bitmap)
+	    return TRUE;
+	bm = MemDeref(bitmap);
+	limit = (word) (pcxBytesPerPlane * bm->B_height);
+    }
+    data = (const byte *) bm + sizeof(Bitmap);
+#define PCX_BYTE(i)	((i) < limit ? data[i] : 0)
+
+    lines = bm->B_height;
+    for (line = 0, pos = 0; line < lines && !error; line++,
+	 pos = (word) (line * pcxRealBPP)) {
+	for (left = pcxBytesPerPlane; left && !error; ) {
+	    b = PCX_BYTE(pos);
+	    pos++;
+	    left--;
+	    for (run = 0; run < left && PCX_BYTE(pos + run) == b; run++)
+		;
+	    if (run) {
+		pos = (word) (pos + run);
+		left = (word) (left - run);
+		for (run++; run && !error; run = (word) (run - n)) {
+		    n = run > PCX_MAX_RUN ? PCX_MAX_RUN : run;
+		    error = PCXWrite(&o, (byte) (n | PCX_RUN));
+		    if (!error)
+			error = PCXWrite(&o, (byte) ~b);
+		}
+	    } else {
+		b = (byte) ~b;
+		if ((b & PCX_RUN) == PCX_RUN)
+		    error = PCXWrite(&o, PCX_RUN | 1);
+		if (!error)
+		    error = PCXWrite(&o, b);
+	    }
+	}
+    }
+#undef PCX_BYTE
+    if (!error && o.ptr)
+	error = (Boolean) (FileWrite(file, o.buf, o.ptr, FALSE) != o.ptr);
+    MemFree(bitmap);
+    return error;
+}
+
+static Boolean
+PCXEpilogue(FileHandle file)
+{
+    (void) file;
+    return FALSE;
+}

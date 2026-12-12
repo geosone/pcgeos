@@ -128,6 +128,34 @@ if(TARGET geode_bigcalc)
                       ${CMAKE_BINARY_DIR}/Appl/BigCalc/goc/bigcalc32)
   add_dependencies(geode_bctest geode_bigcalc)
 endif()
+# the driver of app.charm, as tetest the Text File Editor's
+if(TARGET geode_charm)
+  geos_geode(chtest GP chtest.gp GOC chtest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Charm
+                      ${CMAKE_BINARY_DIR}/Appl/Charm/goc/charm32)
+  add_dependencies(geode_chtest geode_charm)
+endif()
+# the driver of app.banner, as tetest the Text File Editor's
+if(TARGET geode_banner)
+  geos_geode(bntest GP bntest.gp GOC bntest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Banner
+                      ${CMAKE_BINARY_DIR}/Appl/Banner/goc/banner32)
+  add_dependencies(geode_bntest geode_banner)
+endif()
+# the driver of app.perf, as tetest the Text File Editor's
+if(TARGET geode_perf)
+  geos_geode(pftest GP pftest.gp GOC pftest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Perf
+                      ${CMAKE_BINARY_DIR}/Appl/Perf/goc/perf32)
+  add_dependencies(geode_pftest geode_perf)
+endif()
+# the driver of app.dump, as tetest the Text File Editor's
+if(TARGET geode_dump)
+  geos_geode(dmptest GP dmptest.gp GOC dmptest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Dump
+                      ${CMAKE_BINARY_DIR}/Appl/Dump/goc/dump32)
+  add_dependencies(geode_dmptest geode_dump)
+endif()
 # the driver of app.geomanager, as gdtest GeoDraw's
 if(TARGET geode_manager)
   geos_geode(gmtest GP gmtest.gp GOC gmtest.goc

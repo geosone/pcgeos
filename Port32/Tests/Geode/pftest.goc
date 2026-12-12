@@ -1,0 +1,189 @@
+/*
+ * pftest.goc -- the driver of the app.perf test
+ * (Port32/Tests/Appl/test_perf.c): a process of its own that sends the
+ * Performance Meter's objects (Appl/Perf, the application of "[ui]
+ * execOnStartup") what the user would, as tetest.goc does the Text File
+ * Editor's.  Its objects are found by their resource and chunk
+ * (perf32_res.h and perf32_objs.h of its build directory), the values
+ * the meters keep by the names perf32.gp exports.  The checks made here
+ * count in pftState, the test prints them.
+ */
+@include "perfInt.goh"
+#include "perf32_res.h"
+#include "perf32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	PFTS_process;
+    word	PFTS_attached;
+    word	PFTS_checks, PFTS_fails, PFTS_failLine;
+    word	PFTS_failLines[32];
+    word	PFTS_vals[16];		/* of the last step, to print */
+    word	PFTS_numeric[NUM_STAT_TYPES];	/* numericLast */
+    word	PFTS_graph[NUM_STAT_TYPES];	/* statArray[0] */
+    word	PFTS_modes[NUM_STAT_TYPES];	/* graphModes */
+} PFTState;
+
+PFTState pftState;
+
+#define CHECK(c) \
+    do { pftState.PFTS_checks++; if (!(c)) { \
+	if (pftState.PFTS_fails < 32) \
+	    pftState.PFTS_failLines[pftState.PFTS_fails] = __LINE__; \
+	pftState.PFTS_fails++; \
+	if (!pftState.PFTS_failLine) pftState.PFTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(pftState.PFTS_vals[i] = (word) (v))
+
+@class PFTProcessClass, GenProcessClass;
+    @message void MSG_PFT_STEP(word step);
+@endc
+@classdecl PFTProcessClass, neverSaved;
+
+/* the meter's geode */
+static GeodeHandle pf;
+
+/* an object of the meter's by its name in perf.ui */
+#define PF(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(pf, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method PFTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    pftState.PFTS_process = GeodeGetProcessHandle();
+    pftState.PFTS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the meter's process (it runs the meters and the view's content) */
+#define PROCESS		ConstructOptr(pf, 0)
+
+/* the meter's queues worked off: its UI thread and its process */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call PF(PerfApp)::MSG_GEN_APPLICATION_GET_STATE();
+	@call PROCESS::MSG_META_DUMMY();
+	TimerSleep(2);
+    }
+}
+
+/* a variable of the meter's */
+#define VAR(type, name)	((type *) GeodeFindExport(pf, #name))
+
+/* the values the meters keep, read when the process is between two
+ * messages */
+static void Values(void)
+{
+    Sync();
+    memcpy(pftState.PFTS_numeric, VAR(word, numericLast),
+	   sizeof(pftState.PFTS_numeric));
+    memcpy(pftState.PFTS_graph, *VAR(PerfStatStruc, statArray),
+	   sizeof(pftState.PFTS_graph));
+    memcpy(pftState.PFTS_modes, VAR(PerfStateData, perfState)->PSD_graphModes,
+	   sizeof(pftState.PFTS_modes));
+    VAL(0, *VAR(byte, curNumGraphs));
+    VAL(1, *VAR(TimerHandle, timerHandle) != 0);
+}
+
+/* the view's document: its right and bottom */
+static void DocBounds(void)
+{
+    RectDWord b;
+
+    @call PF(PerfView)::MSG_GEN_VIEW_GET_DOC_BOUNDS(&b);
+    VAL(2, b.RD_right);
+    VAL(3, b.RD_bottom);
+}
+
+/* a boolean group set and applied, as the user's clicks and Apply */
+static void SetBooleans(optr group, word state, word modified)
+{
+    @call group::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(state, 0);
+    @call group::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_MODIFIED_STATE(modified, 0);
+    @call group::MSG_GEN_APPLY();
+}
+
+/* ---------------------------------------------------------------------
+ * The steps
+ * ------------------------------------------------------------------- */
+
+@method PFTProcessClass, MSG_PFT_STEP
+{
+    memset(pftState.PFTS_vals, 0, sizeof(pftState.PFTS_vals));
+    if (!pf)
+	pf = GeodeFind("perf    ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* up: the primary and its view on the screen, the meters */
+	Values();
+	DocBounds();
+	VAL(4, Realized(PF(PerfPrimary)));
+	VAL(5, Realized(PF(PerfView)));
+	break;
+    case 2:
+	/* (polled) the meters updated by the timer */
+	Values();
+	break;
+    case 3:
+	/* Settings: only CPU, Interrupts and Free Handles shown */
+	SetBooleans(PF(PerfMeterCheckboxes),
+		    STM_CPU_USAGE | STM_INTERRUPTS | STM_HANDLES_FREE,
+		    0xfffc);
+	Sync();
+	Sync();
+	Values();
+	DocBounds();
+	break;
+    case 4:
+	/* Settings: no captions, no values: the view only the graphs */
+	SetBooleans(PF(DisplayOptionsCheckboxes), PDO_SHOW_GRAPHS,
+		    PDO_SHOW_VALUES | PDO_SHOW_CAPTIONS);
+	Sync();
+	Sync();
+	Values();
+	DocBounds();
+	break;
+    case 5:
+	/* Settings: Performance Meters Off: no timer */
+	@call PF(PerfOnOffGenItemGroup)::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+	    FALSE, FALSE);
+	@call PF(PerfOnOffGenItemGroup)::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(
+	    TRUE);
+	@call PF(PerfOnOffGenItemGroup)::MSG_GEN_APPLY();
+	Values();
+	break;
+    case 20:
+	/* quit */
+	@send PF(PerfApp)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* the test's entry: run a step on the driver's thread */
+void PFTStep(word step)
+{
+    @call ConstructOptr(pftState.PFTS_process, 0)::MSG_PFT_STEP(step);
+}

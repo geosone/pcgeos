@@ -5,24 +5,25 @@
  * report 0xffff paragraphs (a megabyte, "plenty"); the physical memory
  * comes from the GHAL when it knows it.  Values with no meaning in Port32
  * (segments, the loader variables, BIOS lock, text modes) are 0.
- * SysStatistics counts context switches and interrupts (timer ticks) in
- * the last second; there is no swapping.  Not yet: the number of volumes
- * and the counter at the last input.
+ * SysStatistics counts context switches, interrupts (timer ticks) and the
+ * time nothing could run (microseconds) in the last second; there is no
+ * swapping.  Not yet: the number of volumes and the counter at the last
+ * input.
  */
 #include "kernelC.h"
 #include "sysVariable.h"
 #include <sysstats.h>
 
-#define SGIT_COUNTER_AT_LAST_INPUT	24	/* sysstats.def, not in .h */
-#define SGIT_SCREEN_SAVER_DELAY		26
-#define SGIT_PHYS_MEM_TOTAL		28
-#define SGIT_PHYS_MEM_USED		30
 #define SGIT_XIP_HEADER_SEGMENT		0x8018
 #define SGIT_SWAP_FREE_SIZE		0x801A
 
 /* CPU speed as ratio to an XT * 10 (timerInit.asm measured it) */
 #define PORT32_CPU_SPEED	10000
 
+/* SS_idleCount of a second in which nothing ran: the scheduler counts
+ * the time it waited in microseconds (threadThread.c Dispatch); the
+ * asm measured the idle loop at the start (timerInit.asm totalCount) */
+#define IDLE_COUNT_PER_SECOND	1000000
 dword SysGetInfo(SysGetInfoType info)
 {
     word total, procs, libs, drvs;
@@ -34,7 +35,7 @@ dword SysGetInfo(SysGetInfoType info)
     case SGIT_LARGEST_FREE_BLOCK:
 	return 0xffff;
     case SGIT_TOTAL_COUNT:
-	return KernelTicks();
+	return IDLE_COUNT_PER_SECOND;
     case SGIT_TOTAL_GEODES:
     case SGIT_NUMBER_OF_PROCESSES:
     case SGIT_NUMBER_OF_LIBRARIES:

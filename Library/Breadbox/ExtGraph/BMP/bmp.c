@@ -10,6 +10,8 @@
 #include <Ansi/string.h>
 #include <hugearr.h>
 
+#include "../hugebm.h"
+
 
 /***************************************************************************/
 
@@ -23,6 +25,9 @@ extGrFillMosaicLineReal(GStateHandle gstate, Rectangle *rect, int end, Boolean v
 	sword blockStart, blockCount, checkCount, checkStart;
 
 	srctype++;
+#ifdef GEOS_PORT32
+	(void) srctype;
+#endif
 
 	if(vert)
 	{
@@ -261,8 +266,8 @@ BmpGetBitmapSize(VMFileHandle file, VMBlockHandle block, EGError *error)
 	if(ptr)
 	{
 // kernel dependend bitmap header, definition assumed
-		width = *((word*) (&ptr[0x1a]));
-		height = *((word*) (&ptr[0x1c]));
+		width = *((word*) (&ptr[HB_WIDTH]));
+		height = *((word*) (&ptr[HB_HEIGHT]));
 
 		VMUnlock(mem);
 	}
@@ -291,7 +296,7 @@ BmpGetBitmapType(VMFileHandle file, VMBlockHandle block, EGError *error)
 	if(ptr)
 	{
 // kernel dependend bitmap header, definition assumed
-		bmtype = ptr[0x1f];
+		bmtype = ptr[HB_TYPE];
 
 		VMUnlock(mem);
 	}
@@ -320,7 +325,7 @@ BmpGetBitmapCompact(VMFileHandle file, VMBlockHandle block, EGError *error)
 	if(ptr)
 	{
 // kernel dependend bitmap header, definition assumed
-		bmcompact = ptr[0x1e];
+		bmcompact = ptr[HB_COMPACT];
 
 		VMUnlock(mem);
 	}
@@ -352,7 +357,7 @@ BmpGetBitmapPalette(VMFileHandle file, VMBlockHandle block,
 		BMFormat bmformat;
 		RGBValue *palsrc;
 
-		bmformat = ((BMType) ptr[0x1f]) & BMT_FORMAT;
+		bmformat = ((BMType) ptr[HB_TYPE]) & BMT_FORMAT;
 
 		if(bmformat == BMF_MONO)
 		{
@@ -376,8 +381,8 @@ BmpGetBitmapPalette(VMFileHandle file, VMBlockHandle block,
 		{
 			if(bmformat <= BMF_8BIT)
 			{
-				offset = *((word*) (ptr + 0x28));
-				offset += 0x1a;
+				offset = *((word*) (ptr + HB_PALETTE));
+				offset += HB_BITMAP;
 
 				palsize =  *((word*) (ptr + offset));
 
@@ -1065,15 +1070,15 @@ BmpSetBitmapPalette(VMFileHandle file, VMBlockHandle block,
 
 	if(bmptr)
 	{
-		bmtype = bmptr[0x1f];
+		bmtype = bmptr[HB_TYPE];
 
 		if((((bmtype & BMT_FORMAT) > BMF_MONO)
 			&& ((bmtype & BMT_FORMAT) < BMF_24BIT)) &&
 			(bmtype & BMT_PALETTE))
 		{
-			offset = *((word*)(&bmptr[0x28]));
-			palsize = *((word*)(&bmptr[offset + 0x1a]));
-			bmpalptr = (RGBValue*) (&bmptr[offset + 0x1c]);
+			offset = *((word*)(&bmptr[HB_PALETTE]));
+			palsize = *((word*)(&bmptr[offset + HB_BITMAP]));
+			bmpalptr = (RGBValue*) (&bmptr[offset + HB_BITMAP + 2]);
 
 			if((((word)start) + count) > palsize)
 				stat = EGE_ILLEGAL_PALETTE_ENTRIES;

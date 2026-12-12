@@ -383,6 +383,10 @@ typedef Boolean WinForEachCallback(WindowHandle *win, void *data);
 extern void
     _pascal WinForEach(WindowHandle win, WinForEachCallback *callback,
 		       void *data);
+/* WinLocatePoint: the deepest, frontmost window of the tree at root
+ * holding the screen point x, y, or 0 (asm: di, cx, dx; -1 for none) */
+extern WindowHandle
+    _pascal WinLocatePoint(WindowHandle root, sword x, sword y);
 #endif
 
 /***/

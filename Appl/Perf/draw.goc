@@ -1,0 +1,343 @@
+/***********************************************************************
+ * draw.goc -- after draw.asm: the Performance Meter's drawing to the
+ * view (the PerfDrawCode resource): the exposed view, the timer's
+ * update, the graphs, their values and captions.  Port32/ABI.md 13ch.
+ ***********************************************************************/
+@include "perfInt.goh"
+#include <string.h>
+
+/* the chunks of the PerfProcStrings resource (strings.ui) */
+@extern chunk CPUUsageText;
+@extern chunk LoadAverageText;
+@extern chunk InterruptsText;
+@extern chunk ContextSwitchesText;
+@extern chunk HeapAllocatedText;
+@extern chunk HeapFixedText;
+@extern chunk HeapFragmentationText;
+@extern chunk SwapMemAllocatedText;
+@extern chunk SwapFileAllocatedText;
+@extern chunk SwapOutText;
+@extern chunk SwapInText;
+@extern chunk PPPInText;
+@extern chunk PPPOutText;
+@extern chunk HandlesFreeText;
+@extern chunk CPUUsageUnitNameText;
+@extern chunk LoadAverageUnitNameText;
+@extern chunk InterruptsUnitNameText;
+@extern chunk ContextSwitchesUnitNameText;
+@extern chunk HeapAllocatedUnitNameText;
+@extern chunk HeapFixedUnitNameText;
+@extern chunk HeapFragmentationUnitNameText;
+@extern chunk SwapMemAllocatedUnitNameText;
+@extern chunk SwapFileAllocatedUnitNameText;
+@extern chunk SwapOutUnitNameText;
+@extern chunk SwapInUnitNameText;
+@extern chunk PPPInUnitNameText;
+@extern chunk PPPOutUnitNameText;
+@extern chunk HandlesFreeUnitNameText;
+
+/*
+ * The names of the charts (above each graph) and of their units (after
+ * each value), by StatType.  Port32: optrs are not constants, so the
+ * tables are built when they are used.  The asm's ShortChartNames (the
+ * monikers of PerfUIStrings) are only used by its icon code, which is
+ * "if 0".
+ */
+static optr ChartName(StatType st)
+{
+    optr names[NUM_STAT_TYPES] = {
+	@CPUUsageText, @LoadAverageText, @InterruptsText,
+	@ContextSwitchesText, @HeapAllocatedText, @HeapFixedText,
+	@HeapFragmentationText, @SwapMemAllocatedText,
+	@SwapFileAllocatedText, @SwapOutText, @SwapInText, @PPPInText,
+	@PPPOutText, @HandlesFreeText
+    };
+
+    return names[st];
+}
+
+static optr ChartUnitName(StatType st)
+{
+    optr names[NUM_STAT_TYPES] = {
+	@CPUUsageUnitNameText, @LoadAverageUnitNameText,
+	@InterruptsUnitNameText, @ContextSwitchesUnitNameText,
+	@HeapAllocatedUnitNameText, @HeapFixedUnitNameText,
+	@HeapFragmentationUnitNameText, @SwapMemAllocatedUnitNameText,
+	@SwapFileAllocatedUnitNameText, @SwapOutUnitNameText,
+	@SwapInUnitNameText, @PPPInUnitNameText, @PPPOutUnitNameText,
+	@HandlesFreeUnitNameText
+    };
+
+    return names[st];
+}
+
+static void ShiftValueHistory(void);
+static void DrawBackgroundForOneMeter(GStateHandle gs, StatType st,
+				      sword x, sword y);
+static void DrawBWSepLine(GStateHandle gs, sword x, sword y);
+static void DrawOnePerfMeter(GStateHandle gs, StatType st, sword x,
+			     sword y);
+static void PlotPoints(GStateHandle gs, StatType st, sword x, sword y);
+static void PrintLastValue(GStateHandle gs, StatType st, sword x, sword y);
+static void DrawDecimal(GStateHandle gs, sword x, sword y, word value);
+static void PrintChartCaption(GStateHandle gs, StatType st, sword x,
+			      sword y);
+
+/***********************************************************************
+ *		MSG_META_EXPOSED
+ ***********************************************************************
+ * SYNOPSIS:	The view's window needs drawing: a GState for it (kept),
+ *		all meters with their captions and values.
+ ***********************************************************************/
+@extern method PerfProcessClass, MSG_META_EXPOSED
+{
+    viewWindow = win;			/* save handle of window */
+    if (!viewWinGState)			/* do we already have a GState? */
+	viewWinGState = GrCreateState(viewWindow);
+    GrBeginUpdate(viewWinGState);
+    redrawCaptions = 1;			/* force a redraw of captions */
+    memset(oldNumericLast, 0xff, sizeof(oldNumericLast));
+    DrawAllPerfMeters();
+    GrEndUpdate(viewWinGState);		/* done updating... */
+}
+
+/***********************************************************************
+ *		MSG_PERF_TIMER_EXPIRED
+ ***********************************************************************
+ * SYNOPSIS:	Every update: the history shifted, new statistics, the
+ *		meters drawn (to the view; the icon's code is busted).
+ ***********************************************************************/
+@extern method PerfProcessClass, MSG_PERF_TIMER_EXPIRED
+{
+    if (!onOffState)
+	return;				/* skip if "off"... */
+    /* our thread's priority high */
+    ThreadModify(0, PRIORITY_HIGH, TMF_BASE_PRIO);
+    ShiftValueHistory();
+    PerfCalcNewStats();			/* in PerfCalcStatCode resource */
+    if (viewWinGState) {
+	DrawAllPerfMeters();
+	return;
+    }
+    /* iconified: 2.0 BUSTED due to LMEM bug in Graphics string code */
+}
+
+/***********************************************************************
+ *		ShiftValueHistory
+ ***********************************************************************
+ * SYNOPSIS:	The history one older: statArray[0] free for the new
+ *		values; numericLast copied to oldNumericLast.
+ ***********************************************************************/
+static void ShiftValueHistory(void)
+{
+    memmove(statArray[1], statArray[0],
+	    (NUM_POINTS - 1) * sizeof(PerfStatStruc));
+    memcpy(oldNumericLast, numericLast, sizeof(PerfStatStruc));
+}
+
+/***********************************************************************
+ *		DrawAllPerfMeters
+ ***********************************************************************
+ * SYNOPSIS:	Each enabled meter, left to right; the X position of
+ *		each kept for the clicks.
+ ***********************************************************************/
+void DrawAllPerfMeters(void)
+{
+    GStateHandle gs = viewWinGState;
+    StatType st;
+    sword x, y;
+
+    if (gs) {
+	PerfLockStrings();		/* lock the PerfProcStrings */
+	x = LEFT_MARGIN;
+	y = TOP_MARGIN;
+	if (displayOptions & PDO_SHOW_CAPTIONS)
+	    y += CAPTION_HEIGHT;
+	for (st = ST_CPU_USAGE; st < ST_AFTER_LAST_STAT_TYPE; st++) {
+	    graphXPositions[st] = MAX_DOC_WIDTH;
+	    if (graphModes[st] == FALSE)
+		continue;		/* is this stat type enabled? */
+	    graphXPositions[st] = x;
+	    DrawBackgroundForOneMeter(gs, st, x, y);
+	    DrawBWSepLine(gs, x, y);
+	    DrawOnePerfMeter(gs, st, x, y);
+	    x += GRAPH_WIDTH + GRAPH_SPACING;
+	}
+	PerfUnlockStrings();
+    }
+    /* decrement counter if necessary */
+    if (redrawCaptions)
+	redrawCaptions--;
+}
+
+/***********************************************************************
+ *		DrawBackgroundForOneMeter
+ ***********************************************************************/
+static void DrawBackgroundForOneMeter(GStateHandle gs, StatType st,
+				      sword x, sword y)
+{
+    GrSetAreaColor(gs, CF_INDEX, (byte) graphColors[st], 0, 0);
+    GrFillRect(gs, x, y, x + GRAPH_WIDTH, y + GRAPH_HEIGHT);
+}
+
+/***********************************************************************
+ *		DrawBWSepLine
+ ***********************************************************************
+ * SYNOPSIS:	In B&W mode, a black line left of each graph but the
+ *		first.
+ ***********************************************************************/
+static void DrawBWSepLine(GStateHandle gs, sword x, sword y)
+{
+    if (!bwMode || x == LEFT_MARGIN)
+	return;
+    GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0); /* fudge: black */
+    GrFillRect(gs, x - GRAPH_SPACING, y, x - 1, y + GRAPH_HEIGHT);
+}
+
+/***********************************************************************
+ *		DrawOnePerfMeter
+ ***********************************************************************/
+static void DrawOnePerfMeter(GStateHandle gs, StatType st, sword x,
+			     sword y)
+{
+    /* not when iconified; once, after the window is exposed */
+    if (viewWindow && (displayOptions & PDO_SHOW_CAPTIONS) &&
+	redrawCaptions)
+	PrintChartCaption(gs, st, x, y);
+    /* the vertical lines or points which represent the graph */
+    if (displayOptions & PDO_SHOW_GRAPHS)
+	PlotPoints(gs, st, x, y);
+    /* the most recent value on top */
+    if (displayOptions & PDO_SHOW_VALUES)
+	PrintLastValue(gs, st, x, y);
+}
+
+/***********************************************************************
+ *		PlotPoints
+ ***********************************************************************
+ * SYNOPSIS:	The line of the history, oldest left: a horizontal line
+ *		to where the value changes, a vertical line to the new
+ *		value.
+ ***********************************************************************/
+static void PlotPoints(GStateHandle gs, StatType st, sword x, sword y)
+{
+    PerfStatStruc *p = &statArray[NUM_POINTS - 2];
+    sword axis = y + GRAPH_HEIGHT - 1;	/* Y coord of X (horiz) axis */
+    sword curX = x, lastX = x, lastY, curY;
+    word v, n;
+
+    GrSetLineColor(gs, CF_INDEX, (byte) lineColor, 0, 0);
+    v = (*p)[st];			/* first data value */
+    if (v >= GRAPH_HEIGHT)
+	v = GRAPH_HEIGHT - 1;
+    lastY = axis - (sword) v;
+    for (n = GRAPH_WIDTH; n > 0; n--, p--, curX++) {
+	v = (*p)[st];
+	if (v >= GRAPH_HEIGHT)
+	    v = GRAPH_HEIGHT - 1;
+	curY = axis - (sword) v;
+	/* at the far-right side, draw a line to the previous point;
+	 * else only where the value changes */
+	if (n != 1 && lastY == curY)
+	    continue;
+	if (curX - lastX - 1 != 0)	/* does curX = lastX+1 ? */
+	    GrDrawHLine(gs, lastX, lastY, curX);
+	lastX = curX;
+	if (lastY != curY) {
+	    GrDrawVLine(gs, lastX, lastY, curY);
+	    lastY = curY;
+	}
+    }
+}
+
+/***********************************************************************
+ *		PrintLastValue
+ ***********************************************************************
+ * SYNOPSIS:	The value below the graph (in it when iconified), if
+ *		it changed, with its unit.
+ ***********************************************************************/
+static void PrintLastValue(GStateHandle gs, StatType st, sword x, sword y)
+{
+    word value = numericLast[st];
+    sword tx, ty;
+    char *unit;
+
+    if (value == oldNumericLast[st])
+	return;
+    if (viewWindow) {			/* values are drawn below */
+	GrSetAreaColor(gs, CF_INDEX, OVERALL_BACKGROUND_COLOR, 0, 0);
+	GrFillRect(gs, x, y + GRAPH_HEIGHT, x + GRAPH_WIDTH,
+		   y + GRAPH_HEIGHT + EXTRA_MARGIN_FOR_VALUES_BELOW_GRAPH);
+    }
+    /* font (URW Roman) */
+    GrSetFont(gs, FID_DTC_URW_ROMAN,
+	      (WWFixedAsDWord) VALUE_TEXT_POINT_SIZE << 16);
+    GrSetTextColor(gs, CF_INDEX, (byte) valueColor, 0, 0);
+    tx = x + VALUE_TEXT_X_INSET;	/* move a little inside */
+    ty = y + VALUE_TEXT_Y_INSET;	/* move a little downwards */
+    if ((displayOptions & PDO_SHOW_VALUES) && viewWindow)
+	ty += VALUE_TEXT_Y_INSET_WHEN_BELOW_GRAPH;
+    DrawDecimal(gs, tx, ty, value);
+    /* the unit: two characters (the locked strings resource) */
+    unit = LMemDerefHandles(OptrToHandle(ChartUnitName(st)),
+			    OptrToChunk(ChartUnitName(st)));
+    if (unit[0]) {
+	GrDrawCharAtCP(gs, (byte) unit[0]);
+	if (unit[1])
+	    GrDrawCharAtCP(gs, (byte) unit[1]);
+    }
+}
+
+/***********************************************************************
+ *		DrawDecimal
+ ***********************************************************************
+ * SYNOPSIS:	A value * 10 with one decimal, no leading zeros but the
+ *		one before the point.
+ ***********************************************************************/
+static void CountIt(GStateHandle gs, word *value, word unit, byte *digits)
+{
+    char c = '0';
+
+    while (*value >= unit) {
+	*value -= unit;
+	c++;
+    }
+    if (!*digits && c == '0')
+	return;				/* skip leading 0's... */
+    GrDrawCharAtCP(gs, (byte) c);
+    *digits = 1;
+}
+
+static void DrawDecimal(GStateHandle gs, sword x, sword y, word value)
+{
+    byte digits = 0;			/* still writing leading 0's */
+
+    GrMoveTo(gs, x, y);
+    CountIt(gs, &value, 10000, &digits);
+    CountIt(gs, &value, 1000, &digits);
+    CountIt(gs, &value, 100, &digits);
+    digits = 1;				/* force display of 10's digit */
+    CountIt(gs, &value, 10, &digits);
+    GrDrawCharAtCP(gs, '.');
+    GrDrawCharAtCP(gs, (word) ('0' + value));
+}
+
+/***********************************************************************
+ *		PrintChartCaption
+ ***********************************************************************
+ * SYNOPSIS:	The name of the chart above the graph.
+ ***********************************************************************/
+static void PrintChartCaption(GStateHandle gs, StatType st, sword x,
+			      sword y)
+{
+    optr name = ChartName(st);
+    char *text;
+
+    GrSetFont(gs, FID_DTC_URW_ROMAN,
+	      (WWFixedAsDWord) CAPTION_TEXT_POINT_SIZE << 16);
+    GrSetTextColor(gs, CF_INDEX, (byte) captionColor, 0, 0);
+    /* (the locked strings resource) */
+    text = LMemDerefHandles(OptrToHandle(name), OptrToChunk(name));
+    GrDrawText(gs, x, y - (CAPTION_HEIGHT + 2), text,
+	       LMemGetChunkSizePtr(text));
+}

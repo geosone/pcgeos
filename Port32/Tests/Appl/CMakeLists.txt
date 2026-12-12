@@ -171,3 +171,54 @@ if(TARGET geode_bigcalc)
                           berkeley led bison)
   geos_add_test(app.bigcalc test_bigcalc DISPLAY)
 endif()
+# The Character Map (Appl/Charm) the same way, driven by chtest: up,
+# a character typed, the cursor moved, a box clicked, multiple
+# characters picked with Enter, copied to the clipboard, quit; the map
+# in URW Mono, the Nimbus TrueType font as the product has it
+if(TARGET geode_charm)
+  geos_test_embed(nmonore ${PROJECT_SOURCE_DIR}/FontData/Ttf/nmonore.ttf
+                  nmonore_ttf)
+  geos_test_program(test_charm
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic charm chtest compress berkeley
+                          truetype nmonore)
+  geos_add_test(app.charm test_charm DISPLAY)
+endif()
+# The Performance Meter (Appl/Perf) the same way, driven by pftest: up
+# with eleven meters, the meters updated, three chosen, captions and
+# values off, the meters off, quit; its captions and values in URW
+# Roman, the Nimbus TrueType font as the product has it
+if(TARGET geode_perf)
+  geos_test_embed(nromre ${PROJECT_SOURCE_DIR}/FontData/Ttf/nromre.ttf
+                  nromre_ttf)
+  geos_test_program(test_perf
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic perf pftest compress berkeley
+                          truetype nromre)
+  geos_add_test(app.perf test_perf DISPLAY)
+endif()
+# GeoBanner (Appl/Banner) the same way, driven by bntest: up, a message
+# typed, a border, the effects, bold, another font, printed into a
+# gstring, quit; in URW Roman and URW Sans, the Nimbus TrueType fonts as
+# the product has them
+if(TARGET geode_banner)
+  foreach(_f nromre nrombo nsansre nsansbo)
+    geos_test_embed(${_f} ${PROJECT_SOURCE_DIR}/FontData/Ttf/${_f}.ttf
+                    ${_f}_ttf)
+  endforeach()
+  geos_test_program(test_banner
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic banner bntest compress berkeley
+                          truetype nromre nrombo nsansre nsansbo)
+  geos_add_test(app.banner test_banner DISPLAY)
+endif()
+# The Screen Dumper (Appl/Dump) the same way, driven by dmptest: up,
+# Print Screen to the clipboard, the screen dumped as GIF and JPEG, a
+# rectangle of the frozen screen as BMP (the files checked), quit
+if(TARGET geode_dump)
+  geos_test_program(test_dump
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic extgraph giflib ijgjpeg dump
+                          dmptest compress berkeley)
+  geos_add_test(app.dump test_dump DISPLAY)
+endif()

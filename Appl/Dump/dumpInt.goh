@@ -1,0 +1,220 @@
+/***********************************************************************
+ * dumpInt.goh -- the Screen Dumper's classes and shared definitions
+ * (dump.def and psc.def in C), for the .goc files of the dumper and the
+ * uic output of dump.ui (dumpUIClasses.goh).
+ *
+ * The process keeps its state in dgroup, as the asm does (procVars,
+ * DumpInstance): the input monitor on the input manager's thread and
+ * the process thread share it.  The output formats are tables of
+ * routines (DumpProcs), one per format file.  SBCS.
+ * Port32/ABI.md 13ci.
+ ***********************************************************************/
+@include <stdapp.goh>
+@include <Objects/inputC.goh>
+@include <Objects/vTextC.goh>
+@include <Objects/vLTextC.goh>
+@include <Objects/Text/tCtrlC.goh>
+@include <spool.goh>
+
+#include <Internal/im.h>
+#include <Internal/videoDr.h>
+#include <geosdriver.h>
+#include <initfile.h>
+#include <system.h>
+#include <file.h>
+#include <heap.h>
+#include <timer.h>
+
+#define SBCS_MAX_NOTES_TEXT_LENGTH	512
+#define MAX_NOTES_TEXT_LENGTH		SBCS_MAX_NOTES_TEXT_LENGTH
+#define MAX_LENGTH_IMAGE_NAME		30
+
+/* the dump formats (an index into allProcs, as the asm's word table) */
+typedef word DumpFormats;
+#define DF_CLIPBOARD	0	/* dump straight to the clipboard */
+#define DF_EPS		1	/* Encapsulated PostScript */
+#define DF_TIFF		2	/* TIFF */
+#define DF_EPS_TIFF	3	/* merged EPS and TIFF (not done) */
+#define DF_FULL_PS	4	/* full-page PostScript */
+#define DF_PCX		5	/* PC-Paintbrush */
+#define DF_GIF		6	/* GIF */
+#define DF_JPEG		7	/* JPEG */
+#define DF_BMP		8	/* BMP */
+#define DF_COUNT	9
+
+typedef word DumpExternalColor;
+#define DEC_BLACK	0
+#define DEC_50PCT	1
+#define DEC_WHITE	2
+
+typedef WordFlags DumpAnnotationStatus;
+#define DAS_ENABLED	0x0002	/* annotation enabled */
+#define DAS_APPEND	0x0001	/* append to the existing log */
+
+/* how the PostScript output maps colors (asm: 0, 6, 12, an index of
+ * psc.asm's table of six-byte entries; here 0, 1, 2) */
+typedef word PSColorScheme;
+#define PSCS_GREY	0
+#define PSCS_RGB	1
+#define PSCS_CMYK	2
+
+typedef word TiffColorScheme;
+#define TCS_PALETTE	0	/* the palette in the file */
+#define TCS_GRAY	1	/* map the pixels to a linear grey scale */
+
+typedef word TiffCompressionScheme;
+#define TCS_NONE	0
+#define TCS_PACKBITS	1
+#define TCS_LZW		2
+
+/* the process's state (asm: DumpClass's instance data in dgroup, saved
+ * whole to the state block) */
+typedef struct {
+    DumpFormats		DI_format;	    /* output format */
+    byte		DI_dumpNumber;	    /* number of the next dump */
+    byte			DI_logging;	    /* annotation enabled */
+    byte		DI_logAppend;	    /* FILE_CREATE_TRUNCATE or
+					     * FILE_CREATE_NO_TRUNCATE */
+    byte			DI_psExcludeField;  /* exclude the field window */
+    byte		DI_psNumPages;	    /* copies of a full page */
+    byte			DI_psRotate;	    /* rotate 90 degrees */
+    PSColorScheme	DI_psColorScheme;   /* how colors are mapped */
+    word		DI_psImageWidth;    /* final image width (1/8 pt) */
+    word		DI_psImageHeight;   /* final image height (1/8 pt) */
+    word		DI_psPageWidth;	    /* paper width (points) */
+    word		DI_psPageHeight;    /* paper height (points) */
+    TiffColorScheme	DI_tiffColorScheme;
+    TiffCompressionScheme DI_tiffCompression;
+} DumpInstance;
+
+/* the UI a format enables (bit 0 first, as dumpUIEnable) */
+typedef ByteFlags DumpUIEnable;
+#define DUI_POSTSCRIPTBOX	0x01	/* PostscriptBox */
+#define DUI_NUMPAGES		0x02	/* NumPagesRange */
+#define DUI_TIFFBOX		0x04	/* TiffBox */
+#define DUI_PAGESIZE		0x08	/* PaperControl */
+#define DUI_DUMPNUMBER		0x10	/* DumpNumberRange */
+#define DUI_BASENAME		0x20	/* NameText */
+#define DUI_DESTDIR		0x40	/* DirSelect */
+#define DUI_ANNOTATION		0x80	/* AnnotateGroup */
+#define DUI_COUNT		8
+
+/*
+ * A format: its routines and file suffix.  TRUE from a routine is the
+ * asm's carry: an error.  The prologue gets the file (0 for the
+ * clipboard), the size of the area and the screen's bitmap format; a
+ * slice gets the block of a bitmap of the area's next lines (from
+ * GrGetBitmap: it is the slice's to free or keep) and its size.
+ */
+typedef struct {
+    Boolean	(*DP_preFreeze)(void);
+    Boolean	(*DP_prologue)(FileHandle file, word width, word height,
+			       BMFormat format);
+    Boolean	(*DP_slice)(FileHandle file, MemHandle bitmap, word size);
+    Boolean	(*DP_epilogue)(FileHandle file);
+    char	DP_suffix[3];
+    DumpUIEnable DP_enable;
+} DumpProcs;
+
+extern const DumpProcs ClipboardProcs, EPSProcs, TiffProcs, EPSTiffProcs,
+		       FPSProcs, PCXProcs, GIFProcs, JPEGProcs, BMPProcs;
+
+/* dump.goc */
+extern DumpInstance procVars;
+extern const DumpProcs *dumpProcs;
+extern Boolean DumpPreFreeze(void);
+extern void DumpError(ChunkHandle string);
+
+/* input.goc */
+extern VideoDriverInfo *vidDriver;
+extern GStateHandle dumpState;
+extern Point mousePos;
+extern Rectangle rectBox;
+extern Rectangle screenRect;
+extern Monitor dumpMonitor;
+extern byte InputMonitor(Monitor *mon, ImEvent *ev);
+extern void InputThaw(void);
+
+/* dump.goc: the lines of a slice */
+extern word sliceHeight;
+
+/* psc.goc: the PostScript output shared by EPS and full-page PS */
+typedef word PSTypes;
+#define PSC_ENCAP	0	/* Encapsulated PostScript */
+#define PSC_FULL	4	/* full-page PostScript (asm: a word offset
+				 * into the setup strings) */
+extern Boolean PSCPreFreeze(void);
+extern Boolean PSCPrologue(FileHandle file, word width, word height,
+			   BMFormat format, PSTypes type);
+extern Boolean PSCSlice(FileHandle file, MemHandle bitmap, word size);
+extern Boolean PSCEpilogue(FileHandle file);
+extern Boolean PSCPrintf2(FileHandle file, const char *format,
+			  const char *arg1, const char *arg2);
+extern void PSCFormatInt(char *buf, word n);
+
+/* the C halves of the GIF, JPEG and BMP formats (gif_c.goc, jpeg_c.goc,
+ * bmp_c.goc): FALSE if all went well */
+extern Boolean _pascal GIFPrologue(BMFormat fmt, FileHandle file,
+				   word width, word height);
+extern Boolean _pascal GIFSlice(FileHandle file, MemHandle memblock,
+				word size);
+extern Boolean _pascal GIFEpilogue(FileHandle file);
+extern Boolean _pascal JPEGPrologue(BMFormat fmt, FileHandle file,
+				    word width, word height);
+extern Boolean _pascal JPEGSlice(FileHandle file, MemHandle memblock,
+				 word size);
+extern Boolean _pascal JPEGEpilogue(FileHandle file);
+extern Boolean _pascal BMPPrologue(BMFormat fmt, FileHandle file,
+				   word width, word height);
+extern Boolean _pascal BMPSlice(FileHandle file, MemHandle memblock,
+				word size);
+extern Boolean _pascal BMPEpilogue(FileHandle file);
+
+/* chkcol.goc */
+extern void _pascal TestColor(void);
+
+/***********************************************************************
+ *		The classes (dump.def)
+ ***********************************************************************/
+
+@class DumpClass, GenProcessClass;
+    @message void MSG_DUMP_NO_BLINK();
+    @message void MSG_DUMP_BLINK_OK();
+    @message void MSG_DUMP_NOTIFY_ERROR(ChunkHandle string = bp);
+    @message void MSG_DUMP_ENABLE_ALL();
+    @message(GEN_ITEM_GROUP_APPLY_MSG) MSG_DUMP_SET_FORMAT;
+    @message void MSG_DUMP_BANISH();
+    @message(GEN_ITEM_GROUP_APPLY_MSG) MSG_DUMP_EXTERNAL_COLOR;
+    @message void MSG_DUMP_SCREEN();
+    @message void MSG_DUMP_RECT();
+    @message void MSG_DUMP_AGAIN();
+    @message void MSG_DUMP_WINDOW();
+    @message void MSG_DUMP_WINDOW_NO_PTR();
+    @message void MSG_DUMP_WINDOWS_IN_RECT();
+    @message(GEN_VALUE_APPLY_MSG) MSG_DUMP_SET_NUMBER;
+    @message(GEN_BOOLEAN_GROUP_APPLY_MSG) MSG_DUMP_ANNOTATION_STATUS;
+    @message void MSG_WRITE_NOTES();
+    @message void MSG_ABORT_DUMP();
+    @message(GEN_ITEM_GROUP_APPLY_MSG) MSG_PS_SET_COLOR;
+    @message(GEN_ITEM_GROUP_APPLY_MSG) MSG_PS_EXCLUDE_FIELD;
+    @message(GEN_VALUE_APPLY_MSG) MSG_PS_NUM_PAGES;
+    @message(GEN_ITEM_GROUP_APPLY_MSG) MSG_PS_ORIENTATION;
+    @message void MSG_PS_ASPECT_ADJUST(optr range = cx:dx, word which = bp);
+    @message(GEN_VALUE_APPLY_MSG) MSG_PS_SET_IMAGE_WIDTH;
+    @message(GEN_VALUE_APPLY_MSG) MSG_PS_SET_IMAGE_HEIGHT;
+    @message(GEN_ITEM_GROUP_APPLY_MSG) MSG_TIFF_SET_COLOR;
+    @message(GEN_ITEM_GROUP_APPLY_MSG) MSG_TIFF_SET_COMPRESSION;
+@endc;
+
+@class DumpApplicationClass, GenApplicationClass;
+    @message void MSG_DA_REMOVE_FROM_EXPRESS();
+    @message void MSG_DA_RETURN_TO_EXPRESS();
+    @instance optr DAI_removeTrigger = 0;
+    @instance optr DAI_returnTrigger = 0;
+@endc;
+
+/* the fatal errors of dump.def */
+typedef enum {
+    SCREEN_MUST_BE_ONE_OR_FOUR_BITS_PER_PIXEL_FOR_PCX,
+    UNKNOWN_PRINTF2_CODE
+} DumpFatalErrors;

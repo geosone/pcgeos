@@ -1,0 +1,519 @@
+/***********************************************************************
+ * psc.goc -- the PostScript output shared by the EPS and full-page
+ * formats (psc.asm in C): the header with the bounding box and title,
+ * the run-length decoder and the colour maps, the page setup, then the
+ * slices as run-length encoded hex.  The bytes written are the asm's.
+ * SBCS.  Port32/ABI.md 13ci.
+ ***********************************************************************/
+@include "dumpInt.goh"
+@include "dumpObjs.goh"
+@include <Objects/Text/tCtrlC.goh>
+@include <spool.goh>
+
+#include <string.h>
+
+#define MAX_LINE	70	/* longest a line of image data may be */
+#define MAX_RUN		129	/* longest a run of pixels may be */
+
+static char widthText[10];	/* the image width, formatted */
+static char heightText[10];	/* the image height, formatted */
+static char iwidthText[6];	/* width and height for PSCStartImage */
+static char iheightText[6];
+static char bboxWidth[6];	/* the bounding box */
+static char bboxHeight[6];
+static char docTitle[MAX_LENGTH_IMAGE_NAME + 1];	/* from ImageName */
+
+/* the header: %1, %2 the bounding box's width and height, then the
+ * title for both */
+static const char stdHeader[] =
+    "%%!PS-Adobe-2.0 EPSF-2.0\n"
+    "%%%%BoundingBox: 0 0 %1 %2\n"
+    "%%%%Creator: dump.geo\n"
+    "%%%%DocumentFonts: \n";
+
+static const char stdHeaderTheSequel[] =
+    "%%%%Title: %1\n"
+    "%%%%EndComments\n"
+    "\n"
+    "64 dict begin\t%% It is recommended that we have our own dictionary...\n";
+
+/* written as they are (no PSCPrintf2) */
+static const char rlestring[] =
+    "% Screen pixels are run-length encoded exactly as received from the kernel,\n"
+    "% decoded by the procedure readrlestring, which returns a single packet of\n"
+    "% pixels and translated to whatever format is appropriate for the type of\n"
+    "% image being displayed (4-color, 4-bit greyscale, etc.) by some other\n"
+    "% procedure that comes after readrlestring.\n"
+    "\n"
+    "/rlestr1 1 string def % single-element string for reading initial packet byte\n"
+    "/rlestr 129 string def\n"
+    "/readrlestring {\n"
+    "  currentfile rlestr1 readhexstring pop  0 get\n"
+    "  dup 127 le {\n"
+    "    currentfile rlestr 0\n"
+    "    4 3 roll \t\t% stack now (file rlestr 0 #)\n"
+    "    1 add \t\t% # is string index and we need length\n"
+    "    getinterval\n"
+    "    readhexstring\n"
+    "    pop\t\t\t% discard eof status\n"
+    "  } {\n"
+    "    257 exch sub \t% figure number of repetitions\n"
+    "    dup\t\t\t% save for after the loop\n"
+    "    currentfile rlestr1 readhexstring\t% read the byte to duplicate\n"
+    "    pop\t\t\t% discard eof status\n"
+    "    0 get\t\t% fetch the byte from rlestr1\n"
+    "    exch \t\t% bring count to the top\n"
+    "    0 exch\t\t% push initial loop value under count\n"
+    "    1 exch\t\t% push increment value under count\n"
+    "    1 sub\t\t% set terminate value. count is 1-origin, though\n"
+    "    { rlestr exch 2 index put } % given index, fetch byte and store in rlestr\n"
+    "    for\n"
+    "    pop \t\t% discard replicated byte. original count still there\n"
+    "    rlestr exch 0 exch getinterval\n"
+    " } ifelse\n"
+    "} bind def\n";
+
+static const char greyPrologueStr[] =
+    "/pixelToGreyMap [0 1 5 7 2 3 9 11 4 6 12 13 8 10 14 15] def\n"
+    "/pixelToGrey {\n"
+    "dup\n"
+    "{\n"
+    "    dup\t\t\t% duplicate double-pixel\n"
+    "    -4 bitshift \t% bring left-most pixel into low nibble\n"
+    "    pixelToGreyMap exch get % map to proper greyscale using pixelToGreyMap\n"
+    "    4 bitshift\t\t% shift back up to high nibble\n"
+    "    exch 15 and\t\t% fetch double-pixel again and extract low nibble\n"
+    "    pixelToGreyMap exch get\t% map it to proper greyscale\n"
+    "    or\t\t\t% merge with high nibble greyscale\n"
+    "    exch\t\t% place under array we were passed\n"
+    "} forall\n"
+    "dup length 1 sub -1 0 {exch dup 4 2 roll exch put} for\n"
+    "} bind def\n";
+
+static const char threeColorPrologueStr[] =
+    "/redMap [0 0 0 0 10 10 10 10 5 5 5 5 15 15 15 15] def\n"
+    "/greenMap [0 0 10 10 0 0 5 10 5 5 15 15 5 5 15 15] def\n"
+    "/blueMap [0 10 0 10 0 10 0 10 5 15 5 15 5 15 5 15] def\n"
+    "/mapPixels {\n"
+    "dup\n"
+    "{\n"
+    "    dup\t\t\t% duplicate double-pixel\n"
+    "    -4 bitshift \t% bring left-most pixel into low nibble\n"
+    "    curMap exch get \t% map to proper value using current map\n"
+    "    4 bitshift\t\t% shift back up to high nibble\n"
+    "    exch 15 and\t\t% fetch double-pixel again and extract low nibble\n"
+    "    curMap exch get\t% map it to proper value\n"
+    "    or\t\t\t% merge with high nibble value\n"
+    "    exch\t\t% place under array we were passed\n"
+    "} forall\n"
+    "dup length 1 sub -1 0 {exch dup 4 2 roll exch put} for\n"
+    "} bind def\n"
+    "/greenStr 129 string def /blueStr 129 string def\n";
+
+static const char fourColorPrologueStr[] =
+    "/cyanMap [0 15 10 12 0 11 0 0 0 15 8 9 0 6 0 0] def\n"
+    "/magentaMap [0 6 0 0 12 15 9 0 0 0 0 0 11 9 0 0] def\n"
+    "/yellowMap [0 0 13 4 12 0 15 0 0 0 15 0 6 0 15 0] def\n"
+    "/blackMap [15 0 0 0 4 0 4 6 12 0 0 0 0 0 0 0] def\n"
+    "/mapPixels {\n"
+    "dup\n"
+    "{\n"
+    "    dup\t\t\t% duplicate double-pixel\n"
+    "    -4 bitshift \t% bring left-most pixel into low nibble\n"
+    "    curMap exch get \t% map to proper value using current map\n"
+    "    4 bitshift\t\t% shift back up to high nibble\n"
+    "    exch 15 and\t\t% fetch double-pixel again and extract low nibble\n"
+    "    curMap exch get\t% map it to proper value\n"
+    "    or\t\t\t% merge with high nibble value\n"
+    "    exch\t\t% place under array we were passed\n"
+    "} forall\n"
+    "dup length 1 sub -1 0 {exch dup 4 2 roll exch put} for\n"
+    "} bind def\n"
+    "/magentaStr 129 string def /yellowStr 129 string def /blackStr 129 string def\n";
+
+/* the image commands: %1, %2 the width and height in pixels */
+static const char monoImageCmd[] =
+    "%1 %2 1\n"
+    "[ %1 0 0 -%2 0 %2 ]\n"
+    "{ readrlestring }\n"
+    "image\n";
+
+static const char greyImageCmd[] =
+    "%1 %2 4\n"
+    "[ %1 0 0 -%2 0 %2 ]\n"
+    "{ readrlestring pixelToGrey }\n"
+    "image\n";
+
+static const char threeColorImageCmd[] =
+    "%1 %2 4\n"
+    "[ %1 0 0 -%2 0 %2 ]\n"
+    "{ readrlestring\n"
+    "  dup greenStr copy /greenPacket exch def\n"
+    "  dup blueStr copy /bluePacket exch def\n"
+    "  /curMap redMap def mapPixels }\n"
+    "{ /curMap greenMap def greenPacket mapPixels }\n"
+    "{ /curMap blueMap def bluePacket mapPixels }\n"
+    "true 3 colorimage\n";
+
+static const char fourColorImageCmd[] =
+    "%1 %2 4\n"
+    "[ %1 0 0 -%2 0 %2 ]\n"
+    "{ readrlestring\n"
+    "  dup magentaStr copy /magentaPacket exch def\n"
+    "  dup yellowStr copy /yellowPacket exch def\n"
+    "  dup blackStr copy /blackPacket exch def\n"
+    "  /curMap cyanMap def mapPixels }\n"
+    "{ /curMap magentaMap def magentaPacket mapPixels }\n"
+    "{ /curMap yellowMap def yellowPacket mapPixels }\n"
+    "{ /curMap blackMap def blackPacket mapPixels }\n"
+    "true 4 colorimage\n";
+
+typedef struct {
+    const char *CST_prologue;	/* the extra prologue */
+    word CST_prologueLen;	/* its length */
+    const char *CST_image;	/* the image command */
+} ColorSchemeTable;
+
+static const ColorSchemeTable colorSchemes[] = {
+    { greyPrologueStr, sizeof(greyPrologueStr) - 1, greyImageCmd },
+    { threeColorPrologueStr, sizeof(threeColorPrologueStr) - 1,
+      threeColorImageCmd },
+    { fourColorPrologueStr, sizeof(fourColorPrologueStr) - 1,
+      fourColorImageCmd }
+};
+
+static const char pageSetup[] =
+    "%%EndProlog\n"
+    "%%Page: 1 1\n";
+
+static const char pageSizeDef[] = "/width %1 def /height %2 def\n";
+
+static const char fpsPortraitSetup[] =
+    "width %1 sub 2 div height %2 sub 2 div translate\n"
+    "%1 %2 scale\n";
+
+static const char fpsLandscapeSetup[] =
+    "width %2 sub 2 div %2 add height %1 sub 2 div translate\n"
+    "90 rotate\n"
+    "%1 %2 scale\n";
+
+static const char epsPortraitSetup[] = "%1 %2 scale\n";
+
+static const char epsLandscapeSetup[] =
+    "90 rotate\n"
+    "%1 %2 scale\n";
+
+/* by PSTypes / 2, plus one if rotated */
+static const char *const setupStrings[] = {
+    epsPortraitSetup, epsLandscapeSetup, fpsPortraitSetup, fpsLandscapeSetup
+};
+
+/* the buffered output of PSCPrintf2 and PSCSlice */
+typedef struct {
+    char PB_data[1024];
+    FileHandle PB_file;
+    word PB_ptr;
+} PSCBuffer;
+
+/***********************************************************************
+ *		PSCWriteBuffer, PSCPutChar, PSCFlush
+ ***********************************************************************
+ * SYNOPSIS:	Write the buffer out; a character to it; the rest out.
+ * RETURN:	TRUE if the write failed
+ ***********************************************************************/
+static Boolean
+PSCWriteBuffer(PSCBuffer *buffer)
+{
+    word n = buffer->PB_ptr;
+
+    buffer->PB_ptr = 0;
+    return (Boolean) (FileWrite(buffer->PB_file, buffer->PB_data, n,
+				FALSE) != n);
+}
+
+static Boolean
+PSCPutChar(PSCBuffer *buffer, char c)
+{
+    buffer->PB_data[buffer->PB_ptr++] = c;
+    if (buffer->PB_ptr < sizeof(buffer->PB_data))
+	return FALSE;
+    return PSCWriteBuffer(buffer);
+}
+
+static Boolean
+PSCFlush(PSCBuffer *buffer)
+{
+    if (!buffer->PB_ptr)
+	return FALSE;
+    return PSCWriteBuffer(buffer);
+}
+
+/***********************************************************************
+ *		PSCPrintf2
+ ***********************************************************************
+ * SYNOPSIS:	Write a string, "%%" as "%" and "%1", "%2" as the two
+ *		strings.
+ * RETURN:	TRUE if the (last) write failed
+ ***********************************************************************/
+Boolean
+PSCPrintf2(FileHandle file, const char *format, const char *arg1,
+	   const char *arg2)
+{
+    PSCBuffer buffer;
+    const char *s;
+
+    buffer.PB_file = file;
+    buffer.PB_ptr = 0;
+    for (; *format; format++) {
+	if (*format != '%') {
+	    (void) PSCPutChar(&buffer, *format);
+	    continue;
+	}
+	format++;
+	if (*format == '%') {
+	    (void) PSCPutChar(&buffer, '%');
+	    continue;
+	}
+	if (!*format)
+	    break;
+	for (s = *format == '1' ? arg1 : arg2; *s; s++)
+	    (void) PSCPutChar(&buffer, *s);
+    }
+    return PSCFlush(&buffer);
+}
+
+/***********************************************************************
+ *		PSCFormatInt
+ ***********************************************************************
+ * SYNOPSIS:	An unsigned number in decimal, null-terminated.
+ ***********************************************************************/
+void
+PSCFormatInt(char *buf, word n)
+{
+    char digits[5];
+    word count = 0;
+
+    do {
+	digits[count++] = (char) ('0' + n % 10);
+	n /= 10;
+    } while (n);
+    while (count)
+	*buf++ = digits[--count];
+    *buf = '\0';
+}
+
+/***********************************************************************
+ *		PSCFormatImageDim
+ ***********************************************************************
+ * SYNOPSIS:	A size in 1/8 points as points with the fraction.
+ ***********************************************************************/
+static const char *const dimFracStrings[] = {
+    "", ".125", ".25", ".375", ".5", ".625", ".75", ".875"
+};
+
+static void
+PSCFormatImageDim(char *buf, word value)
+{
+    PSCFormatInt(buf, (word) (value >> 3));
+    strcat(buf, dimFracStrings[value & 7]);
+}
+
+/***********************************************************************
+ *		PSCStartImage
+ ***********************************************************************
+ * SYNOPSIS:	The page size, the setup (scaled to the image size,
+ *		turned and centred as asked) and the image command.
+ * RETURN:	TRUE on error (the screen is neither mono nor 4-bit)
+ ***********************************************************************/
+static Boolean
+PSCStartImage(FileHandle file, PSTypes type, word width, word height,
+	      BMFormat format)
+{
+    word i = (word) (type / 2);
+    const char *cmd;
+
+    PSCFormatInt(iheightText, procVars.DI_psPageHeight);
+    PSCFormatInt(iwidthText, procVars.DI_psPageWidth);
+    (void) PSCPrintf2(file, pageSizeDef, iwidthText, iheightText);
+    if (procVars.DI_psRotate)
+	i++;
+    (void) PSCPrintf2(file, setupStrings[i], widthText, heightText);
+    PSCFormatInt(iheightText, height);
+    PSCFormatInt(iwidthText, width);
+    if (format == BMF_MONO)
+	cmd = monoImageCmd;
+    else if (format == BMF_4BIT)
+	cmd = colorSchemes[procVars.DI_psColorScheme].CST_image;
+    else
+	return TRUE;
+    return PSCPrintf2(file, cmd, iwidthText, iheightText);
+}
+
+/***********************************************************************
+ *		PSCPreFreeze
+ ***********************************************************************
+ * SYNOPSIS:	Before the freeze: the image size and the title as
+ *		text, the paper size.
+ ***********************************************************************/
+Boolean
+PSCPreFreeze(void)
+{
+    PageSizeReport psr;
+
+    PSCFormatImageDim(widthText, procVars.DI_psImageWidth);
+    PSCFormatImageDim(heightText, procVars.DI_psImageHeight);
+    docTitle[0] = '\0';
+    (void) @call ImageName::MSG_VIS_TEXT_GET_ALL_PTR(docTitle);
+    @call PaperControl::MSG_PZC_GET_PAGE_SIZE(&psr);
+    procVars.DI_psPageWidth = (word) psr.PSR_width;
+    procVars.DI_psPageHeight = (word) psr.PSR_height;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PSCPrologue
+ ***********************************************************************
+ * SYNOPSIS:	The header (bounding box rounded up to whole points,
+ *		swapped if turned), the decoder, the colour maps, the
+ *		page setup and the image command.
+ * RETURN:	TRUE on error
+ ***********************************************************************/
+Boolean
+PSCPrologue(FileHandle file, word width, word height, BMFormat format,
+	    PSTypes type)
+{
+    Boolean rot = (Boolean) (procVars.DI_psRotate != 0);
+    const ColorSchemeTable *cs;
+
+    PSCFormatImageDim(rot ? bboxHeight : bboxWidth,
+		      (word) ((procVars.DI_psImageWidth + 7) & ~7));
+    PSCFormatImageDim(rot ? bboxWidth : bboxHeight,
+		      (word) ((procVars.DI_psImageHeight + 7) & ~7));
+    (void) PSCPrintf2(file, stdHeader, bboxWidth, bboxHeight);
+    (void) PSCPrintf2(file, stdHeaderTheSequel, docTitle, docTitle);
+    if (FileWrite(file, rlestring, sizeof(rlestring) - 1, FALSE) !=
+	sizeof(rlestring) - 1)
+	return TRUE;
+    if (format != BMF_MONO) {
+	cs = &colorSchemes[procVars.DI_psColorScheme];
+	if (FileWrite(file, cs->CST_prologue, cs->CST_prologueLen, FALSE) !=
+	    cs->CST_prologueLen)
+	    return TRUE;
+    }
+    if (FileWrite(file, pageSetup, sizeof(pageSetup) - 1, FALSE) !=
+	sizeof(pageSetup) - 1)
+	return TRUE;
+    return PSCStartImage(file, type, width, height, format);
+}
+
+/***********************************************************************
+ *		PSCSlice
+ ***********************************************************************
+ * SYNOPSIS:	A slice as run-length encoded hex: runs of three or
+ *		more equal bytes (to 129) as 257 - count and the byte,
+ *		the rest in packets of up to 128 as count - 1 and the
+ *		bytes; mono pixels inverted (PostScript's 1 is white).
+ *		Lines of 70 hex digits, a newline at the end.
+ ***********************************************************************/
+typedef struct {
+    PSCBuffer buffer;
+    word lineCount;
+    byte invert;
+} PSCSliceState;
+
+static void
+PSCOutByte(PSCSliceState *st, byte b)
+{
+    static const char hex[] = "0123456789ABCDEF";
+
+    (void) PSCPutChar(&st->buffer, hex[b >> 4]);
+    (void) PSCPutChar(&st->buffer, hex[b & 0xf]);
+    st->lineCount = (word) (st->lineCount - 2);
+    if ((sword) st->lineCount <= 0) {
+	(void) PSCPutChar(&st->buffer, '\n');
+	st->lineCount = MAX_LINE;
+    }
+}
+
+/* the pending bytes that do not repeat (nonRun of them from *start):
+ * up to 128 written; with 129 the last stays pending */
+static void
+PSCFlushNonRun(PSCSliceState *st, const byte **start, word *nonRun)
+{
+    word n = *nonRun;
+    const byte *p = *start;
+
+    if (!n)
+	return;
+    *nonRun = 0;
+    if (n > 128) {
+	n = 128;
+	*nonRun = 1;
+    }
+    PSCOutByte(st, (byte) (n - 1));
+    while (n--)
+	PSCOutByte(st, (byte) (*p++ ^ st->invert));
+    *start = p;
+}
+
+Boolean
+PSCSlice(FileHandle file, MemHandle bitmap, word size)
+{
+    PSCSliceState st;
+    const Bitmap *bm;
+    const byte *p, *start = NULL;
+    word left, run, nonRun = 0;
+    byte b;
+
+    st.buffer.PB_file = file;
+    st.buffer.PB_ptr = 0;
+    st.lineCount = MAX_LINE;
+    bm = MemLock(bitmap);
+    st.invert = (byte) ((bm->B_type & BMT_FORMAT) == BMF_MONO ? 0xff : 0);
+    p = (const byte *) bm + sizeof(Bitmap);
+    left = (word) (size - sizeof(Bitmap));
+
+    while (left) {
+	b = (byte) (*p++ ^ st.invert);
+	run = 0;
+	for (;;) {
+	    run++;
+	    left--;
+	    if (!left || run == MAX_RUN)
+		break;
+	    if ((byte) (*p ^ st.invert) != b)
+		break;
+	    p++;
+	}
+	if (run > 2) {
+	    PSCFlushNonRun(&st, &start, &nonRun);
+	    PSCOutByte(&st, (byte) (257 - run));
+	    PSCOutByte(&st, b);
+	} else {
+	    if (!nonRun)
+		start = p - run;
+	    nonRun = (word) (nonRun + run);
+	    if (nonRun >= 128)
+		PSCFlushNonRun(&st, &start, &nonRun);
+	}
+    }
+    PSCFlushNonRun(&st, &start, &nonRun);
+    (void) PSCPutChar(&st.buffer, '\n');
+    (void) PSCFlush(&st.buffer);
+    MemUnlock(bitmap);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		PSCEpilogue
+ ***********************************************************************/
+static const char pscEpilogue[] =
+    "%%Trailer\n"
+    "end\n";
+
+Boolean
+PSCEpilogue(FileHandle file)
+{
+    return (Boolean) (FileWrite(file, pscEpilogue, sizeof(pscEpilogue) - 1,
+				FALSE) != sizeof(pscEpilogue) - 1);
+}

@@ -690,7 +690,11 @@ struct jpeg_error_mgr {
   int first_addon_message;	/* code for first string in addon table */
   int last_addon_message;	/* code for last string in addon table */
 
+#ifdef GEOS_PORT32
+  MemHandle error_handler_context; /* ERREXIT handler context */
+#else
   word error_handler_context;   /* ERREXIT handler context */
+#endif
 };
 
 
@@ -1062,8 +1066,27 @@ EXTERN(void) jpeg_init_loadProgress JPP((j_decompress_ptr cinfo,
 					 LoadProgressData * loadProgressDataP));
 #endif
 
+#ifdef GEOS_PORT32
+EXTERN(void) jpeg_set_error_handler_context JPP((j_common_ptr cinfo,
+						 MemHandle errorHandlerContext));
+
+/* Port32: the error handler context is a fixed block holding a
+ * __builtin_setjmp buffer (the asm of DOS16 kept the registers of the
+ * caller of set_error_handler); ERREXIT returns -1 from
+ * JPEG_SET_ERROR_HANDLER in its caller, as the asm's set_error_handler
+ * did.  Port32/ABI.md section 13ci. */
+typedef struct {
+  void *JEHC_jmp[5];
+} JpegErrorHandlerContext;
+#define JPEG_ERROR_HANDLER_JMP(h) \
+  (((JpegErrorHandlerContext *) MemDeref(h))->JEHC_jmp)
+#define JPEG_SET_ERROR_HANDLER(hp) \
+  ((*(hp) = MemAlloc(sizeof(JpegErrorHandlerContext), HF_FIXED, 0)) == 0 \
+   ? 0 : (__builtin_setjmp(JPEG_ERROR_HANDLER_JMP(*(hp))) ? -1 : 0))
+#else
 EXTERN(void) jpeg_set_error_handler_context JPP((j_common_ptr cinfo,
 						 word errorHandlerContext));
+#endif
 
 /* These marker codes are exported since applications and data source modules
  * are likely to want to use them.

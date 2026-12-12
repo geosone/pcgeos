@@ -1,0 +1,305 @@
+/***********************************************************************
+ * tiff.goc -- TIFF dumps (tiff.asm in C): the header, each slice a
+ * strip as it is (mono inverted, 4-bit as palette or grey), then the
+ * resolutions, the strip tables, the colour map and the IFD; the
+ * header is written last.  Mono and 4-bit screens only.  The fields
+ * are laid out byte by byte as the asm's (Intel order).
+ * The asm kept the IFD in its data and changed it in place: a palette
+ * dump left later mono dumps a palette, a dump without palette the
+ * colour map field without its tag; it had no bound on its 64 strips.
+ * Each dump's IFD is built afresh here and more strips fail.
+ * Port32/ABI.md 13ci.
+ ***********************************************************************/
+@include "dumpInt.goh"
+
+#include <string.h>
+
+#define TIFF_MAX_SLICES	64
+
+/* TiffDTypes */
+#define TDT_SHORT	3
+#define TDT_LONG	4
+#define TDT_RATIONAL	5
+/* TiffPhotoInterp */
+#define TPI_BW		1
+#define TPI_PALETTE	3
+/* TiffCompressions */
+#define TC_NONE		1
+
+#define TIFF_HEADER_SIZE	8
+#define TIFF_FIELD_SIZE		12
+#define TIFF_RATIONAL_SIZE	8
+
+/* the fields, in the IFD's order */
+enum {
+    TF_NEW_SUBFILE_TYPE, TF_IMAGE_WIDTH, TF_IMAGE_LENGTH,
+    TF_BITS_PER_SAMPLE, TF_COMPRESSION, TF_PHOTO_INTERP, TF_STRIP_OFFSETS,
+    TF_SAMPLES_PER_PIXEL, TF_ROWS_PER_STRIP, TF_STRIP_COUNTS,
+    TF_X_RESOLUTION, TF_Y_RESOLUTION, TF_PLANAR_CONFIG,
+    TF_RESOLUTION_UNIT, TF_COLOR_MAP, TF_COUNT
+};
+
+typedef struct {
+    word tag, type;
+    dword count, offset;
+} TiffField;
+
+static Boolean TiffPrologue(FileHandle file, word width, word height,
+			    BMFormat format);
+static Boolean TiffSlice(FileHandle file, MemHandle bitmap, word size);
+static Boolean TiffEpilogue(FileHandle file);
+
+const DumpProcs TiffProcs = {
+    NULL, TiffPrologue, TiffSlice, TiffEpilogue,
+    { 't', 'i', 'f' },
+    DUI_TIFFBOX | DUI_ANNOTATION | DUI_DESTDIR | DUI_BASENAME |
+    DUI_DUMPNUMBER
+};
+
+static TiffField tiffIFD[TF_COUNT];
+
+static const word colorMap4[16 * 3] = {
+    /* red */
+    0x0000, 0x0000, 0x0000, 0x0000, 0xaa00, 0xaa00, 0xaa00, 0xaa00,
+    0x5500, 0x5500, 0x5500, 0x5500, 0xff00, 0xff00, 0xff00, 0xff00,
+    /* green */
+    0x0000, 0x0000, 0xaa00, 0xaa00, 0x0000, 0x0000, 0x5500, 0xaa00,
+    0x5500, 0x5500, 0xff00, 0xff00, 0x5500, 0x5500, 0xff00, 0xff00,
+    /* blue */
+    0x0000, 0xaa00, 0x0000, 0xaa00, 0x0000, 0xaa00, 0x0000, 0xaa00,
+    0x5500, 0xff00, 0x5500, 0xff00, 0x5500, 0xff00, 0x5500, 0xff00
+};
+
+static dword sliceOffsets[TIFF_MAX_SLICES];
+static dword sliceCounts[TIFF_MAX_SLICES];
+static dword curOff;		/* the offset in the file written to */
+static word curSlice;		/* the next slice */
+static dword headerOff;		/* where in the file the header goes */
+
+static void
+TiffPutWord(byte *p, word w)
+{
+    p[0] = (byte) w;
+    p[1] = (byte) (w >> 8);
+}
+
+static void
+TiffPutDWord(byte *p, dword d)
+{
+    TiffPutWord(p, (word) d);
+    TiffPutWord(p + 2, (word) (d >> 16));
+}
+
+static void
+TiffSetField(word i, word tag, word type, dword count, dword offset)
+{
+    tiffIFD[i].tag = tag;
+    tiffIFD[i].type = type;
+    tiffIFD[i].count = count;
+    tiffIFD[i].offset = offset;
+}
+
+/***********************************************************************
+ *		TiffPrologue
+ ***********************************************************************
+ * SYNOPSIS:	The IFD for the area; the header's place skipped.
+ * RETURN:	TRUE on error (the screen is neither mono nor 4-bit)
+ ***********************************************************************/
+static Boolean
+TiffPrologue(FileHandle file, word width, word height, BMFormat format)
+{
+    word bits = 1, mapLength = 0, interp = TPI_BW;
+
+    if (format != BMF_MONO && format != BMF_4BIT)
+	return TRUE;
+    curOff = TIFF_HEADER_SIZE;
+    curSlice = 0;
+    if (format == BMF_4BIT) {
+	bits = 4;
+	mapLength = 16 * 3;
+	if (procVars.DI_tiffColorScheme == TCS_PALETTE)
+	    interp = TPI_PALETTE;
+    }
+    TiffSetField(TF_NEW_SUBFILE_TYPE, 254, TDT_LONG, 1, 0);
+    TiffSetField(TF_IMAGE_WIDTH, 256, TDT_SHORT, 1, width);
+    TiffSetField(TF_IMAGE_LENGTH, 257, TDT_SHORT, 1, height);
+    TiffSetField(TF_BITS_PER_SAMPLE, 258, TDT_SHORT, 1, bits);
+    TiffSetField(TF_COMPRESSION, 259, TDT_SHORT, 1, TC_NONE);
+    TiffSetField(TF_PHOTO_INTERP, 262, TDT_SHORT, 1, interp);
+    TiffSetField(TF_STRIP_OFFSETS, 273, TDT_LONG, 0, 0);
+    TiffSetField(TF_SAMPLES_PER_PIXEL, 277, TDT_SHORT, 1, 1);
+    TiffSetField(TF_ROWS_PER_STRIP, 278, TDT_SHORT, 1, sliceHeight);
+    TiffSetField(TF_STRIP_COUNTS, 279, TDT_LONG, 0, 0);
+    TiffSetField(TF_X_RESOLUTION, 282, TDT_RATIONAL, 1, 0);
+    TiffSetField(TF_Y_RESOLUTION, 283, TDT_RATIONAL, 1, 0);
+    TiffSetField(TF_PLANAR_CONFIG, 284, TDT_SHORT, 1, 1);
+    TiffSetField(TF_RESOLUTION_UNIT, 296, TDT_SHORT, 1, 2);
+    TiffSetField(TF_COLOR_MAP, 320, TDT_SHORT, mapLength, 0);
+    headerOff = FilePos(file, TIFF_HEADER_SIZE, FILE_POS_RELATIVE) -
+		TIFF_HEADER_SIZE;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		TiffSlice
+ ***********************************************************************
+ * SYNOPSIS:	The slice's data as a strip (rounded up to a word),
+ *		mono inverted, 4-bit made grey if asked.
+ * RETURN:	TRUE on error
+ ***********************************************************************/
+static const byte tiffPixelToGray[16] = {
+    0, 1, 5, 7, 2, 3, 9, 11, 4, 6, 12, 13, 8, 10, 14, 15
+};
+
+static Boolean
+TiffSlice(FileHandle file, MemHandle bitmap, word size)
+{
+    word count = (word) ((size - (sizeof(Bitmap) - 1)) & ~1);
+    word dataLen = (word) (size - sizeof(Bitmap)), i;
+    byte *data;
+    Bitmap *bm;
+    Boolean error;
+
+    if (curSlice >= TIFF_MAX_SLICES) {
+	MemFree(bitmap);
+	return TRUE;
+    }
+    sliceOffsets[curSlice] = curOff;
+    sliceCounts[curSlice] = count;
+    curOff += count;
+    curSlice++;
+
+    /* room for the pad byte (the asm wrote what followed the slice) */
+    if (!MemReAlloc(bitmap, (word) (sizeof(Bitmap) + count), HAF_LOCK)) {
+	MemFree(bitmap);
+	return TRUE;
+    }
+    bm = MemDeref(bitmap);
+    data = (byte *) bm + sizeof(Bitmap);
+    for (i = dataLen; i < count; i++)
+	data[i] = 0;
+    if ((bm->B_type & BMT_FORMAT) == BMF_MONO) {
+	for (i = 0; i < count; i++)
+	    data[i] = (byte) ~data[i];
+    } else if (procVars.DI_tiffColorScheme == TCS_GRAY) {
+	for (i = 0; i < count; i++)
+	    data[i] = (byte) (tiffPixelToGray[data[i] & 0xf] |
+			      (tiffPixelToGray[data[i] >> 4] << 4));
+    }
+    error = (Boolean) (FileWrite(file, data, count, FALSE) != count);
+    MemFree(bitmap);
+    return error;
+}
+
+/***********************************************************************
+ *		TiffWrite
+ ***********************************************************************/
+static Boolean
+TiffWrite(FileHandle file, const void *buf, word n)
+{
+    return (Boolean) (FileWrite(file, buf, n, FALSE) != n);
+}
+
+/***********************************************************************
+ *		TiffSetResolution
+ ***********************************************************************
+ * SYNOPSIS:	The vertical, then the horizontal resolution (dots an
+ *		inch, over 1).
+ ***********************************************************************/
+static Boolean
+TiffSetResolution(FileHandle file)
+{
+    byte r[TIFF_RATIONAL_SIZE];
+
+    TiffPutDWord(r, vidDriver->VDI_vRes);
+    TiffPutDWord(r + 4, 1);
+    if (TiffWrite(file, r, sizeof(r)))
+	return TRUE;
+    tiffIFD[TF_Y_RESOLUTION].offset = curOff;
+    tiffIFD[TF_X_RESOLUTION].offset = curOff + TIFF_RATIONAL_SIZE;
+    curOff += 2 * TIFF_RATIONAL_SIZE;
+    TiffPutDWord(r, vidDriver->VDI_hRes);
+    return TiffWrite(file, r, sizeof(r));
+}
+
+/***********************************************************************
+ *		TiffWriteSliceTables
+ ***********************************************************************
+ * SYNOPSIS:	The strips' offsets and sizes: in the fields for one,
+ *		as tables after the resolutions for more.
+ ***********************************************************************/
+static Boolean
+TiffWriteDWords(FileHandle file, const dword *d, word n)
+{
+    byte buf[TIFF_MAX_SLICES * 4];
+    word i;
+
+    for (i = 0; i < n; i++)
+	TiffPutDWord(buf + 4 * i, d[i]);
+    return TiffWrite(file, buf, (word) (4 * n));
+}
+
+static Boolean
+TiffWriteSliceTables(FileHandle file)
+{
+    word n = curSlice;
+
+    tiffIFD[TF_STRIP_COUNTS].count = n;
+    tiffIFD[TF_STRIP_OFFSETS].count = n;
+    if (n <= 1) {
+	tiffIFD[TF_STRIP_OFFSETS].offset = sliceOffsets[0];
+	tiffIFD[TF_STRIP_COUNTS].offset = sliceCounts[0];
+	return FALSE;
+    }
+    tiffIFD[TF_STRIP_OFFSETS].offset = curOff;
+    tiffIFD[TF_STRIP_COUNTS].offset = curOff + 4 * n;
+    curOff += 8 * n;
+    if (TiffWriteDWords(file, sliceOffsets, n))
+	return TRUE;
+    return TiffWriteDWords(file, sliceCounts, n);
+}
+
+/***********************************************************************
+ *		TiffEpilogue
+ ***********************************************************************
+ * SYNOPSIS:	The resolutions, the strip tables, the colour map (for
+ *		a palette), the IFD, then the header at the start.
+ ***********************************************************************/
+static Boolean
+TiffEpilogue(FileHandle file)
+{
+    byte buf[2 + TF_COUNT * TIFF_FIELD_SIZE + 4], *p;
+    byte map[sizeof(colorMap4)];
+    word nFields = TF_COUNT, i;
+    byte hdr[TIFF_HEADER_SIZE];
+
+    if (TiffSetResolution(file) || TiffWriteSliceTables(file))
+	return TRUE;
+    if (tiffIFD[TF_PHOTO_INTERP].offset == TPI_PALETTE) {
+	for (i = 0; i < 16 * 3; i++)
+	    TiffPutWord(map + 2 * i, colorMap4[i]);
+	tiffIFD[TF_COLOR_MAP].offset = curOff;
+	curOff += sizeof(map);
+	if (TiffWrite(file, map, sizeof(map)))
+	    return TRUE;
+    } else
+	nFields = TF_COLOR_MAP;		/* no colour map */
+
+    TiffPutWord(buf, nFields);
+    for (i = 0, p = buf + 2; i < nFields; i++, p += TIFF_FIELD_SIZE) {
+	TiffPutWord(p, tiffIFD[i].tag);
+	TiffPutWord(p + 2, tiffIFD[i].type);
+	TiffPutDWord(p + 4, tiffIFD[i].count);
+	TiffPutDWord(p + 8, tiffIFD[i].offset);
+    }
+    TiffPutDWord(p, 0);			/* no next IFD */
+    if (TiffWrite(file, buf, (word) (p + 4 - buf)))
+	return TRUE;
+
+    hdr[0] = 'I';
+    hdr[1] = 'I';
+    TiffPutWord(hdr + 2, 42);
+    TiffPutDWord(hdr + 4, curOff);
+    (void) FilePos(file, (sdword) headerOff, FILE_POS_START);
+    return TiffWrite(file, hdr, sizeof(hdr));
+}

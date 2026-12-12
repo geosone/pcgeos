@@ -1,0 +1,322 @@
+/***********************************************************************
+ * init.goc -- after init.asm: the Performance Meter's obscure init and
+ * exit code (the PerfInitCode resource): open and close the
+ * application, the state data, the counts the statistics are taken
+ * against, the swap and PPP drivers, the colors, the UI.
+ * Port32/ABI.md 13ch.
+ ***********************************************************************/
+@include "perfInt.goh"
+#include <string.h>
+
+@extern object PerfApp;
+@extern object PerfPrimary;
+@extern object PerfOnOffGenItemGroup;
+@extern object PerfMeterCheckboxes;
+@extern object DisplayOptionsCheckboxes;
+@extern object GraphColorsGenInteraction;
+
+static void PerfInitLMemBlockForMoniker(void);
+static void CalcTonyIndex(void);
+static void InitMemoryStats(void);
+static void LoadPPPDriver(void);
+static void UnloadPPPDriver(void);
+static void InitHandleStats(void);
+static void PerfDetermineColors(void);
+static void PerfNukeLMemBlockForMoniker(void);
+static void PerfInitUIComponents(void);
+
+/***********************************************************************
+ *		MSG_GEN_PROCESS_OPEN_APPLICATION
+ ***********************************************************************
+ * SYNOPSIS:	Restore the state data, if any, then the superclass;
+ *		then set up the statistics and the UI and start the
+ *		timer.
+ ***********************************************************************/
+@extern method PerfProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    if (extraState) {
+	memcpy(&perfState, MemLock(extraState), sizeof(perfState));
+	MemUnlock(extraState);
+    }
+    @callsuper();
+
+    PerfInitLMemBlockForMoniker();
+    CalcTonyIndex();
+    InitMemoryStats();
+    LoadPPPDriver();
+    InitHandleStats();
+    PerfDetermineColors();
+    PerfInitUIComponents();
+    PerfSetTimerInterval();		/* in FixedCommonCode resource */
+}
+
+/***********************************************************************
+ *		PerfInitLMemBlockForMoniker
+ ***********************************************************************
+ * SYNOPSIS:	The LMem block with the chunk which we draw the icon's
+ *		GString into.
+ ***********************************************************************/
+static void PerfInitLMemBlockForMoniker(void)
+{
+    MemHandle mh;
+    ChunkHandle ch;
+
+    EC_ERROR_IF(OptrToHandle(lmemChunkForGString), PERF_ERROR);
+    EC_ERROR_IF(OptrToChunk(lmemChunkForGString), PERF_ERROR);
+    /* allocate as LOCKED (not swapable) */
+    mh = MemAlloc(MONIKER_GSTRING_BLOCK_SIZE, 0, HAF_LOCK);
+    if (!mh)
+	return;				/* skip if error (no memory!) */
+    LMemInitHeap(mh, LMEM_TYPE_GENERAL, 0, sizeof(LMemBlockHeader), 1,
+		 (MONIKER_GSTRING_BLOCK_SIZE - sizeof(LMemBlockHeader) - 8)
+		 / 8);
+    ch = LMemAlloc(mh, 0);		/* allocate to 0-size */
+    lmemChunkForGString = ConstructOptr(mh, ch);
+}
+
+/***********************************************************************
+ *		CalcTonyIndex
+ ***********************************************************************
+ * SYNOPSIS:	The idle count of a second with nothing to run (divided
+ *		by 1000 unless it is small: "pure") and the CPU speed.
+ ***********************************************************************/
+static void CalcTonyIndex(void)
+{
+    dword total = SysGetInfo(SGIT_TOTAL_COUNT);
+
+    if (total >> 16) {
+	totalCountPure = 0;
+	totalCountDivBy1000 = (word) (total / 1000);
+    } else {
+	totalCountPure = 0xFF;
+	totalCountDivBy1000 = (word) total;
+    }
+    /* Tony Index * 10 */
+    tonyIndexTimes10 = (word) SysGetInfo(SGIT_CPU_SPEED);
+}
+
+/***********************************************************************
+ *		InitMemoryStats
+ ***********************************************************************
+ * SYNOPSIS:	Find the swap drivers and their maps.
+ *
+ * Port32: there is no handle table to walk for the heap (calc.goc), so
+ * the asm's handleStart and handleEnd are not kept.
+ ***********************************************************************/
+
+/* name of disk-based swap driver */
+static const char diskName[GEODE_NAME_SIZE] = { 'd','i','s','k',' ',' ',' ',' ' };
+
+/* GeodeForEach callback: a swap driver ("MEMD" token) with a map goes
+ * into swapMaps (data: the next entry); TRUE when the table is full */
+static Boolean _pascal LocateSwapDriver(GeodeHandle gh, void *data)
+{
+    PerfSwapDriver **next = data;
+    GeodeToken token;
+    char name[GEODE_NAME_SIZE];
+    DriverRegs regs;
+    SwapMap *map;
+    word disk;
+    word kb;
+
+    GeodeGetInfo(gh, GGIT_TOKEN_ID, &token);
+    if (memcmp(token.GT_chars, "MEMD", TOKEN_CHARS_LENGTH))
+	return FALSE;
+    if (!(GeodeGetInfo(gh, GGIT_ATTRIBUTES, 0) & GA_DRIVER))
+	return FALSE;
+    GeodeGetInfo(gh, GGIT_PERM_NAME_ONLY, name);
+    disk = memcmp(name, diskName, GEODE_NAME_SIZE) ? FALSE : TRUE;
+
+    memset(&regs, 0, sizeof(regs));
+    (void) DriverCall(GeodeInfoDriver(gh), DR_SWAP_GET_MAP, &regs);
+    map = regs.DR_dsSi;
+    if (!map)
+	return FALSE;			/* no swap map => we can't */
+    (*next)->PSD_map = map;
+    (*next)->PSD_disk = disk;
+    /* # Kb of swap: add to total */
+    kb = (word) (((dword) (word) map->SM_total * (word) map->SM_page) / 1024);
+    if (disk)
+	maxDiskSwap += kb;
+    else
+	maxMemSwap += kb;
+    (*next)++;
+    return *next >= swapMaps + MAX_SWAP_DRIVERS;
+}
+
+static void InitMemoryStats(void)
+{
+    PerfSwapDriver *next = swapMaps;
+
+    maxMemSwap = 0;			/* initialize maximum counters */
+    maxDiskSwap = 0;
+    (void) GeodeForEach(0, LocateSwapDriver, &next);	/* all geodes */
+}
+
+/***********************************************************************
+ *		PerfDetermineColors
+ ***********************************************************************
+ * SYNOPSIS:	B&W or color: the colors of the graphs, lines, values
+ *		and captions, the colors dialog usable or not.
+ ***********************************************************************/
+static void PerfDetermineColors(void)
+{
+    DisplayScheme scheme;
+    StatType st;
+
+    @call PerfApp::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&scheme);
+    if ((scheme.DS_displayType & DT_DISP_CLASS) == DC_GRAY_1) {
+	bwMode = TRUE;
+	@send GraphColorsGenInteraction::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	for (st = 0; st < NUM_STAT_TYPES; st++)
+	    graphColors[st] = BW_GRAPH_BACKGROUND_COLOR;
+	lineColor = BW_GRAPH_FOREGROUND_COLOR;
+	valueColor = BW_GRAPH_FOREGROUND_COLOR;
+	captionColor = BW_GRAPH_FOREGROUND_COLOR;
+    } else {
+	bwMode = FALSE;
+	@send GraphColorsGenInteraction::MSG_GEN_SET_USABLE(VUM_NOW);
+	memcpy(graphColors, InitialGraphColors, sizeof(graphColors));
+	lineColor = C_BLACK;
+	valueColor = C_BLUE;
+	captionColor = C_BLACK;
+    }
+}
+
+/***********************************************************************
+ *		MSG_GEN_PROCESS_CLOSE_APPLICATION
+ ***********************************************************************
+ * SYNOPSIS:	The state data in a block to save.
+ ***********************************************************************/
+@extern method PerfProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    MemHandle mh;
+
+    PerfNukeLMemBlockForMoniker();
+    mh = MemAlloc(sizeof(perfState), HF_SWAPABLE | HF_SHARABLE,
+		  HAF_NO_ERR | HAF_LOCK);
+    memcpy(MemDeref(mh), &perfState, sizeof(perfState));
+    MemUnlock(mh);
+    return mh;
+}
+
+static void PerfNukeLMemBlockForMoniker(void)
+{
+    if (OptrToHandle(lmemChunkForGString)) {
+	MemFree(OptrToHandle(lmemChunkForGString));
+	lmemChunkForGString = ConstructOptr(0, OptrToChunk(lmemChunkForGString));
+    }
+}
+
+/***********************************************************************
+ *		PerfInitUIComponents
+ ***********************************************************************
+ * SYNOPSIS:	The lists and the view as the state data says; the
+ *		primary usable.
+ ***********************************************************************/
+static void PerfInitUIComponents(void)
+{
+    @send PerfOnOffGenItemGroup::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+	onOffState, FALSE);
+    PerfCalcNumGraphs();		/* in FixedCommonCode resource */
+    /* in PerfUIHandlingCode resource */
+    @call ConstructOptr(GeodeGetProcessHandle(), 0)::
+	MSG_PERF_SIZE_VIEW_ACCORDING_TO_GRAPHS();
+    PerfUpdatePerfMeterBooleans();
+    @send DisplayOptionsCheckboxes::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(
+	displayOptions, 0);
+    @send PerfPrimary::MSG_GEN_SET_USABLE(VUM_NOW);
+}
+
+/***********************************************************************
+ *		PerfUpdatePerfMeterBooleans
+ ***********************************************************************
+ * SYNOPSIS:	The meter check boxes as graphModes says (the first
+ *		StatType the highest bit).
+ ***********************************************************************/
+void PerfUpdatePerfMeterBooleans(void)
+{
+    word bits = 0;
+    sword st;
+
+    for (st = ST_AFTER_LAST_STAT_TYPE - 1; st >= 0; st--) {
+	bits >>= 1;
+	if (graphModes[st])
+	    bits |= 0x8000;
+    }
+    @send PerfMeterCheckboxes::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(bits, 0);
+}
+
+/***********************************************************************
+ *		MSG_META_DETACH
+ ***********************************************************************/
+@extern method PerfProcessClass, MSG_META_DETACH
+{
+    TimerStop(timerHandle, timerID);
+    UnloadPPPDriver();
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_META_CONTENT_VIEW_WIN_CLOSED
+ ***********************************************************************
+ * SYNOPSIS:	Our view's window is gone: no GState to draw with.
+ ***********************************************************************/
+/* (the global; the message's parameter has its name) */
+static WindowHandle *const ourViewWindow = &viewWindow;
+
+@extern method PerfProcessClass, MSG_META_CONTENT_VIEW_WIN_CLOSED
+{
+    if (viewWindow == *ourViewWindow) {	/* is it our window? */
+	*ourViewWindow = 0;			/* we don't have a window */
+	if (viewWinGState) {		/* do we still have a GState? */
+	    GrDestroyState(viewWinGState);	/* nuke the GState */
+	    viewWinGState = 0;
+	    redrawCaptions = 1;
+	}
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		LoadPPPDriver, UnloadPPPDriver
+ ***********************************************************************
+ * SYNOPSIS:	The PPP driver (SYSTEM\SOCKET\ppp.geo), for the dialup
+ *		meters, if there is one.
+ ***********************************************************************/
+static void LoadPPPDriver(void)
+{
+    GeodeLoadError err;
+    GeodeHandle gh;
+
+    pppBytesSent = 0;
+    pppBytesReceived = 0;
+    FilePushDir();
+    if (FileSetCurrentPath(SP_SYSTEM, "socket")) {
+	gh = GeodeUseDriver("ppp.geo", 0, 0, &err);
+	if (gh) {
+	    pppDr = gh;
+	    pppStrategy = GeodeInfoDriver(gh);
+	}
+    }
+    FilePopDir();
+}
+
+static void UnloadPPPDriver(void)
+{
+    if (pppDr) {
+	GeodeFreeDriver(pppDr);
+	pppDr = 0;
+    }
+}
+
+/***********************************************************************
+ *		InitHandleStats
+ ***********************************************************************
+ * SYNOPSIS:	The handles a pixel of the Free Handles meter stands for.
+ ***********************************************************************/
+static void InitHandleStats(void)
+{
+    handlesPerPixel = (word) ((word) SysGetInfo(SGIT_TOTAL_HANDLES) /
+			      GRAPH_HEIGHT);
+}

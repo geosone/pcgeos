@@ -12482,6 +12482,251 @@ Penelope, Dove, Responder, `DO_PIZZA` and the new conversions off.
   16.5) and Close; quit.  The test embeds the LED and Bison fonts.
   `Port32/tools/bcref-cmp.sh` shows the start beside the original's.
 
+## 13cg. Character Map (`Appl/Charm`)
+
+The Character Map (`charm.app`, `charm.geo` in `WORLD/Desk
+Accessories`) was C already (Blue Marsh Softworks, Rabe-Soft): its four
+`.goc` files are built as they are, `charm32.gp` beside `charm.gp` with
+the same libraries, resources and exported classes. `app.goh` defines
+`DESKTOP`, `ZOOMER` and `OMNIGO` together, so the last one's sizes win,
+as in the 16-bit build.
+
+- **Port32 fixes in the sources**: the warnings of a 32-bit compiler
+  (the characters compared with `NULL`, the shift-state mask shifted as
+  a negative `int`, results of `@call` left unused, unused
+  parameters). The `@CHAR_ATTR_ELEMENT_ARRAY_HEADER` macro of
+  `vTextC.goh` now initialises `TEAH_unused` (the same bytes).
+- **Kernel**: Charm's `EC()` checks call `ECVMCheckVMFile` and
+  `ECVMCheckVMBlockHandle`, which the C kernel lacked:
+  `VMem/vmemEC.c` (after `vmemEC.asm`) checks the file by its handle,
+  a block by its header entry, a memory handle by the VM block it
+  holds. There is no VM file override in Port32.
+- **Fonts**: the map is URW Mono. In the product it is the Nimbus
+  TrueType font, mapped by `[FontMapping] NimbusMono = 23040` of
+  `geos.ini`; without that entry the map falls back to another font and
+  the font tool shows no name.
+- **Test**: `app.charm` (`Port32/Tests/Appl/test_charm.c`, the driver
+  `Geode/chtest.goc`):
+  - up;
+  - "A" typed on the map: the current character, the characters to
+    copy and the codes text (`065dez  41hex  101okt`);
+  - cursor right: "B" replaces it;
+  - a click into the top left box: the space;
+  - More Options "allow multiple characters" applied: its note comes
+    up and is dismissed; "x" and "y" picked with Enter are appended;
+  - Copy: text on the clipboard, owned by the map;
+  - quit.
+
+  `Port32/tools/chref-cmp.sh` shows the start beside the original's.
+  The frames and the controls are in the same places. The original
+  does not finish drawing the map in QEMU (TCG) within 200 seconds
+  (the hourglass stays), so the map itself is compared only with the
+  port's own shots.
+
+## 13ch. Performance Meter (`Appl/Perf`)
+
+The Performance Meter (`perf.app`, `perf.geo` in `WORLD/Desk
+Accessories`) in C beside the asm, one `.goc` per asm file that
+`perf.asm` assembles:
+
+- `perf.goc`: the class and the variables;
+- `fixedCommonCode.goc`: the timer, the color list, the strings;
+- `init.goc`: open and close, the state data, the drivers, the colors;
+- `calc.goc`: the statistics;
+- `draw.goc`: the graphs, values and captions;
+- `user.goc`: clicks and the settings.
+
+`perfInt.goh` has the constants, records and structures of `perf.asm`
+and the process class. `perf32.gp` has the parameters and the
+libraries geos, ui, color and ansic. The swap library is not taken: its
+`SwapMap` is in `perfInt.goh`. `perf.ui` goes through uic -g;
+`PerfUIStrings` is a data block there, so `perf32.gp` declares it
+`lmem` (as `ui-object` the loader would relocate it as objects).
+
+- **StatType**: an index (0 .. 13), not the asm's byte offset.
+  `PerfStatStruc` is an array of 14 words indexed by it, and `PSS_x`
+  names an index. The state data (`StartStateData` .. `EndStateData`)
+  is the structure `PerfStateData`, saved and restored as a block.
+- **Arithmetic**: 16-bit as the asm's registers, with the same
+  roundings. A division that would overflow in the asm (an idle count
+  above 65535 times the divisor, a ratio of a size larger than the
+  total, no handles per pixel) gives the largest value or 0 instead of
+  a trap.
+- **CPU usage**: the kernel counts the time it waits with nothing to
+  run, in microseconds (`threadThread.c` `Dispatch`, `SS_idleCount`).
+  `SGIT_TOTAL_COUNT` is a second of it (1000000; it used to return the
+  ticks since the start). The usage is the idle count against the total
+  divided by 1000, the asm's path for a large total.
+- **Memory meters**: the asm walked the heap through the handle table
+  (`SGIT_HANDLE_TABLE_SEGMENT`, the blocks' `HM_prev`/`HM_next`). Port32
+  has no such heap, so the walk is gone and the fragmentation is 0.
+  The totals come from `SGIT_PHYS_MEM_TOTAL` and `SGIT_PHYS_MEM_USED`,
+  as in the asm, which overwrote its walk's totals with them. Both are
+  0 in Port32, so the meters show 0. The 16-bit real-mode kernel
+  returned 50 bytes for the total, so the reference shows 0 too.
+  `CInclude/sysstats.h` now names the `SGIT_` values 24 .. 30 that
+  `sysstats.def` has.
+- **Swap meters**: the swap drivers are found by token ("MEMD") through
+  `GeodeForEach`. That is now in the C kernel (`geodesHandle.c`) with a
+  C callback (`GeodeForEachCallback`: the geode and a data pointer, TRUE
+  to stop). A driver's map comes back from `DR_SWAP_GET_MAP` as a
+  pointer in `DR_dsSi`. Port32 has no swapping, so there is no swap
+  driver, and swapping in and out is 0.
+- **PPP meters**: `SYSTEM\SOCKET\ppp.geo` through `GeodeUseDriver` and
+  its strategy (`DriverCall`) with the byte counts. The PPP driver is
+  not built yet, so they stay 0 (they are off by default).
+- **Icon**: the asm's drawing into the icon is `if 0` (busted in 2.0),
+  so it is left out together with the routines only it called, and the
+  short chart names of `PerfUIStrings`.
+- **Test**: `app.perf` (`Port32/Tests/Appl/test_perf.c`, the driver
+  `Geode/pftest.goc`). The driver reads the values the meters keep
+  through the variables `perf32.gp` exports for it (`perfState`,
+  `numericLast`, `statArray`, `curNumGraphs`, `timerHandle`). Steps:
+  - up with eleven meters on a timer, the view's document 569 x 46;
+  - the meters updated: CPU usage 0 .. 100 %, the timer's 60
+    interrupts a second with their graph height, context switches;
+  - Settings: three meters (CPU, Interrupts, Free Handles), the view
+    sized to them (153 x 46), the free handles counted;
+  - captions and values off (153 x 24);
+  - the meters off: no timer;
+  - quit.
+
+  `Port32/tools/pfref-cmp.sh` shows the meters running beside the
+  original's. The frame, the view and the buttons are in the same
+  places. The original stops after the first meter's background and
+  is still there after 300 seconds in QEMU (TCG): it hangs at the first
+  caption in URW Roman, as Charm's map in URW Mono (13cg). Both are
+  TrueType text of the 16-bit font driver.
+
+## 13ci. Screen Dumper (`Appl/Dump`)
+
+The Screen Dumper (`dump.app`, `dump.geo` in `WORLD/Desk Accessories`)
+in C beside the asm, one `.goc` per asm file of the build: `dump.goc`
+(the process: its state, the UI's messages, the annotation log, the
+dump), `input.goc` (the input monitor), `clipboard.goc`, `eps.goc`,
+`epsTiff.goc`, `fps.goc`, `psc.goc`, `tiff.goc`, `pcx.goc`, `gif.goc`,
+`jpeg.goc`, `jpegerr.goc` and `bmp.goc`, beside the C files of the
+16-bit build (`gif_c`, `jpeg_c`, `bmp_c`, `chkcol`).  SBCS.
+`dumpInt.goh` has the classes and the state, `dump32.gp` the
+parameters.
+
+- **Libraries first**: the Breadbox libraries the GIF and JPEG output
+  need are built for Port32: `extgraph` (bitmaps and palettes; the
+  fields of a huge bitmap's header found through `sizeof
+  (HugeArrayDirectory)` and `CBitmap`, `ExtGraph/hugebm.h`, not at the
+  16-bit offsets; the gstring parser a C callback), `giflib` (its file
+  structures packed) and `ijgjpeg`.  `jmorecfg.h` under `GEOS_PORT32`
+  calls the IJG methods directly (`MCALL` drops the routine argument,
+  `MASSIGN` assigns); `jpeglib.h` has `JPEG_SET_ERROR_HANDLER`, a
+  `__builtin_setjmp` in the caller's frame on a block the library's
+  error exit jumps back through (the asm's `_set_error_handler` of
+  `jpegerr.asm` saved the registers instead).
+- **Input**: `InputMonitor` sits at `ML_DRIVER + 1` on the input
+  manager's thread.  Print Screen, Ctrl-F10..F12 and the fire buttons
+  dump at once; Ctrl-Shift-Tab freezes the screen: a transparent root
+  window over it whose gstate (`MM_INVERT`) takes the video driver's
+  exclusive (`GrGrabExclusive`).  Frozen, all input is swallowed (state
+  keys pass): F1 shows the dumper, F3/F4 dump the window under the
+  pointer (`WinLocatePoint`, now exported by the kernel beside
+  `WinLocatePointC`; 0 for none), F5 shows a box, the cursor and keypad
+  keys move or size it (Alt eight times as far), the mouse draws it, F6
+  dumps it, F8 the screen, Escape thaws.  `InputThaw` releases the
+  exclusive and invalidates what was not drawn meanwhile
+  (`WinInvalTree`).
+- **The dump**: `DumpCommon` on the process thread: the file
+  (`<base name with the number for %>.<suffix>` in the chosen
+  directory), the format's prologue, the area by `GrGetBitmap` in
+  slices of about 8K, the screen thawed, the epilogue, the number
+  advanced (it wraps at 100), the annotation box if logging is on.
+- **Formats**: the list offers the clipboard (a complex bitmap of the
+  slices drawn into a gstring, "Screen Dump" with the area's size),
+  GIF, JPEG (quality 75) and BMP (24 bits, rows padded with zeros);
+  the latter three need a 24-bit screen (`chkcol` disables them
+  otherwise) and build a huge bitmap in the clipboard file the last
+  slice writes out.  EPS, full-page PostScript, TIFF and PCX are ported
+  byte for byte (mono and 4-bit screens only, as the asm) but not in
+  the list.  The file structures are written byte by byte or packed
+  (`BITMAP_FILE` 14 and `BITMAP_INFO` 40 bytes, `GifHeader` 13).
+- **The asm's bugs fixed**: the slices of the GIF, JPEG, BMP and
+  EPS/TIFF output and the clipboard's last slice were never freed; the
+  C halves unlocked the huge array by a pointer past its element and
+  freed the temporary bitmap twice after an error; BMP rows read past
+  their end for the padding; TIFF had no bound on its 64 strips and
+  changed its IFD in place (a palette dump left later dumps a palette,
+  a dump without one the colour map field without its tag); PCX took
+  the slice's height from a register never set and read past the
+  slice's last mono line; F2 and F7 (never written) and a window dump
+  without a window left the screen frozen; the JPEG error handler's
+  block was kept; `extgraph`'s palette pointer was its count.
+- **uic -g**: `word handle X` / `word offset X` hint data is one optr
+  (`ATTR_GEN_TRIGGER_ACTION_OPTR_AND_WORD`), `WWFix n` a `WWFixed`
+  `{ fraction, integer }`, `length T` the elements of an array type,
+  `word 0, 0` of an `..._OBJECT` vardata a null optr.
+- **Test**: `app.dump` (`Port32/Tests/Appl/test_dump.c`, the driver
+  `Geode/dmptest.goc`, the keys sent to the input manager as
+  `MSG_META_KBD_CHAR`): up (the clipboard format, the 24-bit formats
+  enabled); Print Screen to the clipboard (one graphics string format,
+  640x480, named); GIF and Print Screen (`dump00.gif`: GIF87a 640x480),
+  JPEG and Ctrl-F10 (`dump01.jpg`: SOI, EOI, SOF0 640x480), BMP and a
+  19x19 box made on the frozen screen with Ctrl-Shift-Tab, F5,
+  Alt-Shift-Right, Alt-Shift-Down and F6 (`dump02.bmp`: its headers and
+  1194 bytes); the dump number after each; quit.  giflib ends the image
+  with its zero block and writes no `;` trailer, as the 16-bit dumps.
+  `Port32/tools/dmpref-cmp.sh` shows the start beside the original's.
+
+## 13cj. Banner (`Appl/Banner`)
+
+GeoBanner (`banner.app`, `banner.geo` in `WORLD/Extras`) in C beside the
+asm, one `.goc` per asm file: `banner.goc` (the process, the primary's
+question on close, the banner's small handlers, the text of one font,
+style and color), `bannerUI.goc` (the controls), `bannerDraw.goc` (the
+preview, the sizes, the drawing) and `bannerPrint.goc` (the document
+name, the check for text, the printing in sections).  `bannerInt.goh`
+has the classes of `bannerConstants.def`, `banner32.gp` the parameters
+(text for the text messages the asm took through `UseLib`).  SBCS, not
+`PZ_PCGEOS`.
+
+- **UI**: `banner.ui` through uic -g.  The prolog
+  (`bannerUIClasses.goh`) has the text's character attributes
+  (`TUICharAttr`, `CHAR_ATTR_SS_FONT_SIZE_STYLE_COLOR`), a chunk uic does
+  not write in C.  The style control's `TSCFeatures <...>` record is
+  `GOC_TSCFeatures` (`Objects/Text/tCtrlC.goh`), which uic -g now writes
+  for that type (`Tools/uic/outgoc.c`); before, the braces made the
+  prohibited features 0.
+- **Methods in other files**: the file of `@classdecl` declares them
+  (`@extern method BannerClass, MSG_...;`); without that goc leaves them
+  out of the class's table and the messages go to the superclass.
+- **Arithmetic**: the asm's widths and heights are WBFixed (`dx.ah` of
+  `GrCharWidth`, `GrCharMetrics`, `GrFontMetrics`), kept as 1/256 point
+  (`BannerWBF`); where the asm compared the fractions as signed bytes
+  the port does too; the positions in the printed document (DBFixed)
+  are a `long long` of 1/256.  The byte divisions (`div cl`) are byte
+  quotients.  The state block is the asm's 5 bytes (effects, state,
+  font), packed.
+- **Large characters**: the banner's point sizes (some 360 points in
+  the preview) give region characters (`FBF_IS_REGION`) of the TrueType
+  driver; `Driver/Video/VidCom/vidcomChars.c` draws them now
+  (`CharLowRegion`: the region at the pen rounded to the pixel plus
+  `RCD_xoff`, `RCD_yoff`, through the window's mask).  Before, text of
+  more than about 125 pixels was not drawn at all.
+- **Quirks kept**: `MSG_BANNER_SET_SPECIAL_EFFECT` takes the styles of
+  the banner's low byte and keeps the old border or effect only with a
+  new effect or border (a double height alone drops both, as the asm;
+  the double height list is in no tree); the saved state's styles go
+  through it after the saved effects.
+- **Test**: `app.banner` (`Port32/Tests/Appl/test_banner.c`, the driver
+  `Geode/bntest.goc`, URW Roman and URW Sans as the Nimbus TrueType
+  fonts): up; "GEOS" typed (the user-modified notification, the
+  preview after the timer) at the point size that fills the paper;
+  Thin Border, Large Shadow, 3D Effect, No Effect through their lists
+  (each smaller to leave room, no effect the border's size again);
+  bold and URW Sans as their controllers send them; printed into a
+  gstring (`MSG_PRINT_START_PRINTING`, the print control's dimensions
+  without a printer: pages ending with `GR_NEW_PAGE`, the preview's
+  sizes back afterwards); quit.  `Port32/tools/bnrref-cmp.sh` shows the
+  start beside the original's (keys of the QEMU monitor did not reach
+  the original's text, so the preview is compared empty).
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).

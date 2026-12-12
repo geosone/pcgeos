@@ -1,0 +1,327 @@
+/***********************************************************************
+ * bannerPrint.goc -- the banner's printing (bannerPrint.asm in C): the
+ * document name (the message in quotes, " (top)" or " (bottom)" for
+ * the passes of a double height banner), the check for text, and the
+ * printing in sections as wide as the paper, turned, a page each.
+ *
+ * The positions in the document (DBFixed) are 1/256 point in a long
+ * long; the leader is the asm's WBFixed.  Port32/ABI.md 13cj.
+ ***********************************************************************/
+@include "bannerInt.goh"
+@include "bannerObjs.goh"
+
+/***********************************************************************
+ *		MSG_PRINT_GET_DOC_NAME
+ ***********************************************************************
+ * SYNOPSIS:	The document name: the message in the local double
+ *		quotes, cut with an ellipsis to fit, and the pass's
+ *		suffix if double height.
+ ***********************************************************************/
+@extern method BannerClass, MSG_PRINT_GET_DOC_NAME
+{
+    char bannerName[FILE_LONGNAME_BUFFER_SIZE];
+    byte suffixLength = 0, pass;
+    LocalQuotes quotes;
+    MemHandle text;
+    word length, di, end;
+    const char *str;
+    const char *suffix;
+
+    (void) printCtrlOD;
+    if (!(pself->BI_specialEffects & SE_DOUBLE_HEIGHT)) {
+	pass = ONLY_PRINT_PASS;
+    } else {
+	suffixLength = longestPrintedDocNameSuffix;
+	pass = (pself->BI_bannerState & BS_PRINT_PASS) ? BOTTOM_PRINT_PASS :
+	    TOP_PRINT_PASS;
+    }
+
+    text = BannerGetTextString(&length);
+    str = text ? MemLock(text) : "";
+    /* room for the suffix before the end quote's position */
+    end = BANNER_NAME_END_QUOTE - suffixLength;
+    LocalGetQuotes(&quotes);
+    di = 0;
+    bannerName[di++] = (char) quotes.frontDouble;
+    if (length) {
+	word si = 0;
+
+	for (;;) {
+	    char c = str[si++];
+
+	    bannerName[di] = c;
+	    if (c == C_NULL)
+		break;
+	    if (di == end) {
+		/* the ellipsis before the end quote */
+		bannerName[end - 1] = (char) C_ELLIPSIS;
+		di = end;
+		break;
+	    }
+	    di++;
+	}
+    }
+    bannerName[di++] = (char) quotes.endDouble;
+    bannerName[di++] = C_NULL;
+    if (text)
+	MemFree(text);
+
+    if (pass != ONLY_PRINT_PASS) {
+	di--;				/* over the null */
+	MemLock(OptrToHandle(@topPostfix));
+	suffix = (pass == TOP_PRINT_PASS) ? LMemDeref(@topPostfix) :
+	    LMemDeref(@bottomPostfix);
+	strcpy(&bannerName[di], suffix);
+	MemUnlock(OptrToHandle(@topPostfix));
+    }
+
+    @call BannerPrintControl::MSG_PRINT_CONTROL_SET_DOC_NAME(bannerName);
+}
+
+/***********************************************************************
+ *		MSG_PRINT_VERIFY_PRINT_REQUEST
+ ***********************************************************************
+ * SYNOPSIS:	Print only a banner with text; else a warning.
+ ***********************************************************************/
+@extern method BannerClass, MSG_PRINT_VERIFY_PRINT_REQUEST
+{
+    MemHandle text;
+    word length;
+    Boolean cont = TRUE;
+
+    text = BannerGetTextString(&length);
+    if (text)
+	MemFree(text);
+    if (!length) {
+	MemLock(OptrToHandle(@noTextWarningString));
+	UserStandardDialog(0, 0, 0, 0, LMemDeref(@noTextWarningString),
+			   CDBF_SYSTEM_MODAL |
+			   (CDT_WARNING << CDBF_DIALOG_TYPE_OFFSET) |
+			   (GIT_NOTIFICATION <<
+			    CDBF_INTERACTION_TYPE_OFFSET));
+	MemUnlock(OptrToHandle(@noTextWarningString));
+	cont = FALSE;
+    }
+    @send printCtrlOD::MSG_PRINT_CONTROL_VERIFY_COMPLETED(cont);
+}
+
+/***********************************************************************
+ *		InitializePrinter
+ ***********************************************************************
+ * SYNOPSIS:	The printable width and height of the turned page and
+ *		its margins from the print control (a non-WYSIWYG
+ *		application's calculation).
+ ***********************************************************************/
+static void
+InitializePrinter(PrintingVariables *pv)
+{
+    PageSizeReport psr;
+
+    @call BannerPrintControl::MSG_PRINT_CONTROL_CALC_DOC_DIMENSIONS(&psr);
+    pv->topMargin = psr.PSR_margins.PCMP_top;
+    pv->leftMargin = psr.PSR_margins.PCMP_left;
+    pv->goalSectionLength = (word) psr.PSR_width;
+    pv->paperHeight = (word) psr.PSR_height;
+}
+
+/***********************************************************************
+ *		BannerPrintPrepareBannerDraw
+ ***********************************************************************
+ * SYNOPSIS:	The left border edge if the section starts the banner,
+ *		the characters of the section, the clip to the section,
+ *		and the drawing.
+ ***********************************************************************/
+static void
+BannerPrintPrepareBannerDraw(PrintingVariables *pv, BannerInstance *bi,
+			     const char *str, byte endPtr)
+{
+    if (pv->docStart == 0)
+	bi->BI_bannerState |= BS_DRAW_LEFT_BORDER;
+    else
+	bi->BI_bannerState &= ~BS_DRAW_LEFT_BORDER;
+    bi->BI_charStart = pv->nextStartPtr;
+    bi->BI_charLength = (byte) (endPtr - pv->nextStartPtr);
+
+    GrSetClipRect(pv->gstate, PCT_REPLACE, pv->leftMargin, pv->topMargin,
+		  pv->leftMargin + pv->goalSectionLength,
+		  pv->topMargin + bi->BI_height);
+    BannerDraw(bi, str, pv->gstate);
+}
+
+/* a WBFixed of the asm (24 bits) from a wider value */
+static BannerWBF
+BannerWBF24(long long v)
+{
+    return ((sdword) ((dword) v << 8)) >> 8;
+}
+
+/***********************************************************************
+ *		BannerPrintLoop
+ ***********************************************************************
+ * SYNOPSIS:	The banner in sections of the page's width: each starts
+ *		with a leader that holds the character before it, takes
+ *		the characters to the section's end and a leader after,
+ *		draws the right border edge in the section the text ends
+ *		in (and the next, if the border does not fit), and ends
+ *		a page (the last with a form feed).
+ ***********************************************************************/
+static void
+BannerPrintLoop(PrintingVariables *pv, optr banner, const char *str)
+{
+    BannerInstance *bi = ObjDerefBanner(banner);
+    BannerWBF walked;
+    byte endPtr;
+    sword ax;
+    PageEndCommand pec;
+
+    pv->nextStartPtr = 0;
+    pv->docStart = 0;
+    pv->rightBorder = 0;
+    pv->pageCount = 0;
+    /* the text starts after the border and the end space */
+    pv->stringStartInDoc = (long long) (word) (bi->BI_borderWidth +
+					      bi->BI_endSpace) << 8;
+
+    do {
+	bi = ObjDerefBanner(banner);
+	BannerSetFontDetails(bi, pv->gstate);
+
+	/* the leader: the document's start less the string's */
+	pv->leaderWidth = BannerWBF24(pv->docStart - pv->stringStartInDoc);
+	/* the character at the leader's goal length before it */
+	pv->nextStartPtr = BannerStringWalk(str, pv->nextStartPtr,
+		BannerWBF24((long long) pv->leaderWidth -
+			    ((long long) pv->goalLeaderLength << 8)),
+		ROUND_DOWN, pv->gstate, &walked);
+	pv->leaderWidth = BannerWBF24((long long) pv->leaderWidth - walked);
+	pv->stringStartInDoc += ((long long) (word) BWBF_INT(walked) << 8) +
+	    BWBF_FRAC(walked);
+	ax = BWBF_INT(pv->leaderWidth);
+	if (BWBF_FRAC(pv->leaderWidth) >= 0x80)
+	    ax++;
+	bi = ObjDerefBanner(banner);
+	bi->BI_leaderWidth = ax;
+
+	/* the characters in the whole length */
+	endPtr = BannerStringWalk(str, pv->nextStartPtr,
+				  BWBF(pv->entireLength, 0), ROUND_UP,
+				  pv->gstate, &walked);
+	bi = ObjDerefBanner(banner);
+	if (pv->rightBorder) {
+	    /* only the right border's rest in this section */
+	    bi->BI_width = pv->rightBorder;
+	    pv->rightBorder = 0;
+	    bi->BI_bannerState |= BS_DRAW_RIGHT_BORDER;
+	} else {
+	    Boolean ends;
+
+	    ax = BWBF_INT(walked);
+	    if (BWBF_FRAC(walked) >= 0x80)
+		ax++;
+	    ax -= BWBF_INT(pv->leaderWidth);
+	    ends = ax < (sword) pv->goalSectionLength;
+	    ax += bi->BI_borderWidth + bi->BI_endSpace;
+	    bi->BI_width = ax;
+	    if (!ends) {
+		bi->BI_bannerState &= ~BS_DRAW_RIGHT_BORDER;
+	    } else {
+		/* the message ends in this section */
+		bi->BI_bannerState |= BS_DRAW_RIGHT_BORDER;
+		if (ax > (sword) pv->goalSectionLength)
+		    /* the rest of the border in the next section */
+		    pv->rightBorder = ax - pv->goalSectionLength;
+	    }
+	}
+	BannerPrintPrepareBannerDraw(pv, bi, str, endPtr);
+	pv->pageCount++;
+	pv->docStart += (long long) pv->goalSectionLength << 8;
+
+	bi = ObjDerefBanner(banner);
+	pec = PEC_NO_FORM_FEED;
+	if ((bi->BI_bannerState & BS_DRAW_RIGHT_BORDER) && !pv->rightBorder)
+	    pec = PEC_FORM_FEED;
+	GrNewPage(pv->gstate, pec);
+    } while (pec == PEC_NO_FORM_FEED);
+}
+
+/***********************************************************************
+ *		BannerPrint
+ ***********************************************************************
+ * SYNOPSIS:	The banner at the point size that fills the page's
+ *		height (twice that if double height; the bottom pass
+ *		shifted up by half), in sections.  Returns the pages.
+ ***********************************************************************/
+static word
+BannerPrint(optr banner, GStateHandle gstate)
+{
+    PrintingVariables pv;
+    BannerInstance *bi;
+    MemHandle text;
+    const char *str;
+    word leader;
+
+    memset(&pv, 0, sizeof(pv));
+    pv.gstate = gstate;
+    InitializePrinter(&pv);
+
+    bi = ObjDerefBanner(banner);
+    if (bi->BI_specialEffects & SE_DOUBLE_HEIGHT)
+	pv.paperHeight <<= 1;
+    BannerMaximizeTextHeight(banner, pv.paperHeight, gstate);
+    BannerCalcTextWidth(banner, gstate, &text);
+    EC_ERROR_IF(!text, -1);		/* NULL_STRING_ENCOUNTERED_... */
+    str = MemLock(text);
+
+    bi = ObjDerefBanner(banner);
+    bi->BI_bannerState |= BS_PRINT;
+    /* the leader holds the widest character (twice the end space) */
+    leader = (word) ((bi->BI_endSpace + 1) << 1);
+    pv.goalLeaderLength = leader;
+    pv.entireLength = (word) (leader << 1) + pv.goalSectionLength;
+    bi->BI_xOffset = pv.leftMargin;
+    if (bi->BI_bannerState & BS_PRINT_PASS)
+	bi->BI_yOffset = (word) -(sword) (pv.paperHeight >> 1);
+    else
+	bi->BI_yOffset = pv.topMargin;
+
+    BannerPrintLoop(&pv, banner, str);
+    MemFree(text);
+    return pv.pageCount;
+}
+
+/***********************************************************************
+ *		MSG_PRINT_START_PRINTING
+ ***********************************************************************
+ * SYNOPSIS:	Print, restore the screen's sizes (in a gstate of their
+ *		own, not to add to the printer's gstring), report the
+ *		pages; a double height banner prints its bottom pass
+ *		next.
+ ***********************************************************************/
+@extern method BannerClass, MSG_PRINT_START_PRINTING
+{
+    word height = pself->BI_height;
+    word pages;
+    GStateHandle temp;
+    MemHandle text;
+    BannerInstance *bi;
+
+    pages = BannerPrint(oself, gstate);
+
+    temp = GrCreateState(0);
+    BannerMaximizeTextHeight(oself, height, temp);
+    BannerCalcTextWidth(oself, temp, &text);
+    EC_ERROR_IF(!text, -1);		/* NULL_STRING_ENCOUNTERED_... */
+    if (text)
+	MemFree(text);
+    GrDestroyState(temp);
+
+    @send printCtrlOD::MSG_PRINT_CONTROL_SET_TOTAL_PAGE_RANGE(1, pages);
+    @send printCtrlOD::MSG_PRINT_CONTROL_PRINTING_COMPLETED();
+
+    bi = ObjDerefBanner(oself);
+    if (bi->BI_specialEffects & SE_DOUBLE_HEIGHT) {
+	bi->BI_bannerState ^= BS_PRINT_PASS;
+	if (bi->BI_bannerState & BS_PRINT_PASS)
+	    @send, forceQueue printCtrlOD::MSG_PRINT_CONTROL_INITIATE_PRINT();
+    }
+}

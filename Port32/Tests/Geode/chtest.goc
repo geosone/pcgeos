@@ -1,0 +1,237 @@
+/*
+ * chtest.goc -- the driver of the app.charm test
+ * (Port32/Tests/Appl/test_charm.c): a process of its own that sends the
+ * Character Map's objects (Appl/Charm, the application of "[ui]
+ * execOnStartup") what the user would, as tetest.goc does the Text File
+ * Editor's.  The map's objects are found by their resource and chunk
+ * (charm32_res.h and charm32_objs.h of its build directory).  The checks
+ * made here count in chtState, the test prints them.
+ */
+@include <stdapp.goh>
+@include "app.goh"
+#include "charm32_res.h"
+#include "charm32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	CHTS_process;
+    word	CHTS_attached;
+    word	CHTS_checks, CHTS_fails, CHTS_failLine;
+    word	CHTS_failLines[32];
+    word	CHTS_vals[16];		/* of the last step, to print */
+    char	CHTS_text[64];		/* the characters to copy */
+    char	CHTS_codes[64];		/* the codes of the character */
+} CHTState;
+
+CHTState chtState;
+
+#define CHECK(c) \
+    do { chtState.CHTS_checks++; if (!(c)) { \
+	if (chtState.CHTS_fails < 32) \
+	    chtState.CHTS_failLines[chtState.CHTS_fails] = __LINE__; \
+	chtState.CHTS_fails++; \
+	if (!chtState.CHTS_failLine) chtState.CHTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(chtState.CHTS_vals[i] = (word) (v))
+
+@class CHTProcessClass, GenProcessClass;
+    @message void MSG_CHT_STEP(word step);
+@endc
+@classdecl CHTProcessClass, neverSaved;
+
+/* the map's geode */
+static GeodeHandle cm;
+
+/* an object of the map's by its name in Appui.goc */
+#define CM(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(cm, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method CHTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    chtState.CHTS_process = GeodeGetProcessHandle();
+    chtState.CHTS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the map's process (it runs the map, the content of the view) */
+#define PROCESS		ConstructOptr(cm, 0)
+
+/* the map's queues worked off: its UI thread and its process thread */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call CM(CMApplication)::MSG_GEN_APPLICATION_GET_STATE();
+	@call PROCESS::MSG_META_DUMMY();
+	TimerSleep(2);
+    }
+}
+
+/* the character the map has current */
+static word Current(void)
+{
+    optr map = CM(CMMap);
+    word c;
+
+    ObjLockObjBlock(OptrToHandle(map));
+    c = ((CMMapInstance *) ObjDerefVis(map))->CMMI_crCurrent;
+    MemUnlock(OptrToHandle(map));
+    return c;
+}
+
+/* a text object's text, at most size - 1 characters */
+static word TextOf(optr text, char *buf, word size)
+{
+    char all[256];
+    word n;
+
+    buf[0] = 0;
+    n = (word) @call text::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    if (n >= sizeof(all))
+	return n;
+    (void) @call text::MSG_VIS_TEXT_GET_ALL_PTR(all);
+    strncpy(buf, all, size - 1);
+    buf[size - 1] = 0;
+    return n;
+}
+
+/* the state the test reads: the current character, the characters to
+ * copy, the codes shown */
+static void State(void)
+{
+    Sync();
+    VAL(0, Current());
+    VAL(1, TextOf(CM(CMCharsToCopyText), chtState.CHTS_text,
+		  sizeof(chtState.CHTS_text)));
+    (void) TextOf(CM(CMCharCodesText), chtState.CHTS_codes,
+		  sizeof(chtState.CHTS_codes));
+}
+
+/* a key pressed on the map (the map has the focus) */
+static void Key(word c)
+{
+    @call CM(CMMap)::MSG_META_KBD_CHAR(c, CF_FIRST_PRESS, 0);
+}
+
+/* the clipboard's normal item: whether it has text, its owner */
+static Boolean ClipboardText(GeodeHandle *owner)
+{
+    ClipboardQueryArgs q;
+    Boolean r;
+
+    ClipboardQueryItem(TIF_NORMAL, &q);
+    r = q.CQA_numFormats &&
+	ClipboardTestItemFormat(q.CQA_header,
+				FormatIDFromManufacturerAndType(
+				    MANUFACTURER_ID_GEOWORKS, CIF_TEXT));
+    *owner = OptrToHandle(q.CQA_owner) ?
+	MemOwner(OptrToHandle(q.CQA_owner)) : 0;
+    ClipboardDoneWithItem(q.CQA_header);
+    return r;
+}
+
+/* ---------------------------------------------------------------------
+ * The steps
+ * ------------------------------------------------------------------- */
+
+@method CHTProcessClass, MSG_CHT_STEP
+{
+    memset(chtState.CHTS_vals, 0, sizeof(chtState.CHTS_vals));
+    if (!cm)
+	cm = GeodeFind("charm   ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* up: the primary and the map on the screen */
+	VAL(2, Realized(CM(CMPrimary)));
+	VAL(3, Realized(CM(CMMap)));
+	State();
+	break;
+    case 2:
+	/* "A" typed on the map: current, to copy, its codes */
+	Key('A');
+	State();
+	break;
+    case 3:
+	/* cursor right: the next one replaces it */
+	Key((CS_CONTROL << 8) | VC_RIGHT);
+	State();
+	break;
+    case 4: {
+	/* a click into the top left box: the space */
+	MouseReturnParams r;
+
+	memset(&r, 0, sizeof(r));
+	@call CM(CMMap)::MSG_META_START_SELECT(&r, 1, 1, 0);
+	VAL(4, r.flags == MRF_PROCESSED);
+	memset(&r, 0, sizeof(r));
+	@call CM(CMMap)::MSG_META_END_SELECT(&r, 1, 1, 0);
+	State();
+	break;
+    }
+    case 5:
+	/* More Options: "allow multiple characters" set and applied; the
+	 * note about it comes up */
+	@call CM(CMMoreOptionsGroup)::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(
+	    CHARM_DEFAULT_MORE_OPTIONS | CHARM_ALLOW_MULTIPLE_CHARS, 0);
+	@call CM(CMMoreOptionsGroup)::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_MODIFIED_STATE(
+	    CHARM_ALLOW_MULTIPLE_CHARS, 0);
+	@call CM(CMMoreOptionsGroup)::MSG_GEN_APPLY();
+	Sync();
+	VAL(5, Realized(CM(CMMessageBox)));
+	break;
+    case 6:
+	/* the note dismissed; "x" and "y" picked with Enter: appended */
+	(void) @call CM(CMMessageBox)::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	Sync();
+	VAL(5, Realized(CM(CMMessageBox)));
+	Key('x');
+	Key((CS_CONTROL << 8) | VC_ENTER);
+	Key('y');
+	Key((CS_CONTROL << 8) | VC_ENTER);
+	State();
+	break;
+    case 7: {
+	/* Copy: the characters to the clipboard as text, from the map */
+	GeodeHandle owner;
+
+	@call CM(CMCopyTrigger)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	Sync();
+	VAL(6, ClipboardText(&owner));
+	VAL(7, owner == cm);
+	State();
+	break;
+    }
+    case 20:
+	/* quit (File > Exit) */
+	@send CM(CMApplication)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* the test's entry: run a step on the driver's thread */
+void CHTStep(word step)
+{
+    @call ConstructOptr(chtState.CHTS_process, 0)::MSG_CHT_STEP(step);
+}

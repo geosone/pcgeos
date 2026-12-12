@@ -1,0 +1,365 @@
+/***********************************************************************
+ * calc.goc -- after calc.asm: the Performance Meter's statistics (the
+ * PerfCalcStatCode resource).  Each statistic goes twice into the
+ * tables: its value * 10 (one decimal) into numericLast, to print, and
+ * its height in the graph (0 .. GRAPH_HEIGHT-1) into statArray[0].
+ * Port32/ABI.md 13ch.
+ ***********************************************************************/
+@include "perfInt.goh"
+#include <string.h>
+
+static void PerfCalcContextSwitches(void);
+static void PerfCalcLoadAverage(void);
+static void PerfCalcInterrupts(void);
+static void PerfCalcCPUUsage(void);
+static void CalcMemoryStatistics(void);
+static void PerfCalcHeapAllocation(void);
+static void PerfCalcHeapFixed(void);
+static void PerfCalcHeapFragmentation(void);
+static void PerfCalcSwapAllocation(void);
+static void PerfMCalcSwapOut(void);
+static void PerfCalcSwapIn(void);
+static void PerfCalcPPPStatistics(void);
+static void PerfCalcFreeHandles(void);
+static word MultAXBy10AndDivideBy64(word ax);
+
+/* (16-bit arithmetic, as the asm's registers) */
+#define MultAXBy10(ax)	((word) ((ax) * 10))
+
+/***********************************************************************
+ *		PerfCalcNewStats
+ ***********************************************************************
+ * SYNOPSIS:	get new statistics
+ ***********************************************************************/
+void PerfCalcNewStats(void)
+{
+    /* the kernel copies the statistics of the last second */
+    SysStatistics(&lastStats);
+
+    /* for each statistic that we care about, the raw value into
+     * numericLast and the adjusted value into the history */
+    PerfCalcContextSwitches();
+    PerfCalcLoadAverage();
+    PerfCalcInterrupts();
+    PerfCalcCPUUsage();
+
+    /* memory usage */
+    CalcMemoryStatistics();
+    PerfCalcHeapAllocation();
+    PerfCalcHeapFixed();
+    PerfCalcHeapFragmentation();
+    PerfCalcSwapAllocation();
+    PerfMCalcSwapOut();
+    PerfCalcSwapIn();
+
+    /* other stuff */
+    PerfCalcPPPStatistics();
+    PerfCalcFreeHandles();
+}
+
+/***********************************************************************
+ *		PerfCalcContextSwitches
+ ***********************************************************************/
+static void PerfCalcContextSwitches(void)
+{
+    word ax = lastStats.SS_contextSwitches;	/* in last sec */
+
+    numericLast[PSS_switches] = MultAXBy10(ax);	/* so is decimal */
+    /* divide by 8, rounding first (+4) */
+    statArray[0][PSS_switches] = (word) (ax + 4) >> 3;
+}
+
+/***********************************************************************
+ *		PerfCalcLoadAverage
+ ***********************************************************************
+ * SYNOPSIS:	load average = ((# runable threads) + (old load
+ *		average) * 15) / 16, a BBFixed.
+ ***********************************************************************/
+static BBFixedAsWord lastLoadAverage;
+
+#define LOAD_AVERAGE_DECAY	4
+#define LOAD_AVERAGE_DECAY_BASE	2
+
+static void PerfCalcLoadAverage(void)
+{
+    word ax;
+
+    ax = (word) (lastLoadAverage * (LOAD_AVERAGE_DECAY - 1));
+    ax = (word) (ax + LOAD_AVERAGE_DECAY / 2);
+    ax = (word) (ax + ((lastStats.SS_runQueue & 0xff) << 8));
+    ax >>= LOAD_AVERAGE_DECAY_BASE;
+    lastLoadAverage = ax;
+
+    /* multiply by 10 (no fractional portion), round BBFixed to int */
+    numericLast[PSS_load] = (word) ((word) (MultAXBy10(ax) + 128) >> 8);
+    /* multiply by 4, to make the change visible */
+    statArray[0][PSS_load] = (word) ((word) (ax << 2) >> 8);
+}
+
+/***********************************************************************
+ *		PerfCalcInterrupts
+ ***********************************************************************/
+static void PerfCalcInterrupts(void)
+{
+    word ax = lastStats.SS_interrupts;
+
+    numericLast[PSS_interrupts] = MultAXBy10(ax);
+    /* divide by 32, rounded */
+    statArray[0][PSS_interrupts] = (word) (ax + 16) >> 5;
+}
+
+/***********************************************************************
+ *		PerfCalcCPUUsage
+ ***********************************************************************
+ * SYNOPSIS:	The idle count of the last second as a ratio of the
+ *		count of an idle second: the usage 0 .. 1000.
+ ***********************************************************************/
+static void PerfCalcCPUUsage(void)
+{
+    dword idle = lastStats.SS_idleCount;
+    word si, ax, rem;
+
+    if (totalCountPure)
+	idle = (dword) (word) idle * 1000;
+    /* idle average (0-999) = idleCount / totalCountDivBy1000 */
+    si = totalCountDivBy1000;
+    if (!si)
+	si++;				/* don't divide by zero! */
+    if (idle / si > 0xffff)
+	ax = 1000;			/* (a divide overflow) */
+    else {
+	ax = (word) (idle / si);
+	rem = (word) (idle % si);
+	/* round up, so 99.9999% idle means 100.0% idle */
+	if (rem & 0x8000)
+	    ax++;
+    }
+    /* if for any reason this value is too high, normalize it */
+    if (ax >= 1001)
+	ax = 1000;
+    if (totalCountPure)
+	ax = (word) ((word) (ax * 12) >> 3);
+    if (ax >= 1001)
+	ax = 1000;
+    /* convert from idle time to used time (0 to 1000) */
+    ax = (word) (1000 - ax);
+    EC_ERROR_IF(ax >= 1001, PERF_ERROR_IDLE_COUNT_TOO_BIG);
+    numericLast[PSS_cpuUsage] = ax;
+
+    /* normalize so that graph top = 100% */
+    ax /= 1001 / GRAPH_HEIGHT;
+    if (ax >= GRAPH_HEIGHT)
+	ax = GRAPH_HEIGHT - 1;
+    statArray[0][PSS_cpuUsage] = ax;
+}
+
+/***********************************************************************
+ *		PerfCalcHeapAllocation, PerfCalcHeapFixed,
+ *		PerfCalcHeapFragmentation
+ ***********************************************************************
+ * SYNOPSIS:	A size (Kbytes, paragraphs for the fragmentation) as a
+ *		value and as a ratio of the total size; zero if we did
+ *		not collect any info.
+ ***********************************************************************/
+static void HeapRatio(word size, word num, StatType st)
+{
+    word ratio;
+
+    if (!heapTotalMemSize) {		/* did we collect any info? */
+	numericLast[st] = 0;
+	statArray[0][st] = 0;
+	return;
+    }
+    numericLast[st] = num;
+    /* ratio (0-65535) = size*65536 / total */
+    ratio = (word) (((dword) size << 16) / heapTotalMemSize);
+    /* height of bar: * GRAPH_HEIGHT / 65536 */
+    statArray[0][st] = ratio / (65536 / GRAPH_HEIGHT);
+}
+
+static void PerfCalcHeapAllocation(void)
+{
+    HeapRatio(heapAllocatedMemSize, MultAXBy10(heapAllocatedMemSize),
+	      PSS_heapAllocated);
+}
+
+static void PerfCalcHeapFixed(void)
+{
+    HeapRatio(heapFixedMemSize, MultAXBy10(heapFixedMemSize),
+	      PSS_heapFixed);
+}
+
+static void PerfCalcHeapFragmentation(void)
+{
+    HeapRatio(heapUpperFreeMemSize,
+	      MultAXBy10AndDivideBy64(heapUpperFreeMemSize),
+	      PSS_heapFragmentation);
+}
+
+/***********************************************************************
+ *		PerfCalcSwapAllocation
+ ***********************************************************************
+ * SYNOPSIS:	The Kb used of the swap maps of memory and of disk.
+ ***********************************************************************/
+static void CalcSwapStuff(StatType st, word total);
+
+static void PerfCalcSwapAllocation(void)
+{
+    PerfSwapDriver *p;
+    dword bytes;
+
+    numericLast[PSS_swapFileAllocated] = 0;
+    numericLast[PSS_swapMemAllocated] = 0;
+    for (p = swapMaps; p < swapMaps + MAX_SWAP_DRIVERS && p->PSD_map; p++) {
+	/* pages used * page size, in Kb */
+	bytes = (dword) (word) (p->PSD_map->SM_total - p->PSD_map->SM_numFree)
+	    * (word) p->PSD_map->SM_page;
+	numericLast[p->PSD_disk ? PSS_swapFileAllocated :
+		    PSS_swapMemAllocated] += (word) (bytes >> 10);
+    }
+    CalcSwapStuff(PSS_swapMemAllocated, maxMemSwap);
+    CalcSwapStuff(PSS_swapFileAllocated, maxDiskSwap);
+}
+
+/* st: the statistic; total: allocatable space of this type */
+static void CalcSwapStuff(StatType st, word total)
+{
+    word used = numericLast[st], ax = 0;
+
+    numericLast[st] = MultAXBy10(used);
+    if (total) {
+	if (used == total)
+	    ax = GRAPH_HEIGHT - 1;	/* avoid quotient-overflow */
+	else {
+	    ax = (word) (((dword) used << 16) / total);
+	    ax /= 65536 / 100;
+	    ax /= 100 / GRAPH_HEIGHT;
+	    if (ax >= GRAPH_HEIGHT)
+		ax = GRAPH_HEIGHT - 1;
+	}
+    }
+    statArray[0][st] = ax;
+}
+
+/***********************************************************************
+ *		PerfMCalcSwapOut, PerfCalcSwapIn
+ ***********************************************************************
+ * SYNOPSIS:	The paragraphs swapped in the last second: Kb, and the
+ *		graph top 256K.
+ ***********************************************************************/
+static void SwapIO(word paras, StatType st)
+{
+    word ax;
+
+    /* divide by 64 to get the amount in K */
+    numericLast[st] = MultAXBy10(paras >> 6);
+    ax = paras / ((262144 / 16) / GRAPH_HEIGHT);
+    if (ax >= GRAPH_HEIGHT)
+	ax = GRAPH_HEIGHT - 1;
+    statArray[0][st] = ax;
+}
+
+static void PerfMCalcSwapOut(void)
+{
+    SwapIO(lastStats.SS_swapOuts.SSI_paragraphs, PSS_swapOut);
+}
+
+static void PerfCalcSwapIn(void)
+{
+    SwapIO(lastStats.SS_swapIns.SSI_paragraphs, PSS_swapIn);
+}
+
+/***********************************************************************
+ *		PerfCalcPPPStatistics
+ ***********************************************************************
+ * SYNOPSIS:	The bytes the PPP driver received and sent in the last
+ *		second: decimal Kb/s, and the graph top 10Kb/s.
+ ***********************************************************************/
+static void PPPRate(word function, dword *last, StatType st)
+{
+    DriverRegs regs;
+    dword now;
+    word ax;
+
+    memset(&regs, 0, sizeof(regs));
+    (void) DriverCall(pppStrategy, function, &regs);
+    now = ((dword) (word) regs.DR_dx << 16) | (word) regs.DR_ax;
+    /* shouldn't be this many bytes in a second, but just in case... */
+    ax = (word) (now - *last);
+    *last = now;
+    numericLast[st] = ax / 100;	/* decimal Kb/s */
+    ax /= 10000 / GRAPH_HEIGHT;
+    if (ax >= GRAPH_HEIGHT)
+	ax = GRAPH_HEIGHT - 1;
+    statArray[0][st] = ax;
+}
+
+static void PerfCalcPPPStatistics(void)
+{
+    if (!pppDr)
+	return;
+    PPPRate(PPP_ID_GET_BYTES_RECEIVED, &pppBytesReceived, PSS_pppIn);
+    PPPRate(PPP_ID_GET_BYTES_SENT, &pppBytesSent, PSS_pppOut);
+}
+
+/***********************************************************************
+ *		PerfCalcFreeHandles
+ ***********************************************************************
+ * SYNOPSIS:	The free handles (* 10), and their pixels.
+ ***********************************************************************/
+static void PerfCalcFreeHandles(void)
+{
+    word ax = (word) SysGetInfo(SGIT_NUMBER_OF_FREE_HANDLES);
+
+    numericLast[PSS_handlesFree] = MultAXBy10(ax);
+    /* (freeHandles / totalHandles) * GRAPH_HEIGHT */
+    statArray[0][PSS_handlesFree] = handlesPerPixel ?
+	ax / handlesPerPixel : 0;
+}
+
+/***********************************************************************
+ *		MultAXBy10AndDivideBy64
+ ***********************************************************************/
+static word MultAXBy10AndDivideBy64(word ax)
+{
+    return (word) (((dword) ax * 10) >> 6);
+}
+
+/***********************************************************************
+ *		CalcMemoryStatistics
+ ***********************************************************************
+ * SYNOPSIS:	The sizes of the heap: total, allocated, fixed (in Kb,
+ *		as SysGetInfo gives the physical memory), and the free
+ *		blocks among the movable ones (paragraphs).
+ *
+ * Port32: the heap is the host's memory, not a list of blocks between
+ * the handles of a handle table, so the asm's walk of the heap (and
+ * its checks of nuked handles) is gone and the "Upper" area is empty;
+ * the totals come from SGIT_PHYS_MEM_TOTAL and SGIT_PHYS_MEM_USED, which
+ * overwrite the walk's in the asm as well.
+ ***********************************************************************/
+static void CalcMemoryStatistics(void)
+{
+    /* zero out counters */
+    heapTotalMemBlocks = 0;
+    heapTotalMemSize = 0;
+    heapAllocatedMemBlocks = 0;
+    heapAllocatedMemSize = 0;
+    heapFixedMemBlocks = 0;
+    heapFixedMemSize = 0;
+    heapUpperMemBlocks = 0;
+    heapUpperMemSize = 0;
+    heapUpperFreeMemBlocks = 0;
+    heapUpperFreeMemSize = 0;
+    heapUpperScanActive = FALSE;
+    heapUpperScanStartSeg = 0;
+
+    if (!graphModes[PSS_heapAllocated] && !graphModes[PSS_heapFixed] &&
+	!graphModes[PSS_heapFragmentation])
+	return;				/* no info needed */
+
+    /* mem size in Kb */
+    heapTotalMemSize = (word) (SysGetInfo(SGIT_PHYS_MEM_TOTAL) >> 10);
+    heapAllocatedMemSize = (word) (SysGetInfo(SGIT_PHYS_MEM_USED) >> 10);
+    heapFixedMemSize = heapAllocatedMemSize;
+}

@@ -256,41 +256,104 @@ typedef unsigned int JDIMENSION;
 #endif
 
 
+#ifdef GEOS_PORT32
+/* Port32: the methods are plain function pointers (kept as void * in
+   the structures, MPTR): MDEFn types them without the routine
+   parameter ProcCallFixedOrMovable takes on DOS16, MCALLn calls them
+   directly, MASSIGN stores them (Port32/ABI.md section 13ci). */
+#undef MASSIGN
+#undef MASSIGN2
+#undef MASSIGN3
+#undef MASSIGN4
+#undef MASSIGN5
+#define MASSIGN(dst, src)  { (dst) = (void *) (src); }
+#define MASSIGN2(dst, src) { (dst) = (void *) (src); }
+#define MASSIGN3(dst, src) { (dst) = (void *) (src); }
+#define MASSIGN4(dst, src) { (dst) = (void *) (src); }
+#define MASSIGN5(dst, src) { (dst) = (void *) (src); }
+#define MPTR(method) void *method
+/* MCALL(method, (p1, ..., routine)): the routine is the last argument */
+#define JPORT_NARGS(...) JPORT_NARGS_(__VA_ARGS__,8,7,6,5,4,3,2,1)
+#define JPORT_NARGS_(a1,a2,a3,a4,a5,a6,a7,a8,N,...) N
+#define JPORT_CAT(a,b) JPORT_CAT_(a,b)
+#define JPORT_CAT_(a,b) a##b
+#define JPORT_APPLY(m,args) m args
+#define JPORT_UNPAREN(...) __VA_ARGS__
+#define JPORT_CALL_2(t,a,r) ((t) (r))(a)
+#define JPORT_CALL_3(t,a,b,r) ((t) (r))(a,b)
+#define JPORT_CALL_4(t,a,b,c,r) ((t) (r))(a,b,c)
+#define JPORT_CALL_5(t,a,b,c,d,r) ((t) (r))(a,b,c,d)
+#define JPORT_CALL_6(t,a,b,c,d,e,r) ((t) (r))(a,b,c,d,e)
+#define JPORT_CALL_7(t,a,b,c,d,e,f,r) ((t) (r))(a,b,c,d,e,f)
+#define JPORT_CALL_8(t,a,b,c,d,e,f,g,r) ((t) (r))(a,b,c,d,e,f,g)
+#define MCALL(method,par) \
+  JPORT_APPLY(JPORT_CAT(JPORT_CALL_, JPORT_NARGS par), \
+	      (pcfm_##method, JPORT_UNPAREN par))
+#define MDEF1(ret,method,_p1)\
+  typedef JMETHOD(ret,pcfm_##method,(_p1))
+#define MDEF2(ret,method,_p1,_p2)\
+  typedef JMETHOD(ret,pcfm_##method,(_p1,_p2))
+#define MDEF3(ret,method,_p1,_p2,_p3)\
+  typedef JMETHOD(ret,pcfm_##method,(_p1,_p2,_p3))
+#define MDEF4(ret,method,_p1,_p2,_p3,_p4)\
+  typedef JMETHOD(ret,pcfm_##method,(_p1,_p2,_p3,_p4))
+#define MDEF5(ret,method,_p1,_p2,_p3,_p4,_p5)\
+  typedef JMETHOD(ret,pcfm_##method,(_p1,_p2,_p3,_p4,_p5))
+#define MDEF6(ret,method,_p1,_p2,_p3,_p4,_p5,_p6)\
+  typedef JMETHOD(ret,pcfm_##method,(_p1,_p2,_p3,_p4,_p5,_p6))
+#define MDEF7(ret,method,_p1,_p2,_p3,_p4,_p5,_p6,_p7)\
+  typedef JMETHOD(ret,pcfm_##method,(_p1,_p2,_p3,_p4,_p5,_p6,_p7))
+#else
 #define MCALL(method,par) ((pcfm_##method)ProcCallFixedOrMovable_pascal)par
 #define MPTR(method) void *method
+#endif
 
+#ifndef GEOS_PORT32
 #define MDEF1(ret,method,_p1)\
   typedef JMETHOD(ret,pcfm_##method,(_p1,MPTR(method)))
+#endif
 #define MCALL1(method,pself,p1)\
   MCALL(method,(p1,(pself)->method))
 
+#ifndef GEOS_PORT32
 #define MDEF2(ret,method,_p1,_p2)\
   typedef JMETHOD(ret,pcfm_##method,(_p1,_p2,MPTR(method)))
+#endif
 #define MCALL2(method,pself,p1,p2)\
   MCALL(method,(p1,p2,(pself)->method))
 
+#ifndef GEOS_PORT32
 #define MDEF3(ret,method,_p1,_p2,_p3)\
   typedef JMETHOD(ret,pcfm_##method,(_p1,_p2,_p3,MPTR(method)))
+#endif
 #define MCALL3(method,pself,p1,p2,p3)\
   MCALL(method,(p1,p2,p3,(pself)->method))
 
+#ifndef GEOS_PORT32
 #define MDEF4(ret,method,_p1,_p2,_p3,_p4)\
   typedef JMETHOD(ret,pcfm_##method,(_p1,_p2,_p3,_p4,MPTR(method)))
+#endif
 #define MCALL4(method,pself,p1,p2,p3,_p4)\
   MCALL(method,(p1,p2,p3,_p4,(pself)->method))
 
+#ifndef GEOS_PORT32
 #define MDEF5(ret,method,_p1,_p2,_p3,_p4,_p5)\
   typedef JMETHOD(ret,pcfm_##method,(_p1,_p2,_p3,_p4,_p5,MPTR(method)))
+#endif
 #define MCALL5(method,pself,p1,p2,p3,_p4,_p5)\
   MCALL(method,(p1,p2,p3,_p4,_p5,(pself)->method))
 
+#ifndef GEOS_PORT32
 #define MDEF6(ret,method,_p1,_p2,_p3,_p4,_p5,_p6)\
   typedef JMETHOD(ret,pcfm_##method,(_p1,_p2,_p3,_p4,_p5,_p6,MPTR(method)))
+#endif
 #define MCALL6(method,pself,p1,p2,p3,_p4,_p5,_p6)\
   MCALL(method,(p1,p2,p3,_p4,_p5,_p6,(pself)->method))
 
+#ifndef GEOS_PORT32
 #define MDEF7(ret,method,_p1,_p2,_p3,_p4,_p5,_p6,_p7)\
   typedef JMETHOD(ret,pcfm_##method,(_p1,_p2,_p3,_p4,_p5,_p6,_p7,MPTR(method)))
+#endif
 #define MCALL7(method,pself,p1,p2,p3,_p4,_p5,_p6,_p7)\
   MCALL(method,(p1,p2,p3,_p4,_p5,_p6,_p7,(pself)->method))
 

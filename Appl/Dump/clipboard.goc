@@ -1,0 +1,164 @@
+/***********************************************************************
+ * clipboard.goc -- dumps to the clipboard (clipboard.asm in C): the
+ * slices become a complex bitmap (each slice a CBitmap), drawn into a
+ * graphics string in the clipboard file, which is registered as the
+ * clipboard's item "Screen Dump".  Port32/ABI.md 13ci.
+ ***********************************************************************/
+@include "dumpInt.goh"
+@include "dumpObjs.goh"
+@include <Objects/clipbrd.goh>
+
+#include <string.h>
+
+#define MAX_SLICES	256	/* the most slices a dump may have */
+
+static Boolean ClipboardPrologue(FileHandle file, word width, word height,
+				 BMFormat format);
+static Boolean ClipboardSlice(FileHandle file, MemHandle bitmap,
+			      word size);
+static Boolean ClipboardEpilogue(FileHandle file);
+
+const DumpProcs ClipboardProcs = {
+    NULL, ClipboardPrologue, ClipboardSlice, ClipboardEpilogue,
+    { 's', 'c', 'r' }, 0
+};
+
+static MemHandle clipboardSlices[MAX_SLICES];
+static word clipboardNextSlice;		/* the next free entry */
+static word clipboardDrawSlice;		/* the next slice to draw */
+
+static GStateHandle clipboardGString;
+static VMFileHandle clipboardFile;
+static VMBlockHandle clipboardGStringHead;
+static VMBlockHandle clipboardItem;
+static word clipboardStartRow;
+static word clipboardHeight;
+
+/***********************************************************************
+ *		ClipboardPrologue
+ ***********************************************************************
+ * SYNOPSIS:	A graphics string in the clipboard file and the item
+ *		header for it: one format, a graphics string of the
+ *		area's size, named from dumpScrapName.
+ ***********************************************************************/
+static Boolean
+ClipboardPrologue(FileHandle file, word width, word height,
+		  BMFormat format)
+{
+    ClipboardItemHeader *hdr;
+    MemHandle mh;
+    const char *name;
+
+    (void) file;
+    (void) format;
+    clipboardHeight = height;
+    clipboardFile = ClipboardGetClipboardFile();
+    clipboardGString = GrCreateGString(clipboardFile, GST_VMEM,
+				       &clipboardGStringHead);
+    clipboardItem = VMAlloc(clipboardFile, sizeof(ClipboardItemHeader), 0);
+    hdr = VMLock(clipboardFile, clipboardItem, &mh);
+    memset(hdr, 0, sizeof(*hdr));
+    hdr->CIH_owner = ConstructOptr(GeodeGetProcessHandle(), 0);
+    hdr->CIH_flags = 0;
+    hdr->CIH_formatCount = 1;
+    hdr->CIH_formats[0].CIFI_format =
+	FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+					CIF_GRAPHICS_STRING);
+    hdr->CIH_formats[0].CIFI_vmChain =
+	VMCHAIN_MAKE_FROM_VM_BLOCK(clipboardGStringHead);
+    hdr->CIH_formats[0].CIFI_extra1 = width;
+    hdr->CIH_formats[0].CIFI_extra2 = height;
+    MemLock(OptrToHandle(@dumpScrapName));
+    name = LMemDeref(@dumpScrapName);
+    memcpy(hdr->CIH_name, name, LMemGetChunkSizePtr(name) <
+				sizeof(hdr->CIH_name) ?
+				LMemGetChunkSizePtr(name) :
+				sizeof(hdr->CIH_name));
+    MemUnlock(OptrToHandle(@dumpScrapName));
+    VMDirty(mh);
+    VMUnlock(mh);
+    clipboardNextSlice = 0;
+    clipboardStartRow = 0;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		ClipboardSlice
+ ***********************************************************************
+ * SYNOPSIS:	Make the slice a CBitmap (its lines from
+ *		clipboardStartRow, B_height the whole area's) and keep
+ *		it.
+ * RETURN:	TRUE if there are too many slices
+ ***********************************************************************/
+static Boolean
+ClipboardSlice(FileHandle file, MemHandle bitmap, word size)
+{
+    word extra = sizeof(CBitmap) - sizeof(Bitmap);
+    CBitmap *cb;
+
+    (void) file;
+    if (!MemReAlloc(bitmap, (word) (size + extra), HAF_LOCK))
+	return TRUE;
+    cb = MemDeref(bitmap);
+    memmove((byte *) cb + sizeof(CBitmap), (byte *) cb + sizeof(Bitmap),
+	    size - sizeof(Bitmap));
+    cb->CB_startScan = clipboardStartRow;
+    cb->CB_numScans = cb->CB_simple.B_height;
+    clipboardStartRow = (word) (clipboardStartRow + cb->CB_numScans);
+    cb->CB_simple.B_height = clipboardHeight;
+    cb->CB_devInfo = 0;
+    cb->CB_data = sizeof(CBitmap);
+    cb->CB_palette = 0;
+    cb->CB_xres = 72;
+    cb->CB_yres = 72;
+    cb->CB_simple.B_type |= BMT_COMPLEX;
+    MemUnlock(bitmap);
+    clipboardSlices[clipboardNextSlice++] = bitmap;
+    return (Boolean) (clipboardNextSlice >= MAX_SLICES);
+}
+
+/***********************************************************************
+ *		ClipboardGetNextSlice
+ ***********************************************************************
+ * SYNOPSIS:	GrDrawBitmap's callback: the slice drawn goes, the next
+ *		is locked.
+ * RETURN:	the next slice, or NULL
+ ***********************************************************************/
+static Bitmap *
+ClipboardGetNextSlice(Bitmap *bm)
+{
+    (void) bm;
+    MemFree(clipboardSlices[clipboardDrawSlice - 1]);
+    clipboardSlices[clipboardDrawSlice - 1] = 0;
+    if (clipboardDrawSlice == clipboardNextSlice)
+	return NULL;
+    return MemLock(clipboardSlices[clipboardDrawSlice++]);
+}
+
+/***********************************************************************
+ *		ClipboardEpilogue
+ ***********************************************************************
+ * SYNOPSIS:	Draw the slices into the graphics string, end it and
+ *		register the item.
+ ***********************************************************************/
+static Boolean
+ClipboardEpilogue(FileHandle file)
+{
+    word i;
+
+    (void) file;
+    clipboardDrawSlice = 1;
+    GrDrawBitmap(clipboardGString, 0, 0, MemLock(clipboardSlices[0]),
+		 ClipboardGetNextSlice);
+    /* the slice drawn last (the asm leaves it) */
+    for (i = 0; i < clipboardNextSlice; i++)
+	if (clipboardSlices[i]) {
+	    MemFree(clipboardSlices[i]);
+	    clipboardSlices[i] = 0;
+	}
+    GrEndGString(clipboardGString);
+    GrDestroyGString(clipboardGString, 0, GSKT_LEAVE_DATA);
+    ClipboardRegisterItem(BlockIDFromFileAndBlock(clipboardFile,
+						  clipboardItem), 0);
+    return FALSE;
+}

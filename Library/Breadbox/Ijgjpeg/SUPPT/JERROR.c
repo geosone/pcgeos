@@ -40,7 +40,16 @@
  * or jpeg_destroy) at some point.
  */
 
+#ifdef GEOS_PORT32
+/* The asm _jmp_to_error_handler (ASMTOOLS/asmtoolsManager.asm) in C:
+   back into the caller of JPEG_SET_ERROR_HANDLER (jpeglib.h) */
+static void jmp_to_error_handler(MemHandle errorHandlerContext)
+{
+  __builtin_longjmp(JPEG_ERROR_HANDLER_JMP(errorHandlerContext), 1);
+}
+#else
 extern void jmp_to_error_handler(word errorHandlerContext);
+#endif
 
 METHODDEF(void)
 error_exit (j_common_ptr cinfo)
@@ -244,7 +253,11 @@ jpeg_std_error (struct jpeg_error_mgr * err)
 }
 
 GLOBAL(void)
+#ifdef GEOS_PORT32
+jpeg_set_error_handler_context(j_common_ptr cinfo, MemHandle errorHandlerContext)
+#else
 jpeg_set_error_handler_context(j_common_ptr cinfo, word errorHandlerContext)
+#endif
 {
     struct jpeg_error_mgr *err = cinfo->err;
 

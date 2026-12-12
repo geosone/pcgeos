@@ -1,0 +1,969 @@
+/***********************************************************************
+ * dump.goc -- the Screen Dumper's process (dump.asm in C): the state,
+ * the UI's messages, the annotation log and the dump itself.  The
+ * input monitor (input.goc) freezes the screen and sends the dump
+ * messages here; DumpCommon takes the area slice by slice from the
+ * screen (GrGetBitmap) and hands the slices to the routines of the
+ * current format.  SBCS.  Port32/ABI.md 13ci.
+ ***********************************************************************/
+@include "dumpInt.goh"
+@include "dumpObjs.goh"		/* the UI's objects (uic -g) */
+@include <Objects/gSysC.goh>
+
+#include <string.h>
+
+#define MAX_DUMP	100	/* highest dump number allowed, plus one */
+
+@classdecl DumpClass, neverSaved;
+@classdecl DumpApplicationClass;
+
+/* the input monitor (input.goc) */
+Monitor dumpMonitor;
+
+/* the routines of the current format */
+const DumpProcs *dumpProcs = &ClipboardProcs;
+static const DumpProcs *const allProcs[DF_COUNT] = {
+    &ClipboardProcs, &EPSProcs, &TiffProcs, &EPSTiffProcs, &FPSProcs,
+    &PCXProcs, &GIFProcs, &JPEGProcs, &BMPProcs
+};
+
+/* the annotation log, if open */
+static FileHandle logFile;
+
+/* the process's state */
+DumpInstance procVars = {
+    DF_CLIPBOARD,		/* current format */
+    0,				/* dump number */
+    FALSE,			/* logging disabled */
+    FILE_CREATE_TRUNCATE >> 8,	/* do not append */
+    FALSE,			/* include the field window */
+    1,				/* single-page output */
+    FALSE,			/* portrait */
+    PSCS_GREY,			/* map to grey scale */
+    0, 0, 0, 0,			/* set when the application opens */
+    TCS_PALETTE,		/* dump color as color */
+    TCS_NONE			/* no image compression */
+};
+
+static const char inputCatString[] = "input";
+static const char blinkingCursorString[] = "blinking cursor";
+
+/* the directory (from DirSelect), then the name, of the dump file */
+static PathName dumpName;
+static DiskHandle dumpDiskHandle;
+/* the base name from NameText, and its length */
+static PathName filename;
+static word filenameLength;
+/* the file being written */
+static FileHandle file;
+/* the lines of a slice */
+word sliceHeight;
+/* the message that started the dump */
+static Message curDumpFunc;
+/* the process (DumpError: on another thread it sends itself the error) */
+static GeodeHandle dumpProcess;
+
+static void DumpPSSetImageWidth(WWFixedAsDWord value);
+static void DumpPSSetImageHeight(WWFixedAsDWord value);
+static void DumpDismissAnnotation(void);
+static void DumpCommon(sword xmin, sword ymin, sword xmax, sword ymax);
+static void DumpWindowCommon(WindowHandle win, Message func);
+static void DAUnbanish(optr app);
+
+
+/***********************************************************************
+ *		DumpOpenApplication
+ ***********************************************************************
+ * SYNOPSIS:	Set up: the page size, the image size, the document
+ *		directory, the input monitor and the saved state.
+ ***********************************************************************/
+@method DumpClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    PageSizeReport psr;
+    word i;
+
+    dumpProcess = GeodeGetProcessHandle();
+    TestColor();
+
+    /* the paper size, for the PostScript output */
+    SpoolGetDefaultPageSizeInfo(&psr);
+    procVars.DI_psPageWidth = (word) psr.PSR_width;
+    procVars.DI_psPageHeight = (word) psr.PSR_height;
+
+    DumpPSSetImageWidth(@call WidthRange::MSG_GEN_VALUE_GET_VALUE());
+    DumpPSSetImageHeight(@call HeightRange::MSG_GEN_VALUE_GET_VALUE());
+
+    FileSetStandardPath(SP_DOCUMENT);
+    (void) ImAddMonitor(&dumpMonitor, ML_DRIVER + 1, InputMonitor);
+
+    if (extraState) {
+	DumpInstance *saved = MemLock(extraState);
+
+	if (saved) {
+	    procVars = *saved;
+	    MemUnlock(extraState);
+	    if (procVars.DI_format < DF_COUNT)
+		dumpProcs = allProcs[procVars.DI_format];
+	}
+    } else {
+	/* no state: the dumps go to the document directory */
+	(void) @call DirSelect::MSG_GEN_PATH_SET("", SP_DOCUMENT);
+	/* the objects only the in-house version offers (usable:
+	 * _INHOUSE_RESTRICTIONS is FALSE) */
+	optr inHouse[3];
+
+	inHouse[0] = @EnableAll;
+	inHouse[1] = @RemoveFromExpressTrigger;
+	inHouse[2] = @ReturnToExpressTrigger;
+	for (i = 0; i < 3; i++) {
+	    optr o = inHouse[i];
+
+	    @send o::MSG_GEN_SET_USABLE(VUM_NOW);
+	}
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DumpCloseApplication
+ ***********************************************************************
+ * SYNOPSIS:	Remove the input monitor; the state goes to a block.
+ ***********************************************************************/
+@method DumpClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    MemHandle mh;
+
+    ImRemoveMonitor(&dumpMonitor, MF_REMOVE_IMMEDIATE);
+    mh = MemAlloc(sizeof(DumpInstance), HF_DYNAMIC, HAF_LOCK);
+    if (mh) {
+	*(DumpInstance *) MemDeref(mh) = procVars;
+	MemUnlock(mh);
+    }
+    return mh;
+}
+
+/***********************************************************************
+ *		DumpNoBlink
+ ***********************************************************************
+ * SYNOPSIS:	Turn the blinking cursor off and restart the system.
+ ***********************************************************************/
+@method DumpClass, MSG_DUMP_NO_BLINK
+{
+    InitFileWriteBoolean(inputCatString, blinkingCursorString, FALSE);
+    SysShutdown(SST_RESTART);
+}
+
+/***********************************************************************
+ *		DumpBlinkOk
+ ***********************************************************************
+ * SYNOPSIS:	Let the cursor blink again (from the next restart).
+ ***********************************************************************/
+@method DumpClass, MSG_DUMP_BLINK_OK
+{
+    InitFileWriteBoolean(inputCatString, blinkingCursorString, TRUE);
+}
+
+/***********************************************************************
+ *		DumpBanish
+ ***********************************************************************
+ * SYNOPSIS:	Take the primary off the screen; the application is no
+ *		longer a target, nor focusable or modelable.
+ ***********************************************************************/
+@method DumpClass, MSG_DUMP_BANISH
+{
+    @send, forceQueue DumpPrimary::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    @send DumpApp::MSG_GEN_SET_ATTRS(0, GA_TARGETABLE);
+    @send DumpApp::MSG_GEN_APPLICATION_SET_STATE(0,
+						 AS_FOCUSABLE | AS_MODELABLE);
+}
+
+/***********************************************************************
+ *		DumpDoStandardChunkDialog
+ ***********************************************************************
+ * SYNOPSIS:	UserStandardDialog with a string of the Strings
+ *		resource.
+ ***********************************************************************/
+static word
+DumpDoStandardChunkDialog(word flags, ChunkHandle string)
+{
+    word r;
+
+    MemLock(OptrToHandle(@filenameMissingStr));
+    r = UserStandardDialog(0, 0, 0, 0,
+			   LMemDerefHandles(OptrToHandle(@filenameMissingStr),
+					    string),
+			   flags);
+    MemUnlock(OptrToHandle(@filenameMissingStr));
+    return r;
+}
+
+/***********************************************************************
+ *		DumpError
+ ***********************************************************************
+ * SYNOPSIS:	Tell the user of an error (a string of Strings); on
+ *		another thread (the input monitor's) the process is
+ *		sent the error to show.
+ ***********************************************************************/
+void
+DumpError(ChunkHandle string)
+{
+    if (GeodeGetProcessHandle() == dumpProcess)
+	(void) DumpDoStandardChunkDialog(CDBF_SYSTEM_MODAL |
+		(CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET), string);
+    else
+	@send, forceQueue ConstructOptr(dumpProcess, 0)::
+	    MSG_DUMP_NOTIFY_ERROR(string);
+}
+
+/***********************************************************************
+ *		DumpNotifyError
+ ***********************************************************************
+ * SYNOPSIS:	The error of another thread, on the process thread.
+ ***********************************************************************/
+@method DumpClass, MSG_DUMP_NOTIFY_ERROR
+{
+    DumpError(string);
+}
+
+/***********************************************************************
+ *		DumpPreFreeze
+ ***********************************************************************
+ * SYNOPSIS:	Before the screen freezes (on the input monitor's
+ *		thread): the directory and the base name of the file,
+ *		then the format's own preparation.
+ * RETURN:	TRUE if the dump cannot go ahead
+ ***********************************************************************/
+Boolean
+DumpPreFreeze(void)
+{
+    (void) @call DirSelect::MSG_GEN_PATH_GET(dumpName, sizeof(dumpName));
+    dumpDiskHandle = @call DirSelect::MSG_GEN_PATH_GET_DISK_HANDLE();
+    if (!dumpDiskHandle) {
+	DumpError(OptrToChunk(@noDirSelected));
+	return TRUE;
+    }
+    filenameLength = @call NameText::MSG_VIS_TEXT_GET_ALL_PTR(filename);
+    if (!filenameLength) {
+	DumpError(OptrToChunk(@filenameMissingStr));
+	return TRUE;
+    }
+    if (dumpProcs->DP_preFreeze)
+	return dumpProcs->DP_preFreeze();
+    return FALSE;
+}
+
+/***********************************************************************
+ *		DumpSetFormat
+ ***********************************************************************
+ * SYNOPSIS:	A new format: its routines, and the UI it uses enabled,
+ *		the rest not.
+ ***********************************************************************/
+/* the UI of each bit of DumpUIEnable, bit 0 first */
+static void
+DumpUIEnableObjects(optr *objs)
+{
+    objs[0] = @PostscriptBox;
+    objs[1] = @NumPagesRange;
+    objs[2] = @TiffBox;
+    objs[3] = @PaperControl;
+    objs[4] = @DumpNumberRange;
+    objs[5] = @NameText;
+    objs[6] = @DirSelect;
+    objs[7] = @AnnotateGroup;
+}
+
+@method DumpClass, MSG_DUMP_SET_FORMAT
+{
+    DumpUIEnable enable;
+    word i;
+    optr objs[DUI_COUNT];
+    (void) numSelections;
+    (void) stateFlags;
+
+    if (selection >= DF_COUNT)
+	return;
+    procVars.DI_format = selection;
+    dumpProcs = allProcs[selection];
+    enable = dumpProcs->DP_enable;
+    DumpUIEnableObjects(objs);
+    for (i = 0; i < DUI_COUNT; i++, enable >>= 1) {
+	optr o = objs[i];
+
+	if (enable & 1)
+	    @send, forceQueue o::MSG_GEN_SET_ENABLED(VUM_NOW);
+	else
+	    @send, forceQueue o::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+/***********************************************************************
+ *		DumpEnableAll
+ ***********************************************************************
+ * SYNOPSIS:	Enable all the format's UI, whatever the format.
+ ***********************************************************************/
+@method DumpClass, MSG_DUMP_ENABLE_ALL
+{
+    word i;
+
+    optr objs[DUI_COUNT];
+
+    DumpUIEnableObjects(objs);
+    for (i = 0; i < DUI_COUNT; i++) {
+	optr o = objs[i];
+
+	@send o::MSG_GEN_SET_ENABLED(VUM_NOW);
+    }
+}
+
+/***********************************************************************
+ *		DumpSetOrientation
+ ***********************************************************************/
+@method DumpClass, MSG_PS_ORIENTATION
+{
+    procVars.DI_psRotate = (byte) selection;
+    (void) numSelections;
+    (void) stateFlags;
+}
+
+/***********************************************************************
+ *		DumpSetNumPages
+ ***********************************************************************/
+@method DumpClass, MSG_PS_NUM_PAGES
+{
+    (void) stateFlags;
+    procVars.DI_psNumPages = (byte) IntegerOf(value);
+}
+
+/***********************************************************************
+ *		DumpSetNumber
+ ***********************************************************************/
+@method DumpClass, MSG_DUMP_SET_NUMBER
+{
+    (void) stateFlags;
+    procVars.DI_dumpNumber = (byte) IntegerOf(value);
+}
+
+/***********************************************************************
+ *		DumpPSSetColor
+ ***********************************************************************/
+@method DumpClass, MSG_PS_SET_COLOR
+{
+    procVars.DI_psColorScheme = selection;
+    (void) numSelections;
+    (void) stateFlags;
+}
+
+/***********************************************************************
+ *		DumpPSSetImageWidth, DumpPSSetImageHeight
+ ***********************************************************************
+ * SYNOPSIS:	The final image size, points (WWFixed) to 1/8 points.
+ ***********************************************************************/
+static void
+DumpPSSetImageWidth(WWFixedAsDWord value)
+{
+    procVars.DI_psImageWidth = (word) ((value << 3) >> 16);
+}
+
+@method DumpClass, MSG_PS_SET_IMAGE_WIDTH
+{
+    (void) stateFlags;
+    DumpPSSetImageWidth(value);
+}
+
+static void
+DumpPSSetImageHeight(WWFixedAsDWord value)
+{
+    procVars.DI_psImageHeight = (word) ((value << 3) >> 16);
+}
+
+@method DumpClass, MSG_PS_SET_IMAGE_HEIGHT
+{
+    (void) stateFlags;
+    DumpPSSetImageHeight(value);
+}
+
+/***********************************************************************
+ *		DumpTiffSetColor, DumpTiffSetCompression
+ ***********************************************************************/
+@method DumpClass, MSG_TIFF_SET_COLOR
+{
+    procVars.DI_tiffColorScheme = selection;
+    (void) numSelections;
+    (void) stateFlags;
+}
+
+@method DumpClass, MSG_TIFF_SET_COMPRESSION
+{
+    procVars.DI_tiffCompression = selection;
+    (void) numSelections;
+    (void) stateFlags;
+}
+
+/***********************************************************************
+ *		DumpSetAnnotationStatus
+ ***********************************************************************
+ * SYNOPSIS:	Logging on or off, appending or not; the log is closed
+ *		when logging goes off, the log's UI follows.
+ ***********************************************************************/
+@method DumpClass, MSG_DUMP_ANNOTATION_STATUS
+{
+    Boolean enabled = (Boolean) ((selectedBooleans & DAS_ENABLED) != 0);
+
+    (void) indeterminateBooleans;
+    (void) modifiedBooleans;
+
+    procVars.DI_logAppend = (byte) ((selectedBooleans & DAS_APPEND) ?
+				    FILE_CREATE_NO_TRUNCATE >> 8 :
+				    FILE_CREATE_TRUNCATE >> 8);
+    procVars.DI_logging = enabled ? TRUE : FALSE;
+    if (!enabled && logFile) {
+	FileHandle fh = logFile;
+
+	logFile = 0;
+	(void) FileClose(fh, TRUE);
+    }
+    if (enabled) {
+	@send AppendSelect::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send AnnotateFile::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send TxtGlyph::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@send AppendSelect::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@send AnnotateFile::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@send TxtGlyph::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+/***********************************************************************
+ *		DumpOpenLog
+ ***********************************************************************
+ * SYNOPSIS:	Open the log (the name from AnnotateFile, .TXT) at its
+ *		end; if it cannot be opened the one open stays.
+ * RETURN:	TRUE if there is no log
+ ***********************************************************************/
+static Boolean
+DumpOpenLog(void)
+{
+    word len;
+    FileHandle fh;
+
+    len = @call AnnotateFile::MSG_VIS_TEXT_GET_ALL_PTR(filename);
+    if (!len)
+	return TRUE;
+    strcpy(filename + len, ".TXT");
+    fh = FileCreate(filename,
+		    (FileCreateFlags) ((procVars.DI_logAppend << 8) |
+				       FCF_NATIVE | FILE_DENY_W |
+				       FILE_ACCESS_W),
+		    FILE_ATTR_NORMAL);
+    if (!fh)
+	return (Boolean) (logFile == 0);
+    if (logFile)
+	(void) FileClose(logFile, TRUE);
+    logFile = fh;
+    (void) FilePos(fh, 0, FILE_POS_END);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		DumpDismissAnnotation
+ ***********************************************************************/
+static void
+DumpDismissAnnotation(void)
+{
+    (void) @call AnnotationBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+/***********************************************************************
+ *		DumpWriteNotes
+ ***********************************************************************
+ * SYNOPSIS:	Append the separator, the name of the last dump and the
+ *		notes (CR made CR-LF) to the log.
+ ***********************************************************************/
+static const char separator[] = "\r\n================\r\n";
+
+@method DumpClass, MSG_WRITE_NOTES
+{
+    char expandBuf[MAX_NOTES_TEXT_LENGTH * 2];
+    word n, i, len;
+    MemHandle mh;
+    const char *notes;
+    Boolean error = FALSE;
+
+    if (DumpOpenLog()) {
+	DumpError(OptrToChunk(@noteOpenError));
+	DumpDismissAnnotation();
+	return;
+    }
+    if (FileWrite(logFile, separator, sizeof(separator) - 1, FALSE) !=
+	sizeof(separator) - 1)
+	error = TRUE;
+    if (!error) {
+	/* the name of the dump file, CR-LF */
+	len = (word) strlen(dumpName);
+	memcpy(expandBuf, dumpName, len);
+	expandBuf[len] = '\r';
+	expandBuf[len + 1] = '\n';
+	if (FileWrite(logFile, expandBuf, (word) (len + 2), FALSE) !=
+	    len + 2)
+	    error = TRUE;
+    }
+    if (!error) {
+	/* the notes, each CR followed by an LF */
+	mh = @call NotesText::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+	notes = MemLock(mh);
+	len = (word) strlen(notes);
+	for (i = n = 0; i < len && n < sizeof(expandBuf) - 1; i++) {
+	    if (notes[i] == '\r')
+		expandBuf[n++] = '\r', expandBuf[n++] = '\n';
+	    else
+		expandBuf[n++] = notes[i];
+	}
+	MemFree(mh);
+	if (n && FileWrite(logFile, expandBuf, n, FALSE) != n)
+	    error = TRUE;
+    }
+    if (error)
+	DumpError(OptrToChunk(@noteWriteError));
+    DumpDismissAnnotation();
+}
+
+/***********************************************************************
+ *		DumpAbort
+ ***********************************************************************
+ * SYNOPSIS:	The annotation's "Cancel dump": the file goes, its
+ *		number is used again.
+ ***********************************************************************/
+@method DumpClass, MSG_ABORT_DUMP
+{
+    (void) FileDelete(dumpName);
+    if (procVars.DI_dumpNumber-- == 0)
+	procVars.DI_dumpNumber = MAX_DUMP - 1;
+    DumpDismissAnnotation();
+}
+
+/***********************************************************************
+ *		DumpScreen
+ ***********************************************************************
+ * SYNOPSIS:	Dump the whole (frozen) screen.
+ ***********************************************************************/
+@method DumpClass, MSG_DUMP_SCREEN
+{
+    curDumpFunc = message;
+    DumpCommon(screenRect.R_left, screenRect.R_top, screenRect.R_right,
+	       screenRect.R_bottom);
+}
+
+/***********************************************************************
+ *		DumpWindow
+ ***********************************************************************
+ * SYNOPSIS:	Dump the window under the pointer, with the pointer or
+ *		with it hidden.
+ ***********************************************************************/
+static void
+DumpCallPtrDriver(GeodeHandle driver, word function)
+{
+    DriverInfoStruct *dis = driver ? GeodeInfoDriver(driver) : NULL;
+    DriverRegs r;
+
+    if (dis && dis->DIS_strategy) {
+	memset(&r, 0, sizeof(r));
+	(void) DriverCall(dis, function, &r);
+    }
+}
+
+@method DumpClass, MSG_DUMP_WINDOW, MSG_DUMP_WINDOW_NO_PTR
+{
+    GeodeHandle driver;
+    WindowHandle root = ImGetPtrWin(&driver), win;
+
+    if (message == MSG_DUMP_WINDOW_NO_PTR)
+	DumpCallPtrDriver(driver, DR_VID_HIDEPTR);
+    win = WinLocatePoint(root, mousePos.P_x, mousePos.P_y);
+    if (win)
+	DumpWindowCommon(win, message);
+    else
+	InputThaw();		/* (the asm left the screen frozen) */
+    if (message == MSG_DUMP_WINDOW_NO_PTR)
+	DumpCallPtrDriver(driver, DR_VID_SHOWPTR);
+}
+
+/***********************************************************************
+ *		DumpAgain, DumpWindowsInRect
+ ***********************************************************************
+ * SYNOPSIS:	F2 and F7 of the frozen screen: never done (the asm has
+ *		no method for them and left the screen frozen, all keys
+ *		swallowed); the screen is thawed.
+ ***********************************************************************/
+@method DumpClass, MSG_DUMP_AGAIN, MSG_DUMP_WINDOWS_IN_RECT
+{
+    (void) message;
+    InputThaw();
+}
+
+/***********************************************************************
+ *		DumpWindowCommon
+ ***********************************************************************
+ * SYNOPSIS:	Dump a window, its bounds on the screen clipped to it.
+ ***********************************************************************/
+static void
+DumpWindowCommon(WindowHandle win, Message func)
+{
+    Rectangle b;
+
+    curDumpFunc = func;
+    WinGetWinScreenBounds(win, &b);
+    if (b.R_top < 0)
+	b.R_top = 0;
+    if (b.R_left < 0)
+	b.R_left = 0;
+    if ((word) b.R_right > (word) screenRect.R_right)
+	b.R_right = screenRect.R_right;
+    if ((word) b.R_bottom > (word) screenRect.R_bottom)
+	b.R_bottom = screenRect.R_bottom;
+    DumpCommon(b.R_left, b.R_top, b.R_right, b.R_bottom);
+}
+
+/***********************************************************************
+ *		DumpRect
+ ***********************************************************************
+ * SYNOPSIS:	Dump the rectangle the user made.
+ ***********************************************************************/
+@method DumpClass, MSG_DUMP_RECT
+{
+    curDumpFunc = message;
+    DumpCommon(rectBox.R_left, rectBox.R_top, rectBox.R_right,
+	       rectBox.R_bottom);
+}
+
+/***********************************************************************
+ *		DumpCalcBMSize
+ ***********************************************************************
+ * SYNOPSIS:	The size of a bitmap of a format: its header and its
+ *		lines.
+ ***********************************************************************/
+static dword
+DumpCalcBMSize(word width, BMType type, word height)
+{
+    dword bytesPerScan;
+
+    switch (type & BMT_FORMAT) {
+    case BMF_MONO:
+	bytesPerScan = (word) (width + 7) >> 3;
+	break;
+    case BMF_4BIT:
+	bytesPerScan = (word) (width + 1) >> 1;
+	break;
+    case BMF_24BIT:
+	bytesPerScan = (word) (width * 3);
+	break;
+    default:			/* BMF_8BIT */
+	bytesPerScan = width;
+	break;
+    }
+    return bytesPerScan * height + sizeof(Bitmap);
+}
+
+/***********************************************************************
+ *		DumpCheckFileRequired
+ ***********************************************************************
+ * SYNOPSIS:	Whether the format writes a file.
+ ***********************************************************************/
+static Boolean
+DumpCheckFileRequired(void)
+{
+    return (Boolean) ((dumpProcs->DP_enable & DUI_DESTDIR) != 0);
+}
+
+/***********************************************************************
+ *		DumpThaw
+ ***********************************************************************
+ * SYNOPSIS:	The frame of a rectangle dump off, the screen thawed.
+ ***********************************************************************/
+static void
+DumpFrameIt(void)
+{
+    if (curDumpFunc != MSG_DUMP_RECT)
+	return;
+    GrDrawRect(dumpState, rectBox.R_left - 1, rectBox.R_top - 1,
+	       rectBox.R_right + 1, rectBox.R_bottom + 1);
+    GrDrawRect(dumpState, rectBox.R_left - 2, rectBox.R_top - 2,
+	       rectBox.R_right + 2, rectBox.R_bottom + 2);
+}
+
+static void
+DumpThaw(void)
+{
+    DumpFrameIt();
+    InputThaw();
+}
+
+/***********************************************************************
+ *		DumpOpenFile
+ ***********************************************************************
+ * SYNOPSIS:	Create the dump file in the chosen directory: the base
+ *		name with the dump number for '%' and the format's
+ *		suffix.
+ * RETURN:	TRUE on error (the screen thawed, the user told)
+ ***********************************************************************/
+static Boolean
+DumpOpenFile(void)
+{
+    word i, n = 0;
+
+    if (!DumpCheckFileRequired())
+	return FALSE;
+    (void) FileSetCurrentPath(dumpDiskHandle, dumpName);
+    for (i = 0; i < filenameLength; i++) {
+	if (filename[i] == '%') {
+	    dumpName[n++] = (char) ('0' + procVars.DI_dumpNumber / 10);
+	    dumpName[n++] = (char) ('0' + procVars.DI_dumpNumber % 10);
+	} else
+	    dumpName[n++] = filename[i];
+    }
+    dumpName[n++] = '.';
+    memcpy(dumpName + n, dumpProcs->DP_suffix, sizeof(dumpProcs->DP_suffix));
+    n += sizeof(dumpProcs->DP_suffix);
+    dumpName[n] = '\0';
+    file = FileCreate(dumpName, (FileCreateFlags) (FILE_CREATE_TRUNCATE |
+						   FCF_NATIVE |
+						   FILE_ACCESS_W |
+						   FILE_DENY_NONE),
+		      FILE_ATTR_NORMAL);
+    if (!file) {
+	DumpThaw();
+	DumpError(OptrToChunk(@couldNotCreate));
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		DumpCallPrologue, DumpCallSlice, DumpCallEpilogue
+ ***********************************************************************
+ * SYNOPSIS:	The format's routines; on an error the user is told
+ *		(and the screen thawed, while it is frozen).
+ * RETURN:	TRUE on error
+ ***********************************************************************/
+static Boolean
+DumpCallPrologue(word width, word height, BMFormat format)
+{
+    if (dumpProcs->DP_prologue(file, width, height, format)) {
+	DumpThaw();
+	DumpError(OptrToChunk(@couldNotInitialize));
+	return TRUE;
+    }
+    return FALSE;
+}
+
+static Boolean
+DumpCallSlice(MemHandle bitmap, word size)
+{
+    if (dumpProcs->DP_slice(file, bitmap, size)) {
+	DumpThaw();
+	DumpError(OptrToChunk(@couldNotWriteSlice));
+	return TRUE;
+    }
+    return FALSE;
+}
+
+static Boolean
+DumpCallEpilogue(void)
+{
+    if (dumpProcs->DP_epilogue(file)) {
+	DumpError(OptrToChunk(@couldNotFinish));
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		DumpComplete
+ ***********************************************************************
+ * SYNOPSIS:	A file was written: the next number, and the annotation
+ *		box if logging is on.
+ ***********************************************************************/
+static void
+DumpComplete(void)
+{
+    if (!DumpCheckFileRequired())
+	return;
+    if (++procVars.DI_dumpNumber >= MAX_DUMP)
+	procVars.DI_dumpNumber = 0;
+    @send, forceQueue DumpNumberRange::MSG_GEN_VALUE_SET_INTEGER_VALUE(
+					procVars.DI_dumpNumber, FALSE);
+    if (!procVars.DI_logging)
+	return;
+    @call FileDisplay::MSG_VIS_TEXT_REPLACE_ALL_PTR(dumpName, 0);
+    @send, forceQueue AnnotationBox::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *		DumpGetFormat
+ ***********************************************************************
+ * SYNOPSIS:	The bitmap format of the screen.
+ ***********************************************************************/
+static BMFormat
+DumpGetFormat(void)
+{
+    return (BMFormat) vidDriver->VDI_bmFormat;
+}
+
+/***********************************************************************
+ *		DumpCalcSliceHeight
+ ***********************************************************************
+ * SYNOPSIS:	The lines of a slice: the area in slices of about 8K.
+ ***********************************************************************/
+static void
+DumpCalcSliceHeight(word width, word height, BMFormat format)
+{
+    dword size = DumpCalcBMSize(width, format, height);
+    word slices = (word) ((size + 8 * 1024 - 1) / (8 * 1024));
+
+    if (!slices)
+	slices = 1;
+    sliceHeight = (word) ((height + slices - 1) / slices);
+}
+
+/***********************************************************************
+ *		DumpCommon
+ ***********************************************************************
+ * SYNOPSIS:	Dump an area of the frozen screen in the current
+ *		format: the file, the prologue, the slices, the
+ *		epilogue.  The screen thaws once all is fetched.
+ ***********************************************************************/
+static void
+DumpCommon(sword xmin, sword ymin, sword xmax, sword ymax)
+{
+    word width, height, y, h;
+    BMFormat format;
+    MemHandle bm;
+    XYSize got;
+    Bitmap *b;
+    word size;
+
+    DumpFrameIt();
+    if (DumpOpenFile())
+	return;
+    format = DumpGetFormat();
+    width = (word) (xmax - xmin + 1);
+    height = (word) (ymax - ymin + 1);
+    DumpCalcSliceHeight(width, height, format);
+    if (DumpCallPrologue(width, height, format))
+	goto fail;
+    for (y = 0; y < height; y = (word) (y + got.XYS_height)) {
+	h = (word) (height - y);
+	if ((sword) h >= (sword) sliceHeight)
+	    h = sliceHeight;
+	bm = GrGetBitmap(dumpState, xmin, (sword) (ymin + y), width, h,
+			 &got);
+	if (!bm || !got.XYS_height) {
+	    if (bm)
+		MemFree(bm);
+	    DumpThaw();
+	    goto fail;
+	}
+	b = MemLock(bm);
+	size = (word) DumpCalcBMSize(b->B_width, b->B_type, b->B_height);
+	MemUnlock(bm);
+	MemModifyFlags(bm, HF_SWAPABLE, 0);
+	if (DumpCallSlice(bm, size))
+	    goto fail;
+    }
+    DumpThaw();
+    if (DumpCallEpilogue())
+	goto fail;
+    if (DumpCheckFileRequired())
+	(void) FileClose(file, FALSE);
+    DumpComplete();
+    return;
+
+fail:
+    if (DumpCheckFileRequired()) {
+	(void) FileClose(file, FALSE);
+	(void) FileDelete(dumpName);
+    }
+}
+
+/***********************************************************************
+ *		DARemoveFromExpress, DAReturnToExpress
+ ***********************************************************************
+ * SYNOPSIS:	Camouflage the application's entry in the express menu
+ *		(or show it again); the triggers swap.
+ ***********************************************************************/
+static void
+DADisableEnable(optr disable, optr enable)
+{
+    @call disable::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    @call enable::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+@method DumpApplicationClass, MSG_DA_REMOVE_FROM_EXPRESS
+{
+    @call oself::MSG_GEN_APPLICATION_SET_TASK_ENTRY_MONIKER(
+						@DumpHiddenTextMoniker);
+    pself = ObjDerefGen(oself);
+    DADisableEnable(pself->DAI_removeTrigger, pself->DAI_returnTrigger);
+}
+
+@method DumpApplicationClass, MSG_DA_RETURN_TO_EXPRESS
+{
+    @call oself::MSG_GEN_APPLICATION_SET_TASK_ENTRY_MONIKER(
+						@DumpTextMoniker);
+    pself = ObjDerefGen(oself);
+    DADisableEnable(pself->DAI_returnTrigger, pself->DAI_removeTrigger);
+}
+
+/***********************************************************************
+ *		DAUnbanish
+ ***********************************************************************
+ * SYNOPSIS:	Bring the banished primary back: usable, the
+ *		application a target, focusable and modelable, the
+ *		geode on top.
+ ***********************************************************************/
+static void
+DAUnbanish(optr app)
+{
+    if (@call DumpPrimary::MSG_GEN_GET_USABLE())
+	return;
+    @call DumpPrimary::MSG_GEN_SET_USABLE(VUM_NOW);
+    @call app::MSG_GEN_SET_ATTRS(GA_TARGETABLE, 0);
+    @call app::MSG_GEN_APPLICATION_SET_STATE(AS_FOCUSABLE | AS_MODELABLE, 0);
+    @call UserGetSystemObject()::MSG_GEN_SYSTEM_BRING_GEODE_TO_TOP(
+	GeodeGetProcessHandle(), 0, 0);
+}
+
+/***********************************************************************
+ *		DABringToTop
+ ***********************************************************************
+ * SYNOPSIS:	A usable application unbanishes its primary first.
+ ***********************************************************************/
+@method DumpApplicationClass, MSG_GEN_BRING_TO_TOP
+{
+    if (pself->GI_states & GS_USABLE)
+	DAUnbanish(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DANotifyTaskSelected
+ ***********************************************************************
+ * SYNOPSIS:	Chosen in the express menu: unbanish.
+ ***********************************************************************/
+@method DumpApplicationClass, MSG_META_NOTIFY_TASK_SELECTED
+{
+    DAUnbanish(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DATransparentDetach
+ ***********************************************************************
+ * SYNOPSIS:	A banished dumper stays when the system detaches
+ *		applications in transparent mode.
+ ***********************************************************************/
+@method DumpApplicationClass, MSG_META_TRANSPARENT_DETACH
+{
+    if (pself->GI_states & GS_USABLE)
+	@callsuper();
+}

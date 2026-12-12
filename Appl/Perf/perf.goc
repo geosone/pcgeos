@@ -1,0 +1,172 @@
+/***********************************************************************
+ * perf.goc -- after perf.asm: the Performance Meter's process class and
+ * its variables (idata, udata).  The constants and structures are in
+ * perfInt.goh; the code is in the .goc files of the asm files perf.asm
+ * includes (fixedCommonCode, init, calc, draw, user).  Port32/ABI.md
+ * 13ch.
+ *
+ *	Tony, Adam 1990		Initial version
+ *	Eric			Extensions, doc update, cleanup
+ ***********************************************************************/
+@include "perfInt.goh"
+
+@classdecl PerfProcessClass, neverSaved;
+
+/* the methods (in the files of the asm that has them) */
+@extern method PerfProcessClass, MSG_META_EXPOSED;
+@extern method PerfProcessClass, MSG_PERF_TIMER_EXPIRED;
+@extern method PerfProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION;
+@extern method PerfProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION;
+@extern method PerfProcessClass, MSG_META_DETACH;
+@extern method PerfProcessClass, MSG_META_CONTENT_VIEW_WIN_CLOSED;
+@extern method PerfProcessClass, MSG_META_START_SELECT;
+@extern method PerfProcessClass, MSG_PERF_SET_GRAPH_MODE;
+@extern method PerfProcessClass, MSG_PERF_SIZE_VIEW_ACCORDING_TO_GRAPHS;
+@extern method PerfProcessClass, MSG_PERF_SET_DISPLAY_OPTIONS;
+@extern method PerfProcessClass, MSG_PERF_SET_ON_OFF_STATE;
+@extern method PerfProcessClass, MSG_META_COLORED_OBJECT_SET_COLOR;
+@extern method PerfProcessClass, MSG_PERF_DISPLAY_CPU_SPEED;
+
+/*---------------------------------------------------------------------
+ *		Application State Data
+ * All of the following variables are saved to the application's state
+ * file.
+ *-------------------------------------------------------------------*/
+
+PerfStateData perfState = {
+    /* On/Off state: ON by default */
+    TRUE,
+    /* whether we want to draw each type of chart.  IF YOU CHANGE THIS
+     * TABLE, CHANGE THE .UI FILE ALSO! */
+    {
+	TRUE,		/* CPU Usage	= ON */
+	TRUE,		/* Load Average */
+	TRUE,		/* Interrupts */
+	TRUE,		/* Context Switches */
+	TRUE,		/* HeapAllocated */
+	TRUE,		/* HeapFixed */
+	TRUE,		/* HeapFragmentation */
+	TRUE,		/* SwapMemAllocated */
+	TRUE,		/* SwapFileAllocated */
+	TRUE,		/* SwapOut */
+	TRUE,		/* SwapIn */
+	FALSE,		/* PPPIn */
+	FALSE,		/* PPPOut */
+	FALSE		/* Free Handles */
+    },
+    /* the initial color set, before the user changes it; then both
+     * this list and graphColors are updated */
+    {
+	C_YELLOW,
+	C_CYAN,
+	C_RED,
+	C_VIOLET,
+	C_GREEN,
+	C_LIGHT_GRAY,
+	C_LIGHT_BLUE,
+	C_LIGHT_GREEN,
+	C_LIGHT_CYAN,
+	C_LIGHT_RED,
+	C_LIGHT_VIOLET,
+	C_GREEN,
+	C_RED,
+	C_LIGHT_GRAY
+    },
+    /* the color table that is actually used to draw to the screen; on
+     * a B&W screen this table is washed */
+    { 0 },
+    /* current graph, for setting colors */
+    ST_CPU_USAGE,
+    /* display options */
+    PDO_SHOW_GRAPHS | PDO_SHOW_VALUES | PDO_SHOW_CAPTIONS,
+    /* 1 update per second, by default */
+    1
+};
+
+/*---------------------------------------------------------------------
+ *		Other IDATA variables
+ *-------------------------------------------------------------------*/
+
+byte redrawCaptions = 1;	/* when non-zero, we draw the captions,
+				 * and decrement this counter */
+TimerHandle timerHandle = 0;	/* timer which drives our updates */
+word timerID = 0;		/* and its ID */
+
+/* the raw system statistics (only those that we care about) for the
+ * last second.  -1, so that oldNumericLast is properly initialized the
+ * first time that we copy from this variable to that one. */
+PerfStatStruc numericLast = {
+    0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+    0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff
+};
+
+/* access to the PPP driver for the meters of dialup activity */
+GeodeHandle pppDr = 0;			/* handle of PPP driver */
+DriverInfoStruct *pppStrategy = 0;	/* its strategy routine */
+
+/*---------------------------------------------------------------------
+ *		UDATA
+ *-------------------------------------------------------------------*/
+
+PerfStatStruc oldNumericLast;	/* a historical copy of numericLast */
+byte curNumGraphs;		/* current number of graphs */
+byte bwMode;			/* TRUE if in B&W mode */
+word lineColor;			/* color for chart lines */
+word valueColor;		/* color for values */
+word captionColor;		/* color for captions */
+PerfStatStruc graphXPositions;	/* graph X positions: which graph the
+				 * mouse is clicking on */
+WindowHandle viewWindow;	/* the window in the GenView */
+GStateHandle viewWinGState;	/* GState to draw into the GenView
+				 * window; null when the application is
+				 * iconified (then we draw to the icon) */
+optr lmemChunkForGString;	/* chunk which we draw GString into,
+				 * when the app is iconified */
+
+/* used while calculating the statistics */
+word totalCountDivBy1000;	/* totalCount divided by 1000 (what
+				 * idleCount would be if the system were
+				 * 100% idle) */
+byte totalCountPure;		/* 0xFF if pure total is used */
+word tonyIndexTimes10;
+
+/* the raw system statistics (all which are supplied) of the last
+ * second */
+SysStats lastStats;
+
+/* the system statistics that we must chart: statArray[0] = most
+ * current, statArray[NUM_POINTS-1] = oldest */
+PerfStatStruc statArray[NUM_POINTS];
+
+/* stuff for memory statistics */
+word heapTotalMemBlocks;
+word heapTotalMemSize;
+word heapAllocatedMemBlocks;
+word heapAllocatedMemSize;
+word heapFixedMemBlocks;
+word heapFixedMemSize;
+word heapUpperMemBlocks;	/* portion of heap above the "boundary
+				 * block" between the highest FIXED and
+				 * the lowest MOVABLE block */
+word heapUpperMemSize;
+word heapUpperFreeMemBlocks;	/* free blocks in the "Upper" heap area */
+word heapUpperFreeMemSize;
+byte heapUpperScanActive;	/* TRUE when we are scanning the upper
+				 * area */
+word heapUpperScanStartSeg;	/* the block which begins the upper
+				 * area, if we are scanning it */
+
+/* for swapping statistics */
+PerfSwapDriver swapMaps[MAX_SWAP_DRIVERS];
+word maxMemSwap;		/* max Kb of memory swap available */
+word maxDiskSwap;		/* max Kb of disk swap available */
+
+/* when the PerfProcStrings resource is locked, its address */
+void *procStringsSeg;
+
+/* for PPP statistics, we keep the total byte counts */
+dword pppBytesSent;
+dword pppBytesReceived;
+
+/* for Handles statistics */
+word handlesPerPixel;

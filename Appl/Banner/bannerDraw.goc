@@ -1,0 +1,653 @@
+/***********************************************************************
+ * bannerDraw.goc -- the banner's drawing (bannerDraw.asm in C): the
+ * preview's update timer, the size of the banner (the point size that
+ * fills the paper's height, the width of the text), and the drawing of
+ * the paper, the perforations, the border, the effects and the text,
+ * on the screen and on the printer.
+ *
+ * The widths are WBFixed (BannerWBF, 1/256 point) as the asm's: the
+ * fractions are compared as signed bytes where the asm did.
+ * Port32/ABI.md 13cj.
+ ***********************************************************************/
+@include "bannerInt.goh"
+@include "bannerObjs.goh"
+
+/***********************************************************************
+ *		BannerRemoveAnyTimer
+ ***********************************************************************
+ * SYNOPSIS:	Stop the preview's timer, if any.
+ ***********************************************************************/
+void
+BannerRemoveAnyTimer(BannerInstance *bi)
+{
+    TimerHandle th = bi->BI_timerHandle;
+
+    bi->BI_timerHandle = 0;
+    if (th)
+	TimerStop(th, bi->BI_timerID);
+}
+
+/***********************************************************************
+ *		BannerUpdate
+ ***********************************************************************
+ * SYNOPSIS:	Redraw after the changes queued: at once (UPDATE_NOW,
+ *		at the end of the queue) or after PREVIEW_UPDATE_DELAY
+ *		ticks (typing).
+ ***********************************************************************/
+void
+BannerUpdate(optr banner, byte when)
+{
+    BannerInstance *bi = ObjDerefBanner(banner);
+    word id;
+
+    BannerRemoveAnyTimer(bi);
+    if (when == UPDATE_NOW) {
+	@send, forceQueue TheBanner::MSG_BANNER_UPDATE_IF_STILL_DIRTY();
+    } else {
+	bi->BI_timerHandle = TimerStart(TIMER_EVENT_ONE_SHOT, @TheBanner,
+					PREVIEW_UPDATE_DELAY,
+					MSG_BANNER_UPDATE_IF_STILL_DIRTY, 0,
+					&id);
+	bi->BI_timerID = id;
+    }
+}
+
+/***********************************************************************
+ *		MSG_META_TEXT_USER_MODIFIED
+ ***********************************************************************
+ * SYNOPSIS:	The text changed: the preview after a pause; the text is
+ *		marked not modified for the next notification.
+ ***********************************************************************/
+@extern method BannerClass, MSG_META_TEXT_USER_MODIFIED
+{
+    (void) obj;
+    pself->BI_lastMaximizedHeight = 0;
+    pself->BI_bannerState |= BS_TEXT_DIRTY;
+    @send, forceQueue BannerTextEdit::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+    BannerUpdate(oself, (byte) ~UPDATE_NOW);
+}
+
+/***********************************************************************
+ *		MSG_BANNER_UPDATE_IF_STILL_DIRTY
+ ***********************************************************************
+ * SYNOPSIS:	Redraw the preview if the text changed, or the controls
+ *		changed the effects since the last time.
+ ***********************************************************************/
+@extern method BannerClass, MSG_BANNER_UPDATE_IF_STILL_DIRTY
+{
+    BannerInstance *bi;
+
+    BannerRemoveAnyTimer(pself);
+    if (!(pself->BI_bannerState & (BS_TEXT_DIRTY | BS_CONTROLS_DIRTY)))
+	return;
+    if (pself->BI_bannerState & BS_CONTROLS_DIRTY) {
+	if (pself->BI_lastSpecialEffects == pself->BI_specialEffects)
+	    goto previewCorrect;
+	pself->BI_lastSpecialEffects = pself->BI_specialEffects;
+    }
+    VisMarkInvalid(oself, VOF_IMAGE_INVALID | VOF_GEOMETRY_INVALID,
+		   VUM_NOW);
+    @call oself::MSG_VIS_INVALIDATE();
+previewCorrect:
+    bi = ObjDerefBanner(oself);
+    bi->BI_bannerState &= ~(BS_TEXT_DIRTY | BS_CONTROLS_DIRTY);
+}
+
+/***********************************************************************
+ *		BannerStringWalk
+ ***********************************************************************
+ * SYNOPSIS:	Walk the string from start until its width reaches the
+ *		limit; ROUND_UP takes the character that reaches it,
+ *		ROUND_DOWN leaves it.  Returns the offset after the last
+ *		character taken, the width in *walked.
+ ***********************************************************************/
+byte
+BannerStringWalk(const char *str, byte start, BannerWBF limit, sword round,
+		 GStateHandle gstate, BannerWBF *walked)
+{
+    BannerWBF length = 0, w;
+    word si = start;
+
+    for (;;) {
+	byte c = (byte) str[si];
+
+	if (c == C_NULL)
+	    break;
+	w = BWBF_OF_DWORD(GrCharWidth(gstate, c));
+	length += w;
+	if (BWBF_INT(length) < BWBF_INT(limit))
+	    goto nextChar;
+	if (BWBF_INT(length) > BWBF_INT(limit) ||
+	    (sbyte) BWBF_FRAC(length) > (sbyte) BWBF_FRAC(limit)) {
+	    /* enough characters */
+	    if (round == ROUND_UP)
+		si++;
+	    else
+		length -= w;
+	    break;
+	}
+nextChar:
+	si++;
+    }
+    *walked = length;
+    return (byte) si;
+}
+
+/***********************************************************************
+ *		BannerSetCharColor
+ ***********************************************************************
+ * SYNOPSIS:	The color and gray of the text's character at pos in the
+ *		gstate.
+ ***********************************************************************/
+static void
+BannerSetCharColor(GStateHandle gstate, dword pos)
+{
+    VisTextCharAttr charAttr;
+    VisTextCharAttrDiffs diffs;
+
+    (void) @call BannerTextEdit::MSG_VIS_TEXT_GET_CHAR_ATTR(0, &diffs,
+				&charAttr, TEXT_ADDRESS_PAST_END, pos);
+    GrSetTextColor(gstate, charAttr.VTCA_color.CQ_info,
+		   charAttr.VTCA_color.CQ_redOrIndex,
+		   charAttr.VTCA_color.CQ_green,
+		   charAttr.VTCA_color.CQ_blue);
+    GrSetTextMaskSys(gstate, charAttr.VTCA_grayScreen);
+}
+
+/***********************************************************************
+ *		DrawPerforations
+ ***********************************************************************
+ * SYNOPSIS:	The page breaks (every 11" of the 8.5" high paper, half
+ *		that if double height), a line at the end of the paper,
+ *		the paper's top and bottom edges and, if double height,
+ *		its middle, in light gray.
+ ***********************************************************************/
+static void
+DrawPerforations(BannerInstance *bi, GStateHandle gstate, sword width,
+		 sword height)
+{
+    sword right = width + bi->BI_xOffset;
+    word step;
+    sword x, y;
+
+    GrSetLineColor(gstate, CF_INDEX, C_LIGHT_GRAY, 0, 0);
+    /* 22 half inches in 11", half an inch the 17th of 8.5" */
+    step = (word) (((dword) (word) height * 22) / 17);
+    if (bi->BI_specialEffects & SE_DOUBLE_HEIGHT)
+	step >>= 1;
+    for (x = step + bi->BI_xOffset; x <= right; x += step)
+	GrDrawLine(gstate, x, bi->BI_yOffset, x,
+		   height + bi->BI_yOffset);
+
+    /* the end of the paper, just outside it */
+    x = right + 1;
+    GrDrawLine(gstate, x, 0, x, height + 2 * bi->BI_yOffset);
+
+    /* the horizontal lines */
+    if (bi->BI_specialEffects & SE_DOUBLE_HEIGHT) {
+	y = ((word) height >> 1) + bi->BI_yOffset;
+	GrDrawLine(gstate, bi->BI_xOffset, y, right, y);
+    }
+    y = bi->BI_yOffset;
+    GrDrawLine(gstate, bi->BI_xOffset, y, right, y);
+    y = height + bi->BI_yOffset;
+    GrDrawLine(gstate, bi->BI_xOffset, y, right, y);
+}
+
+/***********************************************************************
+ *		BannerDrawBorder
+ ***********************************************************************
+ * SYNOPSIS:	The border a quarter inch inside the paper (its left
+ *		side clipped away when the section does not start the
+ *		banner); a double border is a wide one with a white line
+ *		a quarter inch wide in its middle.
+ ***********************************************************************/
+static void
+BannerDrawBorder(BannerInstance *bi, GStateHandle gstate, sword right,
+		 sword bottom)
+{
+    sword left, top, inset;
+
+    GrSetLineWidth(gstate, (WWFixedAsDWord) bi->BI_borderLineWidth << 16);
+    inset = (sword) ((word) bi->BI_borderLineWidth >> 1) +
+	bi->BI_quarterInch;
+    top = inset;
+    right -= inset;
+    bottom -= inset;
+    left = inset + bi->BI_xOffset;
+    top += bi->BI_yOffset;
+    right += bi->BI_xOffset;
+    bottom += bi->BI_yOffset;
+    if (!(bi->BI_bannerState & BS_DRAW_LEFT_BORDER))
+	left -= bi->BI_borderWidth + bi->BI_xOffset;
+    GrDrawRect(gstate, left, top, right, bottom);
+
+    if ((bi->BI_specialEffects & SE_DOUBLE_BOX) &&
+	(sword) bi->BI_quarterInch < (sword) bi->BI_borderLineWidth) {
+	GrSetLineWidth(gstate, (WWFixedAsDWord) bi->BI_quarterInch << 16);
+	GrSetLineColor(gstate, CF_INDEX, C_WHITE, 0, 0);
+	GrDrawRect(gstate, left, top, right, bottom);
+	GrSetLineColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+    }
+}
+
+/***********************************************************************
+ *		DrawShadowUsingRGB, DrawThreeDUsingRGB, DrawFogUsingRGB
+ ***********************************************************************
+ * SYNOPSIS:	The effect drawn behind the text (RGB grays, for
+ *		PostScript): a shadow down and to the right (lighter on
+ *		the screen than on paper), eight layers from black away
+ *		to light gray near the text (3D), or seven from light
+ *		gray away to dark near the text (fog).  The text color
+ *		ends black.
+ ***********************************************************************/
+static void
+DrawShadowUsingRGB(BannerInstance *bi, GStateHandle gstate, sword x,
+		   sword y, const char *str, word count)
+{
+    byte ratio = (bi->BI_specialEffects & SE_SMALL_SHADOW) ?
+	SMALL_SHADOW_OFFSET_RATIO : LARGE_SHADOW_OFFSET_RATIO;
+    sword offset = (byte) (bi->BI_messageHeight / ratio);
+    byte shade = (bi->BI_bannerState & BS_PRINT) ? RGB_PRINTER_SHADOW :
+	RGB_SCREEN_SHADOW;
+
+    GrSetTextColor(gstate, CF_RGB, shade, shade, shade);
+    GrDrawText(gstate, x + offset, y + offset, str, count);
+    GrSetTextColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+}
+
+static void
+DrawThreeDUsingRGB(BannerInstance *bi, GStateHandle gstate, sword x,
+		   sword y, const char *str, word count)
+{
+    sword depth = (byte) (bi->BI_messageHeight / FOG_AND_3D_OFFSET_RATIO) +
+	1;
+    word shade;
+
+    x += depth * 8;
+    y += depth * 8;
+    for (shade = RGB_BLACK; (sword) shade < RGB_WHITE;
+	 shade += RGB_NEXT_SHADE) {
+	GrSetTextColor(gstate, CF_RGB, (byte) shade, (byte) shade,
+		       (byte) shade);
+	GrDrawText(gstate, x, y, str, count);
+	x -= depth;
+	y -= depth;
+    }
+    GrSetTextColor(gstate, CF_RGB, RGB_BLACK, RGB_BLACK, RGB_BLACK);
+}
+
+static void
+DrawFogUsingRGB(BannerInstance *bi, GStateHandle gstate, sword x, sword y,
+		const char *str, word count)
+{
+    sword depth = (byte) (bi->BI_messageHeight / FOG_AND_3D_OFFSET_RATIO) +
+	1;
+    sword shade;
+
+    x += (word) ((byte) depth * 7);
+    y += (word) ((byte) depth * 7);
+    for (shade = 0xe0; shade > RGB_BLACK; shade -= RGB_NEXT_SHADE) {
+	GrSetTextColor(gstate, CF_RGB, (byte) shade, (byte) shade,
+		       (byte) shade);
+	GrDrawText(gstate, x, y, str, count);
+	x -= depth;
+	y -= depth;
+    }
+    GrSetTextColor(gstate, CF_RGB, (byte) shade, (byte) shade,
+		   (byte) shade);
+}
+
+/***********************************************************************
+ *		BannerDraw
+ ***********************************************************************
+ * SYNOPSIS:	The banner (BI_charLength characters of the string from
+ *		BI_charStart) into the gstate: on the screen the white
+ *		paper and its perforations first; then the border, the
+ *		effect and the text, each character in its color.
+ ***********************************************************************/
+void
+BannerDraw(BannerInstance *bi, const char *str, GStateHandle gstate)
+{
+    sword width = bi->BI_width, height = bi->BI_height;
+    sword x, y;
+    word count, i;
+    const char *s;
+
+    if (!(bi->BI_bannerState & BS_PRINT)) {
+	/* the paper */
+	GrSetAreaColor(gstate, CF_INDEX, C_WHITE, 0, 0);
+	GrFillRect(gstate, bi->BI_xOffset, 0, width + bi->BI_xOffset,
+		   height + 2 * bi->BI_yOffset);
+	GrSetAreaColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+	DrawPerforations(bi, gstate, width, height);
+    }
+
+    GrSetLineColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+    if (bi->BI_specialEffects & SE_NO_BORDER)
+	BannerDrawBorder(bi, gstate, width, height);
+
+    GrSetTextColorMap(gstate, CMT_DITHER);
+    x = bi->BI_xOffset - bi->BI_leaderWidth;
+    y = bi->BI_yOffset + bi->BI_borderWidth - bi->BI_textOffset;
+    s = str + bi->BI_charStart;
+    count = bi->BI_charLength;
+
+    if (bi->BI_specialEffects & (SE_SMALL_SHADOW | SE_LARGE_SHADOW))
+	DrawShadowUsingRGB(bi, gstate, x, y, s, count);
+    else if (bi->BI_specialEffects & SE_THREE_D)
+	DrawThreeDUsingRGB(bi, gstate, x, y, s, count);
+    else if (bi->BI_specialEffects & SE_FOG)
+	DrawFogUsingRGB(bi, gstate, x, y, s, count);
+
+    GrMoveTo(gstate, x, y);
+    for (i = 0; i < count; i++) {
+	BannerSetCharColor(gstate, (dword) (bi->BI_charStart + i));
+	GrDrawCharAtCP(gstate, (byte) s[i]);
+    }
+    GrSetTextColorMap(gstate, CMT_CLOSEST);
+}
+
+/***********************************************************************
+ *		MSG_VIS_DRAW
+ ***********************************************************************
+ * SYNOPSIS:	The part of the banner in the mask: the characters from
+ *		the one before its left edge to past its right (a
+ *		character's end space more on each side for overhangs).
+ ***********************************************************************/
+@extern method BannerClass, MSG_VIS_DRAW
+{
+    MemHandle text;
+    word length;
+    const char *str;
+    BannerInstance *bi;
+    Rectangle bounds;
+    BannerWBF walked;
+    sword ax, bx;
+    byte start, end;
+
+    (void) drawFlags;
+    text = BannerGetTextString(&length);
+    if (!length) {
+	if (text)
+	    MemFree(text);
+	return;
+    }
+    bi = ObjDerefBanner(oself);
+    BannerSetFontDetails(bi, gstate);
+    str = MemLock(text);
+
+    GrGetMaskBounds(gstate, &bounds);
+    bi = ObjDerefBanner(oself);
+    ax = bounds.R_left - bi->BI_borderWidth - 2 * bi->BI_endSpace;
+    start = BannerStringWalk(str, 0, BWBF(ax, 0), ROUND_DOWN, gstate,
+			     &walked);
+    ax = BWBF_INT(walked) + bi->BI_borderWidth + bi->BI_endSpace;
+    ax = -ax;
+    bi->BI_leaderWidth = ax;
+    bi->BI_charStart = start;
+
+    /* as far as the right side from the first character's position */
+    bx = bounds.R_right + ax;
+    ax = bi->BI_endSpace;
+    if (bounds.R_left)
+	ax <<= 1;			/* one left, one right */
+    ax <<= 1;				/* the widest character */
+    ax += bx;
+    end = BannerStringWalk(str, start, BWBF(ax, 0), ROUND_UP, gstate,
+			   &walked);
+    bi->BI_charLength = (byte) (end - bi->BI_charStart);
+
+    /* displayed, not printed, in one piece with both border edges */
+    bi->BI_bannerState &= ~BS_PRINT;
+    bi->BI_yOffset = HOLE_AREA;
+    bi->BI_xOffset = 0;
+    bi->BI_bannerState |= BS_DRAW_LEFT_BORDER | BS_DRAW_RIGHT_BORDER;
+    BannerDraw(bi, str, gstate);
+    MemFree(text);
+}
+
+/***********************************************************************
+ *		MSG_VIS_RECALC_SIZE
+ ***********************************************************************
+ * SYNOPSIS:	The banner's size: the height passed (the view's when
+ *		it may choose, at least MINIMUM_SIZE), the width of the
+ *		text at the point size that fills it.
+ ***********************************************************************/
+@extern method BannerClass, MSG_VIS_RECALC_SIZE
+{
+    sword h;
+    word w;
+    GStateHandle gs;
+    MemHandle text;
+
+    (void) width;
+    if (height & RSA_CHOOSE_OWN_SIZE) {
+	h = ((VisContentInstance *) ObjDerefVis(oself))->VCNI_viewHeight;
+    } else {
+	h = (sword) height;
+	if (h < MINIMUM_SIZE)
+	    h = MINIMUM_SIZE;
+    }
+    h -= 2 * HOLE_AREA;
+    gs = GrCreateState(0);
+    h = BannerMaximizeTextHeight(oself, h, gs);
+    w = BannerCalcTextWidth(oself, gs, &text);
+    if (text)
+	MemFree(text);
+    h += 2 * HOLE_AREA;
+    GrDestroyState(gs);
+    return MAKE_SIZE_DWORD(w, h);
+}
+
+/***********************************************************************
+ *		BannerStringHeight
+ ***********************************************************************
+ * SYNOPSIS:	The highest top and lowest bottom of the text's
+ *		characters (and of the underline) in the gstate's font,
+ *		measured at the point size less 1/256 so that no hand
+ *		tuned bitmap is chosen.  Both 0 without text.
+ ***********************************************************************/
+static void
+BannerStringHeight(optr banner, GStateHandle gstate, BannerWBF *maxY,
+		   BannerWBF *minY)
+{
+    WWFixedAsDWord size;
+    FontID font;
+    MemHandle text;
+    word length, i;
+    const char *str;
+    sword maxI, minI;
+    byte maxF, minF;
+    BannerInstance *bi;
+
+    font = GrGetFont(gstate, &size);
+    GrSetFont(gstate, font,
+	      ((dword) (word) ((size >> 16) - 1) << 16) |
+	      ((dword) (byte) (((size >> 8) & 0xff) - 1) << 8));
+
+    text = BannerGetTextString(&length);
+    if (!length) {
+	maxI = minI = 0;
+	maxF = minF = 0;
+    } else {
+	BannerWBF v;
+
+	str = MemLock(text);
+	maxI = (sword) MIN_COORD;
+	maxF = 0;
+	minI = MAX_COORD;
+	minF = 0;
+	bi = ObjDerefBanner(banner);
+	if (bi->BI_specialEffects & TS_UNDERLINE) {
+	    /* the underline's bottom from the baseline */
+	    v = BWBF_OF_DWORD(GrFontMetrics(gstate, GFMI_BASELINE)) -
+		BWBF_OF_DWORD(GrFontMetrics(gstate, GFMI_UNDER_POS)) -
+		BWBF_OF_DWORD(GrFontMetrics(gstate, GFMI_UNDER_THICKNESS));
+	    minI = BWBF_INT(v);
+	    minF = BWBF_FRAC(v);
+	}
+	for (i = 0; str[i] != C_NULL; i++) {
+	    byte c = (byte) str[i];
+
+	    v = BWBF_OF_DWORD(GrCharMetrics(gstate, GCMI_MAX_Y, c));
+	    if (maxI > BWBF_INT(v))
+		;
+	    else if (maxI < BWBF_INT(v) ||
+		     (sbyte) maxF < (sbyte) BWBF_FRAC(v)) {
+		maxI = BWBF_INT(v);
+		maxF = BWBF_FRAC(v);
+	    }
+	    v = BWBF_OF_DWORD(GrCharMetrics(gstate, GCMI_MIN_Y, c));
+	    if (minI < BWBF_INT(v))
+		;
+	    else if (minI > BWBF_INT(v) ||
+		     (sbyte) minF > (sbyte) BWBF_FRAC(v)) {
+		minI = BWBF_INT(v);
+		minF = BWBF_FRAC(v);
+	    }
+	}
+    }
+    if (text)
+	MemFree(text);
+    *maxY = BWBF(maxI, maxF);
+    *minY = BWBF(minI, minF);
+    GrSetFont(gstate, font, size & 0xffffff00);
+}
+
+/***********************************************************************
+ *		BannerMaximizeTextHeight
+ ***********************************************************************
+ * SYNOPSIS:	The point size at which the text fills the paper's
+ *		height (on the screen the view's, on paper the page's,
+ *		turned) between the borders and with room for the
+ *		effect; the border widths, the message height and the
+ *		text's offset from the top of its font box with it.
+ *		Nothing if the height is the last one.  Returns the
+ *		height.
+ ***********************************************************************/
+word
+BannerMaximizeTextHeight(optr banner, word height, GStateHandle gstate)
+{
+    BannerInstance *bi = ObjDerefBanner(banner);
+    word qi, lw, pointSize, ps;
+    BannerWBF maxY, minY, diff;
+    sword hInt;
+    byte hFrac;
+    WWFixedAsDWord ratio;
+    TextStyle styles;
+
+    bi->BI_height = height;
+    if (height == bi->BI_lastMaximizedHeight)
+	return height;
+    bi->BI_lastMaximizedHeight = height;
+
+    /* a quarter inch is the 34th of the paper's height */
+    qi = (byte) (height / 34);
+    if (bi->BI_specialEffects & SE_NO_BORDER) {
+	bi->BI_quarterInch = qi;
+	lw = qi;
+	if (!(bi->BI_specialEffects & SE_THIN_BOX))
+	    lw = (word) ((byte) qi * 3);	/* wide: 3/4" */
+	bi->BI_borderLineWidth = lw;
+	/* 1/4" outside the border, 1/2" between it and the text */
+	qi = (word) ((byte) qi * 3) + lw;
+    }
+    bi->BI_borderWidth = qi;
+    ps = height - 2 * qi;
+
+    /* the height of the text at that point size */
+    GrSetFont(gstate, bi->BI_fontID, (WWFixedAsDWord) ps << 16);
+    styles = (TextStyle) (bi->BI_specialEffects & BANNER_STYLES);
+    GrSetTextStyle(gstate, styles, (TextStyle) ~styles);
+    BannerStringHeight(banner, gstate, &maxY, &minY);
+    diff = maxY - minY;
+    hInt = BWBF_INT(diff);
+    hFrac = BWBF_FRAC(diff);
+    if (!hInt)
+	hInt = ps;			/* no text: the point size as is */
+
+    /* the point size that makes the text that high */
+    ratio = GrUDivWWFixed((WWFixedAsDWord) ps << 16,
+			  ((dword) (word) hInt << 16) | ((word) hFrac << 8));
+    pointSize = (word) (GrMulWWFixed(ratio, (WWFixedAsDWord) ps << 16) >>
+			16);
+
+    /* room for the effect */
+    bi = ObjDerefBanner(banner);
+    if (bi->BI_specialEffects & (SE_SMALL_SHADOW | SE_LARGE_SHADOW)) {
+	byte r = (bi->BI_specialEffects & SE_SMALL_SHADOW) ?
+	    SMALL_SHADOW_OFFSET_RATIO + 1 : LARGE_SHADOW_OFFSET_RATIO + 1;
+
+	pointSize -= (byte) (pointSize / r);
+	pointSize--;			/* play safe */
+    } else if (bi->BI_specialEffects & (SE_FOG | SE_THREE_D)) {
+	/* p + 8(p/r + 1) = y: p = r(y - 8) / (r + 8) */
+	ratio = GrUDivWWFixed((WWFixedAsDWord) (word)
+			      (pointSize - SHADES_COUNT) << 16,
+			      (WWFixedAsDWord) (FOG_AND_3D_OFFSET_RATIO +
+						SHADES_COUNT) << 16);
+	pointSize = (word) (GrMulWWFixed(ratio,
+					 (WWFixedAsDWord)
+					 FOG_AND_3D_OFFSET_RATIO << 16) >>
+			    16);
+	pointSize--;
+    }
+    if (pointSize >= MAX_POINT_SIZE * 4)
+	pointSize = MAX_POINT_SIZE * 4;
+    bi->BI_pointSize = pointSize;
+
+    /* the distance from the top of the font box to the tallest
+     * character's top at that size */
+    GrSetFont(gstate, bi->BI_fontID, (WWFixedAsDWord) pointSize << 16);
+    BannerStringHeight(banner, gstate, &maxY, &minY);
+    diff = maxY - minY;
+    hInt = BWBF_INT(diff);
+    if (BWBF_FRAC(diff) >= 0x80)
+	hInt++;
+    bi = ObjDerefBanner(banner);
+    bi->BI_messageHeight = hInt;
+    bi->BI_textOffset =
+	(sword) (word) GrFontMetrics(gstate, GFMI_BASELINE_ROUNDED) -
+	BWBF_INT(maxY);
+    return bi->BI_lastMaximizedHeight;
+}
+
+/***********************************************************************
+ *		BannerCalcTextWidth
+ ***********************************************************************
+ * SYNOPSIS:	The banner's width: the text's, with the end space (half
+ *		the widest character) and the border on both ends; at
+ *		most MAX_COORD.  The text block in *text (0 without
+ *		text), for the caller to free.  Returns the width.
+ ***********************************************************************/
+word
+BannerCalcTextWidth(optr banner, GStateHandle gstate, MemHandle *text)
+{
+    BannerInstance *bi;
+    word length, endSpace;
+    sword width;
+    const char *str;
+
+    *text = BannerGetTextString(&length);
+    bi = ObjDerefBanner(banner);
+    if (!length) {
+	if (*text)
+	    MemFree(*text);
+	*text = 0;
+	width = 0;
+    } else {
+	BannerSetFontDetails(bi, gstate);
+	str = MemLock(*text);
+	width = (sword) GrTextWidth(gstate, str, length);
+	MemUnlock(*text);
+	endSpace = (word) GrFontMetrics(gstate, GFMI_MAX_WIDTH_ROUNDED) >> 1;
+	bi = ObjDerefBanner(banner);
+	bi->BI_endSpace = endSpace;
+	width += (sword) ((endSpace + bi->BI_borderWidth) << 1);
+	if (width >= MAX_COORD)
+	    width = MAX_COORD;
+    }
+    bi->BI_width = width;
+    return (word) width;
+}

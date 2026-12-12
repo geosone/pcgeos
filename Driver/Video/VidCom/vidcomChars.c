@@ -20,9 +20,14 @@
  * section break as C_SECTION.  The pen still moves by the width of the
  * character itself (PSL_doCtrlCharAdjustment).
  *
- * Not yet: CHAR_NOT_LOADED (the default character instead), region and
- * greyscale characters (FBF_IS_REGION, FBF_IS_GREY), rotated text
- * (GS_complexOpcode), GS_textDrawOffset.
+ * A large character is a region (FBF_IS_REGION, CharLowRegion): its
+ * RegionCharData's region drawn at the pen, rounded to the pixel, plus
+ * the character's offsets, through the window's mask (as VidDrawRegion
+ * does); a region whose bounds start with EOREGREC is empty.
+ *
+ * Not yet: CHAR_NOT_LOADED (the default character instead), greyscale
+ * characters (FBF_IS_GREY), rotated text (GS_complexOpcode),
+ * GS_textDrawOffset.
  */
 #include "vidcom.h"
 #include <Internal/fontDr.h>
@@ -82,6 +87,44 @@ static sdword PairKern(const FontBuf *fb, byte prev, byte ch)
 	if (kp[i].KP_char1 == ch && kp[i].KP_char2 == prev)
 	    return ((sdword) (sbyte) kv[2 * i + 1] << 8) + kv[2 * i];
     return 0;
+}
+
+typedef struct {
+    Window		*w;
+    const VidDrawState	*ds;
+} RegionCharCtx;
+
+static void FillRegionChar(sword l, sword t, sword r, sword b, void *ctx)
+{
+    RegionCharCtx *c = ctx;
+
+    VidFillClipped(c->w, l, t, r, b, c->ds);
+}
+
+/* CharLowRegion: a region character with the pen at x, y (1/256) */
+static void DrawRegionChar(Window *w, const FontBuf *fb,
+			   const CharTableEntry *cte, sdword x, sdword y,
+			   const VidDrawState *ds)
+{
+    const RegionCharData *rcd;
+    RegionCharCtx c;
+    sword px = (sword) (x >> 8), py = (sword) (y >> 8);
+
+    if (cte->CTE_dataOffset <= CHAR_MISSING ||
+	(cte->CTE_flags & CTF_NO_DATA))
+	return;
+    rcd = (const RegionCharData *) ((const byte *) fb + cte->CTE_dataOffset);
+    if ((word) rcd->RCD_bounds.R_left == EOREGREC)
+	return;				/* (nullRegion) */
+    if ((x & 0xff) >= 0x80)
+	px++;
+    if ((y & 0xff) >= 0x80)
+	py++;
+    c.w = w;
+    c.ds = ds;
+    VidRegionWalk((const word *) &rcd->RCD_bounds, NULL,
+		  (sword) (px + rcd->RCD_xoff), (sword) (py + rcd->RCD_yoff),
+		  FillRegionChar, &c);
 }
 
 /* a character's picture with its top left at x, y */
@@ -172,7 +215,10 @@ void VidPutString(DriverRegs *r)
 		adv = 0;
 	    pf = cte->CTE_flags;
 	}
-	DrawChar(w, fb, cte, (sword) (x >> 8), (sword) (y >> 8), &ds);
+	if (fb->FB_flags & FBF_IS_REGION)
+	    DrawRegionChar(w, fb, cte, x, y, &ds);
+	else
+	    DrawChar(w, fb, cte, (sword) (x >> 8), (sword) (y >> 8), &ds);
 	if (orig == C_SPACE && (gs->GS_textMode & TM_PAD_SPACES))
 	    adv += ((sdword) gs->GS_textSpacePad.WBF_int << 8) +
 		   gs->GS_textSpacePad.WBF_frac;

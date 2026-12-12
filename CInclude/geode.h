@@ -137,6 +137,13 @@ extern void *
 /* the UI thread of a process (PH_uiThread), 0 if it has none */
 extern ThreadHandle
     _pascal GeodeGetUIThread(GeodeHandle gh);
+/* the loaded geodes from start (0: all) to the callback until it returns
+ * TRUE: that geode, else 0 (geodesHandle.asm GeodeForEach; the asm's
+ * registers are the callback's data) */
+typedef Boolean _pascal GeodeForEachCallback(GeodeHandle gh, void *data);
+extern GeodeHandle
+    _pascal GeodeForEach(GeodeHandle start, GeodeForEachCallback *callback,
+			 void *data);
 #endif
 
 /***/

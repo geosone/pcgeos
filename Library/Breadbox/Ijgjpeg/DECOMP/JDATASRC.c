@@ -104,10 +104,18 @@ fill_input_buffer (j_decompress_ptr cinfo)
 #if PROGRESS_DISPLAY
   if (cinfo->inputctl->loadProgressDataP) {
       /* get data */
+#ifdef GEOS_PORT32
+      /* Port32: the callback is a plain function pointer */
+      nbytes = ((proc_LoadProgressCallback *)
+		cinfo->inputctl->loadProgressDataP->LPD_callback)(
+	  cinfo->inputctl->loadProgressDataP, LPCT_READ,
+	  src->buffer, INPUT_BUF_SIZE);
+#else
       nbytes = ((pcfm_LoadProgressCallback *)ProcCallFixedOrMovable_pascal)(
 	  cinfo->inputctl->loadProgressDataP, LPCT_READ,
 	  src->buffer, INPUT_BUF_SIZE,
 	  cinfo->inputctl->loadProgressDataP->LPD_callback);
+#endif
   } else {
       nbytes = JFREAD(src->infile, src->buffer, INPUT_BUF_SIZE);
   }

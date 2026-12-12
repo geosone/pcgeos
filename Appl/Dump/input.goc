@@ -1,0 +1,660 @@
+/***********************************************************************
+ * input.goc -- the Screen Dumper's input monitor (input.asm in C).  On
+ * the input manager's thread it watches for the dump keys: Print
+ * Screen, Ctrl-F10..F12 and the fire buttons dump at once; Ctrl-Shift-
+ * Tab freezes the screen (a root window over it with the exclusive),
+ * then the function keys, the cursor keys and the mouse make and dump
+ * a rectangle, a window or the screen, Escape thaws.  The dumps
+ * themselves are the process's (dump.goc).  SBCS.  Port32/ABI.md 13ci.
+ ***********************************************************************/
+@include "dumpInt.goh"
+@include "dumpObjs.goh"
+
+#include <string.h>
+
+/* WinInvalTree: exported by the kernel, not in the C API of win.h */
+extern void WinInvalTree(Handle win, const Region *reg, word left,
+			 word top, word right, word bottom);
+
+#ifndef VC_FIRE_BUTTON_1
+#define VC_FIRE_BUTTON_1	0xa8	/* input.def */
+#define VC_FIRE_BUTTON_2	0xa9
+#endif
+
+/* InputState */
+#define IS_COMMAND_SENT	0x40	/* a dump command was sent to the process */
+#define IS_LEFT_ANCHOR	0x20	/* the box's left edge is anchored */
+#define IS_TOP_ANCHOR	0x10	/* the box's top edge is anchored */
+#define IS_RESIZING	0x08	/* resizing the box with the mouse */
+#define IS_FROZEN	0x04	/* the screen is frozen, input swallowed */
+#define IS_HAVERECT	0x02	/* the rectangle was ever put up */
+#define IS_RECTDRAWN	0x01	/* the rectangle is on the screen */
+
+/* the GState with the exclusive of the frozen screen (MM_INVERT) and
+ * its root window */
+GStateHandle dumpState;
+static WindowHandle dumpWin;
+/* the video driver frozen, its strategy, its information */
+static GeodeHandle driverHandle;
+static DriverStrategy *driverStrategy;
+VideoDriverInfo *vidDriver;
+
+static byte inState;
+
+/* the pointer, the buttons down (bits 0-3), as now and as at the
+ * freeze */
+Point mousePos;
+static byte buttonState;
+static Point initMousePos;
+static byte initButtonState;
+
+/* the rectangle to dump, and the screen */
+Rectangle rectBox;
+Rectangle screenRect;
+
+/***********************************************************************
+ *		InputXorRect, InputDrawRect, InputRemoveRect
+ ***********************************************************************
+ * SYNOPSIS:	The rectangle, drawn (inverted) or taken off.
+ ***********************************************************************/
+static void
+InputXorRect(void)
+{
+    GrDrawRect(dumpState, rectBox.R_left, rectBox.R_top, rectBox.R_right,
+	       rectBox.R_bottom);
+}
+
+static void
+InputDrawRect(void)
+{
+    if (inState & IS_RECTDRAWN)
+	return;
+    InputXorRect();
+    inState |= IS_RECTDRAWN;
+}
+
+static void
+InputRemoveRect(void)
+{
+    if (!(inState & IS_RECTDRAWN))
+	return;
+    InputXorRect();
+    inState &= (byte) ~IS_RECTDRAWN;
+}
+
+/***********************************************************************
+ *		InputShowRect
+ ***********************************************************************
+ * SYNOPSIS:	Show the rectangle; the first one is 10 by 10 at the
+ *		pointer.
+ ***********************************************************************/
+static void
+InputShowRect(byte shift)
+{
+    sword x, y;
+
+    (void) shift;
+    if (inState & IS_RECTDRAWN)
+	return;
+    if (!(inState & IS_HAVERECT)) {
+	x = mousePos.P_x;
+	y = mousePos.P_y;
+	rectBox.R_left = x;
+	rectBox.R_top = y;
+	x = (sword) (x + 10);
+	if (x > screenRect.R_right)
+	    x = screenRect.R_right;
+	rectBox.R_right = x;
+	y = (sword) (y + 10);
+	if (y > screenRect.R_bottom)
+	    y = screenRect.R_bottom;
+	rectBox.R_bottom = y;
+	inState |= IS_HAVERECT;
+    }
+    InputDrawRect();
+}
+
+/***********************************************************************
+ *		InputCursorCommon
+ ***********************************************************************
+ * SYNOPSIS:	A cursor key: move the rectangle by dx, dy; with Shift
+ *		move one corner (the edges horizontal and vertical),
+ *		out with Ctrl-Shift in; Alt moves eight times as far.
+ ***********************************************************************/
+static void
+InputCursorCommon(sword dx, sword dy, sword *horiz, sword *vert,
+		  byte shift)
+{
+    sword t;
+
+    InputRemoveRect();
+    if (shift & (SS_LALT | SS_RALT)) {
+	dx = (sword) (dx << 3);
+	dy = (sword) (dy << 3);
+    }
+    if (shift & (SS_LSHIFT | SS_RSHIFT)) {
+	if (shift & (SS_LCTRL | SS_RCTRL)) {
+	    dx = (sword) -dx;
+	    dy = (sword) -dy;
+	}
+	*horiz = (sword) (*horiz + dx);
+	*vert = (sword) (*vert + dy);
+	if (screenRect.R_left > rectBox.R_left)
+	    rectBox.R_left = screenRect.R_left;
+	if (screenRect.R_top > rectBox.R_top)
+	    rectBox.R_top = screenRect.R_top;
+	if (screenRect.R_right < rectBox.R_right)
+	    rectBox.R_right = screenRect.R_right;
+	if (screenRect.R_bottom < rectBox.R_bottom)
+	    rectBox.R_bottom = screenRect.R_bottom;
+	if (rectBox.R_left > rectBox.R_right) {
+	    t = rectBox.R_right;
+	    rectBox.R_right = rectBox.R_left;
+	    rectBox.R_left = t;
+	}
+	if (rectBox.R_top > rectBox.R_bottom) {
+	    t = rectBox.R_bottom;
+	    rectBox.R_bottom = rectBox.R_top;
+	    rectBox.R_top = t;
+	}
+    } else {
+	rectBox.R_left = (sword) (rectBox.R_left + dx);
+	rectBox.R_top = (sword) (rectBox.R_top + dy);
+	rectBox.R_right = (sword) (rectBox.R_right + dx);
+	rectBox.R_bottom = (sword) (rectBox.R_bottom + dy);
+    }
+    InputDrawRect();
+}
+
+static void
+InputNW(byte shift)
+{
+    InputCursorCommon(-1, -1, &rectBox.R_left, &rectBox.R_top, shift);
+}
+
+static void
+InputSW(byte shift)
+{
+    InputCursorCommon(-1, 1, &rectBox.R_left, &rectBox.R_bottom, shift);
+}
+
+static void
+InputNE(byte shift)
+{
+    InputCursorCommon(1, -1, &rectBox.R_right, &rectBox.R_top, shift);
+}
+
+static void
+InputSE(byte shift)
+{
+    InputCursorCommon(1, 1, &rectBox.R_right, &rectBox.R_bottom, shift);
+}
+
+static void
+InputUp(byte shift)
+{
+    InputCursorCommon(0, -1, &rectBox.R_left, &rectBox.R_top, shift);
+}
+
+static void
+InputDown(byte shift)
+{
+    InputCursorCommon(0, 1, &rectBox.R_right, &rectBox.R_bottom, shift);
+}
+
+static void
+InputLeft(byte shift)
+{
+    InputCursorCommon(-1, 0, &rectBox.R_left, &rectBox.R_top, shift);
+}
+
+static void
+InputRight(byte shift)
+{
+    InputCursorCommon(1, 0, &rectBox.R_right, &rectBox.R_bottom, shift);
+}
+
+/***********************************************************************
+ *		InputMovePtr
+ ***********************************************************************
+ * SYNOPSIS:	The pointer to x, y (the video driver draws it: the
+ *		input manager does not see the swallowed events).
+ ***********************************************************************/
+static void
+InputMovePtr(sword x, sword y)
+{
+    DriverRegs r;
+
+    mousePos.P_x = x;
+    mousePos.P_y = y;
+    if (!driverStrategy)
+	return;
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = (word) x;
+    r.DR_bx = (word) y;
+    (void) driverStrategy(DR_VID_MOVEPTR, &r);
+}
+
+/***********************************************************************
+ *		InputPtrChange
+ ***********************************************************************
+ * SYNOPSIS:	The mouse moved: the pointer follows, kept on the
+ *		screen; while resizing, the free corner of the box too.
+ ***********************************************************************/
+static void
+InputPtrChange(sword x, sword y, word info)
+{
+    byte st;
+    sword t;
+
+    if (!(info & PI_absX))
+	x = (sword) (x + mousePos.P_x);
+    if (!(info & PI_absY))
+	y = (sword) (y + mousePos.P_y);
+    if (x < screenRect.R_left)
+	x = screenRect.R_left;
+    if (x > screenRect.R_right)
+	x = screenRect.R_right;
+    if (y < screenRect.R_top)
+	y = screenRect.R_top;
+    if (y > screenRect.R_bottom)
+	y = screenRect.R_bottom;
+    InputMovePtr(x, y);
+    if (!(inState & IS_RESIZING))
+	return;
+    InputRemoveRect();
+    st = inState;
+    if (st & IS_LEFT_ANCHOR) {
+	if (x < rectBox.R_left) {
+	    st &= (byte) ~IS_LEFT_ANCHOR;
+	    t = rectBox.R_left;
+	    rectBox.R_left = x;
+	    x = t;
+	}
+	rectBox.R_right = x;
+    } else {
+	if (x > rectBox.R_right) {
+	    st |= IS_LEFT_ANCHOR;
+	    t = rectBox.R_right;
+	    rectBox.R_right = x;
+	    x = t;
+	}
+	rectBox.R_left = x;
+    }
+    if (st & IS_TOP_ANCHOR) {
+	if (y < rectBox.R_top) {
+	    st &= (byte) ~IS_TOP_ANCHOR;
+	    t = rectBox.R_top;
+	    rectBox.R_top = y;
+	    y = t;
+	}
+	rectBox.R_bottom = y;
+    } else {
+	if (y > rectBox.R_bottom) {
+	    st |= IS_TOP_ANCHOR;
+	    t = rectBox.R_bottom;
+	    rectBox.R_bottom = y;
+	    y = t;
+	}
+	rectBox.R_top = y;
+    }
+    inState = st;
+    InputDrawRect();
+}
+
+/***********************************************************************
+ *		InputButtonChange
+ ***********************************************************************
+ * SYNOPSIS:	A button: the first starts a new box at the pointer,
+ *		the others take hold of the box there is; the box
+ *		follows the mouse until all are up.
+ ***********************************************************************/
+static void
+InputButtonChange(word info)
+{
+    byte button = (byte) (info & BI_BUTTON);
+    byte bit = (byte) (1 << button);
+
+    if (!(info & BI_PRESS)) {
+	buttonState &= (byte) ~bit;
+	if (!buttonState)
+	    inState &= (byte) ~IS_RESIZING;
+	return;
+    }
+    if (!(inState & IS_RESIZING)) {
+	if (button == BUTTON_0)
+	    InputRemoveRect();
+	if (button == BUTTON_0 || !(inState & IS_HAVERECT)) {
+	    rectBox.R_left = rectBox.R_right = mousePos.P_x;
+	    rectBox.R_top = rectBox.R_bottom = mousePos.P_y;
+	    inState |= IS_LEFT_ANCHOR | IS_TOP_ANCHOR;
+	}
+	inState |= IS_RESIZING | IS_HAVERECT;
+	InputPtrChange(mousePos.P_x, mousePos.P_y, PI_absX | PI_absY);
+    }
+    buttonState |= bit;
+}
+
+/***********************************************************************
+ *		InputFreeze
+ ***********************************************************************
+ * SYNOPSIS:	Freeze the screen: a root window over it whose GState
+ *		(drawing inverted) has the video driver's exclusive.
+ * RETURN:	TRUE if the dump cannot go ahead
+ ***********************************************************************/
+static Boolean
+InputFreeze(void)
+{
+    WindowHandle root;
+    DriverInfoStruct *dis;
+    sword x, y;
+
+    if (DumpPreFreeze())
+	return TRUE;
+    root = ImGetPtrWin(&driverHandle);
+    WinGetWinScreenBounds(root, &screenRect);
+    dumpWin = WinOpen(driverHandle, 0, 0, WCF_TRANSPARENT | WCF_PLAIN,
+		      0, 0, 0, WPF_ROOT, 0, GeodeGetCodeProcessHandle(),
+		      NULL, (word) screenRect.R_left, (word) screenRect.R_top,
+		      (word) screenRect.R_right, (word) screenRect.R_bottom);
+    dumpState = GrCreateState(dumpWin);
+    GrSetMixMode(dumpState, MM_INVERT);
+    MemModifyFlags(dumpWin, HF_SHARABLE, 0);
+
+    dis = GeodeInfoDriver(driverHandle);
+    driverStrategy = DriverStrategyOf(dis);
+    vidDriver = (VideoDriverInfo *) dis;
+
+    GrGrabExclusive(driverHandle, dumpState);
+    inState |= IS_FROZEN;
+
+    ImGetMousePos(&x, &y);
+    mousePos.P_x = initMousePos.P_x = x;
+    mousePos.P_y = initMousePos.P_y = y;
+    buttonState = initButtonState =
+	(byte) (ImGetButtonState() >> 2);	/* offset BI_B0_DOWN */
+    return FALSE;
+}
+
+/***********************************************************************
+ *		InputSendButtonEvent
+ ***********************************************************************
+ * SYNOPSIS:	A button event to the input manager.
+ ***********************************************************************/
+static void
+InputSendButtonEvent(byte button, Boolean press)
+{
+    IMParams p;
+    dword now = TimerGetCount();
+
+    p.IMP_cx = (word) now;
+    p.IMP_dx = (word) (now >> 16);
+    p.IMP_bp = (word) (button | (press ? BI_PRESS : 0));
+    p.IMP_si = 0;
+    CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(ImInfoInputProcess(), 0),
+		 MSG_IM_BUTTON_CHANGE, &p, sizeof(p), NULL, 0);
+}
+
+/***********************************************************************
+ *		InputThaw
+ ***********************************************************************
+ * SYNOPSIS:	Thaw the screen: the pointer back, the exclusive
+ *		released (what was not drawn meanwhile is invalidated),
+ *		the window closed, the button changes passed on.
+ ***********************************************************************/
+void
+InputThaw(void)
+{
+    Rectangle b;
+    GeodeHandle driver;
+    WindowHandle root;
+    byte changed, now;
+    word i;
+
+    InputRemoveRect();
+    InputMovePtr(initMousePos.P_x, initMousePos.P_y);
+    memset(&b, 0, sizeof(b));
+    GrReleaseExclusive(driverHandle, dumpState, &b);
+    if (b.R_right > b.R_left) {
+	root = ImGetPtrWin(&driver);
+	WinInvalTree(root, NULL, (word) b.R_left, (word) b.R_top,
+		     (word) b.R_right, (word) b.R_bottom);
+    }
+    GrDestroyState(dumpState);
+    WinClose(dumpWin);
+    dumpState = 0;
+    dumpWin = 0;
+    inState &= (byte) ~(IS_FROZEN | IS_COMMAND_SENT);
+
+    now = buttonState;
+    changed = (byte) (now ^ initButtonState);
+    for (i = BUTTON_0; i <= 3; i++)
+	if (changed & (1 << i))
+	    InputSendButtonEvent((byte) i, (Boolean) ((now & (1 << i)) != 0));
+}
+
+/***********************************************************************
+ *		InputShowParameters
+ ***********************************************************************
+ * SYNOPSIS:	F1: the dumper's window up, the screen thawed.
+ ***********************************************************************/
+static void
+InputShowParameters(byte shift)
+{
+    (void) shift;
+    @send DumpApp::MSG_GEN_BRING_TO_TOP();
+    InputThaw();
+}
+
+/***********************************************************************
+ *		InputDumpCommon and the dump keys
+ ***********************************************************************
+ * SYNOPSIS:	The rectangle off, the dump command to the process.
+ ***********************************************************************/
+static void
+InputDumpCommon(Message msg)
+{
+    InputRemoveRect();
+    CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(GeodeGetCodeProcessHandle(), 0),
+		 msg, NULL, 0, NULL, 0);
+    inState |= IS_COMMAND_SENT;
+}
+
+static void
+InputReDump(byte shift)
+{
+    (void) shift;
+    InputDumpCommon(MSG_DUMP_AGAIN);
+}
+
+static void
+InputDumpWindowNoPtr(byte shift)
+{
+    (void) shift;
+    InputDumpCommon(MSG_DUMP_WINDOW_NO_PTR);
+}
+
+static void
+InputDumpWindow(byte shift)
+{
+    (void) shift;
+    InputDumpCommon(MSG_DUMP_WINDOW);
+}
+
+static void
+InputDumpRect(byte shift)
+{
+    (void) shift;
+    InputDumpCommon(MSG_DUMP_RECT);
+}
+
+static void
+InputDumpWindowsInRect(byte shift)
+{
+    (void) shift;
+    InputDumpCommon(MSG_DUMP_WINDOWS_IN_RECT);
+}
+
+static void
+InputDumpScreen(byte shift)
+{
+    (void) shift;
+    InputDumpCommon(MSG_DUMP_SCREEN);
+}
+
+/***********************************************************************
+ *		InputMonitor
+ ***********************************************************************
+ * SYNOPSIS:	The monitor: unfrozen, the dump keys; frozen, all input
+ *		is swallowed and works the box and the dump keys.
+ * RETURN:	MF_DATA to pass the event on, 0 if consumed
+ ***********************************************************************/
+typedef void InputFunc(byte shift);
+
+static InputFunc *const funcTable[] = {
+    InputShowParameters,	/* VC_F1 */
+    InputReDump,		/* VC_F2 */
+    InputDumpWindowNoPtr,	/* VC_F3 */
+    InputDumpWindow,		/* VC_F4 */
+    InputShowRect,		/* VC_F5 */
+    InputDumpRect,		/* VC_F6 */
+    InputDumpWindowsInRect,	/* VC_F7 */
+    InputDumpScreen,		/* VC_F8 */
+    NULL,			/* VC_F9 */
+    InputDumpScreen,		/* VC_F10 */
+    InputDumpWindowNoPtr,	/* VC_F11 */
+    InputDumpWindow		/* VC_F12 */
+};
+
+static InputFunc *const cursorTable[] = {
+    InputUp,			/* VC_UP */
+    InputDown,			/* VC_DOWN */
+    InputRight,			/* VC_RIGHT */
+    InputLeft,			/* VC_LEFT */
+    InputNW,			/* VC_HOME */
+    InputSW,			/* VC_END */
+    InputNE,			/* VC_PREVIOUS */
+    InputSE			/* VC_NEXT */
+};
+
+static InputFunc *const keypadTable[] = {
+    InputSW,			/* VC_NUMPAD_1 */
+    InputDown,			/* VC_NUMPAD_2 */
+    InputSE,			/* VC_NUMPAD_3 */
+    InputLeft,			/* VC_NUMPAD_4 */
+    NULL,			/* VC_NUMPAD_5 */
+    InputRight,			/* VC_NUMPAD_6 */
+    InputNW,			/* VC_NUMPAD_7 */
+    InputUp,			/* VC_NUMPAD_8 */
+    InputNE			/* VC_NUMPAD_9 */
+};
+
+#define LENGTH(a)	(sizeof(a) / sizeof(*(a)))
+
+static byte
+InputFrozen(ImEvent *ev)
+{
+    word ch = ev->IE_cx;
+    byte flags = (byte) ev->IE_dx, shift = (byte) (ev->IE_dx >> 8);
+    byte c = (byte) ch;
+    InputFunc *f;
+
+    if (ev->IE_message != MSG_META_KBD_CHAR) {
+	if (ev->IE_message == MSG_IM_PTR_CHANGE)
+	    InputPtrChange((sword) ev->IE_cx, (sword) ev->IE_dx, ev->IE_bp);
+	else if (ev->IE_message == MSG_IM_BUTTON_CHANGE)
+	    InputButtonChange(ev->IE_bp);
+	return 0;
+    }
+    if ((inState & IS_COMMAND_SENT) || (flags & CF_RELEASE))
+	goto checkState;
+    if ((ch >> 8) != CS_CONTROL)
+	return 0;		/* not interesting, but swallowed */
+    if (c == VC_ESCAPE) {
+	InputThaw();
+	return 0;
+    }
+    if (c >= VC_F1 && c < VC_F1 + LENGTH(funcTable)) {
+	f = funcTable[c - VC_F1];
+	if (f)
+	    f(shift);
+	return 0;
+    }
+    if (inState & IS_RECTDRAWN) {
+	if (c >= VC_UP && c < VC_UP + LENGTH(cursorTable)) {
+	    /* NumLock gives the shifted functions */
+	    if ((byte) ev->IE_bp & TS_NUMLOCK)
+		shift |= SS_LSHIFT;
+	    cursorTable[c - VC_UP](shift);
+	    return 0;
+	}
+	if (c < VC_NUMPAD_1 || c > VC_NUMPAD_9)
+	    goto checkState;
+	if (c == VC_NUMPAD_5)
+	    return 0;
+	if (!((byte) ev->IE_bp & TS_NUMLOCK))
+	    shift |= SS_LSHIFT;
+	keypadTable[c - VC_NUMPAD_1](shift);
+	return 0;
+    }
+    if (c == VC_PRINTSCREEN)
+	InputDumpScreen(shift);
+    return 0;
+
+checkState:
+    /* the state keys pass, so the shift states stay right */
+    if (flags & CF_STATE_KEY)
+	return MF_DATA;
+    return 0;
+}
+
+byte
+InputMonitor(Monitor *mon, ImEvent *ev)
+{
+    word ch;
+    byte flags, shift, c;
+    InputFunc *quick = InputDumpScreen;
+
+    (void) mon;
+    if (!ev->IE_message)
+	return 0;		/* (no more to do) */
+    if (inState & IS_FROZEN)
+	return InputFrozen(ev);
+    if (ev->IE_message != MSG_META_KBD_CHAR)
+	return MF_DATA;
+    ch = ev->IE_cx;
+    flags = (byte) ev->IE_dx;
+    shift = (byte) (ev->IE_dx >> 8);
+    c = (byte) ch;
+    if (flags & CF_RELEASE)
+	return MF_DATA;
+    if ((ch >> 8) != CS_CONTROL)
+	return MF_DATA;
+    if (c == VC_FIRE_BUTTON_1 || c == VC_FIRE_BUTTON_2 ||
+	c == VC_PRINTSCREEN)
+	goto doQuick;
+    if (shift)
+	goto testFreeze;	/* any modifier down: not a quick key */
+    if (c == VC_F10)
+	goto doQuick;
+    quick = InputDumpWindowNoPtr;
+    if (c == VC_F11)
+	goto doQuick;
+    quick = InputDumpWindow;
+    if (c != VC_F12)
+	goto testFreeze;
+
+doQuick:
+    if (!InputFreeze()) {
+	inState |= IS_COMMAND_SENT;
+	quick(shift);
+    }
+    return 0;
+
+testFreeze:
+    if (c != VC_TAB || !(shift & (SS_LCTRL | SS_RCTRL)) ||
+	!(shift & (SS_LSHIFT | SS_RSHIFT)))
+	return MF_DATA;
+    (void) InputFreeze();
+    return 0;
+}

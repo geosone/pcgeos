@@ -1,0 +1,210 @@
+/*
+ * dmptest.goc -- the driver of the app.dump test
+ * (Port32/Tests/Appl/test_dump.c): a process of its own that sends the
+ * Screen Dumper's objects (Appl/Dump, the application of "[ui]
+ * execOnStartup") what the user would and the dump keys to the input
+ * manager, as tetest.goc does the Text File Editor's.  The dumper's
+ * objects are found by their resource and chunk (dump32_res.h and
+ * dump32_objs.h of its build directory).  The checks made here count in
+ * dmtState, the test prints them.
+ */
+@include <stdapp.goh>
+@include <Objects/clipbrd.goh>
+#include <Internal/im.h>
+#include "dump32_res.h"
+#include "dump32_objs.h"
+#include <string.h>
+
+/* dumpInt.goh's formats and messages (not included: its class
+ * declarations are the dumper's) */
+#define DF_CLIPBOARD	0
+#define DF_GIF		6
+#define DF_JPEG		7
+#define DF_BMP		8
+
+typedef struct {
+    GeodeHandle	DMTS_process;
+    word	DMTS_attached;
+    word	DMTS_checks, DMTS_fails, DMTS_failLine;
+    word	DMTS_failLines[32];
+    word	DMTS_vals[16];		/* of the last step, to print */
+} DMTState;
+
+DMTState dmtState;
+
+#define CHECK(c) \
+    do { dmtState.DMTS_checks++; if (!(c)) { \
+	if (dmtState.DMTS_fails < 32) \
+	    dmtState.DMTS_failLines[dmtState.DMTS_fails] = __LINE__; \
+	dmtState.DMTS_fails++; \
+	if (!dmtState.DMTS_failLine) dmtState.DMTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(dmtState.DMTS_vals[i] = (word) (v))
+
+@class DMTProcessClass, GenProcessClass;
+    @message void MSG_DMT_STEP(word step);
+@endc
+@classdecl DMTProcessClass, neverSaved;
+
+/* the dumper's geode */
+static GeodeHandle dm;
+
+/* an object of the dumper's by its name in dump.ui */
+#define DM(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(dm, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+#define PROCESS		ConstructOptr(dm, 0)
+
+@method DMTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    dmtState.DMTS_process = GeodeGetProcessHandle();
+    dmtState.DMTS_attached++;
+}
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the dumper's queues worked off: its UI thread and its process */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call DM(DumpApp)::MSG_GEN_APPLICATION_GET_STATE();
+	@call PROCESS::MSG_META_DUMMY();
+	TimerSleep(2);
+    }
+}
+
+/* a key to the input manager, as the keyboard driver gives it */
+static void Key(word ch, byte shift)
+{
+    IMParams p;
+
+    p.IMP_cx = ch;
+    p.IMP_dx = (word) (CF_FIRST_PRESS | (shift << 8));
+    p.IMP_bp = 0;
+    p.IMP_si = 0;
+    CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(ImInfoInputProcess(), 0),
+		 MSG_META_KBD_CHAR, &p, sizeof(p), NULL, 0);
+    p.IMP_dx = (word) (CF_RELEASE | (shift << 8));
+    CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(ImInfoInputProcess(), 0),
+		 MSG_META_KBD_CHAR, &p, sizeof(p), NULL, 0);
+}
+
+/* the user picks a format in the list */
+static void Format(word f)
+{
+    @call DM(OutputTypeList)::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(f,
+								     FALSE);
+    @call DM(OutputTypeList)::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+    @call DM(OutputTypeList)::MSG_GEN_APPLY();
+    Sync();
+}
+
+static Boolean Enabled(optr o)
+{
+    return @call o::MSG_GEN_GET_ENABLED();
+}
+
+@method DMTProcessClass, MSG_DMT_STEP
+{
+    memset(dmtState.DMTS_vals, 0, sizeof(dmtState.DMTS_vals));
+    if (!dm)
+	dm = GeodeFind("dump    ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* up: the primary, the clipboard format, the 24-bit formats
+	 * enabled (the host screen is RGB), the dump number 0 */
+	VAL(0, Realized(DM(DumpPrimary)));
+	VAL(1, @call DM(OutputTypeList)::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	VAL(2, Enabled(DM(GIFEntry)) && Enabled(DM(JPEGEntry)) &&
+	       Enabled(DM(BMPEntry)));
+	VAL(3, IntegerOf(@call DM(DumpNumberRange)::MSG_GEN_VALUE_GET_VALUE()));
+	break;
+    case 2:
+	/* Print Screen: the screen to the clipboard */
+	Key((CS_CONTROL << 8) | VC_PRINTSCREEN, 0);
+	break;
+    case 3: {
+	/* (polled) the clipboard's item: a graphics string of the
+	 * screen's size, named "Screen Dump" */
+	ClipboardQueryArgs qa;
+	ClipboardRequestArgs ra;
+	ClipboardItemHeader *hdr;
+	MemHandle mh;
+
+	Sync();
+	ClipboardQueryItem(0, &qa);
+	if (qa.CQA_numFormats) {
+	    VAL(0, qa.CQA_numFormats);
+	    ClipboardRequestItemFormat(
+		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+						CIF_GRAPHICS_STRING),
+		qa.CQA_header, &ra);
+	    VAL(1, ra.CRA_data != 0);
+	    VAL(2, ra.CRA_extra1);
+	    VAL(3, ra.CRA_extra2);
+	    hdr = VMLock(FileFromTransferBlockID(qa.CQA_header),
+			 BlockFromTransferBlockID(qa.CQA_header), &mh);
+	    VAL(4, !strcmp(hdr->CIH_name, "Screen Dump"));
+	    VMUnlock(mh);
+	}
+	ClipboardDoneWithItem(qa.CQA_header);
+	break;
+    }
+    case 4:
+	/* GIF picked: Print Screen writes DOCUMENT\dump00.gif */
+	Format(DF_GIF);
+	VAL(0, Enabled(DM(NameText)) && Enabled(DM(DirSelect)));
+	Key((CS_CONTROL << 8) | VC_PRINTSCREEN, 0);
+	break;
+    case 5:
+	/* JPEG: dump01.jpg (Ctrl-F10, the quick full-screen key) */
+	Format(DF_JPEG);
+	Key((CS_CONTROL << 8) | VC_F10, 0);
+	break;
+    case 6:
+	/* BMP: a rectangle, dump02.bmp: Ctrl-Shift-Tab freezes, F5 puts
+	 * up the box (10x10 at the pointer), Shift-Right and Shift-Down
+	 * make it bigger by 8 (Alt), F6 dumps it */
+	Format(DF_BMP);
+	Key((CS_CONTROL << 8) | VC_TAB, SS_LCTRL | SS_LSHIFT);
+	Key((CS_CONTROL << 8) | VC_F5, 0);
+	Key((CS_CONTROL << 8) | VC_RIGHT, SS_LSHIFT | SS_LALT);
+	Key((CS_CONTROL << 8) | VC_DOWN, SS_LSHIFT | SS_LALT);
+	Key((CS_CONTROL << 8) | VC_F6, 0);
+	break;
+    case 7:
+	/* (after each file) the dumps done; the next number */
+	Sync();
+	VAL(0, IntegerOf(@call DM(DumpNumberRange)::MSG_GEN_VALUE_GET_VALUE()));
+	break;
+    case 20:
+	/* quit */
+	Format(DF_CLIPBOARD);
+	@send DM(DumpApp)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* the test's entry: run a step on the driver's thread */
+void DMTStep(word step)
+{
+    @call ConstructOptr(dmtState.DMTS_process, 0)::MSG_DMT_STEP(step);
+}

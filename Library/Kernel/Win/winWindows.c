@@ -495,6 +495,13 @@ WindowHandle WinLocatePointC(WindowHandle root, sword x, sword y)
     return found;
 }
 
+/* WinLocatePoint for geodes (geos.gp exports it; the screen dumper
+ * finds the window under the pointer): 0 if the point is in none */
+WindowHandle WinLocatePoint(WindowHandle root, sword x, sword y)
+{
+    return WinLocatePointC(root, x, y);
+}
+
 /* ---------------------------------------------------------------------
  * Scrolling
  * ------------------------------------------------------------------- */

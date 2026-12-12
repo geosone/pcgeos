@@ -150,8 +150,15 @@ static void Dispatch(void)
 	CheckTimeouts();
 	if (runQueue)
 	    break;
-	curStats.SS_idleCount++;
-	ghal_idle();			/* nothing can run: wait for an IRQ */
+	{
+	    /* nothing can run: wait for an IRQ; the time waited counts
+	     * as idle, in microseconds (SGIT_TOTAL_COUNT a second) */
+	    uint64_t t0 = ghal_time_monotonic_ns();
+
+	    ghal_idle();
+	    curStats.SS_idleCount +=
+		(dword) ((ghal_time_monotonic_ns() - t0) / 1000u);
+	}
     }
     next = QueuePop(&runQueue);
     nt = ThreadOf(next);

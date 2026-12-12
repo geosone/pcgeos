@@ -1,0 +1,329 @@
+/***********************************************************************
+ * banner.goc -- GeoBanner (banner.asm in C): the process (opening with
+ * the font and style controllers set, the saved effects, the state),
+ * the primary's question on close, the banner's small handlers, and the
+ * text that keeps one font, style and color.  Port32/ABI.md 13cj.
+ ***********************************************************************/
+@include "bannerInt.goh"
+@include "bannerObjs.goh"
+
+/*
+ * The state the process keeps (StartStateData..EndStateData, the bytes
+ * the asm copied): the effects, the banner's state and the font.
+ */
+typedef struct {
+    SpecialEffects	BSD_specialEffects;
+    BannerState		BSD_bannerState;
+    FontID		BSD_fontID;
+} __attribute__((packed)) BannerStateData;
+
+static BannerStateData savedState;
+
+/*
+ * A double height banner is printed as two documents, top and bottom:
+ * the length of the longer suffix of their names (set when the
+ * application opens, read by MSG_PRINT_GET_DOC_NAME).
+ */
+byte longestPrintedDocNameSuffix = 0;
+
+@classdecl BannerProcessClass, neverSaved;
+@classdecl BannerClass;
+@classdecl BannerTextClass;
+@classdecl BannerGenViewClass;
+@classdecl BannerPrimaryClass;
+
+/* the banner's methods in the other files */
+@extern method BannerClass, MSG_PRINT_GET_DOC_NAME;
+@extern method BannerClass, MSG_PRINT_VERIFY_PRINT_REQUEST;
+@extern method BannerClass, MSG_PRINT_START_PRINTING;
+@extern method BannerClass, MSG_VIS_TEXT_SET_TEXT_STYLE;
+@extern method BannerClass, MSG_BANNER_SET_SPECIAL_EFFECT;
+@extern method BannerClass, MSG_VIS_TEXT_SET_FONT_ID;
+@extern method BannerClass, MSG_META_TEXT_USER_MODIFIED;
+@extern method BannerClass, MSG_BANNER_UPDATE_IF_STILL_DIRTY;
+@extern method BannerClass, MSG_VIS_DRAW;
+@extern method BannerClass, MSG_VIS_RECALC_SIZE;
+
+/***********************************************************************
+ *		BannerNotifyFontChange, BannerNotifyStyleChange
+ ***********************************************************************
+ * SYNOPSIS:	Tell the font or the style controller the banner's font
+ *		or styles: a NotifyFontChange or NotifyTextStyleChange
+ *		block sent with MSG_META_GCN_LIST_SEND to the application
+ *		(the status of the target GCN list).  Nothing if the
+ *		block cannot be had.
+ ***********************************************************************/
+static void
+BannerSendNotify(MemHandle block, word type, word listType)
+{
+    EventHandle event;
+    optr app;
+
+    MemInitRefCount(block, 1);
+    event = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+				MANUFACTURER_ID_GEOWORKS, type, block);
+    app = GeodeGetAppObject(0);
+    if (app) {
+	@call app::MSG_META_GCN_LIST_SEND(GCNLSF_SET_STATUS, event, block,
+					   listType,
+					   MANUFACTURER_ID_GEOWORKS);
+    }
+}
+
+void
+BannerNotifyFontChange(FontID font)
+{
+    MemHandle block;
+    NotifyFontChange *nfc;
+
+    block = MemAlloc(sizeof(NotifyFontChange), HF_DYNAMIC | HF_SHARABLE,
+		     HAF_LOCK);
+    if (!block)
+	return;
+    nfc = MemDeref(block);
+    nfc->NFC_fontID = font;
+    nfc->NFC_diffs = 0;		/* not applicable */
+    MemUnlock(block);
+    BannerSendNotify(block, GWNT_FONT_CHANGE,
+		     GAGCNLT_APP_TARGET_NOTIFY_FONT_CHANGE);
+}
+
+void
+BannerNotifyStyleChange(TextStyle styles)
+{
+    MemHandle block;
+    NotifyTextStyleChange *ntsc;
+
+    block = MemAlloc(sizeof(NotifyTextStyleChange),
+		     HF_DYNAMIC | HF_SHARABLE, HAF_LOCK);
+    if (!block)
+	return;
+    ntsc = MemDeref(block);
+    memset(ntsc, 0, sizeof(*ntsc));
+    ntsc->NTSC_styles = styles;
+    ntsc->NTSC_indeterminates = 0;	/* not applicable */
+    MemUnlock(block);
+    BannerSendNotify(block, GWNT_TEXT_STYLE_CHANGE,
+		     GAGCNLT_APP_TARGET_NOTIFY_TEXT_STYLE_CHANGE);
+}
+
+/***********************************************************************
+ *		BannerSetLongerSuffix
+ ***********************************************************************
+ * SYNOPSIS:	The length of the longer of the " (top)" and " (bottom)"
+ *		suffixes, without the null.
+ ***********************************************************************/
+static void
+BannerSetLongerSuffix(void)
+{
+    word top, bottom;
+
+    MemLock(OptrToHandle(@topPostfix));
+    top = LMemGetChunkSizePtr(LMemDeref(@topPostfix));
+    bottom = LMemGetChunkSizePtr(LMemDeref(@bottomPostfix));
+    if (top < bottom)
+	top = bottom;
+    longestPrintedDocNameSuffix = (byte) (top - 1);
+    MemUnlock(OptrToHandle(@topPostfix));
+}
+
+/***********************************************************************
+ *		BannerSetUIFromSavedState
+ ***********************************************************************
+ * SYNOPSIS:	The saved border, effect and double height in their
+ *		lists, the effects in the banner, and its styles.
+ ***********************************************************************/
+static void
+BannerSetUIFromSavedState(void)
+{
+    SpecialEffects se = savedState.BSD_specialEffects;
+
+    if (se & SE_NO_BORDER)
+	@call ExclusiveBoxList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+							se, FALSE);
+    if (se & SE_NO_EFFECT)
+	@call ExclusiveSpecialEffectsList::
+	    MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(se, FALSE);
+    if (se & SE_DOUBLE_HEIGHT)
+	@call DoubleHeightList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+							se, FALSE);
+    @send TheBanner::MSG_BANNER_SET_SAVED_SPECIAL_EFFECTS(se);
+    /* the styles menu is set already; the banner takes the styles */
+    se &= BANNER_STYLES;
+    if (se)
+	@call TheBanner::MSG_BANNER_SET_SPECIAL_EFFECT(se, 1, 0);
+}
+
+/***********************************************************************
+ *		MSG_GEN_PROCESS_OPEN_APPLICATION
+ ***********************************************************************
+ * SYNOPSIS:	The suffix length and the saved state, then the
+ *		superclass (after the font list exists), then the font
+ *		and style controllers, and the UI from the state.
+ ***********************************************************************/
+@method BannerProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    FontID font;
+
+    BannerSetLongerSuffix();
+    if (extraState) {
+	memcpy(&savedState, MemLock(extraState), sizeof(savedState));
+	MemUnlock(extraState);
+    } else {
+	savedState.BSD_fontID = BANNER_DEFAULT_FONT_ID;
+    }
+
+    @callsuper();
+
+    font = extraState ? savedState.BSD_fontID : BANNER_DEFAULT_FONT_ID;
+    BannerNotifyFontChange(font);
+    BannerNotifyStyleChange(0);
+    if (extraState)
+	BannerSetUIFromSavedState();
+}
+
+/***********************************************************************
+ *		MSG_GEN_PROCESS_CLOSE_APPLICATION
+ ***********************************************************************
+ * SYNOPSIS:	The banner's effects, state and font in a state block.
+ ***********************************************************************/
+@method BannerProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    MemHandle block;
+
+    savedState.BSD_specialEffects =
+	@call TheBanner::MSG_BANNER_GET_SPECIAL_EFFECTS();
+    savedState.BSD_bannerState = @call TheBanner::MSG_BANNER_GET_STATE();
+    savedState.BSD_fontID = @call TheBanner::MSG_BANNER_GET_FONT();
+
+    block = MemAlloc(sizeof(savedState), HF_DYNAMIC | HF_SHARABLE,
+		     HAF_LOCK);
+    if (!block)
+	return 0;
+    memcpy(MemDeref(block), &savedState, sizeof(savedState));
+    MemUnlock(block);
+    return block;
+}
+
+/***********************************************************************
+ *		MSG_GEN_DISPLAY_CLOSE (BannerPrimaryClass)
+ ***********************************************************************
+ * SYNOPSIS:	Beyond the introductory UI, a banner in progress (any
+ *		text) asks first whether to exit.
+ ***********************************************************************/
+@method BannerPrimaryClass, MSG_GEN_DISPLAY_CLOSE
+{
+    word answer;
+
+    if (UserGetDefaultUILevel() != UIIL_INTRODUCTORY &&
+	(word) @call BannerTextEdit::MSG_VIS_TEXT_GET_TEXT_SIZE()) {
+	MemLock(OptrToHandle(@exitWarningString));
+	answer = UserStandardDialog(0, 0, 0, 0,
+				    LMemDeref(@exitWarningString),
+				    (CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+				    (GIT_AFFIRMATION <<
+				     CDBF_INTERACTION_TYPE_OFFSET));
+	MemUnlock(OptrToHandle(@exitWarningString));
+	if (answer == IC_NO)
+	    return;			/* (the asm: MSG_META_NULL) */
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		BannerGetTextString
+ ***********************************************************************
+ * SYNOPSIS:	The text of BannerTextEdit in a new block (null-
+ *		terminated); its length in *length.  The caller frees it.
+ ***********************************************************************/
+MemHandle
+BannerGetTextString(word *length)
+{
+    MemHandle block;
+
+    block = @call BannerTextEdit::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+    *length = block ? (word) strlen(MemLock(block)) : 0;
+    if (block)
+	MemUnlock(block);
+    return block;
+}
+
+/***********************************************************************
+ *		BannerSetFontDetails
+ ***********************************************************************
+ * SYNOPSIS:	The banner's font, point size and styles in the gstate
+ *		(only bold, italic and underline: the other bits are
+ *		the banner's own).
+ ***********************************************************************/
+void
+BannerSetFontDetails(BannerInstance *bi, GStateHandle gstate)
+{
+    TextStyle styles = (TextStyle) (bi->BI_specialEffects & BANNER_STYLES);
+
+    GrSetFont(gstate, bi->BI_fontID, (WWFixedAsDWord) bi->BI_pointSize << 16);
+    GrSetTextStyle(gstate, styles, (TextStyle) ~styles);
+}
+
+/***********************************************************************
+ *		The banner's small handlers
+ ***********************************************************************/
+@method BannerClass, MSG_VIS_CLOSE
+{
+    @callsuper();
+    BannerRemoveAnyTimer(ObjDerefBanner(oself));
+}
+
+@method BannerClass, MSG_BANNER_SET_SAVED_SPECIAL_EFFECTS
+{
+    pself->BI_specialEffects = effects;
+}
+
+@method BannerClass, MSG_BANNER_GET_SPECIAL_EFFECTS
+{
+    return pself->BI_specialEffects;
+}
+
+@method BannerClass, MSG_BANNER_GET_STATE
+{
+    return pself->BI_bannerState;
+}
+
+@method BannerClass, MSG_BANNER_GET_FONT
+{
+    return pself->BI_fontID;
+}
+
+/* a click in the preview beeps */
+@method BannerClass, MSG_META_START_SELECT
+{
+    @callsuper();
+    UserStandardSound(SST_ERROR);
+}
+
+/***********************************************************************
+ *		BannerTextClass: one style, font and color for the text
+ ***********************************************************************/
+@method BannerTextClass, MSG_VIS_TEXT_SET_TEXT_STYLE
+{
+    (void) rangeEnd;
+    (void) rangeStart;
+    @callsuper oself::BannerTextClass::MSG_VIS_TEXT_SET_TEXT_STYLE(
+		extBitsToClear, extBitsToSet, styleBitsToClear,
+		styleBitsToSet, TEXT_ADDRESS_PAST_END, 0);
+}
+
+@method BannerTextClass, MSG_VIS_TEXT_SET_FONT_ID
+{
+    (void) rangeEnd;
+    (void) rangeStart;
+    @callsuper oself::BannerTextClass::MSG_VIS_TEXT_SET_FONT_ID(
+		fid, TEXT_ADDRESS_PAST_END, 0);
+}
+
+@method BannerTextClass, MSG_VIS_TEXT_SET_COLOR
+{
+    (void) rangeEnd;
+    (void) rangeStart;
+    @callsuper oself::BannerTextClass::MSG_VIS_TEXT_SET_COLOR(
+		color, TEXT_ADDRESS_PAST_END, 0);
+}
