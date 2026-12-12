@@ -262,9 +262,13 @@ int main(int argc, char **argv)
 	step(12);
 	printf("COM2 stepped, reset: \"%s\" (changed %u, then %u)\n",
 	       st->PMS_text, V(0), V(1));
+#ifndef GEOS_HOST_DOS32
+	/* (not on DOS: no LPT1 there, and the driver's refusal of the
+	 * level is the module's modal error box) */
 	step(13);
 	printf("LPT1 to 5, applied: ini port1 %u, loaded again %u\n",
 	       V(0), V(1));
+#endif
     }
     if (!strcmp(m, "prefvid")) {
 	step(21);
