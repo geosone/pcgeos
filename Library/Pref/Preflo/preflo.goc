@@ -1,0 +1,520 @@
+/***********************************************************************
+ * preflo.goc -- the Lights Out module of Preferences (preflo.asm) in C:
+ * the module's routines, PrefLODialogClass and PrefLOPasswordTextClass.
+ * Port32/ABI.md 13co.
+ *
+ * Screen saving on or off and its delay go to the input manager at
+ * once.  The saver chosen is started as the master saver ("SSAV" over
+ * IACP with its launch block: a running master changes to it, see
+ * SaverApplicationClass); "Default Screen Blanker" quits the master,
+ * and the input manager blanks the screen itself.  Apply tells the
+ * master to load the options again.  The password is saved encrypted
+ * with itself as the key (the saver library's machine), shown as
+ * asterisks.
+ ***********************************************************************/
+@include "prefloInt.goh"
+@include "prefloObjs.goh"
+
+@classdecl PrefLODialogClass;
+@classdecl PrefLOPasswordTextClass;
+
+/* PrefLOGetPrefUITree: the root of the module's UI */
+optr _pascal PrefLOGetPrefUITree(void)
+{
+    return @PrefLORoot;
+}
+
+/* PrefLOGetModuleInfo: user features, all levels, "PFLO" */
+void _pascal PrefLOGetModuleInfo(PrefModuleInfo *info)
+{
+    info->PMI_requiredFeatures = PMF_USER;
+    info->PMI_prohibitedFeatures = 0;
+    info->PMI_minLevel = 0;
+    info->PMI_maxLevel = UIIL_MAX_LEVEL;
+    info->PMI_monikerList = @LOMonikerList;
+    info->PMI_monikerToken.GT_chars[0] = 'P';
+    info->PMI_monikerToken.GT_chars[1] = 'F';
+    info->PMI_monikerToken.GT_chars[2] = 'L';
+    info->PMI_monikerToken.GT_chars[3] = 'O';
+    info->PMI_monikerToken.GT_manufID = MANUFACTURER_ID_APP_LOCAL;
+}
+
+/***********************************************************************
+ *		PrefLOPasswordTextClass
+ ***********************************************************************/
+
+/* Pair: the other text of the two */
+#define Pair(pself, oself) \
+    ConstructOptr(OptrToHandle(oself), (pself)->PLOPTI_pair)
+
+/* no quick copy into the password */
+@method PrefLOPasswordTextClass, MSG_META_START_MOVE_COPY
+{
+    (void) pself;
+    (void) oself;
+    (void) xPosition;
+    (void) yPosition;
+    (void) inputState;
+    retVal->flags = 0;
+}
+
+/*
+ * PLOPTBeforeChange: the asterisks of the stored password go at the
+ * first change, which makes the text modified
+ */
+static void PLOPTBeforeChange(optr oself)
+{
+    PrefLOPasswordTextInstance *pself = ObjDerefPref(oself);
+
+    if (!(pself->PLOPTI_state & PLOPTS_REPLACE_ALL))
+	return;
+    pself->PLOPTI_state &= ~PLOPTS_REPLACE_ALL;
+    @call oself::MSG_VIS_TEXT_DELETE_ALL();
+    @call oself::MSG_VIS_TEXT_SET_USER_MODIFIED();
+    @call oself::MSG_GEN_MAKE_APPLYABLE();
+}
+
+/*
+ * PLOPTVerifyPassword: both texts verified if they are the same
+ */
+static void PLOPTVerifyPassword(optr oself)
+{
+    PrefLOPasswordTextInstance *pself = ObjDerefPref(oself), *ps;
+    optr pair = Pair(pself, oself);
+    char a[SAVER_MAX_PASSWORD + 1], b[SAVER_MAX_PASSWORD + 1];
+    word la, lb;
+
+    pself->PLOPTI_state &= ~PLOPTS_PASSWORD_VERIFIED;
+    ps = ObjDerefPref(pair);
+    ps->PLOPTI_state &= ~PLOPTS_PASSWORD_VERIFIED;
+    memset(a, 0, sizeof(a));
+    memset(b, 0, sizeof(b));
+    la = @call oself::MSG_VIS_TEXT_GET_ALL_PTR(a);
+    lb = @call pair::MSG_VIS_TEXT_GET_ALL_PTR(b);
+    if (la != lb || memcmp(a, b, la))
+	return;
+    ((PrefLOPasswordTextInstance *) ObjDerefPref(oself))->PLOPTI_state |=
+	PLOPTS_PASSWORD_VERIFIED;
+    ((PrefLOPasswordTextInstance *) ObjDerefPref(pair))->PLOPTI_state |=
+	PLOPTS_PASSWORD_VERIFIED;
+}
+
+/*
+ * PLOPTAfterChange: the password enables its confirmation if it is
+ * not empty (else that is emptied and disabled); then the two compared
+ */
+static void PLOPTAfterChange(optr oself)
+{
+    PrefLOPasswordTextInstance *pself = ObjDerefPref(oself);
+    optr pair = Pair(pself, oself);
+
+    if (pself->PLOPTI_state & PLOPTS_AM_MASTER) {
+	if (@call oself::MSG_VIS_TEXT_GET_TEXT_SIZE())
+	    @call pair::MSG_GEN_SET_ENABLED(VUM_NOW);
+	else {
+	    @call pair::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	    @call pair::MSG_VIS_TEXT_DELETE_ALL();
+	}
+    }
+    PLOPTVerifyPassword(oself);
+}
+
+@method PrefLOPasswordTextClass, MSG_VIS_TEXT_REPLACE_TEXT
+{
+    Boolean r;
+
+    (void) pself;
+    (void) params;
+    PLOPTBeforeChange(oself);
+    r = @callsuper();
+    PLOPTAfterChange(oself);
+    return r;
+}
+
+@method PrefLOPasswordTextClass, MSG_META_KBD_CHAR
+{
+    (void) pself;
+    (void) character;
+    (void) flags;
+    (void) state;
+    PLOPTBeforeChange(oself);
+    @callsuper();
+    PLOPTAfterChange(oself);
+}
+
+@method PrefLOPasswordTextClass, MSG_META_CLIPBOARD_PASTE
+{
+    (void) pself;
+    PLOPTBeforeChange(oself);
+    @callsuper();
+    PLOPTAfterChange(oself);
+}
+
+/*
+ * MSG_GEN_LOAD_OPTIONS: as many asterisks as the stored (encrypted)
+ * password has bytes, all selected, to go at the first change; the
+ * confirmation enabled if there is one
+ */
+@method PrefLOPasswordTextClass, MSG_GEN_LOAD_OPTIONS
+{
+    char buf[SAVER_MAX_PASSWORD];
+    word n = 0;
+
+    if (InitFileReadDataBuffer(params->GOP_category, params->GOP_key, buf,
+			       SAVER_MAX_PASSWORD - 1, &n))
+	n = 0;
+    if (n > SAVER_MAX_PASSWORD - 1)
+	n = SAVER_MAX_PASSWORD - 1;
+    memset(buf, '*', n);
+    buf[n] = '\0';
+    @call oself::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+    @call oself::MSG_VIS_TEXT_SELECT_ALL();
+    pself = ObjDerefPref(oself);
+    pself->PLOPTI_state |= PLOPTS_REPLACE_ALL | PLOPTS_WAS_REPLACE_ALL |
+	PLOPTS_PASSWORD_VERIFIED;
+    if (pself->PLOPTI_state & PLOPTS_AM_MASTER &&
+	@call oself::MSG_VIS_TEXT_GET_TEXT_SIZE()) {
+	pself = ObjDerefPref(oself);
+	@call Pair(pself, oself)::MSG_GEN_SET_ENABLED(VUM_NOW);
+    }
+}
+
+/* MSG_GEN_APPLY: still modified after it, for MSG_GEN_SAVE_OPTIONS */
+@method PrefLOPasswordTextClass, MSG_GEN_APPLY
+{
+    Boolean modified = @call oself::MSG_VIS_TEXT_GET_USER_MODIFIED_STATE();
+
+    (void) pself;
+    @callsuper();
+    if (modified)
+	@call oself::MSG_VIS_TEXT_SET_USER_MODIFIED();
+}
+
+/*
+ * MSG_GEN_PRE_APPLY: a changed password that is not confirmed: the
+ * password options reset, an error, no apply
+ */
+@method PrefLOPasswordTextClass, MSG_GEN_PRE_APPLY
+{
+    if (!@call oself::MSG_VIS_TEXT_GET_USER_MODIFIED_STATE())
+	return FALSE;
+    pself = ObjDerefPref(oself);
+    if (!(pself->PLOPTI_state & PLOPTS_AM_MASTER) ||
+	pself->PLOPTI_state & PLOPTS_PASSWORD_VERIFIED)
+	return FALSE;
+    @call MOBJ(@LOPasswordOptions)::MSG_GEN_RESET();
+    @call oself::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+    (void) UserStandardDialogOptr(NULL, NULL, NullOptr, NullOptr,
+				  @MismatchStr,
+				  (CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+				  (GIT_NOTIFICATION <<
+				   CDBF_INTERACTION_TYPE_OFFSET));
+    return TRUE;
+}
+
+/*
+ * MSG_GEN_SAVE_OPTIONS: the password, if changed and confirmed,
+ * encrypted with itself as the key; an empty one deletes the key.  Not
+ * confirmed: both texts reset, the key deleted.
+ */
+@method PrefLOPasswordTextClass, MSG_GEN_SAVE_OPTIONS
+{
+    char buf[SAVER_MAX_PASSWORD + 1];
+    word len;
+    EncryptionMachineToken emt;
+
+    if (!@call oself::MSG_VIS_TEXT_GET_USER_MODIFIED_STATE())
+	return;
+    pself = ObjDerefPref(oself);
+    if (!(pself->PLOPTI_state & PLOPTS_AM_MASTER))
+	return;
+    if (!(pself->PLOPTI_state & PLOPTS_PASSWORD_VERIFIED)) {
+	@call oself::MSG_GEN_RESET();
+	pself = ObjDerefPref(oself);
+	@call Pair(pself, oself)::MSG_GEN_RESET();
+	InitFileDeleteEntry(params->GOP_category, params->GOP_key);
+	return;
+    }
+    memset(buf, 0, sizeof(buf));
+    len = @call oself::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    if (len > SAVER_MAX_PASSWORD)
+	len = SAVER_MAX_PASSWORD;
+    buf[len] = '\0';
+    emt = len ? SaverCryptInit(buf) : 0;
+    if (!emt) {
+	InitFileDeleteEntry(params->GOP_category, params->GOP_key);
+	return;
+    }
+    SaverCryptEncrypt(buf, len, emt);
+    InitFileWriteData(params->GOP_category, params->GOP_key, buf, len);
+    SaverCryptEnd(emt);
+}
+
+/* MSG_GEN_RESET: the asterisks are to go at the first change again */
+@method PrefLOPasswordTextClass, MSG_GEN_RESET
+{
+    @callsuper();
+    pself = ObjDerefPref(oself);
+    if (!(pself->PLOPTI_state & PLOPTS_WAS_REPLACE_ALL))
+	return;
+    pself->PLOPTI_state |= PLOPTS_REPLACE_ALL;
+    @call oself::MSG_VIS_TEXT_SELECT_ALL();
+}
+
+/***********************************************************************
+ *		PrefLODialogClass
+ ***********************************************************************/
+
+/* PLODCallIM: a message to the input manager (sent, a word or none) */
+static void PLODCallIM(Message msg, const word *param)
+{
+    (void) CObjMessageP(0, ConstructOptr(ImInfoInputProcess(), 0), msg,
+			(void *) param, param ? sizeof(*param) : 0, NULL, 0);
+}
+
+static GeodeToken ssavToken = {{'S', 'S', 'A', 'V'}, 0};
+
+/*
+ * PLODConnect: a connection to the savers ("SSAV"), the master; with a
+ * launch block one is started if none runs.  0 if none.
+ */
+static IACPConnection PLODConnect(optr oself, MemHandle alb)
+{
+    word n;
+
+    return IACPConnect(&ssavToken, IACPCF_CLIENT_OD_SPECIFIED, alb, oself,
+		       &n);
+}
+
+/*
+ * PLODSendMessageToMaster: an event (recorded, no destination) for
+ * the master saver only (the savers dispatch it if the id is theirs;
+ * the UI owns it, it outlives us), and the connection closed
+ */
+static void PLODSendMessageToMaster(IACPConnection conn, EventHandle ev)
+{
+    EventHandle wrap;
+
+    HandleModifyOwner(ev, (GeodeHandle) SysGetInfo(SGIT_UI_PROCESS));
+    wrap = @record NullOptr::MSG_SAVER_APP_DISPATCH_EVENT_IF_MINE(
+	ev, SID_MASTER_SAVER);
+    (void) IACPSendMessage(conn, wrap, TO_SELF, 0, IACPS_CLIENT);
+    IACPShutdown(conn, NullOptr);
+}
+
+/*
+ * PLODGenerateAppLaunchBlock: the launch block of the saver selected,
+ * as the master meant to run
+ */
+static MemHandle PLODGenerateAppLaunchBlock(optr oself)
+{
+    TocItemPath p;
+    MemHandle alb;
+
+    memset(&p, 0, sizeof(p));
+    @call MOBJ(@LOList)::MSG_PREF_TOC_LIST_GET_SELECTED_ITEM_PATH(&p);
+    if (!p.TIP_pathBlock)
+	return 0;
+    alb = SaverCreateLaunchBlock(p.TIP_disk, p.TIP_path);
+    MemFree(p.TIP_pathBlock);
+    if (alb) {
+	((AppLaunchBlock *) MemLock(alb))->ALB_extraData =
+	    SED_NOT_JUST_TESTING | (SID_MASTER_SAVER & SED_SAVER_ID);
+	MemUnlock(alb);
+    }
+    return alb;
+}
+
+static const char lightsOutCategory[] = "Lights Out";
+static const char enabledKey[] = "enabled";
+
+/*
+ * PLODSetForNothingSpecial: no saver: the master quits; the launcher
+ * starts none next time
+ */
+static void PLODSetForNothingSpecial(optr oself)
+{
+    IACPConnection conn = PLODConnect(oself, 0);
+
+    if (conn)
+	PLODSendMessageToMaster(conn, @record NullOptr::MSG_META_QUIT());
+    InitFileWriteBoolean(lightsOutCategory, enabledKey, FALSE);
+}
+
+/*
+ * MSG_PLOD_AUTO_SCREEN_BLANK: screen saving on: the input manager's
+ * screen saver on and the saver chosen started; off: no saver, and
+ * the screen saver off
+ */
+@method PrefLODialogClass, MSG_PLOD_AUTO_SCREEN_BLANK
+{
+    word sel;
+
+    (void) pself;
+    (void) numSelections;
+    (void) stateFlags;
+    if (!selection) {
+	PLODSetForNothingSpecial(oself);
+	PLODCallIM(MSG_IM_DISABLE_SCREEN_SAVER, NULL);
+	return;
+    }
+    PLODCallIM(MSG_IM_ENABLE_SCREEN_SAVER, NULL);
+    sel = @call MOBJ(@LOList)::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (sel != GIGS_NONE && sel)
+	@call oself::MSG_PLOD_CHANGE_SAVER(sel, 1, 0);
+}
+
+/* MSG_PLOD_SET_TIMEOUT: the delay, in minutes, to the input manager */
+@method PrefLODialogClass, MSG_PLOD_SET_TIMEOUT
+{
+    word minutes = IntegerOf(value);
+
+    (void) pself;
+    (void) oself;
+    (void) stateFlags;
+    PLODCallIM(MSG_IM_SET_SCREEN_SAVER_DELAY, &minutes);
+}
+
+/*
+ * MSG_PLOD_CHANGE_SAVER: the default (0): no saver; else, with screen
+ * saving on, the saver chosen started as the master (a running master
+ * changes to it) and the launcher told to start it
+ */
+@method PrefLODialogClass, MSG_PLOD_CHANGE_SAVER
+{
+    MemHandle alb;
+    IACPConnection conn;
+
+    (void) pself;
+    (void) numSelections;
+    (void) stateFlags;
+    if (!selection) {
+	PLODSetForNothingSpecial(oself);
+	return;
+    }
+    if (@call MOBJ(@LOEnableList)::MSG_GEN_ITEM_GROUP_GET_SELECTION() !=
+	(word) TRUE)
+	return;
+    alb = PLODGenerateAppLaunchBlock(oself);
+    if (!alb)
+	return;
+    conn = PLODConnect(oself, alb);
+    if (!conn)
+	return;
+    IACPShutdown(conn, NullOptr);
+    InitFileWriteBoolean(lightsOutCategory, enabledKey, TRUE);
+}
+
+/* MSG_PLOD_FREE_APP_LAUNCH_BLOCK: the completion of a message */
+@method PrefLODialogClass, MSG_PLOD_FREE_APP_LAUNCH_BLOCK
+{
+    (void) pself;
+    (void) oself;
+    MemFree(appLaunchBlock);
+    IACPShutdown(connection, NullOptr);
+}
+
+/* MSG_GEN_APPLY: the master loads the options anew */
+@method PrefLODialogClass, MSG_GEN_APPLY
+{
+    IACPConnection conn;
+
+    (void) pself;
+    @callsuper();
+    conn = PLODConnect(oself, 0);
+    if (conn)
+	PLODSendMessageToMaster(conn,
+				@record NullOptr::MSG_META_LOAD_OPTIONS());
+}
+
+/* LOHaveNet: TRUE if the net library is there and someone logged in */
+static Boolean LOHaveNet(void)
+{
+    GeodeHandle lib;
+    GeodeLoadError err;
+    void (*f)(char *);
+    NetLoginName name;
+
+    FilePushDir();
+    (void) FileSetStandardPath(SP_SYSTEM);
+    lib = GeodeUseLibrary("Net Library", 0, 0, &err);
+    FilePopDir();
+    if (!lib)
+	return FALSE;
+    name[0] = '\0';
+    /* NetUserGetLoginName (net.gp's sixth entry) */
+    f = (void (*)(char *)) ProcGetLibraryEntry(lib, 5);
+    if (f)
+	f(name);
+    GeodeFreeLibrary(lib);
+    return name[0] != '\0';
+}
+
+/*
+ * MSG_SPEC_BUILD: without a network, no "Use Network Password", and
+ * the password is always there to set
+ */
+@method PrefLODialogClass, MSG_SPEC_BUILD
+{
+    (void) pself;
+    @callsuper();
+    if (LOHaveNet()) {
+	@call MOBJ(@UseNetPassword)::MSG_GEN_SET_USABLE(VUM_NOW);
+	return;
+    }
+    @call MOBJ(@UseNetPassword)::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    @call MOBJ(@SaverPasswordGroup)::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/*
+ * MSG_PREF_INIT: the vardata of preflo.ui uic cannot write in C (CMake
+ * OMIT_VARDATA): the savers' directory of the list, the objects the
+ * two item groups enable
+ */
+@method PrefLODialogClass, MSG_PREF_INIT
+{
+    PrefEnableData *ped;
+    GenFilePath *gfp;
+
+    (void) pself;
+    gfp = ObjVarAddData(MOBJ(@LOList), ATTR_GEN_PATH_DATA,
+			sizeof(GenFilePath));
+    gfp->GFP_disk = SP_SYSTEM;
+    strcpy(gfp->GFP_path, "\\SAVERS");
+    ped = ObjVarAddData(MOBJ(@LOEnableList), ATTR_PREF_ITEM_GROUP_ENABLE,
+			sizeof(PrefEnableData));
+    ped->PED_item = TRUE;
+    ped->PED_lptr = OptrToChunk(@LOSubgroup);
+    ped->PED_flags = 0;
+    ped = ObjVarAddData(MOBJ(@UseNetPassword), ATTR_PREF_ITEM_GROUP_ENABLE,
+			sizeof(PrefEnableData));
+    ped->PED_item = FALSE;
+    ped->PED_lptr = OptrToChunk(@SaverPasswordGroup);
+    ped->PED_flags = 0;
+    @callsuper();
+}
+
+/* PLODDismiss: the module's dialogs down before the dialog goes */
+static void PLODDismiss(optr oself)
+{
+    (void) @call MOBJ(@LOGeneralOptions)::MSG_GEN_GUP_INTERACTION_COMMAND(
+	IC_DISMISS);
+    (void) @call MOBJ(@LOContainer)::MSG_GEN_GUP_INTERACTION_COMMAND(
+	IC_DISMISS);
+    (void) @call MOBJ(@LOPasswordOptions)::MSG_GEN_GUP_INTERACTION_COMMAND(
+	IC_DISMISS);
+}
+
+@method PrefLODialogClass, MSG_GEN_REMOVE
+{
+    (void) pself;
+    PLODDismiss(oself);
+    @callsuper();
+}
+
+@method PrefLODialogClass, MSG_GEN_DESTROY_AND_FREE_BLOCK
+{
+    (void) pself;
+    PLODDismiss(oself);
+    return @callsuper();
+}

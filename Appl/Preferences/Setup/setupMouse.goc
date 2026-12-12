@@ -1,0 +1,236 @@
+/***********************************************************************
+ * setupMouse.goc -- after setupMouse.asm: the mouse step of setup:
+ * the choice of a mouse (by its extra information: serial, generic,
+ * with an interrupt level, none), its port and level, the loading of
+ * its driver for the test, the test and the step after it (the
+ * printer, or the end of setup).
+ *
+ * Port32: a real serial port is never touched by the test: the serial
+ * driver defines what the host has (setupUtils.goc).
+ * Port32/ABI.md 13cq.
+ ***********************************************************************/
+@include "setupInt.goh"
+@include "setupObjs.goh"
+
+static const char setupCategory[] = "setup";
+static const char printerKey[] = "printer";
+
+/*
+ * SetupNoMouse: no mouse: the screen that says what that means, the
+ * mouse's device and driver deleted, and the user may go on
+ */
+static void
+SetupNoMouse(void)
+{
+    @send NoMouseScreen::MSG_GEN_INTERACTION_INITIATE();
+    InitFileDeleteEntry(mouseCatString, deviceKeyString);
+    InitFileDeleteEntry(mouseCatString, driverKeyString);
+    InitFileCommit();
+    mouseTested = (byte) -1;
+}
+
+/* SetupSetInitialMouseInt: the level of "[mouse] irq", else the
+ * mouse's own (from its extra information) */
+static void
+SetupSetInitialMouseInt(word irq)
+{
+    word ini;
+
+    if (!InitFileReadInteger(mouseCatString, mouseIRQKeyString, &ini)) {
+	irq = ini;
+    }
+    @call MouseIntRange::MSG_GEN_VALUE_SET_VALUE(MakeWWFixed(irq), FALSE);
+}
+
+/* SetupWriteMousePort: "[mouse] port", 1 to 4 */
+static void
+SetupWriteMousePort(void)
+{
+    InitFileWriteInteger(mouseCatString, portKeyString, mousePort / 2 + 1);
+    InitFileCommit();
+}
+
+/*
+ * MSG_SETUP_MOUSE_SELECTED: the screen after the chosen mouse: its
+ * port (serial), the generic screen, its interrupt level, nothing (no
+ * mouse) or its test
+ */
+@extern method SetupClass, MSG_SETUP_MOUSE_SELECTED
+{
+    word sel = UtilGetSelection(@MouseSelectList);
+    word info = 0, port;
+    optr next;
+
+    (void) oself;
+    if (sel == GIGS_NONE) {
+	return;
+    }
+    mouseDevice = sel;
+    (void) @call MouseSelectList::MSG_PREF_TOC_LIST_GET_SELECTED_ITEM_INFO(
+	&info);
+    mouseInfo = info;
+    if (info & MEI_SERIAL) {
+	if (InitFileReadInteger(mouseCatString, portKeyString, &port)) {
+	    port = 1;		/* COM1 if nothing there */
+	}
+	/*
+	 * (the asm selected port - 1, but the items are SerialPortNums
+	 * (0, 2, 4, 6): COM2 selected nothing, COM3 COM2; and setting
+	 * the selection sends no status, so mousePort stayed COM1)
+	 */
+	mousePort = (port - 1) * 2;
+	UtilSetSelection(@MouseSerialPortList, mousePort);
+	next = @MouseSerialPortScreen;
+    } else {
+	InitFileDeleteEntry(mouseCatString, portKeyString);
+	if (info & MEI_GENERIC) {
+	    next = @GenMouseScreen;
+	} else if (info & MEI_IRQ) {
+	    SetupSetInitialMouseInt((info & MEI_IRQ) >> 10);
+	    next = @MouseIntScreen;
+	} else if (mouseDevice == 0) {
+	    SetupNoMouse();
+	    return;
+	} else {
+	    next = @MouseTestScreen;
+	}
+    }
+    @send next::MSG_GEN_INTERACTION_INITIATE();
+    @call MouseSelectList::MSG_META_SAVE_OPTIONS();
+}
+
+/* the port list's status message: the port (a SerialPortNum) */
+@extern method SetupClass, MSG_SETUP_SET_MOUSE_PORT
+{
+    (void) oself;
+    (void) numSelections;
+    (void) stateFlags;
+    mousePort = selection;
+}
+
+/* MSG_SETUP_MOUSE_PORT_SELECTED: the test, or the port's level first
+ * if the serial driver does not know the port */
+@extern method SetupClass, MSG_SETUP_MOUSE_PORT_SELECTED
+{
+    (void) oself;
+    if (!SetupNextSerialScreen(mousePort, @MouseTestScreen,
+			       @MouseIntScreen)) {
+	SetupWriteMousePort();
+    }
+}
+
+/*
+ * MSG_SETUP_MOUSE_INT_SELECTED: the level of a serial mouse's port
+ * given to the serial driver (back to the port if it refuses), else
+ * written as the mouse's; then the test
+ */
+@extern method SetupClass, MSG_SETUP_MOUSE_INT_SELECTED
+{
+    (void) oself;
+    mouseIRQ = GetRange(@MouseIntRange);
+    if (mouseInfo & MEI_SERIAL) {
+	if (SetupDefineSerialPort(mousePort, mouseIRQ)) {
+	    @send MouseIntScreen::MSG_SETUP_SCREEN_DISMISS();
+	    return;
+	}
+	SetupWriteMousePort();
+    } else {
+	InitFileWriteInteger(mouseCatString, mouseIRQKeyString, mouseIRQ);
+    }
+    @send MouseTestScreen::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* the test trigger must not have the focus (ENTER would test) */
+static void
+SMTakeFocusAwayFromTheDamnTrigger(void)
+{
+    @call MouseTestTrigger::MSG_META_RELEASE_FOCUS_EXCL();
+    mouseTested = 0;
+}
+
+/* MSG_SETUP_MOUSE_TEST_ON_SCREEN: the mouse's driver loaded */
+@extern method SetupClass, MSG_SETUP_MOUSE_TEST_ON_SCREEN
+{
+    SMTakeFocusAwayFromTheDamnTrigger();
+    @call oself::MSG_SETUP_LOAD_MOUSE_DRIVER();
+    SMTakeFocusAwayFromTheDamnTrigger();
+}
+
+/*
+ * MSG_SETUP_LOAD_MOUSE_DRIVER: the old mouse driver freed (else the
+ * pointer shown: it was hidden without a mouse) and the one of
+ * "[mouse]" loaded as the default; an error box and the pointer hidden
+ * if it fails
+ */
+@extern method SetupClass, MSG_SETUP_LOAD_MOUSE_DRIVER
+{
+    GeodeHandle old, gh;
+    GeodeLoadError err = 0;
+    optr msg;
+
+    (void) oself;
+    mouseTested = 0;
+    old = GeodeGetDefaultDriver(GDDT_MOUSE);
+    if (old) {
+	GeodeFreeDriver(old);
+	GeodeSetDefaultDriver(GDDT_MOUSE, 0);
+    } else {
+	SetupShowPointer();
+    }
+    gh = UserLoadExtendedDriver(mouseCatString, SP_MOUSE_DRIVERS, 0, 0, 0,
+				&err);
+    if (gh) {
+	GeodeSetDefaultDriver(GDDT_MOUSE, gh);
+	return;
+    }
+    if (err == GLE_FILE_NOT_FOUND) {
+	msg = @noMouseGEO;
+    } else if (err != GLE_DRIVER_INIT_ERROR) {
+	msg = @loadMouseFailed;
+    } else if (mouseInfo & MEI_SERIAL) {
+	msg = @noSuchSerialMouse;
+    } else if (mouseInfo & MEI_GENERIC) {
+	msg = @noSuchGenericMouse;
+    } else {
+	msg = @noSuchMouse;
+    }
+    MyError(msg);
+    SetupHidePointer();
+}
+
+/* MSG_SETUP_MOUSE_TEST: the test trigger clicked: a beep, and the
+ * user may go on */
+@extern method SetupClass, MSG_SETUP_MOUSE_TEST
+{
+    (void) oself;
+    UserStandardSound(SST_NOTIFY);
+    mouseTested = (byte) -1;
+}
+
+/*
+ * MSG_SETUP_MOUSE_TEST_COMPLETE: on only after the test; after a
+ * change of the mouse alone setup is done; else the printer ("[setup]
+ * printer" false: none, as if tested)
+ */
+@extern method SetupClass, MSG_SETUP_MOUSE_TEST_COMPLETE
+{
+    Boolean printer = TRUE;
+
+    if (!mouseTested) {
+	MyError(@mouseNotTested);
+	return;
+    }
+    if (mode == MODE_AFTER_PM_MOUSE_CHANGE ||
+	mode == MODE_AFTER_SETUP_MOUSE_CHANGE) {
+	SetupComplete(@MouseDoneText);
+	return;
+    }
+    (void) InitFileReadBoolean(setupCategory, printerKey, &printer);
+    if (printer) {
+	@send PrinterSelectScreen::MSG_GEN_INTERACTION_INITIATE();
+	UtilSetSelection(@PrinterSelectList, 0);
+    } else {
+	ptestState |= PTS_TESTED;
+	@send oself::MSG_SETUP_PRINTER_TEST_COMPLETE();
+    }
+}

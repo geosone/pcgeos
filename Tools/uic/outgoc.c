@@ -183,6 +183,63 @@ StrAdd(Str *s, const char *text, int len)
     s->text[s->len] = '\0';
 }
 
+
+/*
+ * The length of the C escape at text[0] ('\\'), within n characters:
+ * \xNN (hex digits), \NNN (up to three octal digits), else one
+ * character after the backslash.  Esp reads each as one byte.
+ */
+static int
+EscapeLen(const char *text, int n)
+{
+    int l = 2;
+
+    if (n < 2) {
+	return n;
+    }
+    if (text[1] == 'x') {
+	while (l < n && isxdigit((unsigned char)text[l])) {
+	    l++;
+	}
+    } else if (text[1] >= '0' && text[1] <= '7') {
+	while (l < n && l < 4 && text[l] >= '0' && text[l] <= '7') {
+	    l++;
+	}
+    }
+    return l;
+}
+
+/*
+ * The characters of a quoted string (text without its quotes, n long)
+ * as C character constants, separated by ", ": a C escape one
+ * character (EscapeLen), a quote of the other kind escaped.  Returns
+ * the number of characters.
+ */
+static int
+StrAddChars(Str *s, const char *text, int n)
+{
+    int i, l, m = 0;
+
+    for (i = 0; i < n; i += l) {
+	if (m++ > 0) {
+	    StrAdd(s, ", ", 2);
+	}
+	StrAdd(s, "'", 1);
+	if (text[i] == '\\') {
+	    l = EscapeLen(text + i, n - i);
+	    StrAdd(s, text + i, l);
+	} else {
+	    l = 1;
+	    if (text[i] == '\'') {
+		StrAdd(s, "\\'", 2);
+	    } else {
+		StrAdd(s, text + i, 1);
+	    }
+	}
+	StrAdd(s, "'", 1);
+    }
+    return m;
+}
 static int
 WordIs(const char *word, int len, const char *is)
 {
@@ -1532,24 +1589,12 @@ EspData(const char *in, int *count, int bytes)
 			    StrAdd(&s, op, olen);
 			    StrAdd(&s, isChunk ? "))" : ")", -1);
 			}
-		    } else if (bytes && isChar && olen >= 2 && *op == '"') {
-			/* a string, character by character */
-			int i, m = 0;
+		    } else if (bytes && isChar && olen >= 2 &&
+			       (*op == '"' || *op == '\'') &&
+			       op[olen - 1] == *op) {
+			/* a string ("" or Esp's ''), character by character */
+			int m = StrAddChars(&s, op + 1, olen - 2);
 
-			for (i = 1; i < olen - 1; i++) {
-			    if (m++ > 0) {
-				StrAdd(&s, ", ", 2);
-			    }
-			    StrAdd(&s, "'", 1);
-			    if (op[i] == '\\' && i + 1 < olen - 1) {
-				StrAdd(&s, op + i++, 2);
-			    } else if (op[i] == '\'') {
-				StrAdd(&s, "\\'", 2);
-			    } else {
-				StrAdd(&s, op + i, 1);
-			    }
-			    StrAdd(&s, "'", 1);
-			}
 			if (m == 0) {
 			    n--;
 			    if (s.len >= 2 && n > 0) {
@@ -1566,20 +1611,8 @@ EspData(const char *in, int *count, int bytes)
 			 * byte 'LAUN': Esp's bytes of the characters; a
 			 * C escape (\r, \") one byte, as Esp reads it
 			 */
-			int i, m = 0;
+			int m = StrAddChars(&s, op + 1, olen - 2);
 
-			for (i = 1; i < olen - 1; i++) {
-			    if (m++ > 0) {
-				StrAdd(&s, ", ", 2);
-			    }
-			    StrAdd(&s, "'", 1);
-			    if (op[i] == '\\' && i + 1 < olen - 1) {
-				StrAdd(&s, op + i++, 2);
-			    } else {
-				StrAdd(&s, op + i, 1);
-			    }
-			    StrAdd(&s, "'", 1);
-			}
 			if (bytes) {
 			    off += m - 1;	/* (one counted above) */
 			}

@@ -1,0 +1,157 @@
+/***********************************************************************
+ * saverCrypt.goc -- saverCrypt.asm in C: the password encryption of
+ * the savers, a one-rotor-and-reflector machine after crypt(1) keyed by
+ * a string.  Port32/ABI.md 13co.
+ *
+ * Bit for bit as the asm, so the passwords Preferences wrote in the ini
+ * file ("[Lights Out] password") still unlock: the asm's seed loses the
+ * carry of the key byte into the high word when mangling the rotors,
+ * and so does this one.
+ ***********************************************************************/
+@include "saverInt.goh"
+
+#define SAVER_CRYPT_ROTOR_SIZE	256
+#define SAVER_CRYPT_KEY_SIZE	13
+
+typedef struct {
+    byte	SCM_t1[SAVER_CRYPT_ROTOR_SIZE];
+    byte	SCM_t2[SAVER_CRYPT_ROTOR_SIZE];
+    byte	SCM_t3[SAVER_CRYPT_ROTOR_SIZE];
+    byte	SCM_deck[SAVER_CRYPT_ROTOR_SIZE];
+    byte	SCM_key[SAVER_CRYPT_KEY_SIZE];
+    dword	SCM_seed;
+} SaverCryptMachine;
+
+/*
+ * SaverCryptCalculateSeed: a hash of the key string, h = h * 33 + c
+ * from 0x31fe
+ */
+static dword SaverCryptCalculateSeed(const char *key)
+{
+    dword h = 0x31fe;
+
+    while (*key)
+	h = (dword) (h * 33 + (byte) *key++);
+    return h;
+}
+
+/*
+ * SaverCryptCreateKey: the key bytes from the generator seeded with
+ * the hash, and the seed of the mangling from them
+ */
+static void SaverCryptCreateKey(SaverCryptMachine *m, const char *key)
+{
+    RandomToken rng = SaverSeedRandom(SaverCryptCalculateSeed(key), 0);
+    dword seed;
+    word i;
+
+    for (i = 0; i < SAVER_CRYPT_KEY_SIZE; i++)
+	m->SCM_key[i] = (byte) SaverRandom(256, rng);
+    SaverEndRandom(rng);
+    seed = 123;
+    for (i = 0; i < SAVER_CRYPT_KEY_SIZE; i++)
+	seed = (dword) (seed * m->SCM_key[i] + i);
+    m->SCM_seed = seed;
+}
+
+/*
+ * SaverCryptMangle1stAnd3dRotors: shuffle t1, and pair the entries of
+ * the reflector t3
+ */
+static void SaverCryptMangle1stAnd3dRotors(SaverCryptMachine *m)
+{
+    word i, k, ic, random, bx = 0;
+    dword seed;
+    byte t;
+
+    for (i = 0; i < SAVER_CRYPT_ROTOR_SIZE; i++) {
+	/* seed * 5 + key[i % 13], the add into the low word only */
+	seed = (dword) (m->SCM_seed * 5);
+	seed = (seed & 0xffff0000UL) |
+	    (word) ((word) seed + m->SCM_key[bx]);
+	m->SCM_seed = seed;
+	random = (word) ((seed & 0x7fffffffUL) % 65521);
+	k = SAVER_CRYPT_ROTOR_SIZE - 1 - i;
+	ic = (word) ((random & 0xff) % (k + 1));
+	t = m->SCM_t1[k];
+	m->SCM_t1[k] = m->SCM_t1[ic];
+	m->SCM_t1[ic] = t;
+	/* (the asm divides by k = 0 when t3[0] is still free at the
+	 * end: it leaves it) */
+	if (m->SCM_t3[k] == 0 && k != 0) {
+	    ic = (word) (((random >> 8) & 0xff) % k);
+	    while (m->SCM_t3[ic] != 0)
+		ic = (word) ((ic + 1) % k);
+	    m->SCM_t3[k] = (byte) ic;
+	    m->SCM_t3[ic] = (byte) k;
+	}
+	if (++bx == SAVER_CRYPT_KEY_SIZE)
+	    bx = 0;
+    }
+}
+
+/***********************************************************************
+ *		SaverCryptInit
+ ***********************************************************************
+ * SYNOPSIS:	A machine keyed by the string.
+ * RETURN:	its token, 0 if no memory
+ ***********************************************************************/
+EncryptionMachineToken SaverCryptInit(char *key)
+{
+    MemHandle mh;
+    SaverCryptMachine *m;
+    word i;
+
+    mh = MemAlloc(sizeof(SaverCryptMachine), HF_SWAPABLE, HAF_ZERO_INIT);
+    if (!mh)
+	return 0;
+    m = MemLock(mh);
+    SaverCryptCreateKey(m, key);
+    for (i = 0; i < SAVER_CRYPT_ROTOR_SIZE; i++)
+	m->SCM_t1[i] = m->SCM_deck[i] = (byte) i;
+    SaverCryptMangle1stAnd3dRotors(m);
+    for (i = 0; i < SAVER_CRYPT_ROTOR_SIZE; i++)
+	m->SCM_t2[m->SCM_t1[i]] = (byte) i;
+    MemUnlock(mh);
+    return mh;
+}
+
+/***********************************************************************
+ *		SaverCryptEncrypt
+ ***********************************************************************
+ * SYNOPSIS:	Encrypt (or decrypt: it is its own inverse) the text in
+ *		place.
+ ***********************************************************************/
+void SaverCryptEncrypt(char *text, word numChars, EncryptionMachineToken emt)
+{
+    SaverCryptMachine *m = MemLock(emt);
+    word n1 = 0, n2 = 0;
+    byte c;
+
+    for (; numChars; numChars--, text++) {
+	c = m->SCM_t1[(byte) ((byte) *text + n1)];
+	c = m->SCM_t3[(byte) (c + n2)];
+	c = m->SCM_t2[(byte) (c - n2)];
+	*text = (char) (byte) (c - n1);
+	n1 = (n1 + 1) & 0xff;
+	if (n1 == 0)
+	    n2 = (n2 + 1) & 0xff;
+    }
+    MemUnlock(emt);
+}
+
+void SaverCryptDecrypt(char *text, word numChars, EncryptionMachineToken emt)
+{
+    SaverCryptEncrypt(text, numChars, emt);
+}
+
+/***********************************************************************
+ *		SaverCryptEnd
+ ***********************************************************************
+ * SYNOPSIS:	Free the machine.
+ ***********************************************************************/
+void SaverCryptEnd(EncryptionMachineToken emt)
+{
+    if (emt)
+	MemFree(emt);
+}

@@ -340,8 +340,28 @@ geos_add_test(library.config test_config DISPLAY)
 geos_test_program(test_pref_mod
                   EMBED ui motif hostvid vidmem styles text ruler color
                         config pfmbtest ansic math berkeley stream serial
-                        parallel prefcomp prefvid prefmous prefbg)
+                        parallel prefcomp prefvid prefmous prefbg
+                        preflo saver svtest)
 geos_add_test(library.pref.prefcomp test_pref_mod DISPLAY prefcomp)
 geos_add_test(library.pref.prefvid test_pref_mod DISPLAY prefvid)
 geos_add_test(library.pref.prefmous test_pref_mod DISPLAY prefmous)
 geos_add_test(library.pref.prefbg test_pref_mod DISPLAY prefbg)
+geos_add_test(library.pref.preflo test_pref_mod DISPLAY preflo)
+# The screen saver library (saver.geo) and the way savers start: the UI
+# turns the input manager's screen saver on ([ui] screenBlanker), the
+# Lights Out Launcher (lol.geo) starts Geode/svtest.goc, a saver on the
+# library, as the master saver; saved, drawn in, woken, locked and
+# unlocked with the password.
+geos_test_program(test_saver
+                  EMBED ui motif hostvid vidmem styles text ruler color
+                        ansic math berkeley saver lol svtest)
+geos_add_test(library.saver test_saver DISPLAY)
+# The parental control library (parentc.geo) and the KidGuard module
+# (SYSTEM/PREF/prefpntc.geo): Geode/pctest.goc works the library's
+# routines and dialogs, or brings the module up as PrefMgr does; the
+# test answers the dialogs (UserDoDialog) from its own thread.
+geos_test_program(test_parentc
+                  EMBED ui motif hostvid vidmem styles text ruler color
+                        config parentc pctest ansic math berkeley prefpntc)
+geos_add_test(library.parentc test_parentc DISPLAY lib)
+geos_add_test(library.pref.prefpntc test_parentc DISPLAY prefpntc)

@@ -1,0 +1,291 @@
+/***********************************************************************
+ * setupVideo.goc -- after setupVideo.asm: the video step of setup: the
+ * corner arrows of the first test screen, the color boxes (or the
+ * gradient bars) of the color test, the test's end, the revert to the
+ * old video setting and the choice of a new one (a restart).
+ *
+ * Port32: the video driver list may be empty (no device tables yet,
+ * ABI.md 13cl): no choice is made then.  SST_RESTART returns at once
+ * in the C kernel, as the asm's "can't restart" case.
+ * Port32/ABI.md 13cq.
+ ***********************************************************************/
+@include "setupInt.goh"
+@include "setupObjs.goh"
+
+static const char setupCategory[] = "setup";
+static const char spuiKey[] = "spui";
+
+/* the four corners' polygons (setupVariable.def) */
+static CornerPolyStruct cornerTopR, cornerTopL, cornerBotR, cornerBotL;
+
+#define SET(c, n, x, y) \
+    ((c).CPS_points[(n) - 1].P_x = (x), (c).CPS_points[(n) - 1].P_y = (y))
+
+/* SetupDrawArrow: a polygon filled white and outlined in black */
+static void
+SetupDrawArrow(GStateHandle gs, CornerPolyStruct *c)
+{
+    GrSetAreaColor(gs, CF_INDEX, C_WHITE, 0, 0);
+    GrFillPolygon(gs, WINDING, c->CPS_points, CORNER_POLY_POINTS);
+    GrSetLineColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    GrDrawPolygon(gs, c->CPS_points, CORNER_POLY_POINTS);
+}
+
+/*
+ * SetupDrawCornerArrows: the arrows into the four corners of the
+ * screen (the first video test screen's extra drawing), the asm's
+ * coordinates point by point
+ */
+void
+SetupDrawCornerArrows(GStateHandle gs)
+{
+    const sword w = CORNER_POLY_W, h = CORNER_POLY_H;
+    const sword t = CORNER_POLY_THICKNESS;
+    sword sw = (sword) screenW, sh = (sword) screenH;
+    sword x;
+
+    SET(cornerTopL, 1, 0, 0);
+    SET(cornerTopL, 2, w, 0);
+    SET(cornerTopL, 3, w, t);
+    SET(cornerTopL, 4, t * 2, t);
+    SET(cornerTopL, 5, w, h - t);
+    SET(cornerTopL, 6, w - t, h);
+    SET(cornerTopL, 7, t, t * 2);
+    SET(cornerTopL, 8, t, h);
+    SET(cornerTopL, 9, 0, h);
+
+    SET(cornerBotL, 1, 0, sh - h);
+    SET(cornerBotL, 2, t, sh - h);
+    SET(cornerBotL, 3, t, sh - t * 2);
+    SET(cornerBotL, 4, w - t, sh - h);
+    SET(cornerBotL, 5, w, sh - h + t);
+    SET(cornerBotL, 6, t * 2, sh - t);
+    SET(cornerBotL, 7, w, sh - t);
+    SET(cornerBotL, 8, w, sh);
+    SET(cornerBotL, 9, 0, sh);
+
+    x = sw - w;
+    SET(cornerTopR, 1, x, 0);
+    SET(cornerTopR, 2, sw, 0);
+    SET(cornerTopR, 3, sw, h);
+    SET(cornerTopR, 4, sw - t - 1, h);
+    SET(cornerTopR, 5, sw - t - 1, t * 2);
+    SET(cornerTopR, 6, x + t, h);
+    SET(cornerTopR, 7, x, h - t);
+    SET(cornerTopR, 8, sw - t * 2, t);
+    SET(cornerTopR, 9, x, t);
+
+    SET(cornerBotR, 1, x + t, sh - h);
+    SET(cornerBotR, 2, sw - t - 1, sh - t - t);
+    SET(cornerBotR, 3, sw - t - 1, sh - h);
+    SET(cornerBotR, 4, sw, sh - h);
+    SET(cornerBotR, 5, sw, sh);
+    SET(cornerBotR, 6, x, sh);
+    SET(cornerBotR, 7, x, sh - t);
+    SET(cornerBotR, 8, sw - t * 2, sh - t);
+    SET(cornerBotR, 9, x, sh - h + t);
+
+    SetupDrawArrow(gs, &cornerTopL);
+    SetupDrawArrow(gs, &cornerBotL);
+    SetupDrawArrow(gs, &cornerTopR);
+    SetupDrawArrow(gs, &cornerBotR);
+}
+
+/* the instance of the color box's own master part (a master class, as
+ * the asm's: not in the generic part) */
+#define SCBDeref(o) \
+    ((SetupColorBoxInstance *) \
+     ObjDeref((o), word_offsetof(SetupColorBoxBase, SetupColorBox_offset)))
+
+/*
+ * SCBSpecBuild -- MSG_SPEC_BUILD: half the screen wide, an eighth of
+ * it high (even), for two rows of eight boxes
+ */
+@extern method SetupColorBoxClass, MSG_SPEC_BUILD
+{
+    word width, height;
+
+    @callsuper();
+    width = screenW / 2;
+    height = (screenH / 8) & 0xfffe;
+    @call oself::MSG_VIS_SET_SIZE(width, height);
+    ((VisInstance *) ObjDerefVis(oself))->VI_geoAttrs |=
+	VGA_ONLY_RECALC_SIZE_WHEN_INVALID | VGA_USE_VIS_SET_POSITION;
+    pself = SCBDeref(oself);
+    pself->SCBI_boxWidth = width / 8;
+    pself->SCBI_boxHeight = height / 2;
+}
+
+/* SCBDrawRow: eight boxes of the colors from color on */
+static void
+SCBDrawRow(optr oself, GStateHandle gs, sword x, sword y, Color color)
+{
+    SetupColorBoxInstance *pself = SCBDeref(oself);
+    VisInstance *vis = ObjDerefVis(oself);
+    int i;
+
+    x += vis->VI_bounds.R_left;
+    y += vis->VI_bounds.R_top;
+    for (i = 0; i < 8; i++, color++) {
+	GrSetAreaColor(gs, CF_INDEX, color, 0, 0);
+	GrFillRect(gs, x, y, x + pself->SCBI_boxWidth,
+		   y + pself->SCBI_boxHeight);
+	x += pself->SCBI_boxWidth;
+    }
+}
+
+/* the width of a bar of the gradient */
+#define BAR_SIZE	2
+
+/*
+ * SCBDrawColorBar: a bar of 128 steps (256 points wide, centered) from
+ * black up the color(s) of mask (1 red, 2 green, 4 blue), height high
+ */
+static void
+SCBDrawColorBar(optr oself, GStateHandle gs, sword y, sword height,
+		int mask)
+{
+    VisInstance *vis = ObjDerefVis(oself);
+    byte r = 0, g = 0, b = 0;
+    sword x;
+    int step;
+
+    y += vis->VI_bounds.R_top;
+    x = (vis->VI_bounds.R_right - vis->VI_bounds.R_left - 256) / 2 +
+	vis->VI_bounds.R_left;
+    for (step = 0; step < 256 / BAR_SIZE; step++) {
+	GrSetAreaColor(gs, CF_RGB, r, g, b);
+	GrFillRect(gs, x, y, x + BAR_SIZE, y + height);
+	x += BAR_SIZE;
+	if (mask & 1) r += BAR_SIZE;
+	if (mask & 2) g += BAR_SIZE;
+	if (mask & 4) b += BAR_SIZE;
+    }
+}
+
+/* SCBDraw -- MSG_VIS_DRAW: the boxes and a frame, or the bars */
+@extern method SetupColorBoxClass, MSG_VIS_DRAW
+{
+    VisInstance *vis;
+    sword half;
+
+    (void) drawFlags;
+    GrSaveState(gstate);
+    if (pself->SCBI_isGradient) {
+	half = pself->SCBI_boxHeight / 2;
+	SCBDrawColorBar(oself, gstate, 0, half, 1);
+	SCBDrawColorBar(oself, gstate, half, half, 2);
+	SCBDrawColorBar(oself, gstate, half * 2, half, 4);
+	SCBDrawColorBar(oself, gstate, half * 3, half, 7);
+    } else {
+	SCBDrawRow(oself, gstate, 0, 0, C_BLACK);
+	pself = SCBDeref(oself);
+	SCBDrawRow(oself, gstate, 0, pself->SCBI_boxHeight, C_DARK_GREY);
+	GrSetLineColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+	vis = ObjDerefVis(oself);
+	GrDrawRect(gstate, vis->VI_bounds.R_left, vis->VI_bounds.R_top,
+		   vis->VI_bounds.R_right, vis->VI_bounds.R_bottom);
+    }
+    GrRestoreState(gstate);
+}
+
+/*
+ * MSG_SETUP_SHOW_COLOR_SCREEN_IF_APPROPRIATE: the color test (with the
+ * gradient from 256 colors up); on a monochrome screen the video test
+ * is done
+ */
+@extern method SetupClass, MSG_SETUP_SHOW_COLOR_SCREEN_IF_APPROPRIATE
+{
+    byte fmt = defaultVideo ?
+	(defaultVideo->VDI_bmFormat & BMT_FORMAT) : BMF_4BIT;
+
+    if (fmt >= BMF_8BIT) {
+	@send GradientText::MSG_GEN_SET_USABLE(VUM_NOW);
+	@send GradientBox::MSG_GEN_SET_USABLE(VUM_NOW);
+    } else if (fmt == BMF_MONO) {
+	@send oself::MSG_SETUP_VIDEO_TEST_COMPLETE();
+	return;
+    }
+    @send ColorTestScreen::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/*
+ * MSG_SETUP_VIDEO_TEST_COMPLETE: after a change from setup's own video
+ * screen the whole setup goes on; after one from Preferences or the
+ * screen's F10, setup is done; else on to the mouse ("[setup] spui"
+ * chose the interface screen once: both ways lead to the mouse now)
+ */
+@extern method SetupClass, MSG_SETUP_VIDEO_TEST_COMPLETE
+{
+    Boolean spui = TRUE;
+
+    (void) oself;
+    if (mode == MODE_AFTER_VIDEO_CHANGE) {
+	SetupSetRestartMode(MODE_FULL_SETUP);
+    }
+    if (mode == MODE_AFTER_PM_VIDEO_CHANGE ||
+	mode == MODE_AFTER_SETUP_VIDEO_CHANGE) {
+	SetupComplete(@VideoDoneText);
+	return;
+    }
+    (void) InitFileReadBoolean(setupCategory, spuiKey, &spui);
+    @send MouseSelectScreen::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/*
+ * MSG_SETUP_REVERT_VIDEO: the old video setting back and the system
+ * restarted (after Preferences' change setup does not run again)
+ */
+@extern method SetupClass, MSG_SETUP_REVERT_VIDEO
+{
+    (void) oself;
+    PrefRestoreVideo();
+    if (mode == MODE_AFTER_PM_VIDEO_CHANGE) {
+	SetupClearContinueSetup();
+    } else {
+	SetupSetRestartMode(MODE_FULL_SETUP);
+    }
+    SysShutdown(SST_RESTART);
+}
+
+/*
+ * MSG_SETUP_VIDEO_SELECTED: the chosen device tested (its driver
+ * loaded); if it may be there, the restart screen
+ */
+@extern method SetupClass, MSG_SETUP_VIDEO_SELECTED
+{
+    word sel = GetEntryPos(@VideoSelectList);
+    word result;
+
+    (void) oself;
+    if (sel == GIGS_NONE) {
+	return;
+    }
+    videoDeviceNum = sel;
+    if (PrefTestVideoDevice(@VideoSelectList, &result)) {
+	MyError(result ? @cantLoadVidDriver : @noSuchDisplay);
+	return;
+    }
+    if (mode == MODE_FULL_SETUP || mode == MODE_AFTER_VIDEO_CHANGE) {
+	@send VideoRestartContinueText_FullSetup::MSG_GEN_SET_USABLE(VUM_NOW);
+    } else {
+	@send VideoRestartContinueText_PMVideo::MSG_GEN_SET_USABLE(VUM_NOW);
+    }
+    @send VideoRestartScreen::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/*
+ * MSG_SETUP_RESTART_FOR_VIDEO: the video setting saved (for the
+ * revert), the chosen one written and the system restarted, to come
+ * back to the test of the new setting
+ */
+@extern method SetupClass, MSG_SETUP_RESTART_FOR_VIDEO
+{
+    (void) oself;
+    PrefSaveVideo();
+    @call VideoSelectList::MSG_META_SAVE_OPTIONS();
+    if (mode != MODE_AFTER_PM_VIDEO_CHANGE) {
+	SetupSetRestartMode(MODE_AFTER_VIDEO_CHANGE);
+    }
+    SysShutdown(SST_RESTART);
+}

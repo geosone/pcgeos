@@ -173,6 +173,9 @@ geos_geode(cfgtest GP cfgtest.gp GOC cfgtest.goc)
 # SYSTEM/PREF loaded as PrefMgr does (video, mouse, lights out, computer,
 # background)
 geos_geode(pfmbtest GP pfmbtest.gp GOC pfmbtest.goc)
+# the saver of library.saver: a SaverApplicationClass that draws with the
+# saver library's helpers (SYSTEM/SAVERS, token "SSAV")
+geos_geode(svtest GP svtest.gp GOC svtest.goc)
 # the flow object between the input manager and two geodes
 geos_geode(uiflow GP uiflow.gp GOC uiflow.goc)
 # the generic classes, built by a specific UI library of the test
@@ -214,6 +217,10 @@ geos_geode(pmctest GP pmctest.gp GOC pmctest.goc)
 # the application of library.pref.configui: the Configure UI module of
 # SYSTEM/PREF loaded as PrefMgr does, its dialog worked
 geos_geode(cfuitest GP cfuitest.gp GOC cfuitest.goc)
+# the application of library.parentc and library.pref.prefpntc: the
+# parental control library's routines and dialogs, the KidGuard module of
+# SYSTEM/PREF loaded as PrefMgr does
+geos_geode(pctest GP pctest.gp GOC pctest.goc)
 # the driver of app.prefmgr, as tetest the Text File Editor's: the
 # Preferences manager's objects (prefmgr32) and the keyboard module's
 # (prefkbd32)
@@ -225,4 +232,11 @@ if(TARGET geode_prefmgr AND TARGET geode_prefkbd)
                       ${CMAKE_BINARY_DIR}/Appl/Preferences/PrefMgr/goc/prefmgr32
                       ${CMAKE_BINARY_DIR}/Library/Pref/Prefkbd/goc/prefkbd32)
   add_dependencies(geode_pmtest geode_prefmgr geode_prefkbd)
+endif()
+# the driver of app.setup: reads the Graphical Setup's screens
+# (setup32) while the test presses the keys
+if(TARGET geode_setup)
+  geos_geode(sutest GP sutest.gp GOC sutest.goc
+             INCLUDES ${CMAKE_BINARY_DIR}/Appl/Preferences/Setup/goc/setup32)
+  add_dependencies(geode_sutest geode_setup)
 endif()

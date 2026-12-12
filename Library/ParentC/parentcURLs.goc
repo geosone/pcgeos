@@ -1,0 +1,365 @@
+/***********************************************************************
+ * parentcURLs.goc -- the permissible web sites (parentcURLs.asm): a VM
+ * file of PRIVDATA (pctrl.vm), its map block's huge array of URLs
+ * (variable sized, without a null, sorted without regard to case), the
+ * fixed sites of the ini file ("[PCtrl] FS") always in it; the list
+ * that shows them and the texts that edit them.
+ * Port32/ABI.md 13cp.
+ ***********************************************************************/
+@include "parentcInt.goh"
+@include "parentcObjs.goh"
+
+static word pcRefCount;		/* ParentalControlEnsureOpenData's */
+static VMFileHandle pcFile;	/* the file */
+static VMBlockHandle varHandle;	/* its huge array */
+
+static const char pcName[] = "pctrl.vm";
+static const char pcKey[] = "FS";
+
+/* PCAddFixedSites: the ini file's fixed sites stored */
+static void PCAddFixedSites(void)
+{
+    MemHandle mh;
+    word size;
+
+    if (InitFileReadStringBlock(pcCategory, pcKey, &mh, 0, &size) || !mh)
+	return;
+    (void) ParseWebSiteList(MemLock(mh));
+    MemFree(mh);
+}
+
+/*
+ * ParentalControlEnsureOpenData (PCEnsureOpenData): the file open (made
+ * with its array if there is none; one that is no VM file deleted and
+ * made anew), owned by the library; the fixed sites added
+ */
+void _pascal ParentalControlEnsureOpenData(void)
+{
+    VMFileHandle fh;
+    VMBlockHandle map;
+    MemHandle mh;
+    PCMapBlock *mb;
+    word tries;
+
+    pcRefCount++;
+    if (!pcFile) {
+	FilePushDir();
+	FileSetStandardPath(SP_PRIVATE_DATA);
+	/* asm: deleted and tried again on any error, without end; once
+	 * here.  (Port32's VMOpen answers VM_OPEN_OK_READ_WRITE_NOT_SHARED
+	 * where the asm looked for VM_OPEN_OK_BLOCK_LEVEL.)  The asm set
+	 * PRIVDATA without FilePushDir. */
+	for (tries = 0, fh = 0; !fh && tries < 2; tries++) {
+	    fh = VMOpen((char *) pcName,
+			VMAF_USE_BLOCK_LEVEL_SYNCHRONIZATION |
+			VMAF_FORCE_DENY_WRITE, VMO_CREATE, 0);
+	    if (!fh)
+		(void) FileDelete(pcName);
+	}
+	FilePopDir();
+	if (!fh) {
+	    PCAddFixedSites();
+	    return;
+	}
+	HandleModifyOwner(fh, GeodeGetCodeProcessHandle());
+	pcFile = fh;
+	map = VMGetMapBlock(fh);
+	if (ThreadGetError() == VM_CREATE_OK || !map) {
+	    varHandle = HugeArrayCreate(fh, 0, 0);
+	    map = VMAlloc(fh, sizeof(PCMapBlock), PC_MAP_BLOCK);
+	    VMSetMapBlock(fh, map);
+	    mb = VMLock(fh, map, &mh);
+	    mb->PCMB_hugeArray = varHandle;
+	    VMDirty(mh);
+	    VMUnlock(mh);
+	}
+    }
+    if (!varHandle && (map = VMGetMapBlock(pcFile)) != 0) {
+	mb = VMLock(pcFile, map, &mh);
+	varHandle = mb->PCMB_hugeArray;
+	VMUnlock(mh);
+    }
+    PCAddFixedSites();
+}
+
+/* ParentalControlCloseData (PCCloseData): the file closed by the last
+ * of those that opened it */
+void _pascal ParentalControlCloseData(void)
+{
+    if (pcRefCount)
+	pcRefCount--;
+    if (pcRefCount || !pcFile || !varHandle)
+	return;
+    (void) VMClose(pcFile, TRUE);
+    varHandle = 0;
+    pcFile = 0;
+}
+
+/* PCDataGetCount: the number of URLs */
+dword PCDataGetCount(void)
+{
+    if (!pcFile || !varHandle)
+	return 0;
+    return HugeArrayGetCount(pcFile, varHandle);
+}
+
+/*
+ * ParentalControlDeleteURL (PCDataDeleteItem): the URL at this position
+ * deleted (a fixed site comes back); TRUE if the file is open
+ */
+Boolean _pascal ParentalControlDeleteURL(word url)
+{
+    if (!pcFile || !varHandle)
+	return FALSE;
+    /* (asm: any position; one past the end deletes nothing here) */
+    if (url < PCDataGetCount())
+	HugeArrayDelete(pcFile, varHandle, 1, url);
+    PCAddFixedSites();
+    return TRUE;
+}
+
+/*
+ * CmpStringsWithLength: an element (s1, l1 characters) against a
+ * string (s2, l2), without regard to case, the shorter the smaller when
+ * one begins the other
+ */
+static sword CmpStringsWithLength(const char *s1, word l1, const char *s2,
+				  word l2)
+{
+    sword r = LocalCmpStringsNoCase(s1, s2, l1 < l2 ? l1 : l2);
+
+    if (r || l1 == l2)
+	return r;
+    return l1 < l2 ? -1 : 1;
+}
+
+/* the element against the string */
+static sword CmpElement(dword n, const char *s, word len)
+{
+    void *p;
+    word size;
+    sword r;
+
+    (void) HugeArrayLock(pcFile, varHandle, n, &p, &size);
+    r = CmpStringsWithLength(p, size, s, len);
+    HugeArrayUnlock(p);
+    return r;
+}
+
+/*
+ * HugeArrayBinarySearchNotNullTerm: TRUE if the URL is there (*pos its
+ * position), else FALSE and *pos where it goes (-1: at the end)
+ */
+static Boolean BinarySearch(const char *s, word len, dword *pos)
+{
+    dword count = HugeArrayGetCount(pcFile, varHandle);
+    dword first, last, mid;
+    sword r;
+
+    if (!count) {
+	*pos = (dword) -1;
+	return FALSE;
+    }
+    last = count - 1;
+    r = CmpElement(0, s, len);
+    if (!r) {
+	*pos = 0;
+	return TRUE;
+    }
+    if (r > 0) {
+	*pos = 0;
+	return FALSE;
+    }
+    r = CmpElement(last, s, len);
+    if (!r) {
+	*pos = last;
+	return TRUE;
+    }
+    if (r < 0) {
+	*pos = (dword) -1;
+	return FALSE;
+    }
+    first = 0;
+    while (last - first != 1) {
+	mid = (first + last) / 2;
+	r = CmpElement(mid, s, len);
+	if (!r) {
+	    *pos = mid;
+	    return TRUE;
+	}
+	if (r < 0)
+	    first = mid;
+	else
+	    last = mid;
+    }
+    *pos = last;
+    return FALSE;
+}
+
+/*
+ * ParentalControlStoreURL (PCStoreURLs): the URL from url to urlEnd
+ * stored in its place; FALSE if it is there already or the file is not
+ * open
+ */
+Boolean _pascal ParentalControlStoreURL(char *url, char *urlEnd)
+{
+    word len = (word) (urlEnd - url);
+    dword pos;
+
+    if (!pcFile || !varHandle)
+	return FALSE;
+    if (BinarySearch(url, len, &pos))
+	return FALSE;
+    HugeArrayInsert(pcFile, varHandle, len, pos, url);
+    return TRUE;
+}
+
+/*
+ * ParentalControlFindURL (PCFindURL): TRUE if the URL is there, *position
+ * its position; else *position where it would go (-1: at the end)
+ */
+Boolean _pascal ParentalControlFindURL(char *url, char *urlEnd,
+				       dword *position)
+{
+    dword pos = 0;
+    Boolean found = FALSE;
+
+    if (pcFile && varHandle)
+	found = BinarySearch(url, (word) (urlEnd - url), &pos);
+    *position = pos;
+    return found;
+}
+
+/* the object chunk in this object's block */
+#define BOBJ(o)		ConstructOptr(OptrToHandle(oself), OptrToChunk(o))
+
+/* MSG_WWW_LIST_MONIKER_QUERY: an item's text, the URL */
+@extern method WWWDynamicListClass, MSG_WWW_LIST_MONIKER_QUERY
+{
+    char buf[256];
+    void *p;
+    word size;
+
+    (void) pself;
+    (void) list;
+    if (!pcFile || !varHandle || item >= PCDataGetCount())
+	return;
+    (void) HugeArrayLock(pcFile, varHandle, item, &p, &size);
+    /* (asm: a null written into the array after the element, put back
+     * after) */
+    if (size >= sizeof(buf))
+	size = sizeof(buf) - 1;
+    memcpy(buf, p, size);
+    buf[size] = 0;
+    HugeArrayUnlock(p);
+    @call BOBJ(@PermissibleList)::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(
+	item, buf);
+}
+
+/* MSG_VIS_OPEN: the file's URLs added to the list */
+@extern method WWWDynamicListClass, MSG_VIS_OPEN
+{
+    (void) pself;
+    @callsuper();
+    if (!pcFile || !varHandle)
+	return;
+    @call oself::MSG_GEN_DYNAMIC_LIST_ADD_ITEMS(GDLP_FIRST,
+						(word) PCDataGetCount());
+}
+
+/*
+ * ScanFixedList: the URL (s, len characters) one of the ini file's
+ * fixed sites
+ */
+static Boolean ScanFixedList(const char *sel, word selLen)
+{
+    MemHandle mh;
+    word size;
+    char *s, *start = NULL;
+    Boolean found = FALSE;
+
+    if (InitFileReadStringBlock(pcCategory, pcKey, &mh, 0, &size) || !mh)
+	return FALSE;
+    for (s = MemLock(mh); ; s++) {
+	if (*s == C_SPACE || *s == C_TAB || *s == C_CR || *s == C_LF ||
+	    *s == C_NULL || *s == ',' || *s == ';') {
+	    if (start && !CmpStringsWithLength(start, (word) (s - start),
+					       sel, selLen)) {
+		found = TRUE;
+		break;
+	    }
+	    start = NULL;
+	} else if (!start)
+	    start = s;
+	if (!*s)
+	    break;
+    }
+    MemFree(mh);
+    return found;
+}
+
+/*
+ * MSG_GEN_ITEM_GROUP_MAKE_ITEM_VISIBLE: Modify and Delete enabled for
+ * the selected URL unless it is a fixed site
+ */
+@extern method WWWDynamicListClass, MSG_GEN_ITEM_GROUP_MAKE_ITEM_VISIBLE
+{
+    word sel;
+    Boolean fixed = FALSE;
+    void *p;
+    word size;
+
+    (void) pself;
+    @callsuper();
+    sel = @call oself::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (pcFile && varHandle) {
+	/* asm: no selection locked as element 0xffff; none here is as a
+	 * fixed site (nothing to modify or delete) */
+	if (sel == GIGS_NONE || sel >= PCDataGetCount())
+	    fixed = TRUE;
+	else {
+	    (void) HugeArrayLock(pcFile, varHandle, sel, &p, &size);
+	    fixed = ScanFixedList(p, size);
+	    HugeArrayUnlock(p);
+	}
+    }
+    if (fixed) {
+	@call BOBJ(@ModifyButton)::MSG_GEN_SET_NOT_ENABLED(
+	    VUM_DELAYED_VIA_UI_QUEUE);
+	@call BOBJ(@DeleteButton)::MSG_GEN_SET_NOT_ENABLED(
+	    VUM_DELAYED_VIA_UI_QUEUE);
+    } else {
+	@call BOBJ(@ModifyButton)::MSG_GEN_SET_ENABLED(
+	    VUM_DELAYED_VIA_UI_QUEUE);
+	@call BOBJ(@DeleteButton)::MSG_GEN_SET_ENABLED(
+	    VUM_DELAYED_VIA_UI_QUEUE);
+    }
+}
+
+/* ModifyPrefText MSG_VIS_OPEN: the selected URL to edit, selected */
+@extern method ModifyPrefTextClass, MSG_VIS_OPEN
+{
+    word sel;
+    void *p;
+    word size;
+
+    (void) pself;
+    @callsuper();
+    sel = @call BOBJ(@PermissibleList)::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (sel == GIGS_NONE || !pcFile || !varHandle ||
+	sel >= PCDataGetCount())
+	return;
+    (void) HugeArrayLock(pcFile, varHandle, sel, &p, &size);
+    @call BOBJ(@PermissionModifyInput)::MSG_VIS_TEXT_REPLACE_ALL_PTR(p,
+								    size);
+    HugeArrayUnlock(p);
+    @call BOBJ(@PermissionModifyInput)::MSG_VIS_TEXT_SELECT_ALL();
+}
+
+/* WWWSiteText MSG_VIS_OPEN: empty */
+@extern method WWWSiteTextClass, MSG_VIS_OPEN
+{
+    (void) pself;
+    @callsuper();
+    @call oself::MSG_VIS_TEXT_DELETE_ALL();
+}

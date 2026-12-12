@@ -346,7 +346,7 @@ GEOS_DOS16_SIZE(VisTextCharAttr, 38);
 			    bgColor, bgInfo, bgGreen, bgGrayScreen, \
 			    bgPattern, reserved) \
     { { { { (ref), (refHigh) } }, (style) }, (font), { (frac), (size) }, \
-      (textStyles), { (color), (info), (green), 0 }, (trackKerning), \
+      (textStyles + 0), { (color), (info), (green), 0 }, (trackKerning), \
       (weight), (width), (extStyles + 0), (grayScreen), { 0, 0 }, \
       { (bgColor), (bgInfo), (bgGreen), 0 }, (bgGrayScreen), { 0, 0 }, \
       { 0 } }

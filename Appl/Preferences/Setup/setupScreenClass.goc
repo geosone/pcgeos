@@ -1,0 +1,217 @@
+/***********************************************************************
+ * setupScreenClass.goc -- after setupScreenClass.asm: SetupScreenClass,
+ * the full-screen dialog of each step of setup.  It takes the keys
+ * (ENTER, ESC, F10, F3) for its actions, sends an action when it comes
+ * up, marks the application busy while the screens change and adds
+ * the instructions its flags name (copied from ScreenTemplates).
+ *
+ * Built without GPC_VERSION: no Y key and no F12 revert key.
+ * Port32/ABI.md 13cq.
+ ***********************************************************************/
+@include "setupInt.goh"
+@include "setupObjs.goh"
+
+/* the screens up (the last one stays up) */
+static word numOnScreen = 0;
+
+/* the templates of the instructions, by SSInstructions bit, the high
+ * bit first */
+static optr
+SetupScreenInstruction(int i)
+{
+    switch (i) {
+    case 0: return @promptCR;		/* SSI_ENTER_TO_CONTINUE */
+    case 1: return @promptEscPrev;	/* SSI_ESC_TO_RETURN_TO_PREV */
+    case 2: return @promptSelVideo;	/* SSI_F10_TO_CHANGE_VIDEO */
+    case 3: return @promptRevVideo;	/* SSI_F10_TO_REVERT_VIDEO */
+    case 4: return @promptSelMouse;	/* SSI_F10_TO_CHANGE_MOUSE */
+    case 5: return @promptSelPrinter;	/* SSI_F10_TO_CHANGE_PRINTER */
+    case 6: return @promptEscEnterLater; /* SSI_ESC_TO_ENTER_LATER */
+    default: return @promptExit;	/* SSI_F3_TO_EXIT_TO_DOS */
+    }
+}
+
+/* SSCallAction: an action sent (at once if its object runs here) */
+static void
+SSCallAction(optr od, Message msg)
+{
+    if (!od || !msg) {
+	return;
+    }
+    if (OptrToHandle(od) != GeodeGetProcessHandle() &&
+	ObjTestIfObjBlockRunByCurThread(OptrToHandle(od))) {
+	@call od::{MSG_META_DUMMY} msg();
+    } else {
+	@send od::{MSG_META_DUMMY} msg();
+    }
+}
+
+/* MSG_SETUP_SCREEN_DISMISS: down, unless it is the only one up */
+@extern method SetupScreenClass, MSG_SETUP_SCREEN_DISMISS
+{
+    if (--numOnScreen == 0) {
+	numOnScreen++;
+	return;
+    }
+    pself->SSI_flags &= ~SSF_ON_SCREEN;
+    (void) @call oself::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+/* ENTER: the enter action, unless the screens are changing */
+@extern method SetupScreenClass, MSG_GEN_ACTIVATE_INTERACTION_DEFAULT
+{
+    if (pself->SSI_flags & SSF_CHANGING_SCREENS) {
+	UserStandardSound(SST_NO_INPUT);
+	return TRUE;
+    }
+    SSCallAction(pself->SSI_enterActionOD, pself->SSI_enterActionMsg);
+    return TRUE;
+}
+
+/*
+ * MSG_GEN_INTERACTION_INITIATE: the application marked busy, then the
+ * screen put up through the queue (the specific UI changes the pointer
+ * first)
+ */
+@extern method SetupScreenClass, MSG_GEN_INTERACTION_INITIATE
+{
+    if (!(pself->SSI_flags & SSF_ON_SCREEN)) {
+	numOnScreen++;
+	pself->SSI_flags |= SSF_ON_SCREEN;
+    }
+    @call oself::MSG_SETUP_SCREEN_CHANGE_START();
+    @send, forceQueue oself::MSG_SETUP_SCREEN_REAL_INITIATE_INTERACTION();
+}
+
+/* the initiate action, the screen up, the end of the change queued */
+@extern method SetupScreenClass, MSG_SETUP_SCREEN_REAL_INITIATE_INTERACTION
+{
+    SSCallAction(pself->SSI_initiateActionOD, pself->SSI_initiateActionMsg);
+    @callsuper oself::SetupScreenClass::MSG_GEN_INTERACTION_INITIATE();
+    @send, forceQueue oself::MSG_SETUP_SCREEN_CHANGE_IN_PROGRESS();
+}
+
+@extern method SetupScreenClass, MSG_SETUP_SCREEN_CHANGE_START
+{
+    if (!(pself->SSI_flags & SSF_CHANGING_SCREENS)) {
+	pself->SSI_flags |= SSF_CHANGING_SCREENS;
+	@call SetupApp::MSG_GEN_APPLICATION_MARK_APP_COMPLETELY_BUSY();
+    }
+}
+
+@extern method SetupScreenClass, MSG_SETUP_SCREEN_CHANGE_IN_PROGRESS
+{
+    (void) pself;
+    @send, forceQueue oself::MSG_SETUP_SCREEN_CHANGE_END();
+}
+
+@extern method SetupScreenClass, MSG_SETUP_SCREEN_CHANGE_END
+{
+    if (pself->SSI_flags & SSF_CHANGING_SCREENS) {
+	pself->SSI_flags &= ~SSF_CHANGING_SCREENS;
+	@call SetupApp::MSG_GEN_APPLICATION_MARK_APP_NOT_COMPLETELY_BUSY();
+    }
+}
+
+/*
+ * SetupScreenKey: a key (pressed, no modifier but shift) of the
+ * control set: ESC and F10 send their actions, F3 leaves the system.
+ * TRUE if taken.
+ */
+static Boolean
+SetupScreenKey(optr oself, word character, word flags)
+{
+    SetupScreenInstance *pself;
+    optr od;
+    Message msg;
+
+    if ((flags & CF_RELEASE) ||
+	((flags >> 8) & ~(SS_LSHIFT | SS_RSHIFT)) ||
+	(character >> 8) != CS_CONTROL) {
+	return FALSE;
+    }
+    pself = ObjDerefGen(oself);
+    switch (character & 0xff) {
+    case VC_ESCAPE:
+	od = pself->SSI_escapeActionOD;
+	msg = pself->SSI_escapeActionMsg;
+	break;
+    case VC_F10:
+	od = pself->SSI_f10ActionOD;
+	msg = pself->SSI_f10ActionMsg;
+	break;
+    case VC_F3:
+	SysShutdown(SST_CLEAN_FORCED);
+	return TRUE;
+    default:
+	return FALSE;
+    }
+    if (pself->SSI_flags & SSF_CHANGING_SCREENS) {
+	/* (not taken, as the asm: the carry clear) */
+	UserStandardSound(SST_NO_INPUT);
+	return FALSE;
+    }
+    SSCallAction(od, msg);
+    return TRUE;
+}
+
+@extern method SetupScreenClass, MSG_META_FUP_KBD_CHAR
+{
+    (void) pself;
+    if (SetupScreenKey(oself, character, flags)) {
+	return TRUE;
+    }
+    if (flags & CF_RELEASE) {
+	return FALSE;		/* (the asm: done, nothing sent on) */
+    }
+    return @callsuper();
+}
+
+@extern method SetupScreenClass, MSG_GEN_FIND_KBD_ACCELERATOR
+{
+    (void) pself;
+    (void) toggleStateAndScanCode;
+    return SetupScreenKey(oself, charValue, charFlagsAndShiftState);
+}
+
+/* the screen drawn, then the screen's own drawing (the corner arrows) */
+@extern method SetupScreenClass, MSG_VIS_DRAW
+{
+    SetupExtraDraw *extra;
+
+    (void) pself;
+    @callsuper();
+    extra = ((SetupScreenInstance *) ObjDerefGen(oself))->SSI_extraDrawAction;
+    if (extra) {
+	extra(gstate);
+    }
+}
+
+/*
+ * MSG_SPEC_BUILD: a screen with instructions gets a space and the
+ * instruction box from ScreenTemplates, the box the instruction of
+ * each flag
+ */
+@extern method SetupScreenClass, MSG_SPEC_BUILD
+{
+    byte instr = pself->SSI_instructions;
+    MemHandle block = OptrToHandle(oself);
+    optr box;
+    int i;
+
+    if (instr) {
+	(void) @call SpaceBox::MSG_GEN_COPY_TREE(block, OptrToChunk(oself),
+						 CCF_MARK_DIRTY | CCO_LAST);
+	box = @call InstructionsBox::MSG_GEN_COPY_TREE(
+	    block, OptrToChunk(oself), CCF_MARK_DIRTY | CCO_LAST);
+	for (i = 0; i < SSI_NUM_INSTRUCTIONS; i++, instr <<= 1) {
+	    if (instr & 0x80) {
+		optr t = SetupScreenInstruction(i);
+
+		(void) @call t::MSG_GEN_COPY_TREE(block, OptrToChunk(box),
+						  CCF_MARK_DIRTY | CCO_LAST);
+	    }
+	}
+    }
+    @callsuper();
+}

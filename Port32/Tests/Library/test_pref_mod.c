@@ -30,7 +30,7 @@
     X(color) X(config) X(pfmbtest) X(ansic) X(math)
 #define PM_FILES(X) \
     X(stream) X(serial) X(parallel) X(prefcomp) X(prefvid) X(prefmous) \
-    X(prefbg)
+    X(prefbg) X(preflo) X(saver) X(svtest)
 #define PM_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 PM_EMBEDDED(PM_DECL)
@@ -208,7 +208,9 @@ int main(int argc, char **argv)
     Put("SYSTEM/VIDEO/vidmem.geo", vidmem_geode, vidmem_geode_size);
     Put("SYSTEM/VIDEO/hostvid.geo", hostvid_geode, hostvid_geode_size);
     Put("SYSTEM/MOUSE", NULL, 0);
+    Put("SYSTEM/SAVERS", NULL, 0);
 #define PM_PUT(n) Put(!strncmp(#n, "pref", 4) ? "SYSTEM/PREF/" #n ".geo" : \
+		      !strcmp(#n, "svtest") ? "SYSTEM/SAVERS/" #n ".geo" : \
 		      "SYSTEM/" #n ".geo", n##_geode, n##_geode_size);
     PM_FILES(PM_PUT)
     Put("PRIVDATA", NULL, 0);
@@ -293,6 +295,21 @@ int main(int argc, char **argv)
 	step(42);
 	printf("centered, applied: backgroundattr \"%s\", no background "
 	       "%u\n", st->PMS_text, V(0));
+    }
+
+    if (!strcmp(m, "preflo")) {
+	step(51);
+	printf("load: screen saving %u, %u savers listed, selected %u, "
+	       "\"%s\" minutes, password settable %u, network password "
+	       "%u\n", V(0), V(1), V(2), st->PMS_text, V(3), V(4));
+	step(52);
+	printf("saver 1, 5 minutes, applied: specific \"%s\", ini timeout "
+	       "%u, input manager %u, no enabled key %u\n", st->PMS_text,
+	       V(0), V(1), V(2));
+	step(53);
+	printf("password: confirm disabled %u, enabled after typing %u, "
+	       "saved %u bytes, encrypted as the library does %u\n", V(0),
+	       V(1), V(2), V(3));
     }
 
     /* 3. closed */

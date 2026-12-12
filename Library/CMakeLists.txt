@@ -28,6 +28,8 @@ add_subdirectory(Spreadsheet)
 add_subdirectory(Shell)
 add_subdirectory(FMTools)
 add_subdirectory(Breadbox)
+add_subdirectory(ParentC)
+add_subdirectory(Saver)
 add_subdirectory(Pref)
 
 # The pictures (cvtpcx, cmake/GeosCvtpcx.cmake) of the libraries not in

@@ -1,0 +1,686 @@
+/***********************************************************************
+ * saverApplication.goc -- saverApplication.asm in C: SaverApplication-
+ * Class, the application object of every saver.  Port32/ABI.md 13co.
+ *
+ * The master saver (ALB_extraData's SED_SAVER_ID 0: the one the "Lights
+ * Out Launcher" or Preferences started) installs itself with the input
+ * manager as the screen saver: after the delay the input manager sends
+ * it MSG_SAVER_APP_START, on input MSG_SAVER_APP_STOP.  It opens a
+ * window over the whole screen in its own layer, on top, with an
+ * invisible pointer, and hands it to the subclass with
+ * MSG_SAVER_APP_SET_WIN; the subclass draws until MSG_SAVER_APP_UNSET_WIN.
+ * It puts "Screen Saver" and "Security Lock" into the utilities panel
+ * of every express menu.  The password dialog is saverPassword.goc, the
+ * monitor that wakes it saverInput.goc.
+ ***********************************************************************/
+@include "saverInt.goh"
+@include "saverObjs.goh"
+
+@classdecl SaverApplicationClass;
+
+/* saverPassword.goc */
+@extern method SaverApplicationClass, MSG_SAVER_APP_LOCK_SCREEN;
+@extern method SaverApplicationClass, MSG_SAVER_APP_UNLOCK_SCREEN;
+@extern method SaverApplicationClass, MSG_SAVER_APP_CHECK_PASSWORD;
+
+/* saverStrings.goc */
+@extern chunk blankCursor;
+@extern visMoniker SaveScreenMoniker;
+@extern visMoniker LockScreenMoniker;
+
+/* the input manager's thread, as an object (its messages, im.h) */
+#define IM_OPTR		ConstructOptr(ImInfoInputProcess(), 0)
+
+/***********************************************************************
+ *		Express menus
+ ***********************************************************************/
+
+/*
+ * SACreateTrigger: ask for a trigger in the utilities panel of an
+ * express menu (emc), or of all of them (GCNSLT_EXPRESS_MENU_OBJECTS)
+ * if emc is 0; the response message comes back with the trigger
+ */
+static void SACreateTrigger(optr oself, optr emc, Message response,
+			    CreateExpressMenuControlItemPriority prio)
+{
+    CreateExpressMenuControlItemParams p;
+    EventHandle ev;
+
+    memset(&p, 0, sizeof(p));
+    p.CEMCIP_feature = CEMCIF_UTILITIES_PANEL;
+    p.CEMCIP_class = (ClassStruct *) &GenTriggerClass;
+    p.CEMCIP_itemPriority = prio;
+    p.CEMCIP_responseMessage = response;
+    p.CEMCIP_responseDestination = oself;
+    p.CEMCIP_field = NullOptr;
+    if (emc) {
+	@send emc::MSG_EXPRESS_MENU_CONTROL_CREATE_ITEM(p);
+	return;
+    }
+    ev = @record NullOptr::MSG_EXPRESS_MENU_CONTROL_CREATE_ITEM(p);
+    (void) GCNListSend(MANUFACTURER_ID_GEOWORKS, GCNSLT_EXPRESS_MENU_OBJECTS,
+		       ev, 0, 0);
+}
+
+static void SACreateTriggers(optr oself, optr emc)
+{
+    SACreateTrigger(oself, emc, MSG_SAVER_APP_SAVE_SCREEN_TRIGGER_CREATED,
+		    CEMCIP_SAVER_SCREEN_SAVER);
+    SACreateTrigger(oself, emc, MSG_SAVER_APP_LOCK_SCREEN_TRIGGER_CREATED,
+		    CEMCIP_SAVER_SCREEN_LOCK);
+}
+
+/*
+ * SAHookExpressMenus: the array of the express menus' triggers; hear of
+ * new express menus, ask the present ones for triggers
+ */
+static void SAHookExpressMenus(optr oself)
+{
+    ChunkHandle arr;
+
+    arr = OptrToChunk(ChunkArrayCreate(OptrToHandle(oself),
+				       sizeof(SAExpressMenu), 0,
+				       OCF_IGNORE_DIRTY));
+    SaverAppDeref(oself)->SAI_expressMenus = arr;
+    GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_EXPRESS_MENU_CHANGE);
+    SACreateTriggers(oself, NullOptr);
+}
+
+/* SAMenus: the array of the express menus' triggers (0 if none) */
+static optr SAMenus(optr oself)
+{
+    ChunkHandle arr = SaverAppDeref(oself)->SAI_expressMenus;
+
+    return arr ? ConstructOptr(OptrToHandle(oself), arr) : NullOptr;
+}
+
+/* SAMenu: entry i of the array (a copy), FALSE past the end */
+static Boolean SAMenu(optr oself, word i, SAExpressMenu *e)
+{
+    optr a = SAMenus(oself);
+    word size;
+
+    if (!a || i >= ChunkArrayGetCount(a))
+	return FALSE;
+    *e = *(SAExpressMenu *) ChunkArrayElementToPtr(a, i, &size);
+    return TRUE;
+}
+
+/*
+ * SAUnhookExpressMenus: no more news of express menus; their triggers
+ * destroyed
+ */
+static void SAUnhookExpressMenus(optr oself)
+{
+    SAExpressMenu e;
+    word i;
+
+    GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS,
+		  GCNSLT_EXPRESS_MENU_CHANGE);
+    for (i = 0; SAMenu(oself, i, &e); i++) {
+	if (e.SAEM_saveTrigger)
+	    @send e.SAEM_emc::MSG_EXPRESS_MENU_CONTROL_DESTROY_CREATED_ITEM(
+		e.SAEM_saveTrigger, VUM_NOW);
+	if (e.SAEM_lockTrigger)
+	    @send e.SAEM_emc::MSG_EXPRESS_MENU_CONTROL_DESTROY_CREATED_ITEM(
+		e.SAEM_lockTrigger, VUM_NOW);
+    }
+}
+
+/*
+ * MSG_NOTIFY_EXPRESS_MENU_CHANGE: triggers for a new express menu; a
+ * destroyed one's entry goes (its triggers went with it)
+ */
+@method SaverApplicationClass, MSG_NOTIFY_EXPRESS_MENU_CHANGE
+{
+    SAExpressMenu e;
+    word i, size;
+
+    (void) pself;
+    if (type == GCNEMNT_CREATED)
+	SACreateTriggers(oself, affectedExpressMenuControl);
+    else if (type == GCNEMNT_DESTROYED) {
+	for (i = 0; SAMenu(oself, i, &e); i++)
+	    if (e.SAEM_emc == affectedExpressMenuControl) {
+		optr a = SAMenus(oself);
+
+		ChunkArrayDelete(a, ChunkArrayElementToPtr(a, i, &size));
+		break;
+	    }
+    }
+}
+
+/*
+ * SATriggerCreated: the trigger sends msg to us and shows the moniker;
+ * usable unless it locks and we cannot; it goes into the entry of its
+ * express menu (a new one if there is none)
+ */
+static void SATriggerCreated(optr oself,
+			     CreateExpressMenuControlItemResponseParams *r,
+			     Boolean lock)
+{
+    optr trig = r->CEMCIRP_newItem, a;
+    SAExpressMenu *e;
+    SaverModeFlags mode = SaverAppDeref(oself)->SAI_mode;
+    word i, n, size;
+
+    @call trig::MSG_GEN_TRIGGER_SET_DESTINATION(oself);
+    @call trig::MSG_GEN_TRIGGER_SET_ACTION_MSG(lock ?
+					       MSG_SAVER_APP_FORCE_LOCK :
+					       MSG_SAVER_APP_FORCE_SAVE);
+    (void) @call trig::MSG_GEN_REPLACE_VIS_MONIKER_OPTR(
+	lock ? @LockScreenMoniker : @SaveScreenMoniker, VUM_MANUAL);
+    if (!lock || !(mode & SMF_CANT_LOCK))
+	@call trig::MSG_GEN_SET_USABLE(VUM_NOW);
+
+    a = SAMenus(oself);
+    if (!a)
+	return;
+    n = ChunkArrayGetCount(a);
+    for (i = 0; i < n; i++) {
+	e = ChunkArrayElementToPtr(a, i, &size);
+	if (e->SAEM_emc == r->CEMCIRP_expressMenuControl)
+	    break;
+    }
+    if (i == n) {
+	e = ChunkArrayAppend(a, 0);
+	memset(e, 0, sizeof(*e));
+	e->SAEM_emc = r->CEMCIRP_expressMenuControl;
+    }
+    if (lock)
+	e->SAEM_lockTrigger = trig;
+    else
+	e->SAEM_saveTrigger = trig;
+}
+
+@method SaverApplicationClass, MSG_SAVER_APP_SAVE_SCREEN_TRIGGER_CREATED
+{
+    (void) pself;
+    SATriggerCreated(oself, cemcirp, FALSE);
+}
+
+@method SaverApplicationClass, MSG_SAVER_APP_LOCK_SCREEN_TRIGGER_CREATED
+{
+    (void) pself;
+    SATriggerCreated(oself, cemcirp, TRUE);
+}
+
+/*
+ * SAUpdateLockScreenTriggers: the Security Lock triggers usable if we
+ * can lock
+ */
+static void SAUpdateLockScreenTriggers(optr oself)
+{
+    SAExpressMenu e;
+    SaverModeFlags mode = SaverAppDeref(oself)->SAI_mode;
+    word i;
+
+    for (i = 0; SAMenu(oself, i, &e); i++) {
+	if (!e.SAEM_lockTrigger)
+	    continue;
+	if (mode & SMF_CANT_LOCK)
+	    @call e.SAEM_lockTrigger::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	else
+	    @call e.SAEM_lockTrigger::MSG_GEN_SET_USABLE(VUM_NOW);
+    }
+}
+
+/***********************************************************************
+ *		Attach and detach
+ ***********************************************************************/
+
+/*
+ * MSG_META_ATTACH: our id from the launch block; the master takes the
+ * screen's window, becomes the input manager's screen saver and hooks
+ * the express menus
+ */
+@method SaverApplicationClass, MSG_META_ATTACH_OBJECT
+{
+    word id = 0;
+    GenReturnParams r;
+    WindowHandle win;
+    IMScreenSaverParams p;
+
+    if (appLaunchBlock) {
+	id = ((AppLaunchBlock *) MemLock(appLaunchBlock))->ALB_extraData;
+	MemUnlock(appLaunchBlock);
+    }
+    @callsuper();
+    pself = SaverAppDeref(oself);
+    pself->SAI_saverID = id & SED_SAVER_ID;
+    if (pself->SAI_saverID != SID_MASTER_SAVER)
+	return;
+
+    memset(&r, 0, sizeof(r));
+    (void) @call oself::MSG_GEN_GUP_QUERY(&r, GUQT_SCREEN);
+    win = (WindowHandle) r.GRP_bp;
+    if (!win && ConstructOptr(r.GRP_cx, r.GRP_dx))
+	win = @call ConstructOptr(r.GRP_cx, r.GRP_dx)::MSG_VIS_QUERY_WINDOW();
+    @call oself::MSG_SAVER_APP_SET_PARENT_WIN(win);
+
+    p.IMSSP_od = oself;
+    p.IMSSP_beginMsg = MSG_SAVER_APP_START;
+    p.IMSSP_endMsg = MSG_SAVER_APP_STOP;
+    (void) CObjMessageP(MF_CALL, IM_OPTR, MSG_IM_INSTALL_SCREEN_SAVER,
+			&p, sizeof(p), NULL, 0);
+    SAHookExpressMenus(oself);
+}
+
+/*
+ * MSG_META_DETACH: quitting; the master (or the one changing to
+ * another) unhooks the express menus and is the screen saver no more
+ */
+@method SaverApplicationClass, MSG_META_DETACH
+{
+    IMScreenSaverParams p;
+
+    pself->GAI_states |= AS_QUITTING;
+    if (pself->SAI_saverID == SID_MASTER_SAVER ||
+	pself->SAI_saverID == (word) SID_DYING_SAVER) {
+	SAUnhookExpressMenus(oself);
+	memset(&p, 0, sizeof(p));
+	p.IMSSP_od = oself;
+	(void) CObjMessageP(MF_CALL, IM_OPTR, MSG_IM_REMOVE_SCREEN_SAVER,
+			    &p, sizeof(p), NULL, 0);
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		The window
+ ***********************************************************************/
+
+/* MSG_SAVER_APP_SET_PARENT_WIN: the bounds become those of the window */
+@method SaverApplicationClass, MSG_SAVER_APP_SET_PARENT_WIN
+{
+    Rectangle b, r;
+
+    pself->SAI_parentWin = windowHandle;
+    memset(&b, 0, sizeof(b));
+    if (windowHandle)
+	WinGetWinScreenBounds(windowHandle, &b);
+    r.R_left = r.R_top = 0;
+    r.R_right = (sword) (b.R_right - b.R_left + 1);
+    r.R_bottom = (sword) (b.R_bottom - b.R_top + 1);
+    @call oself::MSG_SAVER_APP_SET_BOUNDS(&r);
+}
+
+@method SaverApplicationClass, MSG_SAVER_APP_SET_BOUNDS
+{
+    (void) oself;
+    pself->SAI_bounds = *rectangle;
+}
+
+/*
+ * MSG_VIS_SET_SIZE: a new screen size (as of the specific UI): the
+ * window follows, and the subclass gets it anew
+ */
+@method SaverApplicationClass, MSG_VIS_SET_SIZE
+{
+    WindowHandle win;
+    SaverUnsetRetVal rv;
+    Rectangle b;
+
+    @callsuper();
+    pself = SaverAppDeref(oself);
+    pself->SAI_bounds.R_right = (sword) width;
+    pself->SAI_bounds.R_bottom = (sword) height;
+    win = pself->SAI_curWindow;
+    if (!win)
+	return;
+    b = pself->SAI_bounds;
+    WinResize(win, NULL, (word) b.R_left, (word) b.R_top, (word) b.R_right,
+	      (word) b.R_bottom, WPF_ABS);
+    if (pself->SAI_state & SSF_SCREEN_LOCKED && pself->SAI_passwordBlock)
+	@call ConstructOptr(pself->SAI_passwordBlock,
+			    OptrToChunk(@PasswordView))::
+	    MSG_GEN_VIEW_SET_DOC_BOUNDS(b.R_bottom, b.R_right, b.R_top,
+					b.R_left);
+    memset(&rv, 0, sizeof(rv));
+    (void) @call GeodeGetAppObject(0)::MSG_SAVER_APP_UNSET_WIN(&rv, win);
+    SaverAppDeref(oself)->SAI_curWindow = 0;
+    @call GeodeGetAppObject(0)::MSG_SAVER_APP_SET_WIN(
+	rv.SUROldWindowHandle, rv.SUROldGStateHandle);
+}
+
+/*
+ * SACheckNeverOn: FALSE if the pointer is in the lower right corner and
+ * the user wants no saver then
+ */
+static Boolean SACheckNeverOn(SaverApplicationInstance *pself)
+{
+    sword x, y;
+
+    if (!(pself->SAI_inputOptions & SIO_NEVER_ON))
+	return TRUE;
+    ImGetMousePos(&x, &y);
+    return !((word) x >= (word) (pself->SAI_bounds.R_right -
+				 SAVER_INPUT_BORDER_SIZE) &&
+	     (word) y >= (word) (pself->SAI_bounds.R_bottom -
+				 SAVER_INPUT_BORDER_SIZE));
+}
+
+/*
+ * SAOpenWin: our window on the parent window, the size of the screen,
+ * the highest of its own layer (the gstate's handle as its id), the
+ * layer raised above all; solid colors, no pointer
+ */
+static WindowHandle SAOpenWin(optr oself, GStateHandle *gsp)
+{
+    SaverApplicationInstance *pself = SaverAppDeref(oself);
+    WindowHandle parent = pself->SAI_parentWin, win;
+    Rectangle b = pself->SAI_bounds;
+    SaverWinOptrs ods;
+    word color;
+    GeodeHandle proc = GeodeGetProcessHandle();
+    GStateHandle gs;
+
+    memset(&ods, 0, sizeof(ods));
+    @call oself::MSG_SAVER_APP_GET_WIN_ODS(&ods);
+    color = @call oself::MSG_SAVER_APP_GET_WIN_COLOR();
+    win = WinOpen(parent, ods.SWOInputObject, ods.SWOExposureObject,
+		  (WinColorFlags) (color >> 8), (byte) color, 0, 0, 0, proc,
+		  proc, NULL, (word) b.R_left, (word) b.R_top,
+		  (word) b.R_right, (word) b.R_bottom);
+    gs = GrCreateState(win);
+    WinChangePriority(win, 1, gs);
+    WinChangePriority(parent, WPF_LAYER |
+		      ((1 << WPF_LAYER_PRIORITY_OFFSET) |
+		       (1 << WPF_WIN_PRIORITY_OFFSET)), gs);
+    GrSetAreaColorMap(gs, CMM_ON_BLACK | CMT_CLOSEST);
+    GrSetLineColorMap(gs, CMM_ON_BLACK | CMT_CLOSEST);
+    GrSetTextColorMap(gs, CMM_ON_BLACK | CMT_CLOSEST);
+    WinSetPtrImage(win, PIL_WINDOW, @blankCursor);
+    *gsp = gs;
+    return win;
+}
+
+/*
+ * MSG_SAVER_APP_START: from the input manager: blank the screen (not in
+ * the corner, if so wanted): the monitor that wakes us, the lock if
+ * automatic, a lower priority, our window to the subclass
+ */
+@method SaverApplicationClass, MSG_SAVER_APP_START
+{
+    WindowHandle win;
+    GStateHandle gs;
+
+    if (pself->SAI_saverID == (word) SID_DYING_SAVER)
+	return;
+    EC_ERROR_IF(pself->SAI_saverID != SID_MASTER_SAVER, -1);
+    if (!SACheckNeverOn(pself)) {
+	(void) CObjMessageP(0, IM_OPTR, MSG_IM_DEACTIVATE_SCREEN_SAVER,
+			    NULL, 0, NULL, 0);
+	return;
+    }
+    SIStartWakeupMonitor(pself->SAI_wakeupOptions, pself->SAI_inputOptions);
+    if (pself->SAI_lockMode == SLM_AUTOMATIC &&
+	!(pself->SAI_mode & SMF_CANT_LOCK))
+	pself->SAI_state |= SSF_LOCK_SCREEN;
+    (void) ThreadModify(0, pself->SAI_inputOptions & SIO_REDUCE_PRIORITY ?
+			PRIORITY_IDLE : PRIORITY_LOW, TMF_BASE_PRIO);
+    @call oself::MSG_SAVER_APP_SET_PARENT_WIN(pself->SAI_parentWin);
+    win = SAOpenWin(oself, &gs);
+    if (SaverAppDeref(oself)->SAI_state & SSF_SCREEN_LOCKED)
+	@call oself::MSG_SAVER_APP_UNLOCK_SCREEN();
+    @call oself::MSG_SAVER_APP_SET_WIN(win, gs);
+    (void) ImSetPtrFlags(PF_HIDE_PTR_IF_NOT_OF_ALWAYS_SHOW_TYPE, 0);
+}
+
+/* MSG_SAVER_APP_GET_WIN_COLOR: black (the color in the low byte, the
+ * WinColorFlags in the high one) */
+@method SaverApplicationClass, MSG_SAVER_APP_GET_WIN_COLOR
+{
+    (void) pself;
+    (void) oself;
+    return C_BLACK | (WCF_PLAIN << 8);
+}
+
+/* MSG_SAVER_APP_GET_WIN_ODS: no exposures, no input */
+@method SaverApplicationClass, MSG_SAVER_APP_GET_WIN_ODS
+{
+    (void) pself;
+    (void) oself;
+    saverWinOptrs->SWOExposureObject = NullOptr;
+    saverWinOptrs->SWOInputObject = NullOptr;
+}
+
+/* MSG_SAVER_APP_SET_WIN: the window to draw in (the old gstate goes) */
+@method SaverApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    (void) oself;
+    if (pself->SAI_curWindow && pself->SAI_curGState)
+	GrDestroyState(pself->SAI_curGState);
+    pself->SAI_curWindow = windowHandle;
+    pself->SAI_curGState = gstateHandle;
+}
+
+/*
+ * MSG_SAVER_APP_UNSET_WIN: no more drawing in winHandle: TRUE and the
+ * window and gstate taken if it is ours, else FALSE and the current
+ * ones
+ */
+@method SaverApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    (void) oself;
+    if (pself->SAI_curWindow == winHandle) {
+	retVal->SUROldWindowHandle = pself->SAI_curWindow;
+	retVal->SUROldGStateHandle = pself->SAI_curGState;
+	pself->SAI_curWindow = 0;
+	pself->SAI_curGState = 0;
+	return TRUE;
+    }
+    retVal->SUROldWindowHandle = pself->SAI_curWindow;
+    retVal->SUROldGStateHandle = pself->SAI_curGState;
+    return FALSE;
+}
+
+/*
+ * MSG_SAVER_APP_STOP: from the input manager: the window goes (the lock
+ * dialog comes up first, if the screen is to be locked)
+ */
+@method SaverApplicationClass, MSG_SAVER_APP_STOP
+{
+    WindowHandle win = pself->SAI_curWindow;
+    SaverUnsetRetVal rv;
+
+    if (!win)
+	return;
+    SIRemoveWakeupMonitor();
+    memset(&rv, 0, sizeof(rv));
+    (void) @call oself::MSG_SAVER_APP_UNSET_WIN(&rv, win);
+    if (SaverAppDeref(oself)->SAI_state & SSF_LOCK_SCREEN)
+	@call oself::MSG_SAVER_APP_LOCK_SCREEN();
+    /* (the gstate: WinClose takes it and its window) */
+    WinClose(rv.SUROldGStateHandle ? rv.SUROldGStateHandle :
+	     rv.SUROldWindowHandle);
+    (void) ImSetPtrFlags(0, PF_HIDE_PTR_IF_NOT_OF_ALWAYS_SHOW_TYPE);
+}
+
+/***********************************************************************
+ *		Messages from Preferences and the express menu
+ ***********************************************************************/
+
+/* MSG_SAVER_APP_DISPATCH_EVENT_IF_MINE: the event, to us, if the id
+ * is ours; else it is dropped */
+@method SaverApplicationClass, MSG_SAVER_APP_DISPATCH_EVENT_IF_MINE
+{
+    if (pself->SAI_saverID != saverID) {
+	ObjFreeMessage(event);
+	return;
+    }
+    MessageSetDestination(event, oself);
+    (void) CMessageDispatchP(event, MF_CALL, NULL, 0);
+}
+
+/* MSG_SAVER_APP_FORCE_SAVE: the screen saved in a second (to let go of
+ * the mouse) */
+@method SaverApplicationClass, MSG_SAVER_APP_FORCE_SAVE
+{
+    word id;
+
+    (void) pself;
+    (void) oself;
+    (void) TimerStart(TIMER_EVENT_ONE_SHOT, IM_OPTR, SAVER_FORCE_SAVE_DELAY,
+		      MSG_IM_ACTIVATE_SCREEN_SAVER, 0, &id);
+}
+
+/* MSG_SAVER_APP_FORCE_LOCK: the same, locked */
+@method SaverApplicationClass, MSG_SAVER_APP_FORCE_LOCK
+{
+    pself->SAI_state |= SSF_LOCK_SCREEN;
+    @call oself::MSG_SAVER_APP_FORCE_SAVE();
+}
+
+/*
+ * MSG_META_IACP_NEW_CONNECTION: Preferences connected with a launch
+ * block of a saver meant to run (SED_NOT_JUST_TESTING): if it is for
+ * the master and we are it, change to that saver unless it is us.  The
+ * block is not passed on then (it would bring us to the front).
+ */
+@method SaverApplicationClass, MSG_META_IACP_NEW_CONNECTION
+{
+    AppLaunchBlock *a;
+    word extra = 0, id;
+
+    if (!justLaunched && appLaunchBlock) {
+	a = MemLock(appLaunchBlock);
+	if (a->ALB_appMode == MSG_GEN_PROCESS_OPEN_APPLICATION)
+	    extra = a->ALB_extraData;
+	MemUnlock(appLaunchBlock);
+	if (extra & SED_NOT_JUST_TESTING) {
+	    id = extra & SED_SAVER_ID;
+	    if (pself->SAI_saverID == id && id == SID_MASTER_SAVER)
+		@call oself::MSG_SAVER_APP_CHANGE_SAVER_IF_NOT_ME(
+		    appLaunchBlock);
+	    appLaunchBlock = 0;
+	}
+    }
+    @callsuper oself::SaverApplicationClass::MSG_META_IACP_NEW_CONNECTION(
+	appLaunchBlock, justLaunched, connection);
+}
+
+/* MSG_SAVER_APP_CHANGE_SAVER_IF_NOT_ME: another saver's block: change */
+@method SaverApplicationClass, MSG_SAVER_APP_CHANGE_SAVER_IF_NOT_ME
+{
+    AppLaunchBlock *a;
+    PathCompareType cmp = PCT_EQUAL;
+    MemHandle copy;
+
+    EC_ERROR_IF(pself->SAI_saverID != SID_MASTER_SAVER, -1);
+    a = MemLock(appLaunchBlockHandle);
+    if (a->ALB_appRef.AIR_diskHandle)
+	cmp = FileComparePaths(pself->GAI_appRef.AIR_fileName,
+			       pself->GAI_appRef.AIR_diskHandle,
+			       a->ALB_appRef.AIR_fileName,
+			       a->ALB_appRef.AIR_diskHandle);
+    MemUnlock(appLaunchBlockHandle);
+    if (cmp == PCT_EQUAL)
+	return;
+    copy = SaverDuplicateALB(appLaunchBlockHandle);
+    if (copy)
+	@call oself::MSG_SAVER_APP_CHANGE_SAVERS(copy);
+}
+
+/*
+ * MSG_SAVER_APP_CHANGE_SAVERS: the UI starts the other saver (the
+ * block is its), we quit; dying, we are no screen saver in between
+ */
+@method SaverApplicationClass, MSG_SAVER_APP_CHANGE_SAVERS
+{
+    pself->SAI_saverID = (word) SID_DYING_SAVER;
+    (void) UserLoadApplication(ALF_SEND_LAUNCH_REQUEST_TO_UI_TO_HANDLE |
+			       ALF_NO_ACTIVATION_DIALOG, 0,
+			       appLaunchBlockHandle, NULL, 0, NULL);
+    @call oself::MSG_META_QUIT();
+}
+
+/***********************************************************************
+ *		Options
+ ***********************************************************************/
+
+/* the options of every saver, of [Lights Out] */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[3];
+} saOptionTable = {
+    {(char *) "Lights Out", 3},
+    {
+	{(char *) "wakeupOptions",
+	 sizeof(((SaverApplicationInstance *) 0)->SAI_wakeupOptions),
+	 word_offsetof(SaverApplicationInstance, SAI_wakeupOptions)},
+	{(char *) "inputOptions",
+	 sizeof(((SaverApplicationInstance *) 0)->SAI_inputOptions),
+	 word_offsetof(SaverApplicationInstance, SAI_inputOptions)},
+	{(char *) "lockScreen",
+	 sizeof(((SaverApplicationInstance *) 0)->SAI_lockMode),
+	 word_offsetof(SaverApplicationInstance, SAI_lockMode)},
+    }
+};
+static const char saCategory[] = "Lights Out";
+static const char saPassword[] = "password";
+static const char saUseNet[] = "usenet";
+
+/*
+ * MSG_META_LOAD_OPTIONS: the options, the encrypted password (or the
+ * network's: "usenet" missing or true and a network there); no lock
+ * without either
+ */
+@method SaverApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    Boolean useNet = TRUE;
+    word len = 0;
+
+    SaverApplicationGetOptions((SAOptionTable *) &saOptionTable, oself);
+    pself = SaverAppDeref(oself);
+    pself->SAI_mode &= ~(SMF_USE_NETWORK | SMF_CANT_LOCK);
+    if (InitFileReadBoolean(saCategory, saUseNet, &useNet) || useNet) {
+	if (SPCheckNetwork()) {
+	    pself = SaverAppDeref(oself);
+	    pself->SAI_mode |= SMF_USE_NETWORK;
+	}
+    }
+    pself = SaverAppDeref(oself);
+    if (InitFileReadDataBuffer(saCategory, saPassword, pself->SAI_password,
+			       sizeof(pself->SAI_password), &len))
+	len = 0;
+    pself->SAI_passwordLen = len;
+    if (!len && !(pself->SAI_mode & SMF_USE_NETWORK))
+	pself->SAI_mode |= SMF_CANT_LOCK;
+    SAUpdateLockScreenTriggers(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		SaverApplicationGetOptions
+ ***********************************************************************
+ * SYNOPSIS:	Integer options of the ini file into the instance data
+ *		of the saver's application object (the offsets are from
+ *		its Gen master part, as ObjDerefGen gives it).  Sizes 1
+ *		and 2 as the asm; 4 for an enum of C.  Missing keys
+ *		leave the field alone.
+ ***********************************************************************/
+void SaverApplicationGetOptions(SAOptionTable *saoTable,
+				optr saverApplicationObject)
+{
+    const SAOptionDesc *d = (const SAOptionDesc *) (saoTable + 1);
+    byte *inst;
+    word i, val;
+
+    for (i = 0; i < saoTable->SAOT_numOptions; i++, d++) {
+	if (InitFileReadInteger(saoTable->SAOT_category, d->SAOD_key, &val))
+	    continue;
+	inst = (byte *) ObjDerefGen(saverApplicationObject) + d->SAOD_offset;
+	switch (d->SAOD_size) {
+	case 1:
+	    *inst = (byte) val;
+	    break;
+	case 4:
+	    *(dword *) (void *) inst = val;
+	    break;
+	default:
+	    *(word *) (void *) inst = val;
+	    break;
+	}
+    }
+}

@@ -1,0 +1,411 @@
+/***********************************************************************
+ * parentControl.goc -- ParentalControlClass (parentControl.asm): the
+ * dialogs it brings up (a copy of their resource, the application's
+ * child, run by UserDoDialog): setting or entering the KidGuard
+ * password, checking it for another application, the list of
+ * permissible web sites; the access flags in the ini file ([PCtrl]).
+ * Port32/ABI.md 13cp.
+ ***********************************************************************/
+@include "parentcInt.goh"
+@include "parentcObjs.goh"
+
+const char pcCategory[] = "PCtrl";
+
+static const char accessBrowser[] = "BWS";
+static const char accessBrowserL[] = "BWSL";
+static const char accessEmail[] = "EML";
+static const char accessNewsgroup[] = "NWS";
+static const char accessChat[] = "CHT";
+static const char accessIM[] = "IM";
+static const char accessFTP[] = "FTP";
+static const char accessState[] = "TURN";
+static const char accessPassword[] = "drowssap";
+
+/* the object chunk in the copy of a dialog resource */
+#define DOBJ(block, o)	ConstructOptr(block, OptrToChunk(o))
+
+/*
+ * DuplicateResourceAndAddChildToRoot: a copy of the template resource
+ * (owned by the running geode, run by the thread of this object's
+ * block), its dialog the child of the running geode's application
+ * object, its output this object, usable; NullOptr (and IC_OK as the
+ * asm answered) without an application object
+ */
+static optr DuplicateResourceAndAddChildToRoot(optr self, optr dialog)
+{
+    optr app = GeodeGetAppObject(0);
+    MemHandle dup;
+    optr child;
+
+    if (!app)
+	return NullOptr;
+    dup = ObjDuplicateResource(OptrToHandle(dialog), 0,
+			       (ThreadHandle) MemGetInfo(OptrToHandle(self),
+							 MGIT_OTHER_INFO));
+    child = DOBJ(dup, dialog);
+    @call app::MSG_GEN_ADD_CHILD(child, CCO_LAST);
+    @call child::MSG_META_SET_OBJ_BLOCK_OUTPUT(self);
+    @call child::MSG_GEN_SET_USABLE(VUM_NOW);
+    return child;
+}
+
+/* StorePasswordToInit: the password's encrypted form, the ini file's */
+static void StorePasswordToInit(const char *password)
+{
+    char enc[PASSWORD_ENCRYPTED_SIZE + 1];
+
+    memset(enc, 0, sizeof(enc));
+    (void) UserEncryptPassword(password, enc);
+    enc[PASSWORD_ENCRYPTED_SIZE] = 0;
+    InitFileWriteString(pcCategory, accessPassword, enc);
+}
+
+/*
+ * VerifyAuthenticationLow: the text is the password the ini file has
+ * (encrypted), or the master code of the day: today's short date (8
+ * characters) encrypted, the text as such
+ */
+static Boolean VerifyAuthenticationLow(const char *text)
+{
+    char stored[PASSWORD_ENCRYPTED_SIZE + 1];
+    char enc[PASSWORD_ENCRYPTED_SIZE + 1];
+    char date[DATE_TIME_BUFFER_SIZE + 1];
+    TimerDateAndTime dt;
+    word size;
+
+    memset(enc, 0, sizeof(enc));
+    memset(stored, 0, sizeof(stored));
+    (void) UserEncryptPassword(text, enc);
+    if (InitFileReadStringBuffer(pcCategory, accessPassword, stored,
+				 (IFCC_INTACT << 12) |
+				 (PASSWORD_ENCRYPTED_SIZE + 1), &size))
+	return FALSE;
+    if (!memcmp(enc, stored, PASSWORD_ENCRYPTED_SIZE))
+	return TRUE;
+    memset(date, 0, sizeof(date));
+    TimerGetDateAndTime(&dt);
+    (void) LocalFormatDateTime(date, DTF_SHORT, &dt);
+    date[8] = 0;
+    memset(enc, 0, sizeof(enc));
+    (void) UserEncryptPassword(date, enc);
+    return !strncmp(text, enc, PASSWORD_ENCRYPTED_SIZE);
+}
+
+/* a text object's text (at most the password's length) */
+static void GetPassword(optr text, char *buf)
+{
+    memset(buf, 0, MAX_PASSWORD_SOURCE_SIZE + 1);
+    (void) @call text::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    buf[MAX_PASSWORD_SOURCE_SIZE] = 0;
+}
+
+/*
+ * VerifyEnteredPasswords: the two texts of Set Password the same: the
+ * password stored; else the "Inconsistent" box (FALSE)
+ */
+static Boolean VerifyEnteredPasswords(MemHandle dup)
+{
+    char p1[MAX_PASSWORD_SOURCE_SIZE + 1], p2[MAX_PASSWORD_SOURCE_SIZE + 1];
+
+    GetPassword(DOBJ(dup, @SetPasswordInput), p1);
+    GetPassword(DOBJ(dup, @ConfirmPassword), p2);
+    if (LocalCmpStrings(p1, p2, 0)) {
+	(void) UserDoDialog(DOBJ(dup, @PasswordInconsistent));
+	return FALSE;
+    }
+    StorePasswordToInit(p2);
+    return TRUE;
+}
+
+/* VerifyAuthentication(2): the entered text is the password, else the
+ * "Invalid" box of the dialog (FALSE) */
+static Boolean VerifyAuthentication(MemHandle dup, optr input, optr invalid)
+{
+    char p[MAX_PASSWORD_SOURCE_SIZE + 1];
+
+    GetPassword(DOBJ(dup, input), p);
+    if (VerifyAuthenticationLow(p))
+	return TRUE;
+    (void) UserDoDialog(DOBJ(dup, invalid));
+    return FALSE;
+}
+
+/*
+ * MSG_PC_BRING_UP_PASSWORD_DB: flag 0: Set Password (KidGuard turned
+ * on), else Enter Password (turned off); asked again until the
+ * passwords agree or the one entered is right, or it is cancelled;
+ * "[PCtrl] TURN" written; the response
+ */
+@extern method ParentalControlClass, MSG_PC_BRING_UP_PASSWORD_DB
+{
+    optr dlg = DuplicateResourceAndAddChildToRoot(oself,
+					flag ? @EnterPassword : @SetPassword);
+    InteractionCommand r;
+    Boolean ok;
+
+    (void) pself;
+    if (!dlg)
+	return IC_OK;
+    for (;;) {
+	r = UserDoDialog(dlg);
+	if (r == IC_NULL || r == IC_DISMISS)
+	    break;
+	if (flag)
+	    ok = VerifyAuthentication(OptrToHandle(dlg), @EnterPasswordInput,
+				      @InvalidPassword);
+	else
+	    ok = VerifyEnteredPasswords(OptrToHandle(dlg));
+	if (ok) {
+	    InitFileWriteBoolean(pcCategory, accessState, flag == 0);
+	    break;
+	}
+    }
+    UserDestroyDialog(dlg);
+    return r;
+}
+
+/* setTrigData: the trigger's action data the dialog block */
+static void SetTrigData(MemHandle dup, optr trigger)
+{
+    MemHandle data = dup;
+
+    @call DOBJ(dup, trigger)::MSG_META_ADD_VAR_DATA(
+	ATTR_GEN_TRIGGER_ACTION_DATA, sizeof(data), &data);
+}
+
+/*
+ * MSG_PC_BRING_UP_WEBSITE_DB: the list of permissible web sites (the
+ * file open meanwhile); its Add and Modify boxes closed after; the
+ * response
+ */
+@extern method ParentalControlClass, MSG_PC_BRING_UP_WEBSITE_DB
+{
+    optr dlg;
+    MemHandle dup;
+    InteractionCommand r = IC_OK;
+
+    (void) pself;
+    ParentalControlEnsureOpenData();
+    dlg = DuplicateResourceAndAddChildToRoot(oself, @WWWDialog);
+    if (dlg) {
+	dup = OptrToHandle(dlg);
+	SetTrigData(dup, @DeleteButton);
+	SetTrigData(dup, @PermissionAddButton);
+	SetTrigData(dup, @PermissionChangeButton);
+	r = UserDoDialog(dlg);
+	(void) @call DOBJ(dup, @PermissionAddDialog)::
+	    MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	(void) @call DOBJ(dup, @PermissionModifyDialog)::
+	    MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	UserDestroyDialog(dlg);
+    }
+    ParentalControlCloseData();
+    return r;
+}
+
+/*
+ * ChangeDialogTitle: the check box's text for the area asking
+ */
+static void ChangeDialogTitle(MemHandle dup, ParentalControlType type)
+{
+    optr s;
+
+    switch (type) {
+    case PC_WWW:		s = @wwwTitle; break;
+    case PC_CHAT:		s = @chatTitle; break;
+    case PC_NEWSGROUP:		s = @newsgroupTitle; break;
+    case PC_EMAIL:		s = @emailTitle; break;
+    case PC_PARENTAL_CONTROL:	s = @pcTitle; break;
+    default:			s = @defaultTitle; break;
+    }
+    @call DOBJ(dup, @PasswordTitle)::MSG_VIS_TEXT_REPLACE_ALL_OPTR(s, 0);
+}
+
+/*
+ * MSG_PC_CHECK_PASSWORD_DB: the password asked for an area (another
+ * application's, PrefPntC's), until it is right or the box is closed;
+ * the response
+ */
+@extern method ParentalControlClass, MSG_PC_CHECK_PASSWORD_DB
+{
+    optr dlg = DuplicateResourceAndAddChildToRoot(oself,
+						  @CheckPassWordDialog);
+    InteractionCommand r;
+
+    (void) pself;
+    if (!dlg)
+	return IC_OK;
+    ChangeDialogTitle(OptrToHandle(dlg), type);
+    do {
+	r = UserDoDialog(dlg);
+	if (r == IC_NULL || r == IC_DISMISS)
+	    break;
+    } while (!VerifyAuthentication(OptrToHandle(dlg),
+				   @NewsReaderEnterPassword,
+				   @InvalidPassword2));
+    UserDestroyDialog(dlg);
+    return r;
+}
+
+/* the list shows the file's URLs anew */
+static void ReinitList(MemHandle dup)
+{
+    @call DOBJ(dup, @PermissibleList)::MSG_GEN_DYNAMIC_LIST_INITIALIZE(
+	(word) PCDataGetCount());
+}
+
+/* DisableDeleteModifyTriggers: no URL selected any more */
+static void DisableDeleteModifyTriggers(MemHandle dup)
+{
+    @call DOBJ(dup, @ModifyButton)::MSG_GEN_SET_NOT_ENABLED(
+	VUM_DELAYED_VIA_UI_QUEUE);
+    @call DOBJ(dup, @DeleteButton)::MSG_GEN_SET_NOT_ENABLED(
+	VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* the URLs of a text object stored */
+static void StoreText(optr text)
+{
+    MemHandle mh = @call text::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+
+    if (!mh)
+	return;
+    (void) ParseWebSiteList(MemLock(mh));
+    MemFree(mh);
+}
+
+/* MSG_PC_SET_WEBSITES: the Add box's URLs stored */
+@extern method ParentalControlClass, MSG_PC_SET_WEBSITES
+{
+    (void) pself;
+    StoreText(DOBJ(block, @PermissionAddInput));
+    ReinitList(block);
+    SendPCGCN(GCNSLT_PARENTAL_CONTROL_WEBSITE_LIST_CHANGES,
+	      GWNT_PARENTAL_CONTROL_WEBSITE_LIST_CHANGE, PCWLCT_ADD);
+}
+
+/* MSG_PC_DELETE_WEBSITE: the selected URL deleted */
+@extern method ParentalControlClass, MSG_PC_DELETE_WEBSITE
+{
+    word sel = @call DOBJ(block, @PermissibleList)::
+	MSG_GEN_ITEM_GROUP_GET_SELECTION();
+
+    (void) pself;
+    (void) ParentalControlDeleteURL(sel);
+    ReinitList(block);
+    DisableDeleteModifyTriggers(block);
+    SendPCGCN(GCNSLT_PARENTAL_CONTROL_WEBSITE_LIST_CHANGES,
+	      GWNT_PARENTAL_CONTROL_WEBSITE_LIST_CHANGE, PCWLCT_DELETE);
+}
+
+/* MSG_PC_MODIFY_WEBSITE: the selected URL replaced by the Modify
+ * box's */
+@extern method ParentalControlClass, MSG_PC_MODIFY_WEBSITE
+{
+    word sel = @call DOBJ(block, @PermissibleList)::
+	MSG_GEN_ITEM_GROUP_GET_SELECTION();
+
+    (void) pself;
+    (void) ParentalControlDeleteURL(sel);
+    StoreText(DOBJ(block, @PermissionModifyInput));
+    ReinitList(block);
+    DisableDeleteModifyTriggers(block);
+    SendPCGCN(GCNSLT_PARENTAL_CONTROL_WEBSITE_LIST_CHANGES,
+	      GWNT_PARENTAL_CONTROL_WEBSITE_LIST_CHANGE, PCWLCT_MODIFY);
+}
+
+static Boolean ReadFlag(const char *key)
+{
+    Boolean b = FALSE;
+
+    (void) InitFileReadBoolean(pcCategory, key, &b);
+    return b != FALSE;
+}
+
+/*
+ * ParentalControlGetAccessInfo: the areas blocked (the ini file's
+ * flags; limited browsing only with browsing blocked) and KidGuard on
+ */
+AccessFlags _pascal ParentalControlGetAccessInfo(void)
+{
+    AccessFlags f = 0;
+
+    if (ReadFlag(accessBrowser)) {
+	f |= AF_WWWBROWSING;
+	if (ReadFlag(accessBrowserL))
+	    f |= AF_WWWLIMITED;
+    }
+    if (ReadFlag(accessEmail))
+	f |= AF_EMAIL;
+    if (ReadFlag(accessNewsgroup))
+	f |= AF_NEWSGROUP;
+    if (ReadFlag(accessChat))
+	f |= AF_CHATROOM;
+    if (ReadFlag(accessIM))
+	f |= AF_IM;
+    if (ReadFlag(accessFTP))
+	f |= AF_FTP;
+    if (ReadFlag(accessState))
+	f |= AF_PCON;
+    return f;
+}
+
+/* SendPCGCN: MSG_META_NOTIFY to a GCN list of the system */
+void SendPCGCN(word listType, word notification, word data)
+{
+    EventHandle ev = @record (optr) 0::MSG_META_NOTIFY(
+	MANUFACTURER_ID_GEOWORKS, notification, data);
+
+    (void) GCNListSend(MANUFACTURER_ID_GEOWORKS, listType, ev, 0,
+		       GCNLSF_FORCE_QUEUE);
+}
+
+/*
+ * ParentalControlSetAccessInfo: the areas' flags written (not
+ * AF_PCON: the password dialogs write it); the change notified with the
+ * flags
+ */
+void _pascal ParentalControlSetAccessInfo(AccessFlags flags)
+{
+    InitFileWriteBoolean(pcCategory, accessBrowser,
+			 (flags & AF_WWWBROWSING) != 0);
+    InitFileWriteBoolean(pcCategory, accessBrowserL,
+			 (flags & AF_WWWLIMITED) != 0);
+    InitFileWriteBoolean(pcCategory, accessEmail, (flags & AF_EMAIL) != 0);
+    InitFileWriteBoolean(pcCategory, accessNewsgroup,
+			 (flags & AF_NEWSGROUP) != 0);
+    InitFileWriteBoolean(pcCategory, accessChat, (flags & AF_CHATROOM) != 0);
+    InitFileWriteBoolean(pcCategory, accessIM, (flags & AF_IM) != 0);
+    InitFileWriteBoolean(pcCategory, accessFTP, (flags & AF_FTP) != 0);
+    SendPCGCN(GCNSLT_PARENTAL_CONTROL_CHANGE, GWNT_PARENTAL_CONTROL_CHANGE,
+	      flags);
+}
+
+static Boolean IsSeparator(char c)
+{
+    return c == C_SPACE || c == C_TAB || c == C_CR || c == C_LF ||
+	   c == C_NULL || c == ',' || c == ';';
+}
+
+/*
+ * ParseWebSiteList: each URL of the text stored (those already there
+ * not again); the number stored
+ */
+word ParseWebSiteList(char *text)
+{
+    char *s = text, *start = NULL;
+    word n = 0;
+
+    for (;;) {
+	if (IsSeparator(*s)) {
+	    if (start && ParentalControlStoreURL(start, s))
+		n++;
+	    start = NULL;
+	} else if (!start)
+	    start = s;
+	if (!*s)
+	    break;
+	s++;
+    }
+    return n;
+}

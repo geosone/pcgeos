@@ -1,0 +1,435 @@
+/*
+ * svtest.goc -- the saver of the library.saver test
+ * (Port32/Tests/Library/test_saver.c): a minimal screen saver, its
+ * application object a SaverApplicationClass, in SYSTEM/SAVERS with the
+ * token "SSAV".  The Lights Out Launcher starts it as the master saver
+ * ("[Lights Out] specific"); the input manager blanks the screen with it.
+ * It draws with the library's helpers (random numbers, a vector, the
+ * pattern fade and the wipe) when it gets its window.  The test calls
+ * SVStep from its own thread; a step runs on the process thread (which
+ * runs the application object too, so nothing here waits for the
+ * saver's messages: the test polls) and leaves what it saw in svState.
+ * Port32/ABI.md 13co.
+ */
+@include <stdapp.goh>
+@include <saver.goh>
+@include <Objects/vTextC.goh>
+#include <initfile.h>
+#include <Internal/im.h>
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	SVS_process;
+    word	SVS_attached;
+    word	SVS_checks, SVS_fails, SVS_failLine;
+    word	SVS_failLines[32];
+    word	SVS_vals[16];		/* of the last step, to print */
+    char	SVS_text[64];		/* of the last step, to print */
+    word	SVS_draws;		/* windows drawn in */
+    word	SVS_unsets;		/* windows taken back */
+    word	SVS_pings;		/* MSG_SV_PING dispatched to us */
+} SVState;
+
+SVState svState;
+
+#define CHECK(c) \
+    do { svState.SVS_checks++; if (!(c)) { \
+	if (svState.SVS_fails < 32) \
+	    svState.SVS_failLines[svState.SVS_fails] = __LINE__; \
+	svState.SVS_fails++; \
+	if (!svState.SVS_failLine) svState.SVS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(svState.SVS_vals[i] = (word) (v))
+
+@class SVProcessClass, GenProcessClass;
+    @message void MSG_SV_STEP(word step);
+@endc
+@classdecl SVProcessClass, neverSaved;
+
+typedef enum { SVM_ONE, SVM_TWO, SVM_THREE } SVMode;
+
+@class SVApplicationClass, SaverApplicationClass;
+    @message void MSG_SV_PING();
+    /* options of "[svtest]", SaverApplicationGetOptions */
+    @instance byte SVAI_byte = 0;
+    @instance word SVAI_word = 0;
+    @instance SVMode SVAI_mode = SVM_ONE;
+@endc
+@classdecl SVApplicationClass;
+
+@start AppResource;
+@object SVApplicationClass SVApp = {
+    GI_visMoniker = "Saver Test";
+}
+@end AppResource;
+
+#define IM_OPTR		ConstructOptr(ImInfoInputProcess(), 0)
+
+@method SVProcessClass, MSG_META_ATTACH_PROCESS
+{
+    @callsuper();
+    svState.SVS_process = GeodeGetProcessHandle();
+    svState.SVS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * The saver
+ * ------------------------------------------------------------------- */
+
+/*
+ * MSG_SAVER_APP_SET_WIN: the window to draw in: white squares at a
+ * random place near the top left (a vector moved), then a pattern fade
+ * and a wipe in white over the square at 10,10 .. 60,60 (the test
+ * reads its pixels)
+ */
+@method SVApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    GStateHandle gs;
+    RandomToken rng;
+    SaverVector v;
+    word i, p;
+
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    gs = pself->SAI_curGState;
+    if (!pself->SAI_curWindow || !gs)
+	return;
+    svState.SVS_draws++;
+    GrSetAreaColor(gs, CF_INDEX, C_WHITE, 0, 0);
+    rng = SaverSeedRandom(42, 0);
+    SaverVectorInit(&v, SVRT_BOUNCE, 100, 200, 4, 1, rng);
+    for (i = 0; i < 20; i++) {
+	(void) SaverVectorUpdate(&v, rng, &p);
+	GrFillRect(gs, (sword) p, 300, (sword) (p + 3), 303);
+    }
+    SaverEndRandom(rng);
+    SaverFadePatternFade(10, 10, 60, 60, (MemHandle) gs,
+			 SAVER_FADE_FAST_SPEED);
+    SaverFadeWipe(10, 70, 120, 60, (MemHandle) gs, SAVER_FADE_FAST_SPEED,
+		  SWT_LEFT | SWT_RIGHT);
+}
+
+@method SVApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    Boolean r = @callsuper();
+
+    (void) pself;
+    if (r)
+	svState.SVS_unsets++;
+    return r;
+}
+
+@method SVApplicationClass, MSG_SV_PING
+{
+    (void) pself;
+    (void) oself;
+    svState.SVS_pings++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+static SaverApplicationInstance *App(void)
+{
+    return ObjDerefGen(@SVApp);
+}
+
+/* an input event to the input manager, as a driver sends it */
+static void SendIM(Message msg, word cx, word dx, word bp)
+{
+    IMParams p;
+
+    p.IMP_cx = cx;
+    p.IMP_dx = dx;
+    p.IMP_bp = bp;
+    p.IMP_si = 0;
+    CObjMessageP(MF_FORCE_QUEUE, IM_OPTR, msg, &p, sizeof(p), NULL, 0);
+}
+
+static word saverDelay(void)
+{
+    word w = 0;
+
+    CObjMessageP(MF_CALL, IM_OPTR, MSG_IM_GET_SCREEN_SAVER_DELAY, NULL, 0,
+		 &w, sizeof(w));
+    return w;
+}
+
+/* the generic object under o (o too) with the text moniker */
+static optr Find(optr o, const char *text)
+{
+    ChunkHandle m;
+    VisMoniker *vm;
+    Boolean hit = FALSE;
+    word n, i;
+    optr c, f;
+
+    ObjLockObjBlock(OptrToHandle(o));
+    m = ((GenInstance *) ObjDerefGen(o))->GI_visMoniker;
+    if (m) {
+	vm = LMemDeref(ConstructOptr(OptrToHandle(o), m));
+	if (!(vm->VM_type & (VMT_GSTRING | VMT_MONIKER_LIST)))
+	    hit = !strcmp((char *) vm + VMWT_text, text);
+    }
+    MemUnlock(OptrToHandle(o));
+    if (hit)
+	return o;
+    n = @call o::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++) {
+	c = @call o::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	if (c && (f = Find(c, text)) != NullOptr)
+	    return f;
+    }
+    return NullOptr;
+}
+
+static void Hex(const char *b, word n)
+{
+    word i;
+    static const char d[] = "0123456789abcdef";
+
+    for (i = 0; i < n && i < 30; i++) {
+	svState.SVS_text[2 * i] = d[(byte) b[i] >> 4];
+	svState.SVS_text[2 * i + 1] = d[(byte) b[i] & 15];
+    }
+    svState.SVS_text[2 * i] = 0;
+}
+
+/* the options of [svtest] (the ini file of the test has them) */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[3];
+} svOptions = {
+    {(char *) "svtest", 3},
+    {
+	{(char *) "byte", sizeof(byte),
+	 word_offsetof(SVApplicationInstance, SVAI_byte)},
+	{(char *) "word", sizeof(word),
+	 word_offsetof(SVApplicationInstance, SVAI_word)},
+	{(char *) "mode", sizeof(SVMode),
+	 word_offsetof(SVApplicationInstance, SVAI_mode)},
+    }
+};
+
+/* the library's routines, without the screen */
+static void Helpers(void)
+{
+    RandomToken r1, r2;
+    word a[8], i, ok = 1, below = 1, p, changes = 0, inside = 1;
+    SaverVector v;
+    char buf[8], key[] = "geos";
+    EncryptionMachineToken m;
+    SVApplicationInstance *s;
+
+    /* random: the same seed the same numbers, all below the maximum */
+    r1 = SaverSeedRandom(12345, 0);
+    r2 = SaverSeedRandom(12345, 0);
+    for (i = 0; i < 8; i++) {
+	a[i] = SaverRandom(100, r1);
+	ok &= a[i] == SaverRandom(100, r2);
+	below &= a[i] < 100;
+    }
+    VAL(0, ok);
+    VAL(1, below);
+    VAL(2, a[0]);
+    VAL(3, a[1]);
+    VAL(4, SaverRandom(0, r1));
+    CHECK(ok && below);
+    CHECK(svState.SVS_vals[4] == 0);
+    /* seeded again: the first numbers again */
+    r1 = SaverSeedRandom(12345, r1);
+    CHECK(SaverRandom(100, r1) == a[0]);
+    SaverEndRandom(r2);
+
+    /* a bouncing vector: between the bounds, bouncing */
+    SaverVectorInit(&v, SVRT_BOUNCE, 0, 50, 5, 1, r1);
+    for (i = 0; i < 200; i++) {
+	if (SaverVectorUpdate(&v, r1, &p))
+	    changes++;
+	inside &= (sword) p >= -6 && (sword) p <= 56 && p == v.SV_point;
+    }
+    VAL(5, changes);
+    VAL(6, inside);
+    CHECK(changes > 0 && inside);
+    /* stochastic: anywhere in the bounds, the point returned */
+    SaverVectorInit(&v, SVRT_STOCHASTIC, 10, 20, 5, 1, r1);
+    (void) SaverVectorUpdate(&v, r1, &p);
+    VAL(7, p == v.SV_point && p >= 10 && p < 20);
+    CHECK(svState.SVS_vals[7]);
+    SaverEndRandom(r1);
+
+    /* the encryption: keyed by the text, its own inverse */
+    m = SaverCryptInit(key);
+    CHECK(m != 0);
+    strcpy(buf, "geos");
+    SaverCryptEncrypt(buf, 4, m);
+    Hex(buf, 4);
+    VAL(8, memcmp(buf, "geos", 4) != 0);
+    SaverCryptEnd(m);
+    m = SaverCryptInit(key);
+    SaverCryptDecrypt(buf, 4, m);
+    SaverCryptEnd(m);
+    VAL(9, !memcmp(buf, "geos", 4));
+    CHECK(svState.SVS_vals[8] && svState.SVS_vals[9]);
+
+    /* the options: a byte, a word, an enum; a missing key leaves it */
+    s = ObjDerefGen(@SVApp);
+    s->SVAI_word = 77;
+    SaverApplicationGetOptions((SAOptionTable *) &svOptions, @SVApp);
+    s = ObjDerefGen(@SVApp);
+    VAL(10, s->SVAI_byte);
+    VAL(11, s->SVAI_word);
+    VAL(12, s->SVAI_mode);
+    CHECK(s->SVAI_byte == 200 && s->SVAI_word == 77 &&
+	  s->SVAI_mode == SVM_THREE);
+}
+
+/* ---------------------------------------------------------------------
+ * The steps
+ * ------------------------------------------------------------------- */
+
+@method SVProcessClass, MSG_SV_STEP
+{
+    SaverApplicationInstance *a;
+    EventHandle ev;
+    optr text, glyph;
+
+    memset(svState.SVS_vals, 0, sizeof(svState.SVS_vals));
+    switch (step) {
+    case 1:
+	Helpers();
+	break;
+    case 2:
+	/* started by the launcher as the master saver: the screen's
+	 * window, its bounds, the input manager's delay of the ini file;
+	 * no password: no lock */
+	a = App();
+	VAL(0, a->SAI_saverID);
+	VAL(1, a->SAI_parentWin != 0);
+	VAL(2, a->SAI_bounds.R_right);
+	VAL(3, a->SAI_bounds.R_bottom);
+	VAL(4, (a->SAI_mode & SMF_CANT_LOCK) != 0);
+	VAL(5, a->SAI_wakeupOptions);
+	VAL(6, saverDelay());
+	CHECK(a->SAI_saverID == SID_MASTER_SAVER);
+	CHECK(a->SAI_parentWin != 0);
+	CHECK(svState.SVS_vals[4]);
+	CHECK(svState.SVS_vals[6] == 1);
+	/* events for the master only */
+	ev = @record SVApp::MSG_SV_PING();
+	@call SVApp::MSG_SAVER_APP_DISPATCH_EVENT_IF_MINE(ev,
+							   SID_MASTER_SAVER);
+	ev = @record SVApp::MSG_SV_PING();
+	@call SVApp::MSG_SAVER_APP_DISPATCH_EVENT_IF_MINE(ev, 5);
+	VAL(7, svState.SVS_pings);
+	CHECK(svState.SVS_pings == 1);
+	break;
+    case 3:
+	/* the screen saved now (as after the delay) */
+	CObjMessageP(MF_FORCE_QUEUE, IM_OPTR, MSG_IM_ACTIVATE_SCREEN_SAVER,
+		     NULL, 0, NULL, 0);
+	break;
+    case 4:
+	/* poll: our window and gstate, drawn in */
+	a = App();
+	VAL(0, a->SAI_curWindow != 0);
+	VAL(1, a->SAI_curGState != 0);
+	VAL(2, svState.SVS_draws);
+	break;
+    case 5:
+	/* the pointer moves: it wakes the saver */
+	{
+	    static word n;
+
+	    n++;
+	    SendIM(MSG_IM_PTR_CHANGE, (word) (400 + 10 * n), 300,
+		   PI_absX | PI_absY);
+	}
+	break;
+    case 6:
+	/* poll: the window gone */
+	a = App();
+	VAL(0, a->SAI_curWindow == 0);
+	VAL(1, svState.SVS_unsets);
+	break;
+    case 7:
+	/* a password (as Preferences saves it: encrypted with itself),
+	 * the options loaded again; then the Security Lock */
+	{
+	    char pw[] = "geos";
+	    EncryptionMachineToken m = SaverCryptInit(pw);
+
+	    SaverCryptEncrypt(pw, 4, m);
+	    SaverCryptEnd(m);
+	    InitFileWriteData("Lights Out", "password", pw, 4);
+	    InitFileWriteBoolean("Lights Out", "usenet", FALSE);
+	}
+	@call SVApp::MSG_META_LOAD_OPTIONS();
+	a = App();
+	VAL(0, a->SAI_passwordLen);
+	VAL(1, (a->SAI_mode & SMF_CANT_LOCK) != 0);
+	CHECK(a->SAI_passwordLen == 4 && !(a->SAI_mode & SMF_CANT_LOCK));
+	@send SVApp::MSG_SAVER_APP_FORCE_LOCK();
+	break;
+    case 8:
+	/* poll: saved, to be locked */
+	a = App();
+	VAL(0, a->SAI_curWindow != 0);
+	VAL(1, (a->SAI_state & SSF_LOCK_SCREEN) != 0);
+	break;
+    case 9:
+	/* poll: woken: the password dialog up, the saver drawing in its
+	 * view */
+	a = App();
+	VAL(0, (a->SAI_state & SSF_SCREEN_LOCKED) != 0);
+	VAL(1, a->SAI_passwordBlock != 0);
+	VAL(2, a->SAI_curWindow != 0);
+	VAL(3, svState.SVS_draws);
+	break;
+    case 10:
+	/* a wrong password: still locked, "Incorrect password" */
+	text = Find(@SVApp, "Enter password to unlock:");
+	glyph = Find(@SVApp, "Incorrect password");
+	CHECK(text != NullOptr && glyph != NullOptr);
+	if (!text || !glyph)
+	    break;
+	@call text::MSG_VIS_TEXT_REPLACE_ALL_PTR("gems", 0);
+	@call SVApp::MSG_SAVER_APP_CHECK_PASSWORD();
+	a = App();
+	VAL(0, (a->SAI_state & SSF_SCREEN_LOCKED) != 0);
+	VAL(1, @call glyph::MSG_GEN_GET_USABLE());
+	VAL(2, @call text::MSG_VIS_TEXT_GET_TEXT_SIZE());
+	CHECK(svState.SVS_vals[0] && svState.SVS_vals[1] &&
+	      !svState.SVS_vals[2]);
+	break;
+    case 11:
+	/* the right one: unlocked, the lock off, the dialog down */
+	text = Find(@SVApp, "Enter password to unlock:");
+	if (!text)
+	    break;
+	@call text::MSG_VIS_TEXT_REPLACE_ALL_PTR("geos", 0);
+	@call SVApp::MSG_SAVER_APP_CHECK_PASSWORD();
+	a = App();
+	VAL(0, (a->SAI_state & SSF_SCREEN_LOCKED) != 0);
+	VAL(1, (a->SAI_state & SSF_LOCK_SCREEN) != 0);
+	VAL(2, a->SAI_curWindow != 0);
+	CHECK(!svState.SVS_vals[0] && !svState.SVS_vals[1] &&
+	      !svState.SVS_vals[2]);
+	break;
+    case 90:
+	{
+	    word id;
+
+	    (void) TimerStart(TIMER_EVENT_ONE_SHOT, @SVApp, 30,
+			      MSG_META_QUIT, 0, &id);
+	}
+	break;
+    }
+}
+
+void SVStep(word step)
+{
+    @call ConstructOptr(svState.SVS_process, 0)::MSG_SV_STEP(step);
+}

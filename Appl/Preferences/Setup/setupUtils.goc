@@ -1,0 +1,182 @@
+/***********************************************************************
+ * setupUtils.goc -- after setupUtils.asm: the little routines of setup
+ * (the lists, the error box, the end of setup, the pointer, the ini
+ * file's [system] keys, the serial ports) and the file manager's
+ * MSG_FM_DUP_AND_ADD the 1.X converter tool calls.
+ *
+ * The asm's CheckDSDgroup and CheckESDgroup (EC, the segments) have no
+ * counterpart: C reaches dgroup by itself.  SetupLockString was used
+ * by the asm to reach a string of the Strings resource; C locks the
+ * resource where it needs one.  Port32/ABI.md 13cq.
+ ***********************************************************************/
+@include "setupInt.goh"
+@include "setupObjs.goh"
+
+/* GetEntryPos: the selection of a list */
+word
+GetEntryPos(optr list)
+{
+    return @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+}
+
+/* MyError: the error string (a chunk of Strings) in an error box */
+void
+MyError(optr string)
+{
+    MemLock(OptrToHandle(string));
+    (void) UserStandardDialog(NULL, NULL, NULL, NULL,
+			      (char *) LMemDeref(string),
+			      (CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+			      (GIT_NOTIFICATION <<
+			       CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(OptrToHandle(string));
+}
+
+/* SetRangeMax: the maximum of a value object */
+void
+SetRangeMax(optr range, word max)
+{
+    @send range::MSG_GEN_VALUE_SET_MAXIMUM(MakeWWFixed(max));
+}
+
+/* GetRange: the integer of a value object */
+word
+GetRange(optr range)
+{
+    return @call range::MSG_GEN_VALUE_GET_INTEGER_VALUE();
+}
+
+/* SetupQuitAppl: the ini file committed and setup told to quit */
+void
+SetupQuitAppl(void)
+{
+    InitFileCommit();
+    @send, forceQueue SetupApp::MSG_META_QUIT();
+}
+
+/*
+ * SetupComplete: setup is done: the summing-up text (a text of the
+ * done screen in Interface) set usable and the done screen put up
+ */
+void
+SetupComplete(optr text)
+{
+    @send text::MSG_GEN_SET_USABLE(VUM_MANUAL);
+    @send DoneScreen::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* the pointer of the default video driver hidden or shown */
+static void
+SetupCallVideo(word function)
+{
+    DriverRegs r;
+
+    if (defaultVideo) {
+	memset(&r, 0, sizeof(r));
+	(void) DriverCall(&defaultVideo->VDI_common.DEIS_common, function, &r);
+    }
+}
+
+void
+SetupHidePointer(void)
+{
+    SetupCallVideo(DR_VID_HIDEPTR);
+}
+
+void
+SetupShowPointer(void)
+{
+    SetupCallVideo(DR_VID_SHOWPTR);
+}
+
+/* SetupClearContinueSetup: [system] continueSetup false: setup does
+ * not run next time */
+void
+SetupClearContinueSetup(void)
+{
+    InitFileWriteBoolean(systemCatString, continueSetupString, FALSE);
+}
+
+/* SetupSetRestartMode: the mode setup runs in next time */
+void
+SetupSetRestartMode(SetupMode m)
+{
+    InitFileWriteInteger(systemCatString, setupModeString, m);
+}
+
+/* the usual interrupt levels of COM1 to COM4 */
+static const word suggestedIRQs[] = { 4, 3, 4, 3 };
+
+/*
+ * SetupNextSerialScreen: the screen after the choice of a serial port
+ * (a SerialPortNum).  If the serial driver knows the port, screen is
+ * put up (FALSE); else the interrupt screen, its value (its second
+ * child) set to the port's usual level (TRUE).
+ */
+Boolean
+SetupNextSerialScreen(word port, optr screen, optr intScreen)
+{
+    optr value;
+
+    if (SetupSerialDeviceMap() & (1 << port)) {
+	@send screen::MSG_GEN_INTERACTION_INITIATE();
+	return FALSE;
+    }
+    value = @call intScreen::MSG_GEN_FIND_CHILD_AT_POSITION(1);
+    @call value::MSG_GEN_VALUE_SET_VALUE(
+	MakeWWFixed(suggestedIRQs[port / 2]), FALSE);
+    @send intScreen::MSG_GEN_INTERACTION_INITIATE();
+    return TRUE;
+}
+
+/* the I/O bases of COM1 to COM4 */
+static const word portBases[] = { 0x3f8, 0x2f8, 0x3e8, 0x2e8 };
+
+/*
+ * SetupDefineSerialPort: the serial driver told of the port (a
+ * SerialPortNum) at its usual base with the interrupt level irq, and
+ * "[serial] port<n>" written.  TRUE (and the error box) if the driver
+ * refused.
+ */
+Boolean
+SetupDefineSerialPort(word port, word irq)
+{
+    DriverRegs r;
+    char key[sizeof("port1")];
+
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = portBases[port / 2];
+    r.DR_bx = (word) -1;		/* not PCMCIA, we assume */
+    r.DR_cx = irq;
+    if (!serialDriver ||
+	DriverCall(GeodeInfoDriver(serialDriver), DR_SERIAL_DEFINE_PORT, &r)) {
+	MyError(@portExistethNot);
+	return TRUE;
+    }
+    strcpy(key, portKeyString);	/* (serialPortKeyString) */
+    key[4] = (char) ('1' + port / 2);
+    key[5] = '\0';
+    InitFileWriteInteger(serialCatString, key, irq);
+    InitFileCommit();
+    return FALSE;
+}
+
+/*
+ * FMDupAndAdd -- MSG_FM_DUP_AND_ADD: a tool's resource duplicated, run
+ * by the application's thread, and its root added as the last child of
+ * the application (the only parent setup has)
+ */
+@extern method FileManagerClass, MSG_FM_DUP_AND_ADD
+{
+    MemHandle dup;
+    optr child;
+
+    EC_ERROR_IF(parent != FMP_APPLICATION, INVALID_FM_PARENT);
+    (void) oself;
+    dup = ObjDuplicateResource(OptrToHandle(root), 0,
+			       MemGetInfo(OptrToHandle(@SetupApp),
+					  MGIT_EXEC_THREAD));
+    child = ConstructOptr(dup, OptrToChunk(root));
+    @call SetupApp::MSG_GEN_ADD_CHILD(child, CCO_LAST | CCF_MARK_DIRTY);
+    return child;
+}

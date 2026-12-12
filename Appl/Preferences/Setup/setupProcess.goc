@@ -1,0 +1,189 @@
+/***********************************************************************
+ * setupProcess.goc -- after setupProcess.asm: the process's opening
+ * (only with "[system] continueSetup", then by "[system] setupMode" the
+ * first screen), no state file, the return to the system (the UI's
+ * MSG_USER_CONTINUE_STARTUP, continueSetup cleared) and the system
+ * information file.
+ *
+ * Built without GPC_VERSION: no continueSetupRunning key, no on/off
+ * button callback.  The serial and parallel drivers the open loads are
+ * freed at the close (setupPorts.goc).  Port32/ABI.md 13cq.
+ ***********************************************************************/
+@include "setupInt.goh"
+@include "setupObjs.goh"
+
+/*
+ * the first device name of the default driver of a type (its device
+ * table's first name), NULL if it has no table (Port32: the video
+ * drivers have none yet, ABI.md 13cl); MemUnlock(*res) after use
+ */
+static const char *
+SetupFirstDevice(GeodeDefaultDriverType type, MemHandle *res)
+{
+    GeodeHandle gh = GeodeGetDefaultDriver(type);
+    DriverExtendedInfoStruct *dis;
+    DriverExtendedInfoTable *t;
+    ChunkHandle *names;
+
+    if (!gh) {
+	return NULL;
+    }
+    dis = (DriverExtendedInfoStruct *) GeodeInfoDriver(gh);
+    if (!dis || !dis->DEIS_resource) {
+	return NULL;
+    }
+    *res = dis->DEIS_resource;
+    t = MemLock(*res);
+    if (!t->DEIT_numDevices) {
+	MemUnlock(*res);
+	return NULL;
+    }
+    names = LMemDerefHandles(*res, t->DEIT_ChunkHandle);
+    return LMemDerefHandles(*res, names[0]);
+}
+
+/* a device key written from the default driver's first device */
+static void
+SetupWriteFirstDevice(GeodeDefaultDriverType type, const char *category)
+{
+    MemHandle res;
+    const char *name = SetupFirstDevice(type, &res);
+
+    if (name) {
+	InitFileWriteString(category, deviceKeyString, name);
+	MemUnlock(res);
+    }
+}
+
+@extern method SetupClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    Boolean cont = FALSE;
+    word m;
+    GeodeHandle vid;
+    optr first;
+    char buf[GEODE_MAX_DEVICE_NAME_SIZE];
+    word size;
+
+    if (InitFileReadBoolean(systemCatString, continueSetupString, &cont) ||
+	!cont) {
+	/*
+	 * not to run: away again.  Fixed: the asm quit without passing
+	 * the open on, but the application object is quitting
+	 * (AS_QUITTING) until it attaches and drops a quit before that:
+	 * setup stayed loaded, unseen.  Opened first (no screen comes
+	 * up), then it quits.
+	 */
+	@callsuper();
+	SetupQuitAppl();
+	return;
+    }
+    @callsuper();
+
+    mouseTested = 0;
+    SetupInitSerial();
+    SetupInitParallel();
+    vid = GeodeGetDefaultDriver(GDDT_VIDEO);
+    defaultVideo = vid ? (VideoDriverInfo *) GeodeInfoDriver(vid) : NULL;
+    if (defaultVideo) {
+	screenW = defaultVideo->VDI_pageW;
+	screenH = defaultVideo->VDI_pageH;
+    }
+    /* the highest interrupt level: 7 with one interrupt controller */
+    SetRangeMax(@MouseIntRange, (SysGetConfig() & SCF_2ND_IC) ? 15 : 7);
+
+    @call UISelectList::MSG_PREF_INIT();
+    @send, forceQueue UISelectList::MSG_META_LOAD_OPTIONS();
+
+    if (InitFileReadInteger(systemCatString, setupModeString, &m) ||
+	m >= SETUP_MODE_COUNT) {
+	m = MODE_FULL_SETUP;
+    }
+    mode = m;
+    switch (m) {
+    case MODE_AFTER_PM_MOUSE_CHANGE:
+	first = @MouseTestScreen;
+	break;
+    case MODE_AFTER_PM_VIDEO_CHANGE:
+	@send, forceQueue oself::MSG_SETUP_LOAD_MOUSE_DRIVER();
+	first = @VideoTestRevertScreen;
+	break;
+    case MODE_AFTER_VIDEO_CHANGE:
+	first = @VideoTestRevertScreen;
+	break;
+    case MODE_AFTER_SETUP_VIDEO_CHANGE:
+	@send, forceQueue oself::MSG_SETUP_LOAD_MOUSE_DRIVER();
+	first = @VideoTestScreen;
+	break;
+    case MODE_UPGRADE_UI_CHANGE:
+    case MODE_AFTER_SETUP_UI_CHANGE:
+	first = @UISelectScreen;
+	break;
+    case MODE_AFTER_SETUP_MOUSE_CHANGE:
+	first = @MouseSelectScreen;
+	break;
+    default:
+	/*
+	 * the whole setup: the keyboard's device and, if there is none,
+	 * the screen's written from their drivers
+	 */
+	SetupWriteFirstDevice(GDDT_KEYBOARD, keyboardCatString);
+	if (InitFileReadStringBuffer(videoCatString, deviceKeyString, buf,
+				     sizeof(buf), &size)) {
+	    SetupWriteFirstDevice(GDDT_VIDEO, videoCatString);
+	}
+	first = @IntroScreen;
+	break;
+    }
+    @send first::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* the drivers the open loaded freed */
+@extern method SetupClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    MemHandle ret = @callsuper();
+
+    SetupExitPorts();
+    return ret;
+}
+
+/* no state file: setup never comes back from one */
+@extern method SetupClass, MSG_GEN_PROCESS_CREATE_NEW_STATE_FILE
+{
+    (void) oself;
+    (void) appInstanceReference;
+    return 0;
+}
+
+/*
+ * MSG_SETUP_REENTER_GEOS: the system goes on (the UI's startup goes on
+ * where it left for setup), setup does not run next time, the saved
+ * video setting is dropped and setup quits.  Once.
+ */
+@extern method SetupClass, MSG_SETUP_REENTER_GEOS
+{
+    GeodeHandle ui;
+
+    (void) oself;
+    if (reenteringGEOS) {
+	return;
+    }
+    reenteringGEOS = TRUE;
+    /* (the asm's "handle ui": the UI library, its process) */
+    ui = GeodeFind("ui      ", GEODE_NAME_SIZE, 0, 0);
+    if (ui) {
+	@call ConstructOptr(ui, 0)::MSG_USER_CONTINUE_STARTUP();
+    }
+    SetupClearContinueSetup();
+    PrefDiscardSavedVideo();
+    SetupQuitAppl();
+}
+
+/* MSG_SETUP_GENERATE_SYS_INFO: the system information file, in a
+ * whole setup and after its video change */
+@extern method SetupClass, MSG_SETUP_GENERATE_SYS_INFO
+{
+    (void) oself;
+    if (mode == MODE_FULL_SETUP || mode == MODE_AFTER_VIDEO_CHANGE) {
+	SysInfoGenerateFile();
+    }
+}

@@ -12802,7 +12802,7 @@ Keyboard dialog with the 16-bit reference.
 
 `Library/Pref/Prefintl` (system/pref/prefintl.geo) is C beside the asm;
 `Library/Pref/Preffont` (preffont.geo, C already) builds for Port32;
-`Library/Pref/PrefPntC` is still asm only (see below).  Each has a
+`Library/Pref/PrefPntC` is C now too (13cp).  Each has a
 `<mod>32.gp` beside the 16-bit `.gp` (the libraries of the asm's
 `UseLib` plus `ansic`) and a `CMakeLists.txt` (`TREE SYSTEM/PREF`,
 `PROTOCOL 2.0`: the .rev files have no protocol line, PrefMgr wants
@@ -12865,9 +12865,7 @@ Keyboard dialog with the 16-bit reference.
   and Fonts started to come up and then failed under DOS ("too many
   open files", geos.str not loadable), so only the port's side is
   meaningful for now.
-- **PrefPntC open**: the KidGuard module needs `Library/ParentC`
-  (parentc.lib: `ParentalControlClass`, the URL lists), which is asm
-  only; it comes first (dependencies first), then the module.
+- **PrefPntC**: ported after `Library/ParentC`, see 13cp.
 
 ## 13cn. Preference module: ConfigUI
 
@@ -13033,6 +13031,281 @@ built (no TV gadgets of `prefvidGadgets.asm`).
   decides that by comparing values, not by the asm's carry); the
   restart flows (video device, mouse driver test) are not covered by
   the tests (they would need answers to the dialogs).
+
+## 13cp. Parental control (`Library/ParentC`, `Library/Pref/PrefPntC`)
+
+`Library/ParentC` (system/parentc.geo, "KidGuard") and the preference
+module `Library/Pref/PrefPntC` (system/pref/prefpntc.geo) are C beside
+the asm, one `.goc` per asm file (`parentcManager.goc` the classes,
+`parentControl.goc`, `parentcURLs.goc`; `prefpntc.goc`), the shared
+declarations in `parentcInt.goh` / `prefpntcInt.goh`, the UI through
+`uic -g` (prologs `parentcUIClasses.goh`, `prefpntcUIClasses.goh`;
+ParentC's with `GPC_ONLY` as local.mk has it for every product but
+NDO2000), `parentc32.gp` / `prefpntc32.gp` (the asm's `UseLib`
+libraries plus `ansic`) and a `CMakeLists.txt` (`TREE SYSTEM`; the
+module `TREE SYSTEM/PREF`, `PROTOCOL 2.0`).  The pictures stay with the
+Art loop of `Library/CMakeLists.txt`.
+
+- **API** (`CInclude/parentc.goh`, export order of `parentc.gp`): the
+  classes (`ParentalControlClass`, `WWWDynamicListClass`,
+  `ModifyPrefTextClass`, `WWWSiteTextClass`) and the routines.  The
+  asm's register entries (`PCEnsureOpenData`, `PCCloseData`,
+  `PCFindURL`, `PCStoreURLs`, `PCDataDeleteItem`) and the upper-case C
+  stubs are the C routines (`ParentalControlEnsureOpenData` ...) under
+  those names (`export X as Y`).  `PCMapBlock`/`PC_MAP_BLOCK` (the
+  file's map block) are in the header.
+- **Trigger data**: the web site dialog's Add, Change and Delete
+  triggers get the duplicated dialog block as
+  `ATTR_GEN_TRIGGER_ACTION_DATA`; Port32's GenTrigger passes that as the
+  parameters, so `MSG_PC_SET_WEBSITES`, `MSG_PC_DELETE_WEBSITE` and
+  `MSG_PC_MODIFY_WEBSITE` take `MemHandle block = cx`.
+- **Ini file** `[PCtrl]`: `BWS`, `BWSL` (limited counts only with
+  `BWS`), `EML`, `NWS`, `CHT`, `IM`, `FTP` (the `AccessFlags`), `TURN`
+  (KidGuard on, `AF_PCON`; written by the password dialogs only),
+  `drowssap` (the password, `UserEncryptPassword`) and `FS` (the fixed
+  web sites, always in the list).  The master password is today's
+  `DTF_SHORT` date (8 characters) encrypted, typed as it is.  Changes
+  go out with `GCNListSend(..., GCNLSF_FORCE_QUEUE)`:
+  `GWNT_PARENTAL_CONTROL_CHANGE` (the flags) and
+  `GWNT_PARENTAL_CONTROL_WEBSITE_LIST_CHANGE` (`PCWLCT_*`).
+- **Web site file**: `PRIVDATA\pctrl.vm`, a VM file whose map block
+  holds a huge array of URLs (without a null, sorted without regard to
+  case).  Port32's `VMOpen` reports `VM_OPEN_OK_READ_WRITE_NOT_SHARED`
+  where the asm looked for `VM_OPEN_OK_BLOCK_LEVEL` (else it deleted the
+  file); the port checks `VM_CREATE_OK` and the map block instead.
+- **Module**: PrefMgr duplicates the module's UI, so it reaches its
+  objects with `MOBJ(@X)` (13cl); the switch asks for a new password
+  (On) or the password (Off) through the `ParentalControl` object of the
+  tree, the levels box changes the flags after the password check.
+- **UI fixed for it**: `OLPopupWinClass` `MSG_GEN_DESTROY_AND_FREE_BLOCK`
+  takes every object of the block off `GAGCNLT_WINDOWS` as the asm
+  (`CleanUpObjBlockForNukage`), not only the popup: a dialog of the
+  block that `UserDoDialog` brought up (the "Invalid Password!" box)
+  stayed on the list and the next modal change notified a freed object.
+  `OLCtrlClass` passes `MSG_GEN_MAKE_APPLYABLE`/`_NOT_APPLYABLE` up the
+  visual tree (visSpec.asm has `VisClass` do it; goc gives `VisClass` no
+  Gen messages): a delayed text with a moniker sits in such a composite,
+  and the Modify box's Change trigger stayed disabled.
+  `GOC_VisTextCharAttr` (`CInclude/Objects/Text/tCommon.h`) takes an
+  empty `textStyles` (`CHAR_ATTR_FONT_SIZE`).
+- **Asm bugs fixed** (marked "asm:"): `PCEnsureOpenData` deleted the
+  file and tried again on any `VMOpen` error, without end, and left the
+  thread in PRIVDATA (no `FilePushDir`); the list's moniker query wrote
+  a null into the huge array behind the element (and put the byte back;
+  the port copies the element); `MAKE_ITEM_VISIBLE`
+  locked element 0xffff when nothing was selected; `PCDataDeleteItem`
+  took any position; `PntCtrlSetSelection` called its superclass with
+  its own message (a no-op, left out).
+- **Tests**: `library.parentc` and `library.pref.prefpntc`
+  (`Port32/Tests/Library/test_parentc.c`, the argument `lib` or
+  `prefpntc`) boot Motif with a private ini file and run
+  `Port32/Tests/Geode/pctest.goc`: the routines (flags, ini keys, the
+  file and the fixed sites, the notifications), then the library's
+  dialogs through a `ParentalControl` object of the application (Set
+  Password with differing texts, then right; Enter Password wrong, then
+  the master code; the check for email and its cancel for the web; the
+  web site list: add, delete, modify, fixed sites not editable).  The
+  module is loaded as PrefMgr does (as pfmbtest): KidGuard on, levels
+  changed, the password check, off, and a cancelled Set Password.  The
+  dialogs run in `UserDoDialog` on the UI thread; a step only queues
+  what brings one up and the test answers it from its own thread
+  (exported `PCFind`, `PCSetText`, `PCTrigger`, `PCSelect`,
+  `PCCommand`), reaching only the application object and the dialog's
+  block, which `UserDoDialog` lets through.  (pctest rather than
+  pfmbtest: the module needs those answers.)
+  `Port32/tools/pntcref-cmp.sh` puts the module's dialog beside the
+  original PrefMgr's (run once: the original stopped while PrefMgr
+  started, "cannot load strings file (geos.str)", the DOS "too many open
+  files" of 13cl; only the port's side came out).
+- **Open**: none of the users (BbxBrow, BIM, the chat, news, FTP and
+  mail clients) is ported yet; at the introductory UI level the levels
+  box warns through `UserStandardDialogOptr` (not covered by the
+  tests).
+
+## 13co. Saver library and Lights Out (`Library/Saver`, `Library/Pref/Preflo`)
+
+- **Files**: `Library/Saver` (saver.lib, longname "Lights Out", TREE
+  SYSTEM): one `.goc` per `.asm` (`saverApplication`, `saverInput`,
+  `saverPassword`, `saverRandom`, `saverCrypt`, `saverVector`,
+  `saverFades`, `saverBitmap`, `saverUtils`, `saverStrings`),
+  `saverInt.goh`, the password dialog through `uic -g`
+  (`saverUIClasses.goh`), `saver32.gp` with the exports in `saver.gp`'s
+  order (the upper-case C stubs as aliases).  `Appl/LOL` (lol.geo, the
+  Lights Out Launcher, SYSTEM/SYSAPPL).  `Library/Pref/Preflo`
+  (preflo.geo, SYSTEM/PREF).
+- **How savers start**: (1) the UI's `MSG_META_ATTACH_PROCESS` reads
+  `[ui] screenBlanker` (default true) and `screenBlankerTimeout`
+  (minutes, default 15) and turns the input manager's saver on
+  (`LoadScreenBlanker` in `userMain.goc`, the asm's
+  `UserLoadScreenBlanker`; it was missing in C); the system object's
+  `MSG_META_ACK` turns it off while the UI goes.  (2) `[ui]
+  execOnStartup = lol.geo` starts the launcher; it reads `[Lights Out]
+  enabled` (missing: true) and `specific`, builds the launch block with
+  `SaverCreateLaunchBlock(SP_SYSTEM, "\SAVERS\<specific>")`, has the UI
+  process load the saver (`MSG_USER_LAUNCH_APPLICATION`) and quits.  (3)
+  The saver application (token "SSAV") with extra data 0 is the master:
+  it installs itself with the input manager (`MSG_IM_INSTALL_SCREEN_SAVER`,
+  begin `MSG_SAVER_APP_START`, end `MSG_SAVER_APP_STOP`) and puts the
+  Save Screen / Security Lock triggers into the express menus.  (4)
+  After the delay the input manager sends START: a window over the
+  screen at priority 1 in the top layer, the wakeup monitor; SET_WIN to
+  the subclass, which draws.  Input (keys, buttons, a pointer that
+  moves) sends STOP: UNSET_WIN, the window closed; with
+  `SSF_LOCK_SCREEN` the password dialog comes up instead, the saver
+  drawing in its view, until the right password.  (5) Preferences
+  changes savers over IACP: a connection to 'SSAV' with a launch block
+  whose extra data is `SED_NOT_JUST_TESTING`; the master's
+  `MSG_SAVER_APP_CHANGE_SAVER_IF_NOT_ME` loads the new one and quits.
+- **ABI**: `RandomToken`, `EncryptionMachineToken` are `MemHandle`
+  (32 bits); `MSG_SAVER_APP_GET_WIN_COLOR` returns a word (color in the
+  low byte, `WinColorFlags` in the high byte) instead of ax:bx;
+  `SaverApplicationGetOptions` stores options of 1, 2 or 4 bytes (the
+  `SAOD_size` of the table: enums are 4 in C).  `saver.goh`'s
+  `GAI_states` default cleared nothing (`|` before `&`, precedence):
+  fixed under `GEOS_PORT32`, as `GI_attrs`'s.  `ui.goh` gets
+  `ALF_NO_ACTIVATION_DIALOG` (public in `alb.def`), `eMenuC.goh`'s
+  `CEMCIP_SAVER_SCREEN_LOCK` its missing `=`.  The net library is not
+  ported: "use network password" stays off (`usenet` never true;
+  `SPCheckNetwork` reports no net).  The encryption is the asm's, bit
+  for bit (the carry lost in the key add too), so passwords in ini files
+  stay valid; the password is encrypted with itself as the key.
+- **Preflo**: `uic` cannot write `ATTR_GEN_PATH_DATA` with a path nor
+  `PrefEnableData` with an object in C: `OMIT_VARDATA` in CMake, and
+  `MSG_PREF_INIT` adds them before the superclass (`\SAVERS` under
+  SP_SYSTEM for the list; the enable data of the on/off list and the
+  network item group).  Its classes are in the Pref master group:
+  instance data through `ObjDerefPref` (`ObjDerefGen` hit the Gen part:
+  a child link corrupted).  The key is "use net" in preflo.ui but
+  "usenet" in the library (as in the asm; with no net it does not
+  matter).
+- **Asm bugs fixed**: `SaverVectorUpdate` (stochastic) returned no
+  point; `SaverRandom(0)` divided by zero (returns 0); the key of the
+  encryption divided by zero for an empty one; `SaverFadeWipe` without
+  a side looped for ever, a tiled bitmap of size 0 too;
+  `SaverDrawBGBitmap` destroyed the gstring with the gstring as the
+  gstate; the protocol check of the background file compared the minor
+  number always true (only the major now); the C stubs of the fades
+  named their parameters in another order than the header (the
+  header's order: top, left, right, bottom).
+- **Tests**: `library.saver` (`Port32/Tests/Library/test_saver.c`)
+  boots Motif with `[ui] execOnStartup = lol.geo`, `screenBlanker` on
+  and a 1 minute delay; the launcher starts
+  `Port32/Tests/Geode/svtest.goc` (SYSTEM/SAVERS), a
+  `SaverApplicationClass` that draws with the helpers (random numbers,
+  a bouncing vector, the pattern fade and the wipe): the helpers
+  (random determinism, vectors, the encryption both ways, the options of
+  1/2/4 bytes), the master installed (delay 1), saved (the window, its
+  faded and wiped pixels), woken by the pointer, a password written as
+  Preferences writes it, Security Lock, a wrong password ("Incorrect
+  password" shown), the right one (unlocked).  `library.pref.preflo`
+  (`test_pref_mod preflo`, steps 51–53 of pfmbtest): the list from the
+  test tree's SYSTEM\SAVERS, svtest chosen and 5 minutes applied (`[Lights
+  Out] specific`, `[ui] screenBlankerTimeout`, the input manager's
+  delay), a password typed twice and applied (stored encrypted as the
+  library does).  Both pass on amd64 and djgpp.
+  `Port32/tools/prefloref-cmp.sh` puts the dialog beside the original's:
+  with FILES=200 in a copy of the DOS image the original PrefMgr comes
+  up (the "too many open files" of 13cl was FILES=40); the layout
+  matches, the data differs (the ensemble's ini and savers).
+- **Open**: none of the savers in `Appl/Saver` is ported yet; their
+  option UIs (VM files or libraries in SYSTEM\SAVERS, matched by
+  FEA_NOTICE) are untested; network passwords wait for the net library.
+
+## 13cq. Setup (`Appl/Preferences/Setup`)
+
+The Graphical Setup (`setup.app`, SYSTEM/SYSAPPL as in the reference
+tree) in C beside the asm: one .goc per asm file the build includes
+(`setup.goc` has the classes, the variables of `setupVariable.def` and
+the printer ports of `Common/prefVariable.def`), the classes and
+constants of the .def files in `setupInt.goh`, the UI by uic -g with
+the prolog `setupUIClasses.goh`, the parameters in `setup32.gp`
+(libraries geos, ui, spool, text, config, ansic).  It shares
+`Appl/Preferences/Common` with PrefMgr; that code now includes its own
+`commonInt.goh` instead of PrefMgr's header.
+
+Start.  When `[system] continueSetup` is true the UI loads setup
+(`LoadApplicationWithErrorMessage("setup.geo", ALF_NO_ACTIVATION_DIALOG,
+0, FALSE)`: it must load or the system shuts down) at the end of its
+`MSG_GEN_PROCESS_OPEN_APPLICATION` instead of going on with
+`MSG_USER_CONTINUE_STARTUP`; setup sends that message to the UI's
+process when the user leaves the last screen
+(`MSG_SETUP_REENTER_GEOS`), clears `continueSetup` and quits.  The asm
+loaded it by its long name ("Graphical Setup"); Port32 geodes have no
+long names, so the UI loads it by its file name, found in
+SP_SYS_APPLICATION.  `[system] setupMode` picks the first screen as in
+the asm (the whole setup: the introduction).  The restart for a new
+video driver or interface (`SysShutdown(SST_RESTART)`) returns at once
+in the C kernel; nothing of the test goes there.  The converter of 1.X
+documents is loaded by its file name too (`cvttool.geo` from
+SYSTEM\FILEMGR); the serial and parallel drivers by
+`GeodeUseDriver("serial.geo")` / `("parallel.geo")` when setup opens.
+
+uic: a string in data may be given in single quotes (Esp's `'...'`) as
+well as in double ones, and both become C character constants with
+their quotes and escapes (`\xNN`, octal) intact, so `'\x01'` and
+`'LAUN'` no longer give multi-character literals.  Labels inside text
+data are not kept by uic: the positions setup uses (the text runs of
+the restart, mouse and printer texts) are #defines in the prolog, and
+the run and paragraph attribute chunks uic cannot write
+(`VideoRestartStyleElements`, `MouseTestResultsParaAttrs`,
+`PrinterTestResultsRulers`, `PrinterSerialParaAttr`) are given by the
+prolog through `GOC_CHUNK_<name>` (CHUNKS of `geos_uic`).
+`ATTR_SETUP_TEXT_DEFAULT_PARAM` holds an optr: the class relocates it
+(`@reloc`).  `SetupColorBoxClass` is a master class as in the asm; its
+instance is reached by its own master offset, not the generic one.
+
+UI library: `VisClass` passes `MSG_META_FUP_KBD_CHAR` to its parent
+(the asm's `VisCallParentEnsureStack`); without it a key that a
+scrolling list in a view did not use (ENTER) never reached the dialog,
+so ENTER on setup's mouse and printer lists did nothing.
+
+System information (`sysinfo` at the top, written when the last screen
+comes up): what only real-mode DOS had is UNKNOWN or NONE (the DOS
+version, conventional and extended memory, the kernel's code segment,
+the BIOS, video ROM and BIOS data dumps); the kernel is no geode, so
+its release and protocol are UNKNOWN; swap drivers have no swap map.
+CONFIG.SYS and AUTOEXEC.BAT are read from the root of COMSPEC's drive
+(else the system disk), the old copies from SYSTEM, as in the asm.
+
+Asm bugs fixed on the way: the mouse port list was selected with
+port - 1 though its identifiers are SerialPortNums (0, 2, 4, 6), and
+setting the selection sends no status, so the mouse stayed on COM1;
+the check against the canned serial numbers compared the stack frame,
+so they were never refused; `SetupUpgradeLoadLibrary` left the
+directory pushed when FILEMGR was missing; the interface list took a
+carry that `MSG_GEN_ITEM_GROUP_GET_SELECTION` does not return and
+indexed with GIGS_NONE; setup started without `continueSetup` quit
+before passing the open on, but the application object is quitting
+until it attaches and drops that quit: setup stayed loaded, unseen.
+Now it opens (no screen comes up) and then quits.
+
+Test: `app.setup` (Port32/Tests/Appl/test_setup.c, driver
+Geode/sutest.goc): its own geos.ini (`continueSetup = true`, `[spool]
+hostPrinters = false`), GEOS_AUDIO=null, setup.geo as a file of
+SYSTEM/SYSAPPL, no mouse or printer drivers in the tree.  The keys go
+to the input manager as the keyboard driver gives them: ENTER through
+the introduction, the video test and the color test; the mouse list:
+none, ENTER, its screen, ENTER; the printer list: none (its only
+entry), ENTER; the serial number typed, ENTER, shown, ENTER; the last
+screen (sysinfo checked on the host), ENTER.  Then setup is gone, the
+UI went on (its clipboard file), `continueSetup` is false in the
+kernel's .ini and in the file, the serial number is in the file, and
+setup started again with `continueSetup` false goes by itself.  The
+screens stay up under the next one, as in the asm (ESC goes back).
+The video list is never opened (no display is switched), no serial or
+parallel port is touched.  `Port32/tools/suref-cmp.sh` compares the
+first four screens with the 16-bit reference.
+
+Open: the host mouse driver is no extended driver, so the mouse list
+shows only its fixed entries (none, generic, DOS, ...) and the mouse
+test screen is not reached by the test; the generic entry names
+GENMOUSE.GEO, which Port32 does not have.  No printer driver is
+installed by the test.
+
+Comparison: the 16-bit original stops as its UI starts setup in QEMU
+(Loader32's text for any fault, "cannot load strings file
+(geos.str)"); the same tree without `continueSetup` comes up, so the
+script writes only the port's screens for now.
 
 ## 14. Open
 

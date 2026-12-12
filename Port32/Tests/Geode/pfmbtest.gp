@@ -16,6 +16,7 @@ library geos
 library ui
 library text
 library config
+library saver
 library ansic
 resource AppResource ui-object
 export pfmState

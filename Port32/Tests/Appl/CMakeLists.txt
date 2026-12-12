@@ -257,3 +257,15 @@ if(TARGET geode_pmtest)
                           berkeley)
   geos_add_test(app.prefmgr test_prefmgr DISPLAY)
 endif()
+# The Graphical Setup (Appl/Preferences/Setup) started as the system
+# starts it ("[system] continueSetup", the UI loads setup.geo from
+# SYSTEM/SYSAPPL), its screens walked with the keys by Geode/sutest.goc
+# to the end: the UI goes on, continueSetup false, setup started again
+# goes by itself
+if(TARGET geode_sutest)
+  geos_test_program(test_setup
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic spell config setup sutest
+                          compress berkeley)
+  geos_add_test(app.setup test_setup DISPLAY)
+endif()

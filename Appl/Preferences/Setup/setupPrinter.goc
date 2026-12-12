@@ -1,0 +1,522 @@
+/***********************************************************************
+ * setupPrinter.goc -- after setupPrinter.asm: the printer step of
+ * setup: the choice of a printer (or "None"), its port (the ports its
+ * connections allow, a serial mouse's port not among them), a serial
+ * port's level, the check of the port, the printer installed (the
+ * spooler's printer and its category), the test page and the step
+ * after it (the 1.X documents, the serial number, the end).
+ *
+ * The port list's identifiers are the ports' numbers in
+ * printerPortInfo[] (the asm's offsets of their structures).  The
+ * test page is printed by the print control (MSG_PRINT_START_PRINTING);
+ * MSG_SETUP_TEST_PRINTER, the asm's older way, is kept.
+ * Port32/ABI.md 13cq.
+ ***********************************************************************/
+@include "setupInt.goh"
+@include "setupObjs.goh"
+
+/* the device map bit of each serial port (by SerialPortNum / 2) */
+static const word serialPortToMap[] = {
+    SDM_COM1, SDM_COM2, SDM_COM3, SDM_COM4
+};
+
+/* the port selected */
+static PrefPrinterPortInfo *
+CurPort(void)
+{
+    return &printerPortInfo[printerPort < NUM_PRINTER_PORTS ?
+			    printerPort : nothingInfo_OFFSET];
+}
+
+/* the name of each port (PPPI_string) */
+static optr
+PortString(word port)
+{
+    switch (port) {
+	case lpt1Info_OFFSET:	return @lpt1String;
+	case lpt2Info_OFFSET:	return @lpt2String;
+	case lpt3Info_OFFSET:	return @lpt3String;
+	case com1Info_OFFSET:	return @com1String;
+	case com2Info_OFFSET:	return @com2String;
+	case com3Info_OFFSET:	return @com3String;
+	case com4Info_OFFSET:	return @com4String;
+	case fileInfo_OFFSET:	return @fileString;
+	default:		return @nothingString;
+    }
+}
+
+/*
+ * SetupPrinterDoDialog: a standard dialog with a string of Strings and
+ * up to two arguments (chunks of Strings, 0: none); its response
+ */
+word
+SetupPrinterDoDialog(optr string, CustomDialogBoxFlags flags, optr arg1,
+		     optr arg2)
+{
+    word ret;
+
+    MemLock(OptrToHandle(string));
+    ret = UserStandardDialog(NULL, NULL,
+			     arg2 ? (char *) LMemDeref(arg2) : NULL,
+			     arg1 ? (char *) LMemDeref(arg1) : NULL,
+			     (char *) LMemDeref(string), flags);
+    MemUnlock(OptrToHandle(string));
+    return ret;
+}
+
+/* SetupNoPrinter: the printer installed before deleted (the first:
+ * setup installs one) */
+static void
+SetupNoPrinter(void)
+{
+    SpoolDeletePrinter(0);
+    printerCategoryString[0] = '\0';
+}
+
+/*
+ * ChooseDefaultPort: the first enabled port of LPT1 to LPT3 and COM1
+ * to COM4 selected (as the asm, the last one if none is enabled)
+ */
+static void
+ChooseDefaultPort(void)
+{
+    optr items[7];
+    int i;
+
+    items[0] = @Lpt1Item;
+    items[1] = @Lpt2Item;
+    items[2] = @Lpt3Item;
+    items[3] = @Com1Item;
+    items[4] = @Com2Item;
+    items[5] = @Com3Item;
+    items[6] = @Com4Item;
+    for (i = 0; i < 6; i++) {
+	if (@call items[i]::MSG_GEN_GET_ENABLED()) {
+	    break;
+	}
+    }
+    printerPort = @call items[i]::MSG_GEN_ITEM_GET_IDENTIFIER();
+    @send PrinterPortList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+	printerPort, FALSE);
+}
+
+/*
+ * MSG_SETUP_PRINTER_SELECTED: the port screen with the ports of the
+ * printer's connections (a serial mouse's port not among them); no
+ * connection ("None"): on to the end of the step
+ */
+@extern method SetupClass, MSG_SETUP_PRINTER_SELECTED
+{
+    word sel = UtilGetSelection(@PrinterSelectList);
+    word info = 0;
+
+    if (sel == GIGS_NONE) {
+	/* (an errant ENTER) */
+	(void) SetupPrinterDoDialog(@NoPrinterSelectedError,
+				    CDBF_SYSTEM_MODAL |
+				    (CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+				    (GIT_NOTIFICATION <<
+				     CDBF_INTERACTION_TYPE_OFFSET),
+				    0, 0);
+	return;
+    }
+    printerDevice = sel;
+    ptestState = 0;
+    (void) @call PrinterSelectList::MSG_PREF_TOC_LIST_GET_SELECTED_ITEM_INFO(
+	&info);
+    printerInfo = (byte) info;
+    if (!(info & (PC_RS232C | PC_CENTRONICS))) {
+	@send oself::MSG_SETUP_PRINTER_TEST_COMPLETE();
+	return;
+    }
+    if (!(info & PC_RS232C)) {
+	SetupEnableDisableSerial(0xffff);
+    } else if (mouseInfo & MEI_SERIAL) {
+	SetupEnableDisableSerial(serialPortToMap[(mousePort / 2) & 3]);
+    } else {
+	SetupEnableDisableSerial(0);
+    }
+    SetupEnableDisableParallel((info & PC_CENTRONICS) ? 0 : 0xffff);
+    @send PrinterPortScreen::MSG_VIS_VUP_UPDATE_WIN_GROUP(VUM_NOW);
+    ChooseDefaultPort();
+    @send PrinterPortScreen::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* a string of Strings appended at *p (with its null), p moved to it */
+static void
+PrinterLockAndCopy(char **p, optr string)
+{
+    MemLock(OptrToHandle(string));
+    strcpy(*p, LMemDeref(string));
+    *p += strlen(*p);
+    MemUnlock(OptrToHandle(string));
+}
+
+/*
+ * CreatePrinterName: the printer's name: the device's, " on " and the
+ * port's (to a file: the device's and " to File")
+ */
+static void
+CreatePrinterName(char *buf, word size)
+{
+    char *p = buf;
+    word len;
+
+    buf[0] = '\0';
+    len = @call PrinterSelectList::MSG_PREF_ITEM_GROUP_GET_SELECTED_ITEM_TEXT(
+	buf, size);
+    p += len;
+    if (!(CurPort()->PPPI_type & PC_FILE)) {
+	PrinterLockAndCopy(&p, @printerOnString);
+    }
+    PrinterLockAndCopy(&p, PortString(printerPort));
+}
+
+/* InitPrinterCategory: the driver, the device and the port written to
+ * the printer's category */
+static void
+InitPrinterCategory(void)
+{
+    @call PrinterSelectList::MSG_PREF_SET_INIT_FILE_CATEGORY(
+	printerCategoryString);
+    @call PrinterPortList::MSG_PREF_SET_INIT_FILE_CATEGORY(
+	printerCategoryString);
+    @call PrinterSelectList::MSG_META_SAVE_OPTIONS();
+    @call PrinterPortList::MSG_META_SAVE_OPTIONS();
+}
+
+/*
+ * UpdateInitFileForPrinter: the printer installed (the one before
+ * deleted): its name, its category, the spooler's printer and, on a
+ * serial port, the port's settings; "None" deletes the one there is
+ */
+static void
+UpdateInitFileForPrinter(void)
+{
+    if (printerInfo & (PC_RS232C | PC_CENTRONICS)) {
+	if (printerCategoryString[0]) {
+	    SetupNoPrinter();
+	}
+	CreatePrinterName(printerCategoryString,
+			  sizeof(printerCategoryString));
+	InitPrinterCategory();
+	(void) SpoolCreatePrinter(printerCategoryString, PDT_PRINTER);
+	if (CurPort()->PPPI_type & PC_RS232C) {
+	    InitFileWriteInteger(printerCategoryString, baudRateKeyString,
+				 9600);
+	    InitFileWriteInteger(printerCategoryString, wordLengthKeyString,
+				 8);
+	    InitFileWriteInteger(printerCategoryString, stopBitsKeyString, 1);
+	    InitFileWriteString(printerCategoryString, parityKeyString,
+				defaultParityString);
+	    InitFileWriteString(printerCategoryString, handshakeKeyString,
+				defaultHandshakeString);
+	}
+    } else {
+	SetupNoPrinter();
+    }
+    ptestState |= PTS_INSTALLED;
+}
+
+/* the port list's status message: the port (printerPortInfo[]) */
+@extern method SetupClass, MSG_SETUP_SET_PRINTER_PORT
+{
+    (void) oself;
+    (void) numSelections;
+    (void) stateFlags;
+    printerPort = selection;
+    ptestState = 0;
+}
+
+/* MSG_SETUP_PRINTER_PORT_SELECTED: the test screen, on a serial port
+ * its settings first (or its level, if the driver does not know it) */
+@extern method SetupClass, MSG_SETUP_PRINTER_PORT_SELECTED
+{
+    PrefPrinterPortInfo *p = CurPort();
+
+    (void) oself;
+    if (p->PPPI_type & PC_RS232C) {
+	(void) SetupNextSerialScreen(p->PPPI_portNum, @PrinterSerialScreen,
+				     @PrinterSerialIntScreen);
+    } else {
+	@send PrinterTestScreen::MSG_GEN_INTERACTION_INITIATE();
+    }
+}
+
+/* MSG_SETUP_PRINTER_INT_SELECTED: the serial port's level given to the
+ * serial driver (back if it refuses), then its settings */
+@extern method SetupClass, MSG_SETUP_PRINTER_INT_SELECTED
+{
+    word irq = GetRange(@PrinterSerialIntRange);
+
+    (void) oself;
+    if (SetupDefineSerialPort(CurPort()->PPPI_portNum, irq)) {
+	@send PrinterSerialIntScreen::MSG_SETUP_SCREEN_DISMISS();
+	return;
+    }
+    ptestState = 0;
+    @send PrinterSerialScreen::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* the test page: the corner marks, the two strings and the printer's
+ * name in 18 points; the page's width */
+static void
+SetupDrawTestPage(optr printControl, GStateHandle gs)
+{
+    word width = PrintTestDrawCornerMarks(printControl, gs);
+
+    MemLock(OptrToHandle(@printString1));
+    PrintTestDrawCenteredString(gs, width, 150, LMemDeref(@printString1));
+    PrintTestDrawCenteredString(gs, width, 200, LMemDeref(@printString2));
+    MemUnlock(OptrToHandle(@printString1));
+    GrSetFont(gs, FID_DTC_URW_ROMAN, MakeWWFixed(18));
+    PrintTestDrawCenteredString(gs, width, 250, printerCategoryString);
+}
+
+/* MSG_SETUP_TEST_PRINTER: the test page drawn (the older way) */
+@extern method SetupClass, MSG_SETUP_TEST_PRINTER
+{
+    (void) oself;
+    SetupDrawTestPage(printControl, gstate);
+    @send printControl::MSG_PRINT_CONTROL_PRINTING_COMPLETED();
+}
+
+/*
+ * SetupVerifyPortSelection: the port checked by the spooler; if it
+ * fails, the user is asked whether to keep it (PVR_BAD_IGNORE, and
+ * PTS_INSTALL_ANYWAY) or choose again (PVR_BAD)
+ */
+static PortVerifyResult
+SetupVerifyPortSelection(void)
+{
+    PrintPortInfo ppi;
+    PrefPrinterPortInfo *p = CurPort();
+    SerialPortParams *sp = &ppi.PPI_params.PP_serial;
+
+    memset(&ppi, 0, sizeof(ppi));
+    if (p->PPPI_type & PC_RS232C) {
+	ppi.PPI_type = PPT_SERIAL;
+	sp->SPP_portNum = p->PPPI_portNum;
+	sp->SPP_baud = SB_9600;
+	sp->SPP_format = (SERIAL_PARITY_NONE << SERIAL_FORMAT_PARITY_OFFSET) |
+	    SERIAL_LENGTH_8;
+	sp->SPP_mode = SM_RAW;
+	sp->SPP_flow = SFC_SOFTWARE;
+	sp->SPP_stopRem = 0;
+	sp->SPP_stopLoc = 0;
+    } else {
+	/* (as the asm: the file port too) */
+	ppi.PPI_type = PPT_PARALLEL;
+	ppi.PPI_params.PP_parallel.PPP_portNum = p->PPPI_portNum;
+    }
+    if (SpoolVerifyPrinterPort(&ppi) == SPOOL_OPERATION_SUCCESSFUL) {
+	return PVR_OK;
+    }
+    ptestState |= PTS_VERIFY_FAILED;
+    if (SetupPrinterDoDialog(@VerifyErrorString,
+			     CDBF_SYSTEM_MODAL |
+			     (CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+			     (GIT_AFFIRMATION <<
+			      CDBF_INTERACTION_TYPE_OFFSET),
+			     0, 0) == IC_NO) {
+	return PVR_BAD;
+    }
+    ptestState |= PTS_INSTALL_ANYWAY;
+    return PVR_BAD_IGNORE;
+}
+
+/*
+ * MSG_SETUP_START_PRINTER_TEST: the port checked, the printer
+ * installed and, if the port checked out, the test page printed
+ */
+@extern method SetupClass, MSG_SETUP_START_PRINTER_TEST
+{
+    (void) oself;
+    if (ptestState & PTS_TESTED) {
+	return;
+    }
+    if (SetupVerifyPortSelection() == PVR_BAD) {
+	return;
+    }
+    ptestState |= PTS_TESTED;
+    UpdateInitFileForPrinter();
+    if (ptestState & PTS_VERIFY_FAILED) {
+	return;
+    }
+    @call PrinterTest::MSG_GEN_SET_ENABLED(VUM_NOW);
+    @call PrinterTest::MSG_PRINT_CONTROL_INITIATE_PRINT();
+}
+
+/* MSG_PRINT_GET_DOC_NAME: "Test Page" */
+@extern method SetupClass, MSG_PRINT_GET_DOC_NAME
+{
+    (void) oself;
+    MemLock(OptrToHandle(@PTestDocumentName));
+    @call printCtrlOD::MSG_PRINT_CONTROL_SET_DOC_NAME(
+	LMemDeref(@PTestDocumentName));
+    MemUnlock(OptrToHandle(@PTestDocumentName));
+}
+
+/* CheckSpoolEmpty: TRUE if nothing is printing on the port */
+static Boolean
+CheckSpoolEmpty(void)
+{
+    PrintPortInfo ppi;
+    SpoolInfoParams sip;
+    const PrefPrinterPortInfo *p = CurPort();
+    SpoolOpStatus st;
+
+    memset(&ppi, 0, sizeof(ppi));
+    if (p->PPPI_type & PC_RS232C) {
+	ppi.PPI_type = PPT_SERIAL;
+    } else if (p->PPPI_type & PC_CENTRONICS) {
+	ppi.PPI_type = PPT_PARALLEL;
+    } else {
+	ppi.PPI_type = PPT_FILE;
+    }
+    ppi.PPI_params.PP_serial.SPP_portNum = p->PPPI_portNum;
+    memset(&sip, 0, sizeof(sip));
+    sip.SIP_queueParams.SIQP_activityQuery = TRUE;
+    sip.SIP_queueParams.SIQP_portInfo = &ppi;
+    st = SpoolInfo(SIT_QUEUE_INFO, &sip);
+    return st == SPOOL_QUEUE_EMPTY || st == SPOOL_QUEUE_NOT_FOUND;
+}
+
+/* MSG_PRINT_START_PRINTING: the test page, unless the port is busy */
+@extern method SetupClass, MSG_PRINT_START_PRINTING
+{
+    (void) oself;
+    if (!CheckSpoolEmpty()) {
+	(void) SetupPrinterDoDialog(@spoolBusyString,
+				    CDBF_SYSTEM_MODAL |
+				    (CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+				    (GIT_NOTIFICATION <<
+				     CDBF_INTERACTION_TYPE_OFFSET),
+				    0, 0);
+	@send printCtrlOD::MSG_PRINT_CONTROL_PRINTING_CANCELLED();
+	return;
+    }
+    SetupDrawTestPage(printCtrlOD, gstate);
+    GrNewPage(gstate, PEC_FORM_FEED);
+    @send printCtrlOD::MSG_PRINT_CONTROL_PRINTING_COMPLETED();
+}
+
+/*
+ * MSG_SETUP_PRINTER_TEST_COMPLETE: the printer installed if it was not
+ * (its port checked first); then the 1.X documents upgraded if there
+ * are any, else the serial number asked for if there is none, else
+ * setup is done
+ */
+@extern method SetupClass, MSG_SETUP_PRINTER_TEST_COMPLETE
+{
+    word found = 0;
+
+    (void) oself;
+    if (!(ptestState & (PTS_INSTALLED | PTS_TESTED))) {
+	if ((printerInfo & (PC_RS232C | PC_CENTRONICS)) &&
+	    SetupVerifyPortSelection() == PVR_BAD) {
+	    return;
+	}
+	UpdateInitFileForPrinter();
+    }
+    if (!SetupFindOldDocuments(&found) && found) {
+	@send DocumentUpgradeScreen::MSG_GEN_INTERACTION_INITIATE();
+	SetupUpgradeAllDocuments();
+	@send DocumentUpgradeCompleteScreen::MSG_GEN_INTERACTION_INITIATE();
+	@send DocumentUpgradeScreen::MSG_GEN_GUP_INTERACTION_COMMAND(
+	    IC_DISMISS);
+	return;
+    }
+    if (SetupAskForSerialNumber()) {
+	@send SerialNumberScreen::MSG_GEN_INTERACTION_INITIATE();
+	return;
+    }
+    SetupComplete(@InstallDoneText);
+}
+
+/*
+ * SetupFindOldDocumentsLow: TRUE (an error) if the directory or one
+ * below it cannot be read; *found set if there is a file of the match
+ * attributes in it or below
+ */
+static Boolean
+SetupFindOldDocumentsLow(const char *dir, FileExtAttrDesc *match,
+			 word *found)
+{
+    FileEnumParams fep;
+    MemHandle buf = 0;
+    word count, noFit, i;
+    FENameAndAttr *e;
+    Boolean err = FALSE;
+
+    *found = 0;
+    if (!FileSetCurrentPath(0, dir)) {
+	return TRUE;
+    }
+    memset(&fep, 0, sizeof(fep));
+    fep.FEP_searchFlags = FESF_GEOS_NON_EXECS | FESF_DIRS;
+    fep.FEP_returnAttrs = (FileExtAttrDesc *) FESRT_NAME_AND_ATTR;
+    fep.FEP_returnSize = sizeof(FENameAndAttr);
+    fep.FEP_matchAttrs = match;
+    fep.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
+    fep.FEP_skipCount = 0;
+    count = FileEnum(&fep, &buf, &noFit);
+    if (!buf) {
+	return FALSE;
+    }
+    e = MemLock(buf);
+    /* a file that is no directory: an old document */
+    for (i = 0; i < count; i++) {
+	if (!(e[i].FENAA_attr & FA_SUBDIR)) {
+	    *found = 1;
+	    MemFree(buf);
+	    return FALSE;
+	}
+    }
+    for (i = 0; i < count && !*found; i++) {
+	FilePushDir();
+	err = SetupFindOldDocumentsLow(e[i].FENAA_name, match, found);
+	FilePopDir();
+	if (err) {
+	    break;
+	}
+    }
+    MemFree(buf);
+    return err;
+}
+
+/*
+ * SetupFindOldDocuments: TRUE (an error) if the document directory
+ * cannot be read; *found set if it (or USERDATA\BACKGRND) holds a 1.X
+ * VM file, in it or below
+ */
+Boolean
+SetupFindOldDocuments(word *found)
+{
+    static const word oldVM = GFT_OLD_VM;
+    FileExtAttrDesc match[2];
+    Boolean err;
+
+    @call SetupApp::MSG_GEN_APPLICATION_MARK_APP_COMPLETELY_BUSY();
+    *found = 0;
+    FilePushDir();
+    if (!FileSetCurrentPath(SP_DOCUMENT, "")) {
+	err = TRUE;
+    } else {
+	match[0].FEAD_attr = FEA_FILE_TYPE;
+	match[0].FEAD_value = (void *) &oldVM;
+	match[0].FEAD_size = sizeof(word);
+	match[1].FEAD_attr = FEA_END_OF_LIST;
+	err = SetupFindOldDocumentsLow("", match, found);
+	if (!err && !*found) {
+	    if (!FileSetCurrentPath(SP_USER_DATA, "BACKGRND")) {
+		err = TRUE;
+	    } else {
+		err = SetupFindOldDocumentsLow("", match, found);
+	    }
+	}
+    }
+    FilePopDir();
+    @call SetupApp::MSG_GEN_APPLICATION_MARK_APP_NOT_COMPLETELY_BUSY();
+    return err;
+}

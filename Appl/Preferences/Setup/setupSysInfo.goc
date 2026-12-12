@@ -1,0 +1,486 @@
+/***********************************************************************
+ * setupSysInfo.goc -- after setupSysInfo.asm: the system information
+ * file "sysinfo" (a native text file at the top of the tree): the date
+ * and time, the kernel's release and protocol, the configuration, the
+ * drives, the stream drivers' ports, and copies of CONFIG.SYS and
+ * AUTOEXEC.BAT (from the root of the COMSPEC drive) and their old
+ * copies (from SYSTEM).  Written through a buffer of
+ * SYS_INFO_BUFFER_SIZE, converted to the DOS character set.
+ *
+ * Port32: what only real-mode DOS had is written as UNKNOWN or NONE:
+ * the DOS version (int 21h), the conventional memory (the BIOS data
+ * area), the unclaimed extended memory (int 15h), the kernel's code
+ * segment and the BIOS, video ROM and BIOS data dumps; the swap
+ * drivers have no swap map (DR_SWAP_GET_MAP), so none is listed; the
+ * kernel is no geode: its release and protocol are UNKNOWN.  The asm's
+ * GEOS.INI copy was compiled out ("if 0") and stays out.
+ * Port32/ABI.md 13cq.
+ ***********************************************************************/
+@include "setupInt.goh"
+@include "setupObjs.goh"
+
+#define SYS_INFO_BUFFER_SIZE	8000
+#define COPY_BUFFER_SIZE	512
+
+typedef struct {
+    word	EE_value;
+    optr	EE_string;
+} EnumEntry;
+
+/* the file and its buffer */
+static FileHandle sysInfoFile;
+static char *sysInfoBuf;
+static word sysInfoPtr;
+
+/* SysInfoFlush: the buffer written (in the DOS character set) */
+static void
+SysInfoFlush(void)
+{
+    if (sysInfoPtr) {
+	(void) LocalGeosToDos(sysInfoBuf, sysInfoPtr, '.');
+	(void) FileWrite(sysInfoFile, sysInfoBuf, sysInfoPtr, FALSE);
+	sysInfoPtr = 0;
+    }
+}
+
+/* SysInfoBufferedFileWrite: characters to the buffer */
+static void
+SysInfoBufferedFileWrite(const char *s, word n)
+{
+    while (n--) {
+	sysInfoBuf[sysInfoPtr++] = *s++;
+	if (sysInfoPtr == SYS_INFO_BUFFER_SIZE) {
+	    SysInfoFlush();
+	}
+    }
+}
+
+static void
+SysInfoPrintChar(char c)
+{
+    SysInfoBufferedFileWrite(&c, 1);
+}
+
+static void
+SysInfoPrintCRLF(void)
+{
+    SysInfoPrintChar('\r');
+    SysInfoPrintChar('\n');
+}
+
+/* SysInfoPrintString: a string of SysInfoUI */
+static void
+SysInfoPrintString(optr string)
+{
+    MemLock(OptrToHandle(string));
+    SysInfoBufferedFileWrite(LMemDeref(string),
+			     LMemGetChunkSize(string) - 1);
+    MemUnlock(OptrToHandle(string));
+}
+
+static void
+SysInfoPrintInteger(dword n)
+{
+    char buf[12];
+
+    UtilHex32ToAscii(buf, n, UHTAF_NULL_TERMINATE);
+    SysInfoBufferedFileWrite(buf, strlen(buf));
+}
+
+static void
+SysInfoPrintEnum(word value, const EnumEntry *table, int n)
+{
+    int i;
+
+    for (i = 0; i < n; i++) {
+	if (table[i].EE_value == value) {
+	    SysInfoPrintString(table[i].EE_string);
+	    return;
+	}
+    }
+    SysInfoPrintString(@UnknownString);
+}
+
+static void
+SysInfoPrintBoolean(Boolean yes)
+{
+    SysInfoPrintString(yes ? @YesString : @NoString);
+}
+
+static void
+SysInfoPrintDate(void)
+{
+    TimerDateAndTime t;
+
+    SysInfoPrintString(@DateString);
+    TimerGetDateAndTime(&t);
+    SysInfoPrintInteger(t.TDAT_month);
+    SysInfoPrintChar('/');
+    SysInfoPrintInteger(t.TDAT_day);
+    SysInfoPrintChar('/');
+    SysInfoPrintInteger(t.TDAT_year);
+    SysInfoPrintCRLF();
+}
+
+static void
+SysInfoPrintTime(void)
+{
+    TimerDateAndTime t;
+
+    SysInfoPrintString(@TimeString);
+    TimerGetDateAndTime(&t);
+    SysInfoPrintInteger(t.TDAT_hours);
+    SysInfoPrintChar(':');
+    SysInfoPrintInteger(t.TDAT_minutes);
+    SysInfoPrintChar(':');
+    SysInfoPrintInteger(t.TDAT_seconds);
+    SysInfoPrintCRLF();
+}
+
+/* the kernel's release and protocol (Port32: UNKNOWN where the kernel is
+ * no geode) */
+static void
+SysInfoPrintRelease(GeodeHandle geos)
+{
+    ReleaseNumber rn;
+    ProtocolNumber pn;
+
+    if (!geos) {
+	SysInfoPrintString(@ReleaseString);
+	SysInfoPrintString(@UnknownString);
+	SysInfoPrintCRLF();
+	SysInfoPrintString(@ProtocolString);
+	SysInfoPrintString(@UnknownString);
+	SysInfoPrintCRLF();
+	return;
+    }
+    (void) GeodeGetInfo(geos, GGIT_GEODE_RELEASE, &rn);
+    (void) GeodeGetInfo(geos, GGIT_GEODE_PROTOCOL, &pn);
+    SysInfoPrintString(@ReleaseString);
+    SysInfoPrintInteger(rn.RN_major);
+    SysInfoPrintChar('.');
+    SysInfoPrintInteger(rn.RN_minor);
+    SysInfoPrintChar('.');
+    SysInfoPrintInteger(rn.RN_change);
+    SysInfoPrintChar('.');
+    SysInfoPrintInteger(rn.RN_engineering);
+    SysInfoPrintCRLF();
+    SysInfoPrintString(@ProtocolString);
+    SysInfoPrintInteger(pn.PN_major);
+    SysInfoPrintChar('.');
+    SysInfoPrintInteger(pn.PN_minor);
+    SysInfoPrintCRLF();
+}
+
+static void
+SysInfoPrintSysConfig(void)
+{
+    dword cfg = SysGetConfig();
+    const EnumEntry processorTable[] = {
+	{ SPT_8088, @CPU8088String }, { SPT_8086, @CPU8086String },
+	{ SPT_80186, @CPU80186String }, { SPT_80286, @CPU80286String },
+	{ SPT_80386, @CPU80386String }, { SPT_80486, @CPU80486String }
+    };
+    const EnumEntry machineTable[] = {
+	{ SMT_UNKNOWN, @MachineUnknownString }, { SMT_PC, @MachinePCString },
+	{ SMT_PC_CONV, @MachinePCConvString },
+	{ SMT_PC_JR, @MachinePCJRString }, { SMT_PC_XT, @MachinePCXTString },
+	{ SMT_PC_XT_286, @MachinePCXT286String },
+	{ SMT_PC_AT, @MachinePCATString },
+	{ SMT_PS2_30, @MachinePS230String },
+	{ SMT_PS2_50, @MachinePS250String },
+	{ SMT_PS2_60, @MachinePS260String },
+	{ SMT_PS2_80, @MachinePS280String }, { SMT_PS1, @MachinePS1String }
+    };
+
+    SysInfoPrintString(@SecondICString);
+    SysInfoPrintBoolean((cfg & SCF_2ND_IC) != 0);
+    SysInfoPrintCRLF();
+    SysInfoPrintString(@ClockString);
+    SysInfoPrintBoolean((cfg & SCF_RTC) != 0);
+    SysInfoPrintCRLF();
+    SysInfoPrintString(@MathString);
+    SysInfoPrintBoolean((cfg & SCF_COPROC) != 0);
+    SysInfoPrintCRLF();
+    SysInfoPrintString(@MCAString);
+    SysInfoPrintBoolean((cfg & SCF_MCA) != 0);
+    SysInfoPrintCRLF();
+    SysInfoPrintString(@ProcessorString);
+    SysInfoPrintEnum(SGC_PROCESSOR(cfg), processorTable,
+		     sizeof(processorTable) / sizeof(processorTable[0]));
+    SysInfoPrintCRLF();
+    SysInfoPrintString(@MachineString);
+    SysInfoPrintEnum(SGC_MACHINE(cfg), machineTable,
+		     sizeof(machineTable) / sizeof(machineTable[0]));
+    SysInfoPrintCRLF();
+}
+
+/* the Tony index: the CPU's speed, in tenths */
+static void
+SysInfoPrintTonyIndex(void)
+{
+    word speed = (word) SysGetInfo(SGIT_CPU_SPEED);
+
+    SysInfoPrintString(@TonyIndexString);
+    SysInfoPrintInteger(speed / 10);
+    SysInfoPrintChar('.');
+    SysInfoPrintInteger(speed % 10);
+    SysInfoPrintCRLF();
+}
+
+/* (Port32: no DOS to ask) */
+static void
+SysInfoPrintDOSVersion(void)
+{
+    SysInfoPrintString(@DosVersionString);
+    SysInfoPrintString(@UnknownString);
+    SysInfoPrintCRLF();
+}
+
+static void
+SysInfoPrintMemInfo(void)
+{
+    SysInfoPrintString(@SystemMemoryString);
+    SysInfoPrintString(@UnknownString);		/* (BIOS data area) */
+    SysInfoPrintCRLF();
+    SysInfoPrintString(@HeapString);
+    /* (paragraphs; divided by 64 as the asm) */
+    SysInfoPrintInteger((word) SysGetInfo(SGIT_HEAP_SIZE) >> 6);
+    SysInfoPrintChar('K');
+    SysInfoPrintCRLF();
+    SysInfoPrintString(@ExtendedMemoryString);
+    SysInfoPrintString(@NoneString);		/* (int 15h) */
+    SysInfoPrintCRLF();
+    SysInfoPrintString(@KCodeSegmentString);
+    SysInfoPrintString(@UnknownString);
+    SysInfoPrintCRLF();
+}
+
+static void
+SysInfoPrintDriveInfo(void)
+{
+    const EnumEntry driveTypeTable[] = {
+	{ DRIVE_5_25, @Drive5_25String }, { DRIVE_3_5, @Drive3_5String },
+	{ DRIVE_FIXED, @DriveFixedString }, { DRIVE_RAM, @DriveRamString },
+	{ DRIVE_CD_ROM, @DriveCDRomString }, { DRIVE_8, @Drive8String }
+    };
+    const EnumEntry mediaTypeTable[] = {
+	{ MEDIA_160K, @Media160KString }, { MEDIA_180K, @Media180KString },
+	{ MEDIA_320K, @Media320KString }, { MEDIA_360K, @Media360KString },
+	{ MEDIA_720K, @Media720KString }, { MEDIA_1M2, @Media1M2String },
+	{ MEDIA_1M44, @Media1M44String },
+	{ MEDIA_FIXED_DISK, @MediaFixedDiskString },
+	{ MEDIA_CUSTOM, @MediaCustomString }
+    };
+    word drive, st;
+    DiskHandle disk;
+
+    SysInfoPrintCRLF();
+    SysInfoPrintString(@DriveString);
+    SysInfoPrintCRLF();
+    for (drive = 0; drive < DRIVE_MAX_DRIVES; drive++) {
+	st = DriveGetStatus(drive);
+	if (!st) {
+	    continue;
+	}
+	SysInfoPrintChar((char) ('A' + drive));
+	SysInfoPrintChar(':');
+	SysInfoPrintChar(' ');
+	if (st & DS_MEDIA_REMOVABLE) {
+	    SysInfoPrintString(@RemovableString);
+	}
+	if (st & DS_NETWORK) {
+	    SysInfoPrintString(@NetworkString);
+	}
+	SysInfoPrintString(@DriveTypeString);
+	SysInfoPrintEnum(st & DS_TYPE, driveTypeTable,
+			 sizeof(driveTypeTable) / sizeof(driveTypeTable[0]));
+	SysInfoPrintString(@DefaultMediaString);
+	SysInfoPrintEnum(DriveGetDefaultMedia(drive), mediaTypeTable,
+			 sizeof(mediaTypeTable) / sizeof(mediaTypeTable[0]));
+	if (!(st & DS_MEDIA_REMOVABLE) && (st & DS_TYPE) == DRIVE_FIXED) {
+	    disk = DiskRegisterDisk(drive);
+	    if (disk) {
+		SysInfoPrintString(@FreeSpaceString);
+		SysInfoPrintInteger(DiskGetVolumeFreeSpace(disk) >> 10);
+		SysInfoPrintChar('K');
+	    }
+	}
+	SysInfoPrintCRLF();
+    }
+    SysInfoPrintCRLF();
+}
+
+/* a stream driver's name and its ports */
+static Boolean _pascal
+DriverCallback(GeodeHandle gh, void *data)
+{
+    DriverInfoStruct *dis;
+    DriverRegs r;
+    char name[GEODE_NAME_SIZE + GEODE_NAME_EXT_SIZE];
+    word map, n, i;
+    optr port;
+
+    (void) data;
+    if (!(GeodeGetInfo(gh, GGIT_ATTRIBUTES, NULL) & GA_DRIVER)) {
+	return FALSE;
+    }
+    dis = GeodeInfoDriver(gh);
+    if (!dis || dis->DIS_driverType != DRIVER_TYPE_STREAM ||
+	!dis->DIS_strategy) {
+	return FALSE;
+    }
+    memset(&r, 0, sizeof(r));
+    (void) DriverCall(dis, DR_STREAM_GET_DEVICE_MAP, &r);
+    map = (word) r.DR_ax;
+    if (!map) {
+	return FALSE;
+    }
+    (void) GeodeGetInfo(gh, GGIT_PERM_NAME_AND_EXT, name);
+    SysInfoBufferedFileWrite(name, sizeof(name));
+    if (name[0] == 's') {
+	port = @SerialPortString;
+	n = 8;
+    } else {
+	port = @ParallelPortString;
+	n = 4;
+    }
+    for (i = 1; i <= n; i++, map >>= 2) {
+	if (map & 1) {
+	    SysInfoPrintString(port);
+	    SysInfoPrintInteger(i);
+	}
+    }
+    SysInfoPrintCRLF();
+    return FALSE;
+}
+
+static void
+SysInfoPrintDriverMaps(void)
+{
+    SysInfoPrintString(@SwapDriverString);
+    SysInfoPrintCRLF();
+    SysInfoPrintCRLF();
+    SysInfoPrintString(@StreamDriverString);
+    SysInfoPrintCRLF();
+    (void) GeodeForEach(0, DriverCallback, NULL);
+    SysInfoPrintCRLF();
+}
+
+/* (Port32: no real-mode memory to dump) */
+static void
+SysInfoPrintBIOS(void)
+{
+    optr heads[4];
+    int i;
+
+    heads[0] = @BIOS1String;
+    heads[1] = @BIOS2String;
+    heads[2] = @VideoROMString;
+    heads[3] = @BiosDataString;
+    for (i = 0; i < 4; i++) {
+	SysInfoPrintString(heads[i]);
+	SysInfoPrintCRLF();
+	SysInfoPrintString(@UnknownString);
+	SysInfoPrintCRLF();
+	SysInfoPrintCRLF();
+    }
+}
+
+/* SysInfoCopyFile: a text file of the current directory copied (what
+ * is not ASCII as '.'), or "FILE NOT PRESENT" */
+static void
+SysInfoCopyFile(optr title, const char *file)
+{
+    FileHandle fh;
+    char buf[COPY_BUFFER_SIZE];
+    word n, i;
+
+    SysInfoPrintCRLF();
+    SysInfoPrintString(title);
+    SysInfoPrintCRLF();
+    SysInfoPrintCRLF();
+    fh = FileOpen(file, FILE_DENY_NONE | FILE_ACCESS_R);
+    if (!fh) {
+	SysInfoPrintString(@FileNotPresentString);
+	SysInfoPrintCRLF();
+	return;
+    }
+    do {
+	n = FileRead(fh, buf, sizeof(buf), TRUE);
+	for (i = 0; i < n; i++) {
+	    char c = buf[i];
+
+	    if (c != '\r' && c != '\n' && c != '\t' &&
+		((byte) c < 0x20 || (byte) c >= 0x80)) {
+		buf[i] = '.';
+	    }
+	}
+	SysInfoBufferedFileWrite(buf, n);
+    } while (n == sizeof(buf));
+    FileClose(fh, FALSE);
+}
+
+/* SysInfoGenerateFile: the file "sysinfo" at the top */
+void
+SysInfoGenerateFile(void)
+{
+    MemHandle mh;
+    char comspec[2];
+    DiskHandle disk = 0;
+
+    FilePushDir();
+    FileSetStandardPath(SP_TOP);
+    sysInfoFile = FileCreate("sysinfo", FILE_CREATE_TRUNCATE | FCF_NATIVE |
+			     FILE_DENY_RW | FILE_ACCESS_RW, 0);
+    if (!sysInfoFile) {
+	FilePopDir();
+	return;
+    }
+    mh = MemAlloc(SYS_INFO_BUFFER_SIZE, HF_DYNAMIC,
+		  HAF_STANDARD_NO_ERR_LOCK);
+    sysInfoBuf = MemDeref(mh);
+    sysInfoPtr = 0;
+
+    SysInfoPrintChar('\t');
+    SysInfoPrintString(@HeaderString);
+    SysInfoPrintCRLF();
+    SysInfoPrintCRLF();
+    SysInfoPrintString(@HeaderString1);
+    SysInfoPrintCRLF();
+    SysInfoPrintString(@HeaderString2);
+    SysInfoPrintCRLF();
+    SysInfoPrintCRLF();
+    SysInfoPrintDate();
+    SysInfoPrintTime();
+    SysInfoPrintRelease(GeodeFind("geos    ", GEODE_NAME_SIZE, 0, 0));
+    SysInfoPrintSysConfig();
+    SysInfoPrintTonyIndex();
+    SysInfoPrintDOSVersion();
+    SysInfoPrintMemInfo();
+    SysInfoPrintDriveInfo();
+    SysInfoPrintDriverMaps();
+    SysInfoPrintBIOS();
+
+    /* the root of COMSPEC's drive (else of the system disk) */
+    if (!SysGetDosEnvironment("COMSPEC", comspec, sizeof(comspec))) {
+	char d = comspec[0];
+
+	if (d >= 'a' && d <= 'z') {
+	    disk = DiskRegisterDiskSilently(d - 'a');
+	} else if (d >= 'A' && d <= 'Z') {
+	    disk = DiskRegisterDiskSilently(d - 'A');
+	}
+    }
+    (void) FileSetCurrentPath(disk, "\\");
+    SysInfoCopyFile(@ConfigFileString, "config.sys");
+    SysInfoCopyFile(@AutoexecFileString, "autoexec.bat");
+    FileSetStandardPath(SP_SYSTEM);
+    SysInfoCopyFile(@OldConfigFileString, "config.old");
+    SysInfoCopyFile(@OldAutoexecFileString, "autoexec.old");
+
+    SysInfoFlush();
+    MemFree(mh);
+    FileClose(sysInfoFile, FALSE);
+    FilePopDir();
+}

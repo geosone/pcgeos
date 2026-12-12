@@ -1,0 +1,279 @@
+/***********************************************************************
+ * setupUI.goc -- after setupUI.asm: the choice of the interface (the
+ * specific UI, the launchers and the room, uicombos): the list of the
+ * combinations with a picture of each, the restart when the choice
+ * differs from "[ui] specname".
+ *
+ * Fixed: the asm took a carry from MSG_GEN_ITEM_GROUP_GET_SELECTION
+ * (it returns none) for "no selection", and indexed uicombos with
+ * GIGS_NONE then; no selection now draws no picture and changes
+ * nothing.  Port32/ABI.md 13cq.
+ ***********************************************************************/
+@include "setupInt.goh"
+@include "setupObjs.goh"
+
+static const char uiCategory[] = "ui";
+static const char specificNameKey[] = "specname";
+static const char specificKey[] = "specific";
+static const char haveEnvAppKey[] = "haveEnvironmentApp";
+static const char defaultLauncherKey[] = "defaultLauncher";
+static const char uiFeaturesCat[] = "uiFeatures";
+static const char uiAdvFeaturesCat[] = "uiFeatures - advanced";
+static const char fileManagerCat[] = "fileManager";
+static const char linksDoneKey[] = "linksDone";
+static const char welcomeCat[] = "welcome";
+static const char startRoomKey[] = "startuproom";
+static const char resetKey[] = "forceDeleteStateFilesOnceOnly";
+
+/* the Easy Desktop's link (a product's name in the asm, unset) */
+static const char cuiLink[] = "DESKTOP\\xxxxxxx Easy Desktop";
+
+/* an interface: its specific UI, its launchers, its picture, its name
+ * (a chunk of Strings) and its startup room (0: none) */
+typedef struct {
+    Boolean	UIC_environment;
+    const char	*UIC_specific;
+    const char	*UIC_launcher;
+    const char	*UIC_advLauncher;
+    int		UIC_bitmap;		/* uicombos' picture, SetupUIBitmap */
+    int		UIC_name;		/* its name, SetupUIName */
+    word	UIC_room;
+} UICombo;
+
+static const UICombo uicombos[] = {
+    { TRUE, "newui.geo", "welcome.geo", "newdesk.geo", 0, 0, 1 },
+    { FALSE, "newui.geo", "welcome.geo", NULL, 1, 1, 3 },
+    { FALSE, "motif.geo", "File Manager", NULL, 2, 2, 0 }
+};
+#define NUM_UICOMBOS	(sizeof(uicombos) / sizeof(uicombos[0]))
+
+static optr
+SetupUIBitmap(int i)
+{
+    switch (i) {
+    case 0:  return @CUIMoniker;
+    case 1:  return @NewUIMoniker;
+    default: return @MotifMoniker;
+    }
+}
+
+static optr
+SetupUIName(int i)
+{
+    switch (i) {
+    case 0:  return @cuiNameStr;
+    case 1:  return @auiNameStr;
+    default: return @motifNameStr;
+    }
+}
+
+/* GetSPUIEntry: the chosen interface (NULL: none chosen) */
+static const UICombo *
+GetSPUIEntry(void)
+{
+    word sel = @call UISelectList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+
+    return sel < NUM_UICOMBOS ? &uicombos[sel] : NULL;
+}
+
+/* CheckSPUIChanged: TRUE if the chosen interface is not "[ui]
+ * specname" */
+static Boolean
+CheckSPUIChanged(void)
+{
+    char spui[FILE_LONGNAME_BUFFER_SIZE];
+    const UICombo *c = GetSPUIEntry();
+    word size;
+    optr name;
+    Boolean changed;
+
+    spui[0] = '\0';
+    (void) InitFileReadStringBuffer(uiCategory, specificNameKey, spui,
+				    IFCC_INTACT | sizeof(spui), &size);
+    if (!c) {
+	return FALSE;
+    }
+    name = SetupUIName(c->UIC_name);
+    MemLock(OptrToHandle(name));
+    changed = LocalCmpStringsNoCase(LMemDeref(name), spui, 0) != 0;
+    MemUnlock(OptrToHandle(name));
+    return changed;
+}
+
+/*
+ * MSG_SETUP_UI_CHECK_RESTART: a new interface needs a restart; else on
+ * to the mouse (after an upgrade's change, setup is done)
+ */
+@extern method SetupClass, MSG_SETUP_UI_CHECK_RESTART
+{
+    (void) oself;
+    if (CheckSPUIChanged()) {
+	@send UIRestartScreen::MSG_GEN_INTERACTION_INITIATE();
+    } else if (mode == MODE_UPGRADE_UI_CHANGE) {
+	SetupComplete(@SPUIDoneText);
+    } else {
+	@send MouseSelectScreen::MSG_GEN_INTERACTION_INITIATE();
+    }
+}
+
+/* DeleteCUILink: the Easy Desktop's link deleted */
+static void
+DeleteCUILink(void)
+{
+    FilePushDir();
+    FileSetStandardPath(SP_TOP);
+    (void) FileDelete(cuiLink);
+    FilePopDir();
+}
+
+/* SetUIOptions: the interface's keys written */
+static void
+SetUIOptions(const UICombo *c)
+{
+    InitFileWriteBoolean(uiCategory, haveEnvAppKey, c->UIC_environment);
+    if (c->UIC_environment) {
+	InitFileWriteBoolean(fileManagerCat, linksDoneKey, FALSE);
+    } else {
+	DeleteCUILink();
+    }
+    InitFileWriteString(uiCategory, specificKey, c->UIC_specific);
+    InitFileWriteString(uiFeaturesCat, defaultLauncherKey, c->UIC_launcher);
+    if (c->UIC_advLauncher) {
+	InitFileWriteString(uiAdvFeaturesCat, defaultLauncherKey,
+			    c->UIC_advLauncher);
+    }
+    if (c->UIC_room) {
+	InitFileWriteInteger(welcomeCat, startRoomKey, c->UIC_room);
+    }
+}
+
+/* SetupSPUISampleDraw -- MSG_VIS_DRAW: the chosen interface's picture
+ * at the sample's top left */
+@extern method SetupSPUISampleClass, MSG_VIS_DRAW
+{
+    const UICombo *c = GetSPUIEntry();
+    VisInstance *vis = ObjDerefVis(oself);
+    optr bm;
+
+    (void) pself;
+    (void) drawFlags;
+    if (!c) {
+	return;
+    }
+    bm = SetupUIBitmap(c->UIC_bitmap);
+    MemLock(OptrToHandle(bm));
+    GrDrawBitmap(gstate, vis->VI_bounds.R_left, vis->VI_bounds.R_top,
+		 LMemDeref(bm), NULL);
+    MemUnlock(OptrToHandle(bm));
+}
+
+/* GetDisplayType: the screen as SetupDisplayType: a gray CGA screen,
+ * a gray one, a color one */
+static SetupDisplayType
+GetDisplayType(void)
+{
+    DisplayType dt = SetupGetDisplayType();
+
+    if ((dt & DT_DISP_CLASS) != (DC_GRAY_1 << DT_DISP_CLASS_OFFSET)) {
+	return SDT_COLOR;
+    }
+    if ((dt & DT_DISP_ASPECT_RATIO) !=
+	(DAR_VERY_SQUISHED << DT_DISP_ASPECT_RATIO_OFFSET)) {
+	return SDT_BW;
+    }
+    return SDT_CGA;
+}
+
+/* SetupSPUIRecalcSize -- MSG_VIS_RECALC_SIZE: the pictures' size */
+@extern method SetupSPUISampleClass, MSG_VIS_RECALC_SIZE
+{
+    static const word sampleHeights[] = { 256, 256, 100 };
+
+    (void) oself;
+    (void) pself;
+    (void) width;
+    (void) height;
+    return MAKE_SIZE_DWORD(342, sampleHeights[GetDisplayType()]);
+}
+
+/*
+ * MSG_SETUP_UI_RESTART_FOR_UI: the chosen interface written, the
+ * state files deleted once and the system restarted, to come back to
+ * the interface screen
+ */
+@extern method SetupClass, MSG_SETUP_UI_RESTART_FOR_UI
+{
+    const UICombo *c = GetSPUIEntry();
+
+    (void) oself;
+    if (c) {
+	SetUIOptions(c);
+    }
+    InitFileWriteBoolean(uiCategory, resetKey, TRUE);
+    @call UISelectList::MSG_META_SAVE_OPTIONS();
+    SetupSetRestartMode(mode == MODE_UPGRADE_UI_CHANGE ?
+			MODE_UPGRADE_UI_CHANGE : MODE_AFTER_SETUP_UI_CHANGE);
+    SysShutdown(SST_RESTART);
+}
+
+/* the name of an interface as its moniker */
+@extern method SetupUIListClass, MSG_PREF_ITEM_GROUP_GET_ITEM_MONIKER
+{
+    optr name;
+    word len;
+
+    (void) oself;
+    (void) pself;
+    if (identifier >= NUM_UICOMBOS) {
+	return 0;
+    }
+    name = SetupUIName(uicombos[identifier].UIC_name);
+    MemLock(OptrToHandle(name));
+    len = LMemGetChunkSize(name);	/* (with its null) */
+    if (len > bufSize) {
+	len = 0;
+    } else {
+	memcpy(buffer, LMemDeref(name), len);
+    }
+    MemUnlock(OptrToHandle(name));
+    return len;
+}
+
+@extern method SetupUIListClass, MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY
+{
+    (void) pself;
+    @call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(NUM_UICOMBOS);
+}
+
+/* the interface of a name (its first characters); not found: the
+ * selection, and TRUE */
+@extern method SetupUIListClass, MSG_PREF_DYNAMIC_LIST_FIND_ITEM
+{
+    word len = strlen(str), i;
+    Boolean found = FALSE;
+
+    (void) pself;
+    (void) ignoreCase;
+    MemLock(OptrToHandle(@cuiNameStr));
+    for (i = 0; i < NUM_UICOMBOS; i++) {
+	if (LocalCmpStringsNoCase(
+		LMemDeref(SetupUIName(uicombos[i].UIC_name)), str, len) == 0) {
+	    found = TRUE;
+	    break;
+	}
+    }
+    MemUnlock(OptrToHandle(@cuiNameStr));
+    *itemPtr = found ? i : @call oself::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    return !found;
+}
+
+/* the status message: the sample redrawn */
+@extern method SetupUIListClass, MSG_SETUP_UI_LIST_SELECTED
+{
+    (void) oself;
+    (void) pself;
+    (void) selection;
+    (void) numSelections;
+    (void) stateFlags;
+    @send, forceQueue UISelectSample::MSG_VIS_REDRAW_ENTIRE_OBJECT();
+}

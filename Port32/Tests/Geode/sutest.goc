@@ -1,0 +1,201 @@
+/*
+ * sutest.goc -- the driver of the app.setup test
+ * (Port32/Tests/Appl/test_setup.c): a process of its own that reads
+ * the Graphical Setup's screens (Appl/Preferences/Setup, setup.app,
+ * loaded by the UI for "[system] continueSetup") while the test
+ * presses the keys the user would, as pmtest.goc the Preferences
+ * manager's.  Setup's objects are found by their resource and chunk
+ * (setup32_res.h and setup32_objs.h of its build directory).  The
+ * checks made here count in sutState, the test prints them.
+ */
+@include <stdapp.goh>
+#include <Internal/im.h>
+#include <initfile.h>
+#include "setup32_res.h"
+#include "setup32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	SUTS_process;
+    word	SUTS_attached;
+    word	SUTS_checks, SUTS_fails, SUTS_failLine;
+    word	SUTS_failLines[32];
+    word	SUTS_vals[16];		/* of the last step, to print */
+    char	SUTS_text[64];
+} SUTState;
+
+SUTState sutState;
+
+#define CHECK(c) \
+    do { sutState.SUTS_checks++; if (!(c)) { \
+	if (sutState.SUTS_fails < 32) \
+	    sutState.SUTS_failLines[sutState.SUTS_fails] = __LINE__; \
+	sutState.SUTS_fails++; \
+	if (!sutState.SUTS_failLine) sutState.SUTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(sutState.SUTS_vals[i] = (word) (v))
+
+@class SUTProcessClass, GenProcessClass;
+    @message void MSG_SUT_STEP(word step);
+@endc
+@classdecl SUTProcessClass, neverSaved;
+
+/* setup's geode (0 when it is gone) */
+static GeodeHandle su;
+
+/* an object of setup's by its name in setup.ui */
+#define SU(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(su, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method SUTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    sutState.SUTS_process = GeodeGetProcessHandle();
+    sutState.SUTS_attached++;
+}
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the screens up, a bit each (test_setup.c has the same order) */
+static word Screens(void)
+{
+    optr s[15];
+    word i, m = 0;
+
+    s[0] = SU(IntroScreen);
+    s[1] = SU(VideoTestScreen);
+    s[2] = SU(ColorTestScreen);
+    s[3] = SU(MouseSelectScreen);
+    s[4] = SU(NoMouseScreen);
+    s[5] = SU(MouseTestScreen);
+    s[6] = SU(PrinterSelectScreen);
+    s[7] = SU(PrinterPortScreen);
+    s[8] = SU(PrinterTestScreen);
+    s[9] = SU(SerialNumberScreen);
+    s[10] = SU(SerialNumberGoodScreen);
+    s[11] = SU(DoneScreen);
+    s[12] = SU(VideoSelectScreen);
+    s[13] = SU(UISelectScreen);
+    s[14] = SU(DocumentUpgradeCompleteScreen);
+    for (i = 0; i < 15; i++)
+	if (Realized(s[i]))
+	    m |= 1 << i;
+    return m;
+}
+
+/* a modal box of the application's (an error) up: its first child
+ * not a screen and on the screen; 0 if none */
+static optr ErrorBox(void)
+{
+    optr c, next, found = 0;
+    GenInstance *gi;
+
+    ObjLockObjBlock(OptrToHandle(SU(SetupApp)));
+    c = ((GenInstance *) ObjDerefGen(SU(SetupApp)))->GI_comp.CP_firstChild;
+    MemUnlock(OptrToHandle(SU(SetupApp)));
+    while (c && !(OptrToChunk(c) & LP_IS_PARENT)) {
+	ObjLockObjBlock(OptrToHandle(c));
+	gi = ObjDerefGen(c);
+	next = gi->GI_link.LP_next;
+	if (OptrToHandle(c) != OptrToHandle(SU(IntroScreen)) &&
+	    ObjIsObjectInClass(c, &GenInteractionClass) &&
+	    ((GenInteractionInstance *) gi)->GII_type == GIT_NOTIFICATION)
+	    found = c;
+	MemUnlock(OptrToHandle(c));
+	if (found && Realized(found))
+	    return found;
+	found = 0;
+	c = next;
+    }
+    return 0;
+}
+
+@method SUTProcessClass, MSG_SUT_STEP
+{
+    word i;
+    Boolean b;
+    GeodeLoadError e;
+    GeodeHandle gh;
+    word sel;
+
+    memset(sutState.SUTS_vals, 0, sizeof(sutState.SUTS_vals));
+    su = GeodeFind("setup   ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* the screens up; VAL(1) an error box's; VAL(2) the mouse and
+	 * the printer lists' selections; VAL(3) continueSetup */
+	if (!su)
+	    break;
+	VAL(0, Screens());
+	VAL(1, ErrorBox() != 0);
+	sel = @call SU(MouseSelectList)::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+	VAL(2, sel);
+	sel = @call SU(PrinterSelectList)::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+	VAL(3, sel);
+	VAL(4, @call SU(PrinterSelectList)::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS());
+	break;
+    case 2:
+	/* the setup's mode and "[system] continueSetup" */
+	b = FALSE;
+	VAL(0, InitFileReadBoolean("system", "continueSetup", &b) ? 2 : b);
+	VAL(1, su != 0);
+	break;
+    case 3:
+	/* setup started again as the UI would, with continueSetup off:
+	 * it goes by itself */
+	gh = UserLoadApplication(ALF_NO_ACTIVATION_DIALOG,
+				 MSG_GEN_PROCESS_OPEN_APPLICATION, 0,
+				 "setup.geo", 0, &e);
+	VAL(0, gh != 0);
+	for (i = 0; i < 300 && GeodeFind("setup   ", GEODE_NAME_SIZE, 0, 0);
+	     i++)
+	    TimerSleep(2);
+	VAL(1, !GeodeFind("setup   ", GEODE_NAME_SIZE, 0, 0));
+	break;
+    case 4:
+	/* the mouse list to its first entry (none) */
+	if (su)
+	    @call SU(MouseSelectList)::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+		0, FALSE);
+	break;
+    }
+    CHECK(1);
+}
+
+/* the test's other entry: a key to the input manager, pressed and
+ * released, as the keyboard driver gives it (dmptest.goc) */
+void SUTKey(word ch)
+{
+    IMParams p;
+
+    p.IMP_cx = ch;
+    p.IMP_dx = CF_FIRST_PRESS;
+    p.IMP_bp = 0;
+    p.IMP_si = 0;
+    CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(ImInfoInputProcess(), 0),
+		 MSG_META_KBD_CHAR, &p, sizeof(p), NULL, 0);
+    p.IMP_dx = CF_RELEASE;
+    CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(ImInfoInputProcess(), 0),
+		 MSG_META_KBD_CHAR, &p, sizeof(p), NULL, 0);
+}
+
+/* the test's entry: run a step on the driver's thread */
+void SUTStep(word step)
+{
+    @call ConstructOptr(sutState.SUTS_process, 0)::MSG_SUT_STEP(step);
+}
