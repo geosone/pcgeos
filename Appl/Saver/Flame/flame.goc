@@ -1,0 +1,211 @@
+/***********************************************************************
+ * flame.goc -- the Flame screen saver in C, beside flame.asm: fractal
+ * flames, the points an iterated function system of two to four random
+ * affine functions (bent by a sine, sometimes) reaches after maxLevels
+ * steps, a number of fractals before the screen is cleared.  The
+ * arithmetic is flame.asm's 16.16 fixed point, truncating as it did.
+ * Options "[flame] maxLevels, speed, maxOnScreen, sineAttrs,
+ * maxPoints".
+ ***********************************************************************/
+@include "flameInt.goh"
+@include "flameObjs.goh"
+
+@classdecl FlameProcessClass, neverSaved;
+@classdecl FlameApplicationClass;
+
+/* the coefficients of the functions (flame.asm: an lmem chunk), 16.16:
+ * x' = c0 x + c1 y + c2, y' = c3 x + c4 y + c5 */
+static sdword coeffs[FLAME_NUM_FUNCTIONS * FLAME_COEFFICIENTS_PER_FUNCTION];
+
+/* the options of "[flame]" */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[5];
+} flameOptions = {
+    {(char *) "flame", 5},
+    {
+	{(char *) "maxLevels", sizeof(word),
+	 word_offsetof(FlameApplicationInstance, FAI_maxLevels)},
+	{(char *) "speed", sizeof(word),
+	 word_offsetof(FlameApplicationInstance, FAI_speed)},
+	{(char *) "maxOnScreen", sizeof(word),
+	 word_offsetof(FlameApplicationInstance, FAI_maxOnScreen)},
+	{(char *) "sineAttrs", sizeof(FlameSineAttrs),
+	 word_offsetof(FlameApplicationInstance, FAI_sineAttrs)},
+	{(char *) "maxPoints", sizeof(word),
+	 word_offsetof(FlameApplicationInstance, FAI_maxPoints)},
+    }
+};
+
+/* MSG_META_LOAD_OPTIONS: our options from the ini file */
+@method FlameApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    SaverApplicationGetOptions((SAOptionTable *) &flameOptions, oself);
+    @callsuper();
+}
+
+/* FlameSetTimer: the next fractal in speed ticks */
+static void FlameSetTimer(optr oself)
+{
+    FlameApplicationInstance *pself = ObjDerefGen(oself);
+
+    pself->FAI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, pself->FAI_speed,
+		   MSG_FLAME_APP_DRAW, 0, &pself->FAI_timerID);
+}
+
+/* MSG_SAVER_APP_SET_WIN: the generator, the window's size */
+@method FlameApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    Rectangle b;
+
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->FAI_random = SaverSeedRandom(TimerGetCount(), 0);
+    GrGetWinBounds(pself->SAI_curGState, &b);
+    pself->FAI_windowWidth = (word) b.R_right;
+    pself->FAI_windowHeight = (word) b.R_bottom;
+    pself->FAI_halfWidth = (word) b.R_right >> 1;
+    pself->FAI_halfHeight = (word) b.R_bottom >> 1;
+    pself->FAI_recursesDrawn = 0;
+    FlameSetTimer(oself);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: the timer and the generator gone */
+@method FlameApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->FAI_timerHandle;
+    RandomToken r = pself->FAI_random;
+
+    pself->FAI_timerHandle = 0;
+    pself->FAI_random = 0;
+    TimerStop(t, pself->FAI_timerID);
+    SaverEndRandom(r);
+    return @callsuper();
+}
+
+/* FlameCalcCoefficients: random coefficients in (-1, 1), steps of
+ * 1/2048 */
+static void FlameCalcCoefficients(FlameApplicationInstance *pself)
+{
+    word i, n = (word) (pself->FAI_numCurrentFuncs *
+			FLAME_COEFFICIENTS_PER_FUNCTION);
+
+    for (i = 0; i < n; i++)
+	coeffs[i] = (sdword) ((SaverRandom(4095, pself->FAI_random) + 1) *
+			      0x20L) - 0x10000L;
+}
+
+/* FlameMulByCoeff: x times a coefficient (|c| < 1), the magnitudes
+ * multiplied and truncated, the sign set after */
+static sdword FlameMulByCoeff(sdword x, sdword c)
+{
+    Boolean neg = (x < 0) != (c < 0);
+    dword ax = x < 0 ? (dword) -x : (dword) x;
+    dword ac = (word) (c < 0 ? -c : c);
+    dword r = (dword) (((unsigned long long) ax * ac) >> 16);
+
+    return neg ? -(sdword) r : (sdword) r;
+}
+
+/* FlameCalculateNext: a coordinate from x and y by three coefficients */
+static sdword FlameCalculateNext(const sdword *c, sdword x, sdword y)
+{
+    return (sdword) ((dword) FlameMulByCoeff(x, c[0]) +
+		     (dword) FlameMulByCoeff(y, c[1]) + (dword) c[2]);
+}
+
+/* FlameQuickSine: the sine of v taken as about v radians (v * 57
+ * degrees) */
+static sdword FlameQuickSine(sdword v)
+{
+    return (sdword) GrQuickSine((WWFixedAsDWord) ((dword) v * 57));
+}
+
+/* FlameToScreen: a coordinate in (-1, 1) on the screen: (v + 1) * half
+ * (16 bits, truncated) */
+static sword FlameToScreen(sdword v, word half)
+{
+    dword u = (dword) v + 0x10000UL;
+
+    return (sword) (word) ((((dword) (u >> 16) * half) +
+			    (((u & 0xffff) * half) >> 16)));
+}
+
+/* in range: in (-1, 1) */
+#define IN_RANGE(v)	((v) > -0x10000L && (v) < 0x10000L)
+
+/* FlameRecursiveDraw: from (x, y) at depth on through each function
+ * (bent if its number is below the threshold), a point drawn at the
+ * last depth if in the window: TRUE when enough points are drawn */
+static Boolean FlameRecursiveDraw(FlameApplicationInstance *pself,
+				  GStateHandle gs, word depth, sdword x,
+				  sdword y)
+{
+    word counter;
+    const sdword *c;
+
+    if (depth == pself->FAI_maxLevels) {
+	if (++pself->FAI_totalPoints > pself->FAI_maxPoints)
+	    return TRUE;
+	if (IN_RANGE(x) && IN_RANGE(y))
+	    GrDrawPoint(gs, FlameToScreen(x, pself->FAI_halfWidth),
+			FlameToScreen(y, pself->FAI_halfHeight));
+	return FALSE;
+    }
+    c = coeffs;
+    for (counter = pself->FAI_numCurrentFuncs; counter; counter--,
+	     c += FLAME_COEFFICIENTS_PER_FUNCTION) {
+	sdword nx = FlameCalculateNext(c, x, y);
+	sdword ny = FlameCalculateNext(c + 3, x, y);
+
+	if (counter < pself->FAI_sineThreshold) {
+	    nx = FlameQuickSine(nx);
+	    ny = FlameQuickSine(ny);
+	}
+	if (FlameRecursiveDraw(pself, gs, (word) (depth + 1), nx, ny))
+	    return TRUE;
+    }
+    return FALSE;
+}
+
+/* MSG_FLAME_APP_DRAW: the screen cleared after maxOnScreen fractals
+ * (and the sine allowed or not, by turns); a fractal of the next
+ * number of functions in a color not black */
+@method FlameApplicationClass, MSG_FLAME_APP_DRAW
+{
+    GStateHandle gs = pself->SAI_curGState;
+    word n;
+
+    if (!gs)
+	return;
+    if (pself->FAI_recursesDrawn >= pself->FAI_maxOnScreen) {
+	GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+	GrFillRect(gs, 0, 0, (sword) (pself->FAI_windowWidth - 1),
+		   (sword) (pself->FAI_windowHeight - 1));
+	pself->FAI_prohibitSine = (byte) ~pself->FAI_prohibitSine;
+	pself->FAI_recursesDrawn = 0;
+    }
+    pself->FAI_recursesDrawn++;
+    GrSetAreaColor(gs, CF_INDEX,
+		   (Color) (SaverRandom(C_WHITE - 1, pself->FAI_random) + 1),
+		   0, 0);
+    n = (word) (pself->FAI_functionCounter + 1);
+    if (n >= FLAME_NUM_FUNCTIONS - 1)
+	n = 0;
+    pself->FAI_functionCounter = n;
+    n = (word) (n + 2);
+    pself->FAI_numCurrentFuncs = n;
+    pself->FAI_sineThreshold = 0;
+    if (pself->FAI_sineAttrs == FSA_SOMETIMES) {
+	if (!pself->FAI_prohibitSine)
+	    pself->FAI_sineThreshold =
+		(word) (SaverRandom(n, pself->FAI_random) + 2);
+    } else if (pself->FAI_sineAttrs != FSA_NEVER)
+	pself->FAI_sineThreshold = 0xffff;
+    FlameCalcCoefficients(pself);
+    pself->FAI_totalPoints = 0;
+    (void) FlameRecursiveDraw(pself, gs, 0, 0, 0);
+    FlameSetTimer(oself);
+}

@@ -1,0 +1,256 @@
+/***********************************************************************
+ * tickertape.goc -- the Ticker Tape screen saver in C, beside
+ * tickertape.asm: ticker tape falling, swaying from side to side, in
+ * segments of four sizes, its oldest segments taken away.  Options
+ * "[tickertape] number, length, speed, clear" (clear: the WinColorFlags
+ * of the window, WCF_TRANSPARENT not to clear the screen).
+ ***********************************************************************/
+@include "tickertapeInt.goh"
+@include "tickertapeObjs.goh"
+
+@classdecl TickertapeProcessClass, neverSaved;
+@classdecl TickertapeApplicationClass;
+
+/* the tapes (udata) */
+static TickertapePartyStruct tickertapeParty;
+
+/* the segments: regions round (0, 0) */
+static const Region tickertapeTinySegmentRegion[] = {
+    (word) -1, (word) -1, 1, 1,
+    (word) -1, EOREGREC,
+    0, (word) -1, 1, EOREGREC,
+    EOREGREC
+};
+static const Region tickertapeSmallSegmentRegion[] = {
+    (word) -2, (word) -2, 2, 2,
+    (word) -2, EOREGREC,
+    (word) -1, (word) -1, 1, EOREGREC,
+    0, (word) -2, 2, EOREGREC,
+    1, (word) -1, 1, EOREGREC,
+    EOREGREC
+};
+static const Region tickertapeMediumSegmentRegion[] = {
+    (word) -4, (word) -4, 4, 4,
+    (word) -4, EOREGREC,
+    (word) -3, (word) -1, 1, EOREGREC,
+    (word) -2, (word) -2, 2, EOREGREC,
+    (word) -1, (word) -3, 3, EOREGREC,
+    1, (word) -3, 3, EOREGREC,
+    2, (word) -2, 2, EOREGREC,
+    3, (word) -1, 1, EOREGREC,
+    EOREGREC
+};
+static const Region tickertapeLargeSegmentRegion[] = {
+    (word) -6, (word) -6, 6, 6,
+    (word) -6, EOREGREC,
+    (word) -5, (word) -3, 3, EOREGREC,
+    (word) -4, (word) -4, 4, EOREGREC,
+    (word) -3, (word) -5, 5, EOREGREC,
+    (word) -1, (word) -6, 6, EOREGREC,
+    1, (word) -6, 6, EOREGREC,
+    3, (word) -5, 5, EOREGREC,
+    4, (word) -4, 4, EOREGREC,
+    5, (word) -3, 3, EOREGREC,
+    EOREGREC
+};
+
+static const Region *const segmentDataTable[TICKERTAPE_MAX_SIZE] = {
+    tickertapeTinySegmentRegion, tickertapeSmallSegmentRegion,
+    tickertapeMediumSegmentRegion, tickertapeLargeSegmentRegion
+};
+
+static const TickertapeSegmentSize
+    tickertapeSizeTable[TICKERTAPE_MAX_SIZE] = {
+    TICKERTAPE_TINY, TICKERTAPE_SMALL, TICKERTAPE_MEDIUM, TICKERTAPE_LARGE
+};
+
+#define NUMBER_OF_COLORS	13
+static const Color visibleColorTable[NUMBER_OF_COLORS] = {
+    C_BLUE, C_GREEN, C_CYAN, C_RED, C_VIOLET,
+    C_LIGHT_GRAY, C_LIGHT_BLUE, C_LIGHT_GREEN,
+    C_LIGHT_CYAN, C_LIGHT_RED, C_LIGHT_VIOLET,
+    C_YELLOW, C_WHITE
+};
+
+/* the options of "[tickertape]" */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[4];
+} tickertapeOptions = {
+    {(char *) "tickertape", 4},
+    {
+	{(char *) "number", sizeof(word),
+	 word_offsetof(TickertapeApplicationInstance, TAI_number)},
+	{(char *) "length", sizeof(word),
+	 word_offsetof(TickertapeApplicationInstance, TAI_length)},
+	{(char *) "speed", sizeof(word),
+	 word_offsetof(TickertapeApplicationInstance, TAI_speed)},
+	{(char *) "clear", sizeof(byte),
+	 word_offsetof(TickertapeApplicationInstance, TAI_clear)},
+    }
+};
+
+/* MSG_META_LOAD_OPTIONS: our options from the ini file */
+@method TickertapeApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    SaverApplicationGetOptions((SAOptionTable *) &tickertapeOptions, oself);
+    @callsuper();
+}
+
+/* MSG_SAVER_APP_GET_WIN_COLOR: with the window flags of "clear" */
+@method TickertapeApplicationClass, MSG_SAVER_APP_GET_WIN_COLOR
+{
+    word color = @callsuper();
+
+    pself = ObjDerefGen(oself);
+    return color | ((word) pself->TAI_clear << 8);
+}
+
+/* the number of tapes, the length of their rings, in what they hold */
+static word NumTapes(TickertapeApplicationInstance *pself)
+{
+    word n = pself->TAI_number;
+
+    return n > TICKERTAPE_MAX_NUMBER ? TICKERTAPE_MAX_NUMBER : n;
+}
+
+/* TickertapeSetTimer: the next step in speed ticks */
+static void TickertapeSetTimer(optr oself)
+{
+    TickertapeApplicationInstance *pself = ObjDerefGen(oself);
+
+    pself->TAI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, pself->TAI_speed,
+		   MSG_TICKERTAPE_APP_DRAW, 0, &pself->TAI_timerID);
+}
+
+/* InitTickertape: tape t at the top somewhere, of a size, a length, a
+ * direction and a color, invisible for a while */
+static void InitTickertape(TickertapeApplicationInstance *pself,
+			   Tickertape *t)
+{
+    RandomToken r = pself->TAI_random;
+    word i, len = pself->TAI_length;
+
+    if (len > TICKERTAPE_MAX_LENGTH)
+	len = TICKERTAPE_MAX_LENGTH;
+    t->TT_positions[0].P_x =
+	(sword) SaverRandom((word) tickertapeParty.TTPS_width, r);
+    t->TT_positions[0].P_y = 0;
+    i = SaverRandom(TICKERTAPE_MAX_SIZE, r);
+    t->TT_size = tickertapeSizeTable[i];
+    t->TT_regionPtr = segmentDataTable[i];
+    t->TT_length = (word) (SaverRandom(len, r) + 1);
+    t->TT_head = 0;
+    t->TT_tail = 0;
+    t->TT_countDown = SaverRandom(TICKERTAPE_INVISIBILITY_DELAY, r);
+    t->TT_direction = (sword) (SaverRandom(TICKERTAPE_MAX_DIRECTION, r) - 1);
+    t->TT_color = visibleColorTable[SaverRandom(NUMBER_OF_COLORS, r)];
+}
+
+/* MSG_SAVER_APP_SET_WIN: the generator, the size, the tapes */
+@method TickertapeApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    GStateHandle gs;
+    word i, n;
+
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->TAI_random = SaverSeedRandom(TimerGetCount(), 0);
+    /* (a bit larger than the window) */
+    tickertapeParty.TTPS_width = (sword) (pself->SAI_bounds.R_right -
+					  pself->SAI_bounds.R_left + 2);
+    tickertapeParty.TTPS_height = (sword) (pself->SAI_bounds.R_bottom -
+					   pself->SAI_bounds.R_top + 2);
+    gs = pself->SAI_curGState;
+    GrSetMixMode(gs, MM_COPY);
+    GrSetAreaColorMap(gs, CMT_DITHER);
+    n = NumTapes(pself);
+    for (i = 0; i < n; i++)
+	InitTickertape(pself, &tickertapeParty.TTPS_tickertape[i]);
+    TickertapeSetTimer(oself);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: the timer and the generator gone */
+@method TickertapeApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->TAI_timerHandle;
+    RandomToken r = pself->TAI_random;
+
+    pself->TAI_timerHandle = 0;
+    pself->TAI_random = 0;
+    TimerStop(t, pself->TAI_timerID);
+    SaverEndRandom(r);
+    return @callsuper();
+}
+
+/* DrawTickertapeSegment: a segment at (x, y) in the color */
+static void DrawTickertapeSegment(GStateHandle gs, const Region *reg,
+				  sword x, sword y, Color c)
+{
+    GrSetAreaColor(gs, CF_INDEX, c, 0, 0);
+    GrDrawRegion(gs, x, y, reg, 0, 0);
+}
+
+/* GetNewPosition: a step on (sideways, then down to the other side):
+ * FALSE when the tape has fallen out of the window */
+static Boolean GetNewPosition(sword *x, sword *y, sword *dir, word size)
+{
+    if (*dir == TICKERTAPE_LEFT) {
+	*x = (sword) (*x - size);
+	*dir = TICKERTAPE_DOWN_AND_RIGHT;
+    } else if (*dir == TICKERTAPE_RIGHT) {
+	*x = (sword) (*x + size);
+	*dir = TICKERTAPE_DOWN_AND_LEFT;
+    } else
+	(*dir)++;
+    *y = (sword) (*y + size);
+    return *y <= tickertapeParty.TTPS_height + 130;
+}
+
+/* MSG_TICKERTAPE_APP_DRAW: every visible tape a segment on, its oldest
+ * taken away once its ring is full; begun again once it has fallen */
+@method TickertapeApplicationClass, MSG_TICKERTAPE_APP_DRAW
+{
+    GStateHandle gs = pself->SAI_curGState;
+    word i, n;
+
+    if (!gs)
+	return;
+    n = NumTapes(pself);
+    for (i = 0; i < n; i++) {
+	Tickertape *t = &tickertapeParty.TTPS_tickertape[i];
+	sword x, y, dir;
+	word head;
+
+	if (t->TT_countDown) {
+	    t->TT_countDown--;
+	    continue;
+	}
+	dir = t->TT_direction;
+	x = t->TT_positions[t->TT_head].P_x;
+	y = t->TT_positions[t->TT_head].P_y;
+	if (!GetNewPosition(&x, &y, &dir, t->TT_size)) {
+	    InitTickertape(pself, t);
+	    continue;
+	}
+	DrawTickertapeSegment(gs, t->TT_regionPtr, x, y, (Color) t->TT_color);
+	head = (word) (t->TT_head + 1);
+	if (head == t->TT_length)
+	    head = 0;
+	if (t->TT_tail == head) {
+	    DrawTickertapeSegment(gs, t->TT_regionPtr,
+				  t->TT_positions[t->TT_tail].P_x,
+				  t->TT_positions[t->TT_tail].P_y,
+				  TICKERTAPE_ERASE_COLOR);
+	    if (++t->TT_tail == t->TT_length)
+		t->TT_tail = 0;
+	}
+	t->TT_head = head;
+	t->TT_direction = dir;
+	t->TT_positions[head].P_x = x;
+	t->TT_positions[head].P_y = y;
+    }
+    TickertapeSetTimer(oself);
+}

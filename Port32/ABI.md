@@ -699,8 +699,13 @@ const DriverDeviceTable DriverDevices = {
   mice (ps2, imps2, msser, logiser, msys as the asm; hostmse
   `Host Pointer`), standard and sblaster as the asm, hostsnd (`Host
   Sound`, now extended with `DRE_TEST_DEVICE`/`DRE_SET_DEVICE`) and the
-  keyboards (one name per map, `geos_keyboard`). The printer drivers
-  have none yet.
+  keyboards (one name per map, `geos_keyboard`). The printer drivers:
+  `Tools/dmdevinfo2c` and `psdevinfo2c` emit `DriverDevices` beside
+  `printDevices` (PDF by hand). A device's info word is its
+  `PrinterConnections`: the asm's word was its info resource, of which
+  the TOC's `TocMapPrinterInfo` read `PI_connect`; it now takes the word
+  as it is. The TOC's printer category (`PRDR`) and the printer lists
+  of PrefMgr and Setup have the devices.
 
 **Load and free.**
 - Once loaded, a driver gets `DR_INIT` with its geode handle in `bx`
@@ -1174,8 +1179,8 @@ changes:
 - `DR_PRINT_DRIVER_INFO` returns a pointer to the `PrintDriverInfo`
   itself. In DOS16 it pointed to a `DriverExtendedInfoTable` with the
   `PrintDriverInfo` after it.
-- `DEIS_resource` is 0. The device list for the preferences comes with
-  the spooler's port.
+- `DEIS_resource` is the kernel's block of the driver's `DriverDevices`
+  (7.2); the driver itself uses `printDevices`.
 - `DRE_SET_DEVICE` matches names as `EnumerateDevice` did: the passed
   name against the start of each table name.
 
@@ -1717,9 +1722,9 @@ ported to C one file per asm file beside it, the hardware through
   buffers as real-mode segment:offset, conventional memory being
   physical 1:1. The kernel's `SysGetConfig` has `SCF_2ND_IC` (every 486
   has the AT's second controllers): channels 5-7 are there.
-- Device tables for the preferences (`DriverExtendedInfoTable`) are not
-  there yet; `DRE_TEST_DEVICE`/`DRE_SET_DEVICE` look the names up in the
-  drivers' own tables.
+- Device tables: `DriverDevices` (7.2) for the preferences;
+  `DRE_TEST_DEVICE`/`DRE_SET_DEVICE` look the names up in the drivers'
+  own tables.
 
 ctest `driver.sblaster` (djgpp, `dosrun.sh` with `DOSRUN_SB16`: QEMU's
 Sound Blaster 16 and OPL2 to the audio backend none): 9 voices and a

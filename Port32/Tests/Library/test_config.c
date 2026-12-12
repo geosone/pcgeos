@@ -9,7 +9,8 @@
  * reset a change, read the date control's month and year, and make the
  * device list's category of the memory video drivers (MVID) from
  * SYSTEM/VIDEO, and the video drivers' category with the devices of
- * their device tables (hostvid's, ABI.md 7.2).
+ * their device tables (hostvid's, ABI.md 7.2), and the printer drivers'
+ * category with their devices and PrinterConnections (epson9, pscript).
  *
  * CONFIG_SHOT=<file with %d>: the screen (640x480) as a PPM after the
  * load (step 2).
@@ -27,7 +28,7 @@
 
 #define CF_EMBEDDED(X) \
     X(ui) X(motif) X(hostvid) X(vidmem) X(styles) X(text) X(ruler) \
-    X(color) X(config) X(cfgtest) X(ansic) X(math)
+    X(color) X(config) X(cfgtest) X(ansic) X(math) X(epson9) X(pscript)
 #define CF_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 CF_EMBEDDED(CF_DECL)
@@ -180,6 +181,9 @@ int main(int argc, char **argv)
     Put("SYSTEM/VIDEO", NULL, 0);
     Put("SYSTEM/VIDEO/vidmem.geo", vidmem_geode, vidmem_geode_size);
     Put("SYSTEM/VIDEO/hostvid.geo", hostvid_geode, hostvid_geode_size);
+    Put("SYSTEM/PRINTER", NULL, 0);
+    Put("SYSTEM/PRINTER/epson9.geo", epson9_geode, epson9_geode_size);
+    Put("SYSTEM/PRINTER/pscript.geo", pscript_geode, pscript_geode_size);
     Put("PRIVDATA", NULL, 0);
     Put("PRIVDATA/PREF", NULL, 0);
     ClearDir("PRIVDATA/PREF");
@@ -242,6 +246,9 @@ int main(int argc, char **argv)
     step(7);
     printf("video devices: category %u, %u devices, \"Host Display: "
 	   "640x480\" %u\n", V(0), V(1), V(2));
+    step(8);
+    printf("printer devices: category %u, %u devices, FX-85 connections "
+	   "0x%x, LaserJet 4 0x%x\n", V(0), V(1), V(2), V(3));
 
     printf("geode checks: %u, failed %u (first at cfgtest.goc line %u)\n",
 	   st->CFTS_checks, st->CFTS_fails, st->CFTS_failLine);

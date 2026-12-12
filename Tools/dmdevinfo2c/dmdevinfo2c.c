@@ -22,7 +22,9 @@
  * (PI_lowRes, PI_fontGeometries, FG_pitchTab) are offsets from the
  * start of the PrinterInfo, as in the resource; printerFontInfo
  * likewise (PI_draft and PI_nlq are offsets into it); the table
- * "printDevices" (PrintCom/printcom.h) in the order of the PD_ enum;
+ * "printDevices" (PrintCom/printcom.h) in the order of the PD_ enum and
+ * the kernel's DriverDevices of it (each device's PrinterConnections as
+ * its info word);
  * printDriverInfo and printTransTables (the tables of
  * SpoolUpdateTranslationTable, Internal/spoolDr.h).
  *
@@ -1894,6 +1896,24 @@ main(int argc, char **argv)
     }
     fprintf(f, "};\n\n");
     fprintf(f, "const word printNumDevices = %d;\n\n", numDevices);
+    /* the kernel's device table (Port32/ABI.md 7.2): the names of
+     * printDevices; a device's info word is its PrinterConnections,
+     * which the TOC keeps (the asm's word was the info resource, which
+     * TocMapPrinterInfo read the PI_connect of) */
+    fprintf(f, "\nstatic const word printDeviceConnections[] = {\n");
+    for (i = 0; i < numDevices; i++) {
+	for (k = 0; k < numInfos; k++) {
+	    if (strcmp(infos[k].name, devices[i].info) == 0) {
+		break;
+	    }
+	}
+	fprintf(f, "    0x%02lx,\t/* %s */\n", infos[k].connect,
+		devices[i].pd);
+    }
+    fprintf(f, "};\n\n"
+	    "const DriverDeviceTable DriverDevices = {\n"
+	    "    %d, &printDevices[0].PDE_name, printDeviceConnections,\n"
+	    "    sizeof(printDevices[0])\n};\n", numDevices);
 
     /* the PrintDriverInfo and the tables of its chunks */
     fprintf(f, "const PrintDriverInfo printDriverInfo = {\n"

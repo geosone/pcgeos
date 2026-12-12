@@ -3,7 +3,7 @@
  * graphicsUtils.asm: GrTransform, GrTransformWWFixed, GrTransformDWord,
  * GrTransformDWFixed, GrUntransform and the rest, SetDocWWFPenPos,
  * SetRelDocPenPos, GetDocPenPos; GrSetVMFile, GrGetExclusive,
- * GrGrabExclusive, GrReleaseExclusive; GrShiftMask).
+ * GrGrabExclusive, GrReleaseExclusive; GrShiftMask; GrMapColorToGrey).
  *
  * The pen position (GS_penPos) is kept in page coordinates: the
  * document position through GS_TMatrix.
@@ -420,4 +420,42 @@ GStateHandle GrSetUpdateGState(GStateHandle gstate)
     MemUnlock(wh);
     WinTreeV();
     return old;
+}
+
+/* CalcLuminance: r/4 + r/16 + g/2 + g/16 + b/8, the bits shifted out
+ * rounding it as the asm's carries did */
+static byte CalcLuminance(byte r, byte g, byte b)
+{
+    byte l = (byte) ((r >> 2) + (r >> 4) + (g >> 1) + (g >> 4) + (b >> 3));
+    byte c = (byte) (((r >> 3) & 1) + ((g >> 3) & 1) + ((b >> 2) & 1));
+
+    return (byte) (l + (c >> 1) + (c & 1));
+}
+
+/*
+ * GrMapColorToGrey: the pattern a monochrome device draws a color with.
+ * The asm's ditherPatterns are the system draw masks SDM_100 (all 1s,
+ * ditherOnes) to SDM_0 (all 0s, ditherZeroes).  In the dither map mode
+ * white and black are 0s and 1s, any other color the level of its
+ * luminance / 4, rounded; in the solid mode the background color
+ * (white, or black with CMM_ON_BLACK) is 0s, any other 1s.
+ */
+const byte *GrMapColorToGrey(const CommonAttr *ca)
+{
+    byte r = ca->CA_colorRGB.RGB_red, g = ca->CA_colorRGB.RGB_green;
+    byte b = ca->CA_colorRGB.RGB_blue, l, i;
+
+    if (!(ca->CA_mapMode & CMM_MAP_TYPE)) {
+	i = ca->CA_colorIndex;
+	if (!(ca->CA_mapMode & CMM_ON_BLACK))
+	    i = (byte) (i - C_WHITE);
+	return grSysDrawMasks[i ? SDM_100 : SDM_0];
+    }
+    if ((byte) (r & g & b) == 0xff)
+	return grSysDrawMasks[SDM_0];
+    if (!r && !g && !b)
+	return grSysDrawMasks[SDM_100];
+    l = CalcLuminance(r, g, b);
+    l = (byte) ((l >> 2) + ((l >> 1) & 1));
+    return grSysDrawMasks[SDM_100 + l];
 }

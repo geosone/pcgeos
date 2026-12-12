@@ -1,0 +1,277 @@
+/***********************************************************************
+ * string.goc -- the String Art screen saver in C, beside string.asm:
+ * lines whose ends run along sine curves (of frequencies picked from
+ * numCurves) leave string art; after a pause it is taken away line by
+ * line (or the screen is cleared) and the next is drawn.  The angles
+ * are string.asm's 16.16 fixed point.  Options "[string art] speed,
+ * numLines, numCurves, eraseMethod, colorSelection, pauseTime".
+ ***********************************************************************/
+@include "stringInt.goh"
+@include "stringObjs.goh"
+
+@classdecl StringProcessClass, neverSaved;
+@classdecl StringApplicationClass;
+
+/* (string.asm: lmem chunks) the steps of the curves, the four
+ * coordinates */
+static sdword pis[STRING_MAX_NUM_CURVES / 2];
+static StringParameterData params[4];
+
+/* the options of "[string art]" */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[6];
+} stringOptions = {
+    {(char *) "string art", 6},
+    {
+	{(char *) "speed", sizeof(word),
+	 word_offsetof(StringApplicationInstance, STAI_speed)},
+	{(char *) "numLines", sizeof(word),
+	 word_offsetof(StringApplicationInstance, STAI_numLines)},
+	{(char *) "numCurves", sizeof(word),
+	 word_offsetof(StringApplicationInstance, STAI_numCurves)},
+	{(char *) "eraseMethod", sizeof(StringEraseMethod),
+	 word_offsetof(StringApplicationInstance, STAI_eraseMethod)},
+	{(char *) "colorSelection", sizeof(StringColorSelection),
+	 word_offsetof(StringApplicationInstance, STAI_colorSelection)},
+	{(char *) "pauseTime", sizeof(word),
+	 word_offsetof(StringApplicationInstance, STAI_pauseTime)},
+    }
+};
+
+/* MSG_META_LOAD_OPTIONS: our options from the ini file */
+@method StringApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    SaverApplicationGetOptions((SAOptionTable *) &stringOptions, oself);
+    @callsuper();
+}
+
+/* StringSetTimer: the next line in speed ticks, or after the pause */
+static void StringSetTimer(optr oself)
+{
+    StringApplicationInstance *pself = ObjDerefGen(oself);
+
+    pself->STAI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself,
+		   pself->STAI_currentMode == SCM_PAUSING ?
+		   pself->STAI_pauseTime : pself->STAI_speed,
+		   MSG_STRING_APP_DRAW, 0, &pself->STAI_timerID);
+}
+
+/* StringClearAngles: the curves back at their start */
+static void StringClearAngles(void)
+{
+    word i;
+
+    for (i = 0; i < 4; i++)
+	params[i].SPD_currentAngle = 0;
+}
+
+/* MSG_SAVER_APP_SET_WIN: the steps (180 degrees over numLines, times
+ * 2, 4, ...), the generator, the middle, the count of colors */
+@method StringApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    Rectangle b;
+    word i, n, lines;
+    dword pibase;
+
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    if (pself->STAI_numCurves & 1)
+	pself->STAI_numCurves++;
+    if (pself->STAI_numCurves > STRING_MAX_NUM_CURVES)
+	pself->STAI_numCurves = STRING_MAX_NUM_CURVES;
+    if (pself->STAI_numCurves < 4)
+	pself->STAI_numCurves = 4;
+    lines = pself->STAI_numLines;
+    if (lines <= 180)			/* (string.asm: a fatal error) */
+	lines = pself->STAI_numLines = STRING_MIN_NUM_LINES;
+    pibase = (180UL << 16) / lines;
+    n = pself->STAI_numCurves >> 1;
+    for (i = 0; i < n; i++)
+	pis[i] = (sdword) (pibase * (((i + 1) & 0xfffe) + 2));
+    pself->STAI_random = SaverSeedRandom(TimerGetCount(), 0);
+    StringClearAngles();
+    GrGetWinBounds(pself->SAI_curGState, &b);
+    pself->STAI_windowRect = b;
+    params[SPDI_X1].SPD_midCoord = params[SPDI_X2].SPD_midCoord =
+	(word) (b.R_left + b.R_right) >> 1;
+    params[SPDI_Y1].SPD_midCoord = params[SPDI_Y2].SPD_midCoord =
+	(word) (b.R_top + b.R_bottom) >> 1;
+    pself->STAI_currentLine = 0;
+    pself->STAI_maxColorCount = lines / STRING_MIN_COLOR_CHANGES;
+    pself->STAI_currentMode = SCM_DRAWING;
+    StringSetTimer(oself);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: the timer and the generator gone */
+@method StringApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->STAI_timerHandle;
+    RandomToken r = pself->STAI_random;
+
+    pself->STAI_timerHandle = 0;
+    pself->STAI_random = 0;
+    TimerStop(t, pself->STAI_timerID);
+    SaverEndRandom(r);
+    return @callsuper();
+}
+
+/* StringCalculateOneParam: a coordinate on curve p: its step, sine or
+ * cosine, negated or not */
+static void StringCalculateOneParam(StringParameterData *d, word p)
+{
+    byte opt = 0;
+
+    if (p & 1)
+	opt |= SPO_NEGATE;
+    p >>= 1;
+    if (!(p & 1))
+	opt |= SPO_USE_SINE;
+    d->SPD_options = opt;
+    d->SPD_pi = pis[p];
+    d->SPD_currentAngle = 0;
+}
+
+/* StringPrepareForDrawing: four curves, x1 and x2 different, y1 not
+ * x1, y2 neither x2 nor y1 */
+static void StringPrepareForDrawing(StringApplicationInstance *pself)
+{
+    RandomToken r = pself->STAI_random;
+    word n = pself->STAI_numCurves, x1, x2, y1, y2;
+
+    x1 = SaverRandom(n, r);
+    do
+	x2 = SaverRandom(n, r);
+    while (x2 == x1);
+    do
+	y1 = SaverRandom(n, r);
+    while (y1 == x1);
+    do
+	y2 = SaverRandom(n, r);
+    while (y2 == x2 || y2 == y1);
+    StringCalculateOneParam(&params[SPDI_X1], x1);
+    StringCalculateOneParam(&params[SPDI_Y1], y1);
+    StringCalculateOneParam(&params[SPDI_X2], x2);
+    StringCalculateOneParam(&params[SPDI_Y2], y2);
+}
+
+/* StringPickColor: the line's color by the color selection (black when
+ * erasing); a new one after colorCount lines */
+static void StringPickColor(StringApplicationInstance *pself,
+			    GStateHandle gs)
+{
+    RandomToken r = pself->STAI_random;
+    word line = pself->STAI_currentLine;
+    StringColorSelection sel;
+    Color c;
+
+    if (pself->STAI_currentMode == SCM_ERASING) {
+	if (!line)
+	    GrSetLineColor(gs, CF_INDEX, C_BLACK, 0, 0);
+	return;
+    }
+    sel = pself->STAI_colorSelection;
+    if (sel == SCS_RANDOM) {
+	if (!line)
+	    pself->STAI_tempColorSel = (StringColorSelection)
+		SaverRandom(SCS_RANDOM, r);
+	sel = pself->STAI_tempColorSel;
+    }
+    switch (sel) {
+    case SCS_ONE_COLOR:
+	if (!line)
+	    GrSetLineColor(gs, CF_INDEX,
+			   (Color) (SaverRandom(C_WHITE, r) + 1), 0, 0);
+	return;
+    case SCS_TWO_INTENSITY:
+	if (!line) {
+	    pself->STAI_colorInfo = (byte) (SaverRandom(C_LIGHT_GRAY, r) + 1);
+	    pself->STAI_colorCount = 0;
+	}
+	if ((sword) --pself->STAI_colorCount >= 0)
+	    return;
+	c = (Color) ((SaverRandom(2, r) << 3) | pself->STAI_colorInfo);
+	break;
+    case SCS_RANDOM_COLORS:
+	if (line && (sword) --pself->STAI_colorCount >= 0)
+	    return;
+	c = (Color) (SaverRandom(C_WHITE, r) + 1);
+	break;
+    default:			/* SCS_DARK_OR_LIGHT */
+	if (!line) {
+	    pself->STAI_colorInfo = (byte) (SaverRandom(2, r) << 3);
+	    pself->STAI_colorCount = 0;
+	}
+	if ((sword) --pself->STAI_colorCount >= 0)
+	    return;
+	c = (Color) (SaverRandom(C_LIGHT_GRAY, r) + 1 + pself->STAI_colorInfo);
+	break;
+    }
+    pself->STAI_colorCount = SaverRandom(pself->STAI_maxColorCount, r);
+    GrSetLineColor(gs, CF_INDEX, c, 0, 0);
+}
+
+/* StringDrawOne: each coordinate a step on its curve (rounded, round
+ * the middle), the line between */
+static void StringDrawOne(GStateHandle gs)
+{
+    word i;
+
+    for (i = 0; i < 4; i++) {
+	StringParameterData *d = &params[i];
+	sdword angle = d->SPD_currentAngle, t;
+
+	d->SPD_currentAngle = (sdword) ((dword) angle + (dword) d->SPD_pi);
+	t = (sdword) (d->SPD_options & SPO_USE_SINE ?
+		      GrQuickSine((WWFixedAsDWord) angle) :
+		      GrQuickCosine((WWFixedAsDWord) angle));
+	if (d->SPD_options & SPO_NEGATE)
+	    t = -t;
+	t = (sdword) ((dword) t * d->SPD_midCoord);
+	d->SPD_coordinate = (word) ((word) (((dword) t + 0x8000UL) >> 16) +
+				    d->SPD_midCoord + 1);
+    }
+    GrDrawLine(gs, (sword) params[SPDI_X1].SPD_coordinate,
+	       (sword) params[SPDI_Y1].SPD_coordinate,
+	       (sword) params[SPDI_X2].SPD_coordinate,
+	       (sword) params[SPDI_Y2].SPD_coordinate);
+}
+
+/* MSG_STRING_APP_DRAW: after the pause the picture taken away (line by
+ * line in black, or the screen cleared and the next begun); a line */
+@method StringApplicationClass, MSG_STRING_APP_DRAW
+{
+    GStateHandle gs = pself->SAI_curGState;
+    Boolean undraw = FALSE;
+    word line;
+
+    if (!gs)
+	return;
+    if (pself->STAI_currentMode == SCM_PAUSING) {
+	StringClearAngles();
+	pself->STAI_currentMode = SCM_ERASING;
+	if (pself->STAI_eraseMethod == SEM_UNDRAW_LINES)
+	    undraw = TRUE;
+	else {
+	    Rectangle *b = &pself->STAI_windowRect;
+
+	    GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+	    GrFillRect(gs, b->R_left, b->R_top, b->R_right, b->R_bottom);
+	    pself->STAI_currentMode = SCM_DRAWING;
+	}
+    }
+    if (!undraw && !pself->STAI_currentLine)
+	StringPrepareForDrawing(pself);
+    StringPickColor(pself, gs);
+    StringDrawOne(gs);
+    line = (word) (pself->STAI_currentLine + 1);
+    if ((sword) line > (sword) pself->STAI_numLines) {
+	line = 0;
+	pself->STAI_currentMode = pself->STAI_currentMode == SCM_ERASING ?
+	    SCM_DRAWING : SCM_PAUSING;
+    }
+    pself->STAI_currentLine = line;
+    StringSetTimer(oself);
+}

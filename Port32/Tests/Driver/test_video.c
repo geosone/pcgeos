@@ -45,7 +45,39 @@
 #include <stdio.h>
 #include <string.h>
 
+#if defined(TEST_VGA15) || defined(TEST_VGA24)
+/* the VESA 32K-color and TrueColor drivers: the frame buffer checks of
+ * the 64K-color one */
+#define TEST_VGA16
+#endif
+#ifdef TEST_EGA
+/* the EGA driver: the planes of the standard VGA one */
+#define TEST_VGA
+#endif
+
 #ifdef TEST_VGA16
+#if defined(TEST_VGA15)
+/* the VESA 32K-color driver (dos32, ctest driver.video.vga15): an
+ * 800x600 device (mode 113h), the colors as 1:5:5:5 keeps them */
+extern const unsigned char vga15_geode[];
+extern const unsigned long vga15_geode_size;
+#define DRIVER_GEODE	vga15_geode
+#define DRIVER_SIZE	vga15_geode_size
+#define DRIVER_NAME	"vga15.geo"
+#define DEVICE_NAME	"VESA Compatible SuperVGA: 800x600 32K-color"
+#define Q(c)		((unsigned long) (c) & 0xf8f8f8UL)
+#elif defined(TEST_VGA24)
+/* the VESA TrueColor driver (dos32, ctest driver.video.vga24): an
+ * 800x600 device (mode 115h), three bytes a pixel on QEMU, the colors
+ * as they are */
+extern const unsigned char vga24_geode[];
+extern const unsigned long vga24_geode_size;
+#define DRIVER_GEODE	vga24_geode
+#define DRIVER_SIZE	vga24_geode_size
+#define DRIVER_NAME	"vga24.geo"
+#define DEVICE_NAME	"VESA Compatible SuperVGA: 800x600 TrueColor"
+#define Q(c)		((unsigned long) (c))
+#else
 /* the VESA 64K-color driver on the PC's video BIOS and frame buffer
  * (dos32, ctest driver.video.vga16): an 800x600 device (640x480 has the
  * big pointer), the pixels read
@@ -57,6 +89,7 @@ extern const unsigned long vga16_geode_size;
 #define DRIVER_NAME	"vga16.geo"
 #define DEVICE_NAME	"VESA Compatible SuperVGA: 800x600 64K-color"
 #define Q(c)		((unsigned long) (c) & 0xf8fcf8UL)
+#endif
 #elif defined(TEST_VGA8)
 /* the VESA 256-color driver on the PC's video BIOS and frame buffer
  * (dos32, ctest driver.video.vga8): 640x480, the pixels read from the
@@ -74,7 +107,18 @@ static byte QIndex(unsigned long c);
 /* the standard VGA driver on the PC's video BIOS and planes (dos32,
  * ctest driver.video.vga): 640x480 in 16 colors, the pixels read from
  * the four planes, a color as the nearest of the 16 (Q) */
-#ifdef TEST_SVGA
+#if defined(TEST_EGA)
+/* (with TEST_EGA: the EGA driver, ega.geo, ctest driver.video.ega:
+ * 640x350, the same planes) */
+extern const unsigned char ega_geode[];
+extern const unsigned long ega_geode_size;
+#define DRIVER_GEODE	ega_geode
+#define DRIVER_SIZE	ega_geode_size
+#define DRIVER_NAME	"ega.geo"
+#define DEVICE_NAME	"EGA: 640x350 16-color"
+#define VGA_W		640
+#define VGA_H		350
+#elif defined(TEST_SVGA)
 /* (with TEST_SVGA: the Super VGA 16-color driver, svga.geo, ctest
  * driver.video.svga: 800x600, the same planes) */
 extern const unsigned char svga_geode[];
@@ -157,7 +201,13 @@ static void Put(const char *rel, const void *data, unsigned long size)
 #else
 #define FB_W	800
 #define FB_H	600
+#if defined(TEST_VGA15)
+#define FB_BITS	15
+#elif defined(TEST_VGA24)
+#define FB_BITS	24
+#else
 #define FB_BITS	16
+#endif
 #endif
 static const uint16_t *fb;
 static const byte *vesaWin;			/* no linear buffer: the window */
@@ -227,7 +277,7 @@ static uint16_t WinRead(uint32_t off)
     r.ebx = winNum;
     r.edx = off / winGran;
     ghal_dos_int(0x10, &r);
-#ifdef TEST_VGA8
+#if defined(TEST_VGA8) || defined(TEST_VGA24)
     v = vesaWin[off % winGran];
 #else
     v = *(const uint16_t *) (vesaWin + off % winGran);
@@ -276,7 +326,26 @@ static unsigned long Pixel(int x, int y)
     return 0xdeadbe;
 }
 #else
-/* CLR24GetPixel of vga16Macro.def */
+#if defined(TEST_VGA24)
+/* the three bytes of a pixel (blue, green, red), each through the
+ * window where there is no linear buffer */
+static unsigned long Pixel(int x, int y)
+{
+    uint32_t off = (uint32_t) y * fbScan + (uint32_t) x * 3;
+    const byte *p;
+
+    if (fb) {
+	p = (const byte *) fb + off;
+	return (unsigned long) p[2] << 16 | (unsigned long) p[1] << 8 | p[0];
+    }
+    if (vesaWin)
+	return (unsigned long) (WinRead(off + 2) & 0xff) << 16 |
+	       (unsigned long) (WinRead(off + 1) & 0xff) << 8 |
+	       (WinRead(off) & 0xff);
+    return 0xdeadbe;
+}
+#else
+/* CLR24GetPixel of vga16Macro.def (1:5:5:5 for the 32K-color driver) */
 static unsigned long Pixel(int x, int y)
 {
     uint32_t off = (uint32_t) y * fbScan + (uint32_t) x * 2;
@@ -288,9 +357,15 @@ static unsigned long Pixel(int x, int y)
 	v = WinRead(off);
     else
 	return 0xdeadbe;
+#ifdef TEST_VGA15
+    return (unsigned long) (v & 0x7c00) << 9 | (unsigned long) (v & 0x03e0) << 6 |
+	   (unsigned long) (v & 0x001f) << 3;
+#else
     return (unsigned long) (v & 0xf800) << 8 | (unsigned long) (v & 0x07e0) << 5 |
 	   (unsigned long) (v & 0x001f) << 3;
+#endif
 }
+#endif
 #endif
 #elif defined(TEST_VGA)
 /* the 16 colors of the default palette (vgacomPalette.asm) */

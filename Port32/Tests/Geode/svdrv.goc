@@ -1,0 +1,240 @@
+/*
+ * svdrv.goc -- the driver of the library.saver.<name> tests
+ * (Port32/Tests/Library/test_savers.c): a process of its own that
+ * watches a screen saver of Appl/Saver (started by the Lights Out
+ * Launcher as the master saver), has the input manager save the screen
+ * and wake it, quits the saver, and builds the saver's options module
+ * (the PrefContainer of Lights Out's module does the same).  The test
+ * calls SVDStep from its own thread; what a step saw is left in
+ * svdState.
+ */
+@include <stdapp.goh>
+@include <saver.goh>
+@include <config.goh>
+#include <Internal/im.h>
+#include <library.h>
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	SVDS_process;
+    word	SVDS_attached;
+    GeodeHandle	SVDS_saver;		/* set by the test */
+    GeodeHandle	SVDS_module;		/* the options module, loaded */
+    char	SVDS_moduleName[16];	/* its file (SAVERS), set by the test */
+    word	SVDS_vals[16];		/* of the last step, to print */
+} SVDState;
+
+SVDState svdState;
+
+#define VAL(i, v)	(svdState.SVDS_vals[i] = (word) (v))
+
+/* a module's first entry (PrefContainer, prefContainer.goc) */
+typedef optr _pascal PrefModuleFetchUIFunc(void);
+
+@class SVDProcessClass, GenProcessClass;
+    @message void MSG_SVD_STEP(word step);
+@endc
+@classdecl SVDProcessClass, neverSaved;
+
+#define IM_OPTR		ConstructOptr(ImInfoInputProcess(), 0)
+
+@method SVDProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    svdState.SVDS_process = GeodeGetProcessHandle();
+    svdState.SVDS_attached++;
+}
+
+/* the saver's window and gstate (0 when it has none) */
+static void SaverWin(WindowHandle *win, GStateHandle *gs)
+{
+    optr app;
+    SaverApplicationInstance *a;
+
+    *win = 0;
+    *gs = 0;
+    if (!svdState.SVDS_saver)
+	return;
+    app = GeodeGetAppObject(svdState.SVDS_saver);
+    if (!app)
+	return;
+    ObjLockObjBlock(OptrToHandle(app));
+    a = ObjDerefGen(app);
+    *win = a->SAI_curWindow;
+    *gs = a->SAI_curGState;
+    MemUnlock(OptrToHandle(app));
+}
+
+/* an input event to the input manager, as a driver sends it */
+static void SendIM(Message msg, word cx, word dx, word bp)
+{
+    IMParams p;
+
+    p.IMP_cx = cx;
+    p.IMP_dx = dx;
+    p.IMP_bp = bp;
+    p.IMP_si = 0;
+    CObjMessageP(MF_FORCE_QUEUE, IM_OPTR, msg, &p, sizeof(p), NULL, 0);
+}
+
+/* the options module's UI tree, as PrefContainer builds it (its root
+ * duplicated, initialized, its options loaded) */
+static optr moduleRoot;
+
+/* the window of step 0, under the saver's */
+static WindowHandle paintWin;
+
+static word CountTree(optr o)
+{
+    word n, i, total = 1;
+
+    n = @call o::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++)
+	total += CountTree(@call o::MSG_GEN_FIND_CHILD_AT_POSITION(i));
+    return total;
+}
+
+@method SVDProcessClass, MSG_SVD_STEP
+{
+    WindowHandle win;
+    GStateHandle gs;
+
+    memset(svdState.SVDS_vals, 0, sizeof(svdState.SVDS_vals));
+    switch (step) {
+    case 0:
+	/* something on the screen for transparent savers to work on:
+	 * colored bars and a white frame on the saver's parent window
+	 * (the screen's) */
+	{
+	    optr app = GeodeGetAppObject(svdState.SVDS_saver);
+	    WindowHandle parent;
+	    GeodeHandle proc;
+	    word i;
+
+	    if (!app)
+		break;
+	    ObjLockObjBlock(OptrToHandle(app));
+	    parent = ((SaverApplicationInstance *)
+		      ObjDerefGen(app))->SAI_parentWin;
+	    MemUnlock(OptrToHandle(app));
+	    VAL(0, parent != 0);
+	    if (!parent)
+		break;
+	    proc = GeodeGetProcessHandle();
+	    paintWin = WinOpen(parent, NullOptr, NullOptr, WCF_PLAIN,
+			       C_DARK_GREY, 0, 0, 0, proc, proc, NULL, 0, 0,
+			       639, 479);
+	    VAL(0, paintWin != 0);
+	    gs = GrCreateState(paintWin);
+	    for (i = 0; i < 16; i++) {
+		GrSetAreaColor(gs, CF_INDEX, (Color) i, 0, 0);
+		GrFillRect(gs, (sword) (i * 40), 0, (sword) (i * 40 + 40),
+			   480);
+	    }
+	    GrSetLineColor(gs, CF_INDEX, C_WHITE, 0, 0);
+	    GrDrawRect(gs, 20, 20, 620, 460);
+	    GrDestroyState(gs);
+	}
+	break;
+    case 1:
+	/* the screen saved now (as after the delay) */
+	CObjMessageP(MF_FORCE_QUEUE, IM_OPTR, MSG_IM_ACTIVATE_SCREEN_SAVER,
+		     NULL, 0, NULL, 0);
+	break;
+    case 2:
+	/* poll: the saver's window and gstate */
+	SaverWin(&win, &gs);
+	VAL(0, win != 0);
+	VAL(1, gs != 0);
+	break;
+    case 3:
+	/* the pointer moves: it wakes the saver */
+	{
+	    static word n;
+
+	    n++;
+	    SendIM(MSG_IM_PTR_CHANGE, (word) (300 + 10 * n), 200,
+		   PI_absX | PI_absY);
+	}
+	break;
+    case 4:
+	/* poll: the window gone, the saver still there */
+	SaverWin(&win, &gs);
+	VAL(0, win == 0);
+	VAL(1, GeodeGetAppObject(svdState.SVDS_saver) != 0);
+	break;
+    case 5:
+	/* the saver quits */
+	{
+	    optr app = GeodeGetAppObject(svdState.SVDS_saver);
+
+	    if (app)
+		@send app::MSG_META_QUIT();
+	}
+	break;
+    case 6:
+	/* the options module (SYSTEM\SAVERS\<SVDS_moduleName>) loaded
+	 * as PrefContainer loads it: its tree duplicated, initialized,
+	 * its options loaded; the number of generic objects in it */
+	{
+	    PrefModuleFetchUIFunc *fetch;
+	    optr root;
+	    GeodeLoadError err;
+
+	    FilePushDir();
+	    FileSetCurrentPath(SP_SYSTEM, "SAVERS");
+	    svdState.SVDS_module =
+		GeodeUseLibrary(svdState.SVDS_moduleName,
+				PREF_MODULE_PROTO_MAJOR,
+				PREF_MODULE_PROTO_MINOR, &err);
+	    FilePopDir();
+	    VAL(2, svdState.SVDS_module ? 0 : err);
+	    if (!svdState.SVDS_module)
+		break;
+	    fetch = (PrefModuleFetchUIFunc *)
+		ProcGetLibraryEntry(svdState.SVDS_module, PMET_FETCH_UI);
+	    root = fetch();
+	    VAL(0, root != NullOptr);
+	    if (!root)
+		break;
+	    root = ConstructOptr(ObjDuplicateResource(OptrToHandle(root),
+						      0, 0),
+				 OptrToChunk(root));
+	    moduleRoot = root;
+	    @call root::MSG_PREF_INIT(PMF_USER | PMF_OTHER, UIIL_MAX_LEVEL);
+	    @call root::MSG_META_LOAD_OPTIONS();
+	    VAL(1, CountTree(root));
+	}
+	break;
+    case 7:
+	/* the module's tree freed */
+	if (moduleRoot) {
+	    ObjFreeDuplicate(OptrToHandle(moduleRoot));
+	    moduleRoot = NullOptr;
+	}
+	if (svdState.SVDS_module) {
+	    GeodeFreeLibrary(svdState.SVDS_module);
+	    svdState.SVDS_module = 0;
+	}
+	break;
+    case 90:
+	if (paintWin) {
+	    WinClose(paintWin);
+	    paintWin = 0;
+	}
+	{
+	    word id;
+
+	    (void) TimerStart(TIMER_EVENT_ONE_SHOT,
+			      ConstructOptr(GeodeGetProcessHandle(), 0), 10,
+			      MSG_META_DETACH, 0, &id);
+	}
+	break;
+    }
+}
+
+void SVDStep(word step)
+{
+    @call ConstructOptr(svdState.SVDS_process, 0)::MSG_SVD_STEP(step);
+}

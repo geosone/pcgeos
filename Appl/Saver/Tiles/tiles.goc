@@ -1,0 +1,282 @@
+/***********************************************************************
+ * tiles.goc -- the Tiles screen saver in C, beside tiles.asm: the
+ * screen (seen through the transparent window) cut into tiles, one
+ * taken out, and the others slid into the hole at random, as in the
+ * puzzle.  Options "[tiles] speed, size, bevel".
+ ***********************************************************************/
+@include "tilesInt.goh"
+@include "tilesObjs.goh"
+
+@classdecl TilesProcessClass, neverSaved;
+@classdecl TilesApplicationClass;
+
+/* (udata) the window, the part in tiles, the tiles, the hole, the
+ * last way it moved (0 up, 1 right, 2 down, 3 left), the slide step */
+static word winWidth, winHeight, ourHeight, ourWidth;
+static word pieceSize, numRows, numColumns, openRow, openColumn;
+static byte lastDirection;
+static word maxBlit;
+
+/* the options of "[tiles]" */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[3];
+} tilesOptions = {
+    {(char *) "tiles", 3},
+    {
+	{(char *) "speed", sizeof(word),
+	 word_offsetof(TilesApplicationInstance, TAI_speed)},
+	{(char *) "size", sizeof(byte),
+	 word_offsetof(TilesApplicationInstance, TAI_size)},
+	{(char *) "bevel", sizeof(word),
+	 word_offsetof(TilesApplicationInstance, TAI_bevel)},
+    }
+};
+
+/* MSG_META_LOAD_OPTIONS: our options from the ini file */
+@method TilesApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    SaverApplicationGetOptions((SAOptionTable *) &tilesOptions, oself);
+    @callsuper();
+}
+
+/* MSG_SAVER_APP_GET_WIN_COLOR: the window transparent */
+@method TilesApplicationClass, MSG_SAVER_APP_GET_WIN_COLOR
+{
+    (void) pself;
+    return @callsuper() | (WCF_TRANSPARENT << 8);
+}
+
+/* TilesSetTimer: the next slide in speed ticks */
+static void TilesSetTimer(optr oself)
+{
+    TilesApplicationInstance *pself = ObjDerefGen(oself);
+
+    pself->TAI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, pself->TAI_speed,
+		   MSG_TILES_APP_DRAW, 0, &pself->TAI_timerID);
+}
+
+/* GetScreenPos: the upper left of the tile at (row, column) */
+static void GetScreenPos(word row, word col, sword *x, sword *y)
+{
+    *x = (sword) (col * pieceSize);
+    *y = (sword) (row * pieceSize);
+}
+
+/* EraseOpenTile: the hole black */
+static void EraseOpenTile(GStateHandle gs)
+{
+    sword x, y;
+
+    GetScreenPos(openRow, openColumn, &x, &y);
+    GrFillRect(gs, x, y, (sword) (x + pieceSize - 1),
+	       (sword) (y + pieceSize - 1));
+}
+
+/* InitBevel: bevel lines inside a tile, white at the top and left,
+ * dark gray at the bottom and right */
+static void InitBevel(GStateHandle gs, word n, sword l, sword t, sword r,
+		      sword b)
+{
+    while (n--) {
+	l++; t++; r--; b--;
+	GrSetLineColor(gs, CF_INDEX, C_WHITE, 0, 0);
+	GrDrawHLine(gs, l, t, r);
+	GrDrawVLine(gs, l, t, b);
+	GrSetLineColor(gs, CF_INDEX, C_DARK_GRAY, 0, 0);
+	GrDrawHLine(gs, l, b, r);
+	GrDrawVLine(gs, r, t, b);
+    }
+}
+
+/* InitTiles: the piece size; what is not in whole tiles black; the
+ * hole somewhere; the tiles outlined (and bevelled) */
+static void InitTiles(TilesApplicationInstance *pself)
+{
+    GStateHandle gs = pself->SAI_curGState;
+    RandomToken r = pself->TAI_random;
+    word big = winWidth >> TILES_LARGE_PIECE, x, y;
+    sword px, py;
+
+    pieceSize = (big && winHeight / big > 1 ? winWidth : winHeight) >>
+	pself->TAI_size;
+    if (!pieceSize)
+	pieceSize = 1;
+    numRows = winHeight / pieceSize;
+    if (winHeight % pieceSize) {
+	GetScreenPos(numRows, 0, &px, &py);
+	GrFillRect(gs, px, py, (sword) winWidth, (sword) winHeight);
+	ourHeight = (word) py;
+    }
+    numColumns = winWidth / pieceSize;
+    if (winWidth % pieceSize) {
+	GetScreenPos(0, numColumns, &px, &py);
+	GrFillRect(gs, px, py, (sword) winWidth, (sword) winHeight);
+	ourWidth = (word) px;
+    }
+    openColumn = SaverRandom(numColumns, r);
+    openRow = SaverRandom(numRows, r);
+    EraseOpenTile(gs);
+    for (y = 0; y < ourHeight; y = (word) (y + pieceSize))
+	for (x = 0; x < ourWidth; x = (word) (x + pieceSize)) {
+	    GrSetLineColor(gs, CF_INDEX, C_BLACK, 0, 0);
+	    GrDrawRect(gs, (sword) x, (sword) y, (sword) (x + pieceSize),
+		       (sword) (y + pieceSize));
+	    if (pself->TAI_bevel)
+		InitBevel(gs, pself->TAI_bevel, (sword) x, (sword) y,
+			  (sword) (x + pieceSize), (sword) (y + pieceSize));
+	}
+}
+
+/* TilesStart: the window's size, black, the tiles, the slide step */
+static void TilesStart(TilesApplicationInstance *pself)
+{
+    GStateHandle gs = pself->SAI_curGState;
+    word speed = pself->TAI_speed ? pself->TAI_speed : 1;
+
+    lastDirection = 0xff;
+    winHeight = ourHeight =
+	(word) (pself->SAI_bounds.R_bottom - pself->SAI_bounds.R_top + 1);
+    winWidth = ourWidth =
+	(word) (pself->SAI_bounds.R_right - pself->SAI_bounds.R_left + 1);
+    GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    GrSetAreaColorMap(gs, CMM_ON_BLACK);
+    InitTiles(pself);
+    maxBlit = (word) ((pieceSize / speed + 1 + 7) & 0xfff8);
+}
+
+/* MSG_SAVER_APP_SET_WIN: the generator, the tiles */
+@method TilesApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->TAI_random = SaverSeedRandom(TimerGetCount(), 0);
+    TilesStart(pself);
+    TilesSetTimer(oself);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: the timer and the generator gone */
+@method TilesApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->TAI_timerHandle;
+    RandomToken r = pself->TAI_random;
+
+    pself->TAI_timerHandle = 0;
+    pself->TAI_random = 0;
+    TimerStop(t, pself->TAI_timerID);
+    SaverEndRandom(r);
+    return @callsuper();
+}
+
+/* GetRandomAdjacent: a tile next to the hole, not back the way it came */
+static void GetRandomAdjacent(TilesApplicationInstance *pself)
+{
+    for (;;) {
+	byte d = (byte) SaverRandom(4, pself->TAI_random);
+	word row = openRow, col = openColumn;
+
+	if (((d + 2) & 3) == lastDirection)
+	    continue;
+	switch (d) {
+	case 0:
+	    if (!row)
+		continue;
+	    row--;
+	    break;
+	case 1:
+	    if (++col == numColumns)
+		continue;
+	    break;
+	case 2:
+	    if (++row == numRows)
+		continue;
+	    break;
+	default:
+	    if (!col)
+		continue;
+	    col--;
+	    break;
+	}
+	openRow = row;
+	openColumn = col;
+	lastDirection = d;
+	return;
+    }
+}
+
+/* CallBitBlt: a tile copied */
+static void CallBitBlt(GStateHandle gs, sword sx, sword sy, sword dx,
+		       sword dy)
+{
+    GrBitBlt(gs, sx, sy, dx, dy, pieceSize, pieceSize, BLTM_COPY);
+}
+
+/* SlideTile: the tile at (sx, sy) slid in steps of maxBlit to (dx, dy)
+ * (the hole), black left behind; dir the way the hole moved */
+static void SlideTile(GStateHandle gs, byte dir, sword sx, sword sy,
+		      sword dx, sword dy)
+{
+    sword ps = (sword) pieceSize, step = (sword) maxBlit, lim, cur;
+
+    switch (dir) {
+    case 0:				/* down */
+	lim = dy;
+	cur = sy;
+	do {
+	    cur = (sword) (cur + step) > lim ? lim : (sword) (cur + step);
+	    CallBitBlt(gs, sx, sy, dx, cur);
+	    GrFillRect(gs, sx, sy, (sword) (dx + ps), cur);
+	    sy = (sword) (sy + step);
+	} while (cur < lim);
+	break;
+    case 1:				/* left */
+	lim = dx;
+	cur = sx;
+	do {
+	    cur = (sword) (cur - step) < lim ? lim : (sword) (cur - step);
+	    CallBitBlt(gs, sx, sy, cur, dy);
+	    GrFillRect(gs, (sword) (sx + ps), sy, (sword) (cur + ps),
+		       (sword) (dy + ps));
+	    sx = (sword) (sx - step);
+	} while (cur > lim);
+	break;
+    case 2:				/* up */
+	lim = dy;
+	cur = sy;
+	do {
+	    cur = (sword) (cur - step) < lim ? lim : (sword) (cur - step);
+	    CallBitBlt(gs, sx, sy, dx, cur);
+	    GrFillRect(gs, sx, (sword) (sy + ps), (sword) (dx + ps),
+		       (sword) (cur + ps));
+	    sy = (sword) (sy - step);
+	} while (cur > lim);
+	break;
+    default:				/* right */
+	lim = dx;
+	cur = sx;
+	do {
+	    cur = (sword) (cur + step) > lim ? lim : (sword) (cur + step);
+	    CallBitBlt(gs, sx, sy, cur, dy);
+	    GrFillRect(gs, sx, sy, cur, (sword) (dy + ps));
+	    sx = (sword) (sx + step);
+	} while (cur < lim);
+	break;
+    }
+}
+
+/* MSG_TILES_APP_DRAW: a tile next to the hole slid into it */
+@method TilesApplicationClass, MSG_TILES_APP_DRAW
+{
+    GStateHandle gs = pself->SAI_curGState;
+    sword hx, hy, sx, sy;
+
+    if (!gs)
+	return;
+    GetScreenPos(openRow, openColumn, &hx, &hy);
+    GetRandomAdjacent(pself);
+    GetScreenPos(openRow, openColumn, &sx, &sy);
+    SlideTile(gs, lastDirection, sx, sy, hx, hy);
+    TilesSetTimer(oself);
+}

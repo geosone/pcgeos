@@ -9,7 +9,8 @@
  *
  *   the introduction, ENTER; the video test, ENTER; the color test,
  *   ENTER; the mouse: none, ENTER, its screen, ENTER; the printer: none
- *   (the list's first entry; no printer driver in the tree), ENTER;
+ *   (the list's first entry, before epson9.geo's 146 devices from its
+ *   device table), ENTER;
  *   the serial number typed, ENTER, shown, ENTER; the last screen (the
  *   system information file "sysinfo" written at the top), ENTER: the
  *   UI goes on (the clipboard file made), setup is gone,
@@ -44,6 +45,7 @@
 SU_EMBEDDED(SU_DECL)
 SU_DECL(setup)
 SU_DECL(hostmse)
+SU_DECL(epson9)
 extern const unsigned char berkeley_fnt[];
 extern const unsigned long berkeley_fnt_size;
 
@@ -299,6 +301,7 @@ int main(int argc, char **argv)
     Put("SYSTEM/MOUSE", NULL, 0);
     Put("SYSTEM/MOUSE/hostmse.geo", hostmse_geode, hostmse_geode_size);
     Put("SYSTEM/PRINTER", NULL, 0);
+    Put("SYSTEM/PRINTER/epson9.geo", epson9_geode, epson9_geode_size);
     Put("PRIVDATA", NULL, 0);
     Put("PRIVDATA/SPOOL", NULL, 0);
     Put("PRIVDATA/STATE", NULL, 0);
@@ -360,6 +363,7 @@ int main(int argc, char **argv)
     CHECK(Up(S_PRINTER_SELECT, "printer list", 6));
     printf("printer list: selection %u of %u\n", V(3), V(4));
     CHECK(V(3) == 0);
+    CHECK(V(4) == 1 + 146);
     Key(ENTER);
     CHECK(Up(S_SERIAL, "serial number", 7));
     for (p = serial; *p; p++)

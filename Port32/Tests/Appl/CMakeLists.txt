@@ -266,6 +266,6 @@ if(TARGET geode_sutest)
   geos_test_program(test_setup
                     EMBED ui motif hostvid vidmem styles text ruler color
                           spool math ansic spell config setup sutest
-                          compress berkeley hostmse)
+                          compress berkeley hostmse epson9)
   geos_add_test(app.setup test_setup DISPLAY)
 endif()

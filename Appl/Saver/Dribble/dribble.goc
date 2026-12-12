@@ -1,0 +1,191 @@
+/***********************************************************************
+ * dribble.goc -- the Dribble screen saver in C, beside dribble.asm:
+ * splotches of paint, each with a drop running down from it, the screen
+ * faded to black after a number of them.  Options "[dribble] interval,
+ * paint, clear" (clear off: on the screen seen through the window).
+ ***********************************************************************/
+@include "dribbleInt.goh"
+@include "dribbleObjs.goh"
+#include "Art/splotch.h"
+
+@classdecl DribbleProcessClass, neverSaved;
+@classdecl DribbleApplicationClass;
+
+/* the window's size, the drop, the drops since the last fade (udata) */
+static word winWidth, winHeight;
+static DribbleDrop curDrop;
+static word numDrops;
+
+/* the paint and its shadow, the splotch of each */
+static const Color colorTable[][2] = {
+    {C_LIGHT_BLUE, C_BLUE},
+    {C_LIGHT_RED, C_RED},
+    {C_LIGHT_VIOLET, C_VIOLET},
+    {C_LIGHT_GREEN, C_GREEN},
+    {C_YELLOW, C_BROWN},
+};
+
+static const byte *const splotchTable[] = {
+    blueSplotch, redSplotch, violetSplotch, greenSplotch, yellowSplotch
+};
+
+/* the options of "[dribble]" */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[3];
+} dribbleOptions = {
+    {(char *) "dribble", 3},
+    {
+	{(char *) "interval", sizeof(word),
+	 word_offsetof(DribbleApplicationInstance, DAI_interval)},
+	{(char *) "paint", sizeof(byte),
+	 word_offsetof(DribbleApplicationInstance, DAI_paint)},
+	{(char *) "clear", sizeof(byte),
+	 word_offsetof(DribbleApplicationInstance, DAI_clear)},
+    }
+};
+
+/* MSG_META_LOAD_OPTIONS: our options from the ini file */
+@method DribbleApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    SaverApplicationGetOptions((SAOptionTable *) &dribbleOptions, oself);
+    @callsuper();
+}
+
+/* MSG_SAVER_APP_GET_WIN_COLOR: transparent unless we clear the screen */
+@method DribbleApplicationClass, MSG_SAVER_APP_GET_WIN_COLOR
+{
+    word color = @callsuper();
+
+    pself = ObjDerefGen(oself);
+    if (!pself->DAI_clear)
+	color |= WCF_TRANSPARENT << 8;
+    return color;
+}
+
+/* DribbleSetTimer: the next step in DRIBBLE_PAUSE ticks */
+static void DribbleSetTimer(optr oself)
+{
+    DribbleApplicationInstance *pself = ObjDerefGen(oself);
+
+    pself->DAI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, DRIBBLE_PAUSE,
+		   MSG_DRIBBLE_APP_DRAW, 0, &pself->DAI_timerID);
+}
+
+/* InitDrop: a new drop somewhere, in a paint of the table, its splotch
+ * drawn */
+static void InitDrop(DribbleApplicationInstance *pself)
+{
+    RandomToken r = pself->DAI_random;
+    word i;
+
+    curDrop.DD_shrinkDistance = (byte) (winHeight / DRIBBLE_SHRINK_TIMES);
+    curDrop.DD_pos.P_x = (sword) SaverRandom(winWidth, r);
+    curDrop.DD_pos.P_y = (sword) SaverRandom(winHeight, r);
+    curDrop.DD_length = SaverRandom((word) (winHeight - curDrop.DD_pos.P_y),
+				    r);
+    curDrop.DD_radius = (word) (SaverRandom(DRIBBLE_MAX_DROP_SIZE -
+					    DRIBBLE_MIN_DROP_SIZE, r) +
+				DRIBBLE_MIN_DROP_SIZE);
+    i = SaverRandom(sizeof(splotchTable) / sizeof(splotchTable[0]), r);
+    curDrop.DD_color = colorTable[i][0];
+    curDrop.DD_shadow = colorTable[i][1];
+    /* (dribble.asm points at the GString element before the bitmap) */
+    GrDrawBitmap(pself->SAI_curGState,
+		 (sword) (curDrop.DD_pos.P_x + DRIBBLE_SPLOTCH_X_OFFSET),
+		 (sword) (curDrop.DD_pos.P_y + DRIBBLE_SPLOTCH_Y_OFFSET),
+		 (const Bitmap *) splotchTable[i], NULL);
+}
+
+/* MSG_SAVER_APP_SET_WIN: the random generator, the size, the first
+ * drop */
+@method DribbleApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    GStateHandle gs;
+
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->DAI_random = SaverSeedRandom(TimerGetCount(), 0);
+    winWidth = (word) (pself->SAI_bounds.R_right - pself->SAI_bounds.R_left);
+    winHeight = (word) (pself->SAI_bounds.R_bottom - pself->SAI_bounds.R_top);
+    gs = pself->SAI_curGState;
+    GrSetLineColorMap(gs, CMT_DITHER);
+    GrSetAreaColorMap(gs, CMT_DITHER);
+    InitDrop(pself);
+    numDrops = 0;
+    DribbleSetTimer(oself);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: the timer and the generator gone */
+@method DribbleApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->DAI_timerHandle;
+    RandomToken r = pself->DAI_random;
+
+    pself->DAI_timerHandle = 0;
+    pself->DAI_random = 0;
+    TimerStop(t, pself->DAI_timerID);
+    SaverEndRandom(r);
+    return @callsuper();
+}
+
+/* DrawDrop: the drop, filled with the paint, its sides in the shadow
+ * down to below its center */
+static void DrawDrop(GStateHandle gs, sword x, sword y, word r)
+{
+    sword left = (sword) (x - r), right = (sword) (x + r);
+
+    GrSetAreaColor(gs, CF_INDEX, curDrop.DD_color, 0, 0);
+    GrSetLineColor(gs, CF_INDEX, curDrop.DD_shadow, 0, 0);
+    GrFillEllipse(gs, left, (sword) (y - r), right, (sword) (y + r));
+    GrDrawVLine(gs, left, (sword) (y - r), (sword) (y + 1));
+    GrDrawVLine(gs, right, (sword) (y - r), (sword) (y + 1));
+}
+
+/* DribbleClear: the screen faded to black */
+static void DribbleClear(GStateHandle gs)
+{
+    GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    SaverFadePatternFade(0, 0, (sword) winWidth, (sword) winHeight,
+			 (MemHandle) gs, SAVER_FADE_FAST_SPEED);
+}
+
+/* MSG_DRIBBLE_APP_DRAW: the drop a step down (wandering a little,
+ * faster once it has gone far), a new one at its end, the screen faded
+ * after interval of them */
+@method DribbleApplicationClass, MSG_DRIBBLE_APP_DRAW
+{
+    GStateHandle gs = pself->SAI_curGState;
+    sword dy;
+
+    if (!gs)
+	return;
+    if (pself->DAI_paint) {
+	DrawDrop(gs, curDrop.DD_pos.P_x, curDrop.DD_pos.P_y,
+		 curDrop.DD_radius);
+	curDrop.DD_pos.P_x = (sword) (curDrop.DD_pos.P_x +
+				      SaverRandom(3, pself->DAI_random) - 1);
+	dy = (sword) (curDrop.DD_radius >> 1);
+	curDrop.DD_shrinkDistance = (word) (curDrop.DD_shrinkDistance - dy);
+	if ((sword) curDrop.DD_shrinkDistance <= 0) {
+	    /* (the radius itself is not changed, as in dribble.asm) */
+	    dy = (sword) (curDrop.DD_radius - 1);
+	    if (dy < DRIBBLE_MIN_DROP_SIZE)
+		dy = DRIBBLE_MIN_DROP_SIZE;
+	}
+	curDrop.DD_pos.P_y = (sword) (curDrop.DD_pos.P_y + dy);
+	curDrop.DD_length = (word) (curDrop.DD_length - dy);
+	if ((sword) curDrop.DD_length >= 0) {
+	    DribbleSetTimer(oself);
+	    return;
+	}
+    }
+    if (++numDrops >= pself->DAI_interval) {
+	DribbleClear(gs);
+	numDrops = 0;
+    }
+    InitDrop(pself);
+    DribbleSetTimer(oself);
+}

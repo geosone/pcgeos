@@ -176,6 +176,9 @@ geos_geode(pfmbtest GP pfmbtest.gp GOC pfmbtest.goc)
 # the saver of library.saver: a SaverApplicationClass that draws with the
 # saver library's helpers (SYSTEM/SAVERS, token "SSAV")
 geos_geode(svtest GP svtest.gp GOC svtest.goc)
+# the driver of library.saver.<name>: watches a screen saver of
+# Appl/Saver, saves and wakes the screen, builds its options module
+geos_geode(svdrv GP svdrv.gp GOC svdrv.goc)
 # the flow object between the input manager and two geodes
 geos_geode(uiflow GP uiflow.gp GOC uiflow.goc)
 # the generic classes, built by a specific UI library of the test

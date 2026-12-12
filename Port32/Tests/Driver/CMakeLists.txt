@@ -64,6 +64,14 @@ if(TARGET geode_vga8)
   geos_test_program(test_vga8_win EMBED vga8)
   geos_add_test(driver.video.vga8.window test_vga8_win)
 endif()
+# the monochrome drivers (Driver/Video/Dumb, VGAlike/MEGA) on QEMU's
+# VGA: its BIOS sets the CGA, MCGA and EGA monochrome modes
+foreach(_mono cga mcga mega)
+  if(TARGET geode_${_mono})
+    geos_test_program(test_${_mono} EMBED ${_mono})
+    geos_add_test(driver.video.${_mono} test_${_mono})
+  endif()
+endforeach()
 if(TARGET geode_vga16)
   # the VESA 64K-color driver (Driver/Video/VGAlike/VGA16) on QEMU's VGA
   geos_test_program(test_vga16 EMBED vga16)
@@ -71,6 +79,24 @@ if(TARGET geode_vga16)
   # and through the VESA window, as on a VBE 1.2 BIOS (the S3 ViRGE)
   geos_test_program(test_vga16_win EMBED vga16)
   geos_add_test(driver.video.vga16.window test_vga16_win)
+endif()
+if(TARGET geode_vga15)
+  # the VESA 32K-color driver (Driver/Video/VGAlike/VGA15)
+  geos_test_program(test_vga15 EMBED vga15)
+  geos_add_test(driver.video.vga15 test_vga15)
+endif()
+if(TARGET geode_vga24)
+  # the VESA TrueColor driver (Driver/Video/VGAlike/VGA24), and through
+  # the window, where three-byte pixels cross its end
+  geos_test_program(test_vga24 EMBED vga24)
+  geos_add_test(driver.video.vga24 test_vga24)
+  geos_test_program(test_vga24_win EMBED vga24)
+  geos_add_test(driver.video.vga24.window test_vga24_win)
+endif()
+if(TARGET geode_ega)
+  # the EGA driver (Driver/Video/VGAlike/EGA): 640x350 on the planes
+  geos_test_program(test_ega EMBED ega)
+  geos_add_test(driver.video.ega test_ega)
 endif()
 
 # the CUPS port driver (Driver/Stream/Cups) against a stand-in for CUPS

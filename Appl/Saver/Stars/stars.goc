@@ -1,0 +1,173 @@
+/***********************************************************************
+ * stars.goc -- the Stars screen saver in C, beside stars.asm: stars
+ * flying out of the middle of the screen, growing as they speed up.
+ * Options "[stars] numStars, doColor".
+ ***********************************************************************/
+@include "starsInt.goh"
+@include "starsObjs.goh"
+
+@classdecl StarsProcessClass, neverSaved;
+@classdecl StarsApplicationClass;
+
+/* the options of "[stars]" */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[2];
+} starsOptions = {
+    {(char *) "stars", 2},
+    {
+	{(char *) "numStars", sizeof(sword),
+	 word_offsetof(StarsApplicationInstance, STI_numStars)},
+	{(char *) "doColor", sizeof(byte),
+	 word_offsetof(StarsApplicationInstance, STI_doColor)},
+    }
+};
+
+/* MSG_META_LOAD_OPTIONS: our options from the ini file */
+@method StarsApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    SaverApplicationGetOptions((SAOptionTable *) &starsOptions, oself);
+    @callsuper();
+}
+
+/* the absolute value */
+static sword AbsVal(sword v)
+{
+    return v < 0 ? (sword) -v : v;
+}
+
+/* InitStar: a star in the middle, in white or a color not black, with a
+ * velocity fast enough and its acceleration */
+static void InitStar(StarsApplicationInstance *pself, StarStruct *s)
+{
+    RandomToken r = pself->STI_random;
+    Color c = C_WHITE;
+    sword dx, dy;
+
+    if (pself->STI_doColor)
+	do
+	    c = (Color) SaverRandom(16, r);
+	while (c == C_BLACK);
+    s->SS_color = c;
+    do {
+	dx = (sword) ((SaverRandom(STARS_MAX_DX * 2 + 1, r) - STARS_MAX_DX)
+		      * 2);
+	dy = (sword) ((SaverRandom(STARS_MAX_DY * 2 + 1, r) - STARS_MAX_DY)
+		      * 2);
+	s->SS_dx = dx;
+	s->SS_dy = dy;
+    } while ((!dx && !dy) ||
+	     (word) (AbsVal(dx) + AbsVal(dy)) <=
+	     (1 << (STARS_FRACTION_BITS / 2)));
+    s->SS_ddx = (sword) (dx >> (STARS_FRACTION_BITS / 2));
+    s->SS_ddy = (sword) (dy >> (STARS_FRACTION_BITS / 2));
+    s->SS_x = pself->STI_width >> 1;
+    s->SS_y = pself->STI_height >> 1;
+}
+
+/* StarSize: a star's size in pixels, from its speed */
+static word StarSize(const StarStruct *s)
+{
+    return (word) (AbsVal(s->SS_dx) + AbsVal(s->SS_dy)) >>
+	(STARS_FRACTION_BITS + 2);
+}
+
+/* StarsSetTimer: the next frame in STARS_TIMER_SPEED ticks */
+static void StarsSetTimer(optr oself)
+{
+    StarsApplicationInstance *pself = ObjDerefGen(oself);
+
+    pself->STI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, STARS_TIMER_SPEED,
+		   MSG_STARS_APP_DRAW, 0, &pself->STI_timerID);
+}
+
+/* MSG_SAVER_APP_SET_WIN: the random generator, the stars, all in the
+ * middle */
+@method StarsApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    ChunkHandle ch;
+    StarStruct *s;
+    word i, n;
+
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->STI_random = SaverSeedRandom(TimerGetCount(), 0);
+    n = (byte) pself->STI_numStars;
+    ch = LMemAlloc(OptrToHandle(oself), (word) (n * sizeof(StarStruct)));
+    pself = ObjDerefGen(oself);
+    pself->STI_stars = ch;
+    pself->STI_width = (word) ((pself->SAI_bounds.R_right -
+				pself->SAI_bounds.R_left)
+			       << STARS_FRACTION_BITS);
+    pself->STI_height = (word) ((pself->SAI_bounds.R_bottom -
+				 pself->SAI_bounds.R_top)
+				<< STARS_FRACTION_BITS);
+    s = LMemDerefHandles(OptrToHandle(oself), ch);
+    for (i = 0; i < n; i++)
+	InitStar(pself, &s[i]);
+    GrSetAreaColorMap(pself->SAI_curGState, CMT_DITHER);
+    StarsSetTimer(oself);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: the timer, the generator, the stars gone */
+@method StarsApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->STI_timerHandle;
+    RandomToken r = pself->STI_random;
+    ChunkHandle ch = pself->STI_stars;
+
+    pself->STI_timerHandle = 0;
+    pself->STI_random = 0;
+    pself->STI_stars = 0;
+    TimerStop(t, pself->STI_timerID);
+    SaverEndRandom(r);
+    if (ch)
+	LMemFreeHandles(OptrToHandle(oself), ch);
+    return @callsuper();
+}
+
+/* MSG_STARS_APP_DRAW: every star a step on (back in the middle when it
+ * leaves the screen), drawn there, black where it was unless it is
+ * still there; faster */
+@method StarsApplicationClass, MSG_STARS_APP_DRAW
+{
+    GStateHandle gs = pself->SAI_curGState;
+    StarStruct *s;
+    word i, n = (word) pself->STI_numStars;
+
+    if (!gs || !pself->STI_stars)
+	return;
+    s = LMemDerefHandles(OptrToHandle(oself), pself->STI_stars);
+    for (i = 0; i < n; i++, s++) {
+	word ox = s->SS_x, oy = s->SS_y, osize = StarSize(s);
+	word x = (word) (ox + s->SS_dx), y = (word) (oy + s->SS_dy);
+	word size, nx, ny;
+
+	if (x > pself->STI_width || (sword) x < 0 ||
+	    y > pself->STI_height || (sword) y < 0) {
+	    InitStar(pself, s);
+	    x = s->SS_x;
+	    y = s->SS_y;
+	}
+	s->SS_x = x;
+	s->SS_y = y;
+	size = StarSize(s);
+	nx = x >> STARS_FRACTION_BITS;
+	ny = y >> STARS_FRACTION_BITS;
+	GrSetAreaColor(gs, CF_INDEX, s->SS_color, 0, 0);
+	GrFillRect(gs, (sword) nx, (sword) ny, (sword) (nx + size),
+		   (sword) (ny + size));
+	ox >>= STARS_FRACTION_BITS;
+	oy >>= STARS_FRACTION_BITS;
+	if (ox != nx || oy != ny) {
+	    GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+	    GrFillRect(gs, (sword) ox, (sword) oy, (sword) (ox + osize),
+		       (sword) (oy + osize));
+	}
+	s->SS_dx = (sword) (s->SS_dx + s->SS_ddx);
+	s->SS_dy = (sword) (s->SS_dy + s->SS_ddy);
+    }
+    StarsSetTimer(oself);
+}

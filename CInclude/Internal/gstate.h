@@ -39,6 +39,12 @@ typedef struct {
     AttrOpts		CA_flags;
 } CommonAttr;
 
+/* GrMapColorToGrey (graphicsUtils.asm): the 8x8 pattern, a byte a line,
+ * a monochrome device draws a color with: in the dither map modes
+ * one of the 65 grey levels of its luminance (1s dark), else solid by
+ * its index (the background color: 0s, any other: 1s) */
+const byte *GrMapColorToGrey(const CommonAttr *ca);
+
 #define MAX_DASH_ARRAY_PAIRS	5
 typedef word DashPairArray[MAX_DASH_ARRAY_PAIRS * 2];
 

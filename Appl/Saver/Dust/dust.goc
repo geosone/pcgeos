@@ -1,0 +1,258 @@
+/***********************************************************************
+ * dust.goc -- the Dust screen saver in C, beside dust.asm: the screen
+ * (seen through the transparent window) falls apart into motes of
+ * dust, taken from the top of what is left, falling faster and faster
+ * off the bottom, till nothing is left.  Options "[dust] numMotes,
+ * moteSize, edges".
+ ***********************************************************************/
+@include "dustInt.goh"
+@include "dustObjs.goh"
+
+@classdecl DustProcessClass, neverSaved;
+@classdecl DustApplicationClass;
+
+/* the options of "[dust]" */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[3];
+} dustOptions = {
+    {(char *) "dust", 3},
+    {
+	{(char *) "numMotes", sizeof(word),
+	 word_offsetof(DustApplicationInstance, DAI_numMotes)},
+	{(char *) "moteSize", sizeof(byte),
+	 word_offsetof(DustApplicationInstance, DAI_moteSize)},
+	{(char *) "edges", sizeof(DustSmoothType),
+	 word_offsetof(DustApplicationInstance, DAI_smoothEdges)},
+    }
+};
+
+/* MSG_META_LOAD_OPTIONS: our options from the ini file */
+@method DustApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    SaverApplicationGetOptions((SAOptionTable *) &dustOptions, oself);
+    @callsuper();
+}
+
+/* MSG_SAVER_APP_GET_WIN_COLOR: the window transparent */
+@method DustApplicationClass, MSG_SAVER_APP_GET_WIN_COLOR
+{
+    (void) pself;
+    return @callsuper() | (WCF_TRANSPARENT << 8);
+}
+
+/* DustSetTimer: the next step in DUST_TIMER_SPEED ticks */
+static void DustSetTimer(optr oself)
+{
+    DustApplicationInstance *pself = ObjDerefGen(oself);
+
+    pself->DAI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, DUST_TIMER_SPEED,
+		   MSG_DUST_APP_DRAW, 0, &pself->DAI_timerID);
+}
+
+/* the state of a drawing: the object, the heights, the gstate */
+typedef struct {
+    DustApplicationInstance *pself;
+    sword	*heights;
+    word	width;
+} DustState;
+
+/* DrawMoteInColor: the mote's square in the color */
+static void DrawMoteInColor(GStateHandle gs, const MoteStruct *m, Color c)
+{
+    GrSetAreaColor(gs, CF_INDEX, c, 0, 0);
+    GrFillRect(gs, m->MS_position.P_x, m->MS_position.P_y,
+	       (sword) (m->MS_position.P_x + m->MS_size),
+	       (sword) (m->MS_position.P_y + m->MS_size));
+}
+
+/* GetSizeForMote: the size of the options, or 1, 2 or 4 at random */
+static byte GetSizeForMote(DustApplicationInstance *pself)
+{
+    if (pself->DAI_moteSize != DUST_SIZE_RANDOM)
+	return pself->DAI_moteSize;
+    return (byte) (1 << SaverRandom(3, pself->DAI_random));
+}
+
+/* ShiftToLocalMax: x moved (smoothing) to where the heap is highest
+ * near it (to the left, or a way at random), or as far left as it is
+ * not lower (very smooth) */
+static word ShiftToLocalMax(DustState *st, word x)
+{
+    DustApplicationInstance *pself = st->pself;
+    sword h;
+
+    if (pself->DAI_smoothEdges == DST_POINTY)
+	return x;
+    h = st->heights[x];
+    if (pself->DAI_smoothEdges == DST_VERY_SMOOTH) {
+	while ((sword) x > 0 && st->heights[x - 1] >= h)
+	    h = st->heights[--x];
+	return x;
+    }
+    if (SaverRandom(10, pself->DAI_random) > 5) {
+	/* left while higher; from the left edge on to the right */
+	while ((sword) x > 0) {
+	    if (st->heights[x - 1] <= h)
+		return x;
+	    h = st->heights[--x];
+	}
+    }
+    while ((sword) x < (sword) st->width && st->heights[x + 1] > h)
+	h = st->heights[++x];
+    return x;
+}
+
+/* SetHeightAtPosition: the heap's top at x for size columns (fewer at
+ * the right side) */
+static void SetHeightAtPosition(DustState *st, word x, sword h, word size)
+{
+    word right = (word) st->pself->SAI_bounds.R_right;
+    word lim = (word) (right - size), i;
+
+    if (x >= lim)
+	size = (word) (size - (x - lim));
+    for (i = 0; i < size; i++)
+	st->heights[x + i] = h;
+}
+
+/* CheckForScreenTop: TRUE when nothing is left of the screen */
+static Boolean CheckForScreenTop(DustState *st)
+{
+    word i;
+
+    for (i = 0; i < st->width; i++)
+	if (st->heights[i] > 0)
+	    return FALSE;
+    return TRUE;
+}
+
+/* InitMote: a mote taken off the top of the screen at random (black
+ * left there), standing still: TRUE when nothing is left to take */
+static Boolean InitMote(DustState *st, MoteStruct *m)
+{
+    DustApplicationInstance *pself = st->pself;
+    GStateHandle gs = pself->SAI_curGState;
+    word x, size;
+    sword h;
+
+    for (;;) {
+	size = GetSizeForMote(pself);
+	m->MS_size = (byte) size;
+	x = (word) (SaverRandom(st->width, pself->DAI_random) &
+		    ~(size - 1));
+	x = ShiftToLocalMax(st, x);
+	m->MS_position.P_x = (sword) x;
+	h = st->heights[x];
+	if (h > 0)
+	    break;
+	if (CheckForScreenTop(st))
+	    return TRUE;
+    }
+    h = (sword) (h - size);
+    SetHeightAtPosition(st, x, h, size);
+    m->MS_color = (Color) RGB_INDEX(GrGetPoint(gs, (sword) x, h));
+    m->MS_position.P_y = h;
+    DrawMoteInColor(gs, m, C_BLACK);
+    m->MS_speed.P_x = 0;
+    m->MS_speed.P_y = (sword) SaverRandom((word) (m->MS_size << 4),
+					  pself->DAI_random);
+    return FALSE;
+}
+
+/* DustStateGet: the state of the object */
+static void DustStateGet(optr oself, DustState *st)
+{
+    st->pself = ObjDerefGen(oself);
+    st->width = (word) (st->pself->SAI_bounds.R_right -
+			st->pself->SAI_bounds.R_left);
+    st->heights = LMemDerefHandles(OptrToHandle(oself),
+				   st->pself->DAI_heights);
+}
+
+/* MSG_SAVER_APP_SET_WIN: the generator, the heights (the whole screen
+ * left; one more column, for ShiftToLocalMax looking past the right),
+ * the motes */
+@method DustApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    ChunkHandle ch;
+    DustState st;
+    MoteStruct *m;
+    word i, n, w;
+
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->DAI_random = SaverSeedRandom(TimerGetCount(), 0);
+    w = (word) (pself->SAI_bounds.R_right - pself->SAI_bounds.R_left);
+    ch = LMemAlloc(OptrToHandle(oself), (word) ((w + 1) * sizeof(sword)));
+    pself = ObjDerefGen(oself);
+    pself->DAI_heights = ch;
+    n = pself->DAI_numMotes;
+    ch = LMemAlloc(OptrToHandle(oself), (word) (n * sizeof(MoteStruct)));
+    pself = ObjDerefGen(oself);
+    pself->DAI_motes = ch;
+    DustStateGet(oself, &st);
+    for (i = 0; i < w; i++)
+	st.heights[i] = pself->SAI_bounds.R_bottom;
+    st.heights[w] = 0;
+    m = LMemDerefHandles(OptrToHandle(oself), ch);
+    for (i = 0; i < n; i++)
+	(void) InitMote(&st, &m[i]);
+    DustSetTimer(oself);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: the timer, the generator, the arrays gone */
+@method DustApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->DAI_timerHandle;
+    RandomToken r = pself->DAI_random;
+    ChunkHandle motes = pself->DAI_motes, heights = pself->DAI_heights;
+
+    pself->DAI_timerHandle = 0;
+    pself->DAI_random = 0;
+    pself->DAI_motes = pself->DAI_heights = 0;
+    TimerStop(t, pself->DAI_timerID);
+    SaverEndRandom(r);
+    if (motes)
+	LMemFreeHandles(OptrToHandle(oself), motes);
+    if (heights)
+	LMemFreeHandles(OptrToHandle(oself), heights);
+    return @callsuper();
+}
+
+/* MSG_DUST_APP_DRAW: every mote falling faster; off the bottom, a new
+ * one; once nothing is left, the screen black and no more */
+@method DustApplicationClass, MSG_DUST_APP_DRAW
+{
+    GStateHandle gs = pself->SAI_curGState;
+    word bottom = (word) pself->SAI_bounds.R_bottom, i, n;
+    DustState st;
+    MoteStruct *m;
+
+    if (!gs || !pself->DAI_motes)
+	return;
+    n = pself->DAI_numMotes;
+    DustStateGet(oself, &st);
+    m = LMemDerefHandles(OptrToHandle(oself), pself->DAI_motes);
+    for (i = 0; i < n; i++, m++) {
+	DrawMoteInColor(gs, m, C_BLACK);
+	m->MS_speed.P_y = (sword) (m->MS_speed.P_y + (m->MS_size << 1));
+	m->MS_position.P_y = (sword) (m->MS_position.P_y +
+				      ((word) m->MS_speed.P_y >> 2));
+	m->MS_position.P_x = (sword) (m->MS_position.P_x +
+				      ((word) m->MS_speed.P_x >> 2));
+	if ((word) m->MS_position.P_y <= bottom) {
+	    DrawMoteInColor(gs, m, m->MS_color);
+	    continue;
+	}
+	if (InitMote(&st, m)) {
+	    /* (the area color is black from the last mote) */
+	    GrFillRect(gs, 0, pself->SAI_bounds.R_top,
+		       pself->SAI_bounds.R_right, pself->SAI_bounds.R_bottom);
+	    return;
+	}
+    }
+    DustSetTimer(oself);
+}

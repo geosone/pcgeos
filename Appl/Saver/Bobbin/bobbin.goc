@@ -1,0 +1,272 @@
+/***********************************************************************
+ * bobbin.goc -- the Bobbin screen saver in C, beside bobbin.asm: a
+ * little dude walks in and winds the screen (seen through the
+ * transparent window) up on his spool like a thread, line by line from
+ * the bottom, then walks off.  Options "[bobbin] speed".
+ ***********************************************************************/
+@include "bobbinInt.goh"
+@include "bobbinObjs.goh"
+#include "Art/dudes.h"
+
+@classdecl BobbinProcessClass, neverSaved;
+@classdecl BobbinApplicationClass;
+
+/* (udata) the window, the thread's ends, the dude */
+static word winHeight, winWidth;
+static SaverVector bobbinEndX;		/* the moving end */
+static word bobbinEndY;
+static SaverVector bobbinStartX;	/* the end on the spool */
+static word bobbinStartY;
+static word curStep;
+static byte dudeIsWalking;
+static byte curDude;
+static Point dudePos;
+static const byte *const *curDudeBitmaps;	/* 3 of them */
+static byte curDudeBitmapsLength;
+static sword dudeWalkGoal;		/* where he walks to */
+static Boolean dudeColor;		/* the color bitmaps, not B&W */
+static Color lastColor = C_DARK_GRAY;	/* (idata) of the thread */
+
+static const word bobbinSteps[] = {
+    BOBBIN_STEP_SLOW, BOBBIN_STEP_MEDIUM, BOBBIN_STEP_FAST
+};
+static const word timerSpeeds[] = {
+    BOBBIN_TIMER_SLOW, BOBBIN_TIMER_MEDIUM, BOBBIN_TIMER_FAST
+};
+static const word walkSpeeds[] = {
+    BOBBIN_WALK_SLOW, BOBBIN_WALK_MEDIUM, BOBBIN_WALK_FAST
+};
+
+/* the dude: cranking and walking, in color and in black and white */
+static const byte *const dudeBitmaps[] = {dude1, dude2, dude3};
+static const byte *const walkDudeBitmaps[] = {
+    walkDude1, walkDude2, walkDude3
+};
+static const byte *const dudeBWBitmaps[] = {dudeBW1, dudeBW2, dudeBW3};
+static const byte *const walkDudeBWBitmaps[] = {
+    walkDudeBW1, walkDudeBW2, walkDudeBW3
+};
+
+/* the options of "[bobbin]" */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[1];
+} bobbinOptions = {
+    {(char *) "bobbin", 1},
+    {
+	{(char *) "speed", sizeof(word),
+	 word_offsetof(BobbinApplicationInstance, BAI_speed)},
+    }
+};
+
+/* MSG_META_LOAD_OPTIONS: our options from the ini file */
+@method BobbinApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    SaverApplicationGetOptions((SAOptionTable *) &bobbinOptions, oself);
+    @callsuper();
+}
+
+/* MSG_SAVER_APP_GET_WIN_COLOR: the window transparent */
+@method BobbinApplicationClass, MSG_SAVER_APP_GET_WIN_COLOR
+{
+    (void) pself;
+    return @callsuper() | (WCF_TRANSPARENT << 8);
+}
+
+/* the index of the speed in the tables */
+static word SpeedIndex(BobbinApplicationInstance *pself)
+{
+    word i = pself->BAI_speed >> 1;
+
+    return i > 2 ? 2 : i;
+}
+
+/* the dude cranking, walking */
+static void DudeCranks(void)
+{
+    curDudeBitmaps = dudeColor ? dudeBitmaps : dudeBWBitmaps;
+    curDudeBitmapsLength = 3;
+}
+
+static void DudeWalks(void)
+{
+    curDudeBitmaps = dudeColor ? walkDudeBitmaps : walkDudeBWBitmaps;
+    curDudeBitmapsLength = 3;
+}
+
+/* BobbinSetTimer: the next step, slower while the dude walks */
+static void BobbinSetTimer(optr oself)
+{
+    BobbinApplicationInstance *pself = ObjDerefGen(oself);
+    word i = SpeedIndex(pself);
+
+    pself->BAI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself,
+		   dudeIsWalking ? walkSpeeds[i] : timerSpeeds[i],
+		   MSG_BOBBIN_APP_DRAW, 0, &pself->BAI_timerID);
+}
+
+/* BobbinStart: the bitmaps for the display, the thread at the bottom,
+ * the spool in the middle, the dude walking in from the right */
+static void BobbinStart(optr oself)
+{
+    BobbinApplicationInstance *pself;
+    DisplayScheme ds;
+    RandomToken r;
+    word step;
+
+    @call oself::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&ds);
+    dudeColor = (ds.DS_displayType & DT_DISP_CLASS) >=
+	(DC_COLOR_2 << DT_DISP_CLASS_OFFSET);
+    pself = ObjDerefGen(oself);
+    r = pself->BAI_random;
+    winWidth = (word) (pself->SAI_bounds.R_right - pself->SAI_bounds.R_left);
+    winHeight = (word) (pself->SAI_bounds.R_bottom - pself->SAI_bounds.R_top);
+    step = bobbinSteps[SpeedIndex(pself)];
+    curStep = step;
+    bobbinEndY = (word) (winHeight - MARGIN_HEIGHT);
+    SaverVectorInit(&bobbinEndX, SVRT_BOUNCE, 0, winWidth, step, step, r);
+    bobbinStartY = (word) (winHeight - DUDE_HEIGHT);
+    SaverVectorInit(&bobbinStartX, SVRT_BOUNCE,
+		    (word) ((winWidth >> 1) - BOBBIN_SPOOL_LEFT),
+		    (word) ((winWidth >> 1) + BOBBIN_SPOOL_RIGHT), 1, 1, r);
+    dudeWalkGoal = (sword) ((winWidth >> 1) - DUDE_WIDTH / 2);
+    dudePos.P_x = (sword) (winWidth + DUDE_WIDTH);
+    dudePos.P_y = (sword) (winHeight - (DUDE_HEIGHT - 1));
+    dudeIsWalking = 1;
+    DudeWalks();
+    curDude = 0;
+}
+
+/* MSG_SAVER_APP_SET_WIN: the generator, the start */
+@method BobbinApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->BAI_random = SaverSeedRandom(TimerGetCount(), 0);
+    BobbinStart(oself);
+    BobbinSetTimer(oself);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: the timer and the generator gone */
+@method BobbinApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->BAI_timerHandle;
+    RandomToken r = pself->BAI_random;
+
+    pself->BAI_timerHandle = 0;
+    pself->BAI_random = 0;
+    TimerStop(t, pself->BAI_timerID);
+    SaverEndRandom(r);
+    return @callsuper();
+}
+
+/* SetThreadColor: the thread in the color of the screen at its end
+ * (the last one where that is black or off the screen) */
+static void SetThreadColor(GStateHandle gs)
+{
+    sword x = (sword) bobbinEndX.SV_point;
+    MemHandle mh;
+
+    if (x >= 0 && x < (sword) winWidth &&
+	(mh = GrGetBitmap(gs, x, (sword) (bobbinEndY - 1), 2, 1, NULL))) {
+	const Bitmap *bm = MemLock(mh);
+	byte c = *(const byte *) (bm + 1);
+
+	if ((bm->B_type & BMT_FORMAT) == BMF_4BIT) {
+	    /* (the first pixel's, or the second's if it is black) */
+	    if (!(c & 0xf))
+		c >>= 4;
+	    c &= 0xf;
+	}
+	MemFree(mh);
+	if (c)
+	    lastColor = c;
+    }
+    GrSetLineColor(gs, CF_INDEX, lastColor, 0, 0);
+}
+
+/* DrawLittleDude: the dude's next picture, a step on if walking (till
+ * he is where he walks to) */
+static void DrawLittleDude(GStateHandle gs)
+{
+    if (++curDude >= curDudeBitmapsLength)
+	curDude = 0;
+    if (dudeIsWalking) {
+	dudePos.P_x = (sword) (dudePos.P_x - DUDE_STEP);
+	if (dudePos.P_x <= dudeWalkGoal) {
+	    dudePos.P_x = dudeWalkGoal;
+	    dudeIsWalking = 0;
+	}
+    }
+    if (!dudeColor) {
+	GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+	GrFillRect(gs, dudePos.P_x, dudePos.P_y,
+		   (sword) (dudePos.P_x + DUDE_WALK_WIDTH),
+		   (sword) (dudePos.P_y + DUDE_HEIGHT));
+	GrSetAreaColor(gs, CF_INDEX, C_WHITE, 0, 0);
+    }
+    GrDrawBitmap(gs, dudePos.P_x, dudePos.P_y,
+		 (const Bitmap *) curDudeBitmaps[curDude], NULL);
+}
+
+/* DrawSpoolThread: the thread on the spool */
+static void DrawSpoolThread(GStateHandle gs)
+{
+    GrSetLineColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    GrDrawLine(gs, (sword) bobbinStartX.SV_point, (sword) bobbinStartY,
+	       (sword) (bobbinStartX.SV_point + bobbinStartX.SV_delta),
+	       (sword) (bobbinStartY + BOBBIN_SPOOL_HEIGHT));
+}
+
+/* MSG_BOBBIN_APP_DRAW: walking, the dude a step on (cranking once he
+ * is at the spool; gone once he has walked off); cranking, the thread
+ * taken away, its end moved on, a line wound up at the sides, the
+ * thread drawn again; at the top the dude walks off */
+@method BobbinApplicationClass, MSG_BOBBIN_APP_DRAW
+{
+    GStateHandle gs = pself->SAI_curGState;
+    word endY, pt;
+
+    if (!gs)
+	return;
+    if (dudeIsWalking) {
+	DrawLittleDude(gs);
+	if (!dudeIsWalking) {
+	    if (dudeWalkGoal <= 0)
+		return;			/* walked off: done */
+	    DudeCranks();
+	    curDude = 2;
+	}
+	BobbinSetTimer(oself);
+	return;
+    }
+    GrSetLineColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    GrDrawLine(gs, (sword) bobbinEndX.SV_point, (sword) bobbinEndY,
+	       (sword) bobbinStartX.SV_point, (sword) bobbinStartY);
+    endY = bobbinEndY;
+    if (SaverVectorUpdate(&bobbinEndX, pself->BAI_random, &pt)) {
+	GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+	GrFillRect(gs, 0, (sword) endY, (sword) winWidth,
+		   (sword) (endY + curStep));
+	if (bobbinEndY < curStep) {
+	    /* the top: the last line black; the dude walks off */
+	    GrFillRect(gs, 0, 0, (sword) winWidth, (sword) curStep);
+	    dudeIsWalking = 1;
+	    DudeWalks();
+	    curDude = 2;
+	    dudeWalkGoal = -DUDE_WIDTH;
+	    BobbinSetTimer(oself);
+	    return;
+	}
+	bobbinEndY = (word) (bobbinEndY - curStep);
+    }
+    (void) SaverVectorUpdate(&bobbinStartX, pself->BAI_random, &pt);
+    SetThreadColor(gs);
+    GrDrawLine(gs, (sword) bobbinEndX.SV_point, (sword) bobbinEndY,
+	       (sword) bobbinStartX.SV_point, (sword) bobbinStartY);
+    DrawLittleDude(gs);
+    DrawSpoolThread(gs);
+    BobbinSetTimer(oself);
+}

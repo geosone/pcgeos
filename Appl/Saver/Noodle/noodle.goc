@@ -1,0 +1,224 @@
+/***********************************************************************
+ * noodle.goc -- the Noodle screen saver in C, beside noodle.asm:
+ * noodles, splines whose points wander (the way they wander changing
+ * now and then), the oldest of a number of each taken away in black.
+ * Options "[noodle] speed, numNoodles, numLines".
+ ***********************************************************************/
+@include "noodleInt.goh"
+@include "noodleObjs.goh"
+
+@classdecl NoodleProcessClass, neverSaved;
+@classdecl NoodleApplicationClass;
+
+/* (udata) the noodles (noodle.asm: a block of numNoodles), the window,
+ * the gstate (0 once gone), the counts, the ranges, the ring */
+static Noodle noodles[NOODLE_MAX_NUMBER];
+static word windowWidth, windowHeight;
+static GStateHandle curGState;
+static byte numLines, numNoodles;
+static RandomToken random;
+static Range pointsRange;
+static struct {
+    word	NV_timer;
+    byte	NV_pastFirstRound;	/* the ring is full */
+    byte	NV_index;
+    byte	NV_index2;
+} noodleVars;
+
+static const Range incrementsRange = {
+    {-NOODLE_MAX_INCREMENT, -NOODLE_MAX_INCREMENT},
+    {NOODLE_MAX_INCREMENT, NOODLE_MAX_INCREMENT}
+};
+static const Range increments2Range = {
+    {-NOODLE_MAX_INCREMENT2, -NOODLE_MAX_INCREMENT2},
+    {NOODLE_MAX_INCREMENT2, NOODLE_MAX_INCREMENT2}
+};
+
+/* how often the increments change, by the path curve */
+static const byte bitMasks[] = {3, 7, 15, 31, 63, 127};
+
+/* the options of "[noodle]" */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[3];
+} noodleOptions = {
+    {(char *) "noodle", 3},
+    {
+	{(char *) "speed", sizeof(byte),
+	 word_offsetof(NoodleApplicationInstance, NAI_speed)},
+	{(char *) "numNoodles", sizeof(byte),
+	 word_offsetof(NoodleApplicationInstance, NAI_numNoodles)},
+	{(char *) "numLines", sizeof(byte),
+	 word_offsetof(NoodleApplicationInstance, NAI_numLines)},
+    }
+};
+
+/* MSG_META_LOAD_OPTIONS: our options from the ini file */
+@method NoodleApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    SaverApplicationGetOptions((SAOptionTable *) &noodleOptions, oself);
+    @callsuper();
+}
+
+/* NoodleSetTimer: the next step in speed ticks */
+static void NoodleSetTimer(optr oself)
+{
+    NoodleApplicationInstance *pself = ObjDerefGen(oself);
+
+    pself->NAI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, pself->NAI_speed,
+		   MSG_NOODLE_APP_DRAW, 0, &pself->NAI_timerID);
+}
+
+/* InitPoints: four points at random below the range's maximum (not
+ * with a low byte of 0) */
+static void InitPoints(Point *p, const Range *range)
+{
+    word i;
+
+    for (i = 0; i < NUM_NOODLE_POINTS; i++, p++) {
+	word v = SaverRandom((word) range->R_max.P_x, random);
+
+	if (!(v & 0xff))
+	    v++;
+	p->P_x = (sword) v;
+	v = SaverRandom((word) range->R_max.P_y, random);
+	if (!(v & 0xff))
+	    v++;
+	p->P_y = (sword) v;
+    }
+}
+
+/* InitNoodle: a color of 9 to 15, a path curve, the first points and
+ * how they move */
+static void InitNoodle(Noodle *n)
+{
+    n->N_color = (byte) (SaverRandom(NOODLE_MAX_COLOR - 8, random) + 9);
+    n->N_pathCurve = (byte) (SaverRandom(NOODLE_MAX_PATH_CURVE, random) +
+			     NOODLE_MIN_PATH_CURVE);
+    InitPoints(&n->N_points[0].CS_P0, &pointsRange);
+    InitPoints(&n->N_increments.CS_P0, &incrementsRange);
+    InitPoints(&n->N_increments2.CS_P0, &increments2Range);
+}
+
+/* MSG_SAVER_APP_SET_WIN: the generator, the counts, the noodles */
+@method NoodleApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    word i;
+
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->NAI_random = SaverSeedRandom(TimerGetCount(), 0);
+    random = pself->NAI_random;
+    numLines = pself->NAI_numLines;
+    if (numLines < NOODLE_MIN_LINES)
+	numLines = NOODLE_MIN_LINES;
+    else if (numLines > NOODLE_MAX_LINES)
+	numLines = NOODLE_MAX_LINES;
+    numNoodles = pself->NAI_numNoodles;
+    if (numNoodles < NOODLE_MIN_NUMBER)
+	numNoodles = NOODLE_MIN_NUMBER;
+    else if (numNoodles > NOODLE_MAX_NUMBER)
+	numNoodles = NOODLE_MAX_NUMBER;
+    curGState = pself->SAI_curGState;
+    windowWidth = (word) (pself->SAI_bounds.R_right - pself->SAI_bounds.R_left);
+    windowHeight = (word) (pself->SAI_bounds.R_bottom -
+			   pself->SAI_bounds.R_top);
+    pointsRange.R_max.P_x = (sword) (windowWidth + SIZE_BEYOND_SCREEN);
+    pointsRange.R_max.P_y = (sword) (windowHeight + SIZE_BEYOND_SCREEN);
+    pointsRange.R_min.P_x = -SIZE_BEYOND_SCREEN;
+    pointsRange.R_min.P_y = -SIZE_BEYOND_SCREEN;
+    noodleVars.NV_index = 0;
+    noodleVars.NV_timer = 0;
+    noodleVars.NV_pastFirstRound = FALSE;
+    memset(noodles, 0, sizeof(noodles));
+    for (i = 0; i < numNoodles; i++)
+	InitNoodle(&noodles[i]);
+    NoodleSetTimer(oself);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: no more drawing; the timer and the generator
+ * gone */
+@method NoodleApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->NAI_timerHandle;
+    RandomToken r = pself->NAI_random;
+
+    curGState = 0;
+    pself->NAI_timerHandle = 0;
+    pself->NAI_random = 0;
+    TimerStop(t, pself->NAI_timerID);
+    SaverEndRandom(r);
+    return @callsuper();
+}
+
+/* UpdatePoints: four points moved by their increments, an increment
+ * turned round where its point would leave the range */
+static void UpdatePoints(Point *p, Point *inc, const Range *range)
+{
+    word i;
+
+    for (i = 0; i < NUM_NOODLE_POINTS; i++, p++, inc++) {
+	sword v = (sword) (p->P_x + inc->P_x);
+
+	if (v < range->R_min.P_x || v > range->R_max.P_x)
+	    inc->P_x = (sword) -inc->P_x;
+	else
+	    p->P_x = v;
+	v = (sword) (p->P_y + inc->P_y);
+	if (v < range->R_min.P_y || v > range->R_max.P_y)
+	    inc->P_y = (sword) -inc->P_y;
+	else
+	    p->P_y = v;
+    }
+}
+
+/* UpdateNoodleCurve: the curve moved; now and then (by the path curve)
+ * how it moves too */
+static void UpdateNoodleCurve(Noodle *n, CurveStruc *c)
+{
+    UpdatePoints(&c->CS_P0, &n->N_increments.CS_P0, &pointsRange);
+    if (!((byte) noodleVars.NV_timer & bitMasks[n->N_pathCurve]))
+	UpdatePoints(&n->N_increments.CS_P0, &n->N_increments2.CS_P0,
+		     &incrementsRange);
+}
+
+/* NoodleDrawSpline: the curve in the color */
+static void NoodleDrawSpline(CurveStruc *c, Color color)
+{
+    GrSetLineColor(curGState, CF_INDEX, color, 0, 0);
+    GrDrawSpline(curGState, &c->CS_P0, 4);
+}
+
+/* MSG_NOODLE_APP_DRAW: in every noodle the oldest curve (once the ring
+ * is full) taken away, the newest moved on into its place, drawn */
+@method NoodleApplicationClass, MSG_NOODLE_APP_DRAW
+{
+    word i;
+    byte i2;
+
+    (void) pself;
+    if (!curGState)
+	return;
+    i2 = (byte) (noodleVars.NV_index + 1);
+    if (i2 >= numLines)
+	i2 = 0;
+    noodleVars.NV_index2 = i2;
+    for (i = 0; i < numNoodles; i++) {
+	Noodle *n = &noodles[i];
+	CurveStruc *c = &n->N_points[i2];
+
+	if (noodleVars.NV_pastFirstRound)
+	    NoodleDrawSpline(c, C_BLACK);
+	*c = n->N_points[noodleVars.NV_index];
+	UpdateNoodleCurve(n, c);
+	NoodleDrawSpline(c, n->N_color);
+    }
+    noodleVars.NV_index = i2;
+    noodleVars.NV_timer++;
+    if (!noodleVars.NV_pastFirstRound &&
+	(byte) noodleVars.NV_timer >= numLines)
+	noodleVars.NV_pastFirstRound = TRUE;
+    NoodleSetTimer(oself);
+}

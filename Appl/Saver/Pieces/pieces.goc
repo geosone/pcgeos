@@ -1,0 +1,238 @@
+/***********************************************************************
+ * pieces.goc -- the Pieces screen saver in C, beside pieces.asm: pieces
+ * of the screen (seen through the transparent window) fall out of it
+ * and bounce at the bottom till they lie still or have bounced enough,
+ * leaving black behind (or smeared about).  Options "[pieces] size,
+ * smear, even, bounces, gravity".
+ ***********************************************************************/
+@include "piecesInt.goh"
+@include "piecesObjs.goh"
+
+@classdecl PiecesProcessClass, neverSaved;
+@classdecl PiecesApplicationClass;
+
+/* (udata) the window, where pieces come from, their size, the piece
+ * falling, its picture, what is under it, its bounces */
+static word winHeight, winWidth, winCheckWidth, posWidth, posHeight;
+static word blitWidth, blitHeight;
+static Point curPos, curSpeed;
+static MemHandle sourceBitmap, underBitmap;
+static Point underPos;
+static byte numBounces;
+
+/* the options of "[pieces]" */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[5];
+} piecesOptions = {
+    {(char *) "pieces", 5},
+    {
+	{(char *) "size", sizeof(byte),
+	 word_offsetof(PiecesApplicationInstance, PAI_size)},
+	{(char *) "smear", sizeof(byte),
+	 word_offsetof(PiecesApplicationInstance, PAI_smear)},
+	{(char *) "even", sizeof(byte),
+	 word_offsetof(PiecesApplicationInstance, PAI_even)},
+	{(char *) "bounces", sizeof(byte),
+	 word_offsetof(PiecesApplicationInstance, PAI_bounces)},
+	{(char *) "gravity", sizeof(byte),
+	 word_offsetof(PiecesApplicationInstance, PAI_gravity)},
+    }
+};
+
+/* MSG_META_LOAD_OPTIONS: our options from the ini file */
+@method PiecesApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    SaverApplicationGetOptions((SAOptionTable *) &piecesOptions, oself);
+    @callsuper();
+}
+
+/* MSG_SAVER_APP_GET_WIN_COLOR: the window transparent */
+@method PiecesApplicationClass, MSG_SAVER_APP_GET_WIN_COLOR
+{
+    (void) pself;
+    return @callsuper() | (WCF_TRANSPARENT << 8);
+}
+
+/* PieceSetTimer: the next step in PIECE_TIMER_SPEED ticks */
+static void PieceSetTimer(optr oself)
+{
+    PiecesApplicationInstance *pself = ObjDerefGen(oself);
+
+    pself->PAI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, PIECE_TIMER_SPEED,
+		   MSG_PIECES_APP_DRAW, 0, &pself->PAI_timerID);
+}
+
+/* FreeBitmaps: the piece's pictures gone */
+static void FreeBitmaps(void)
+{
+    if (sourceBitmap)
+	MemFree(sourceBitmap);
+    if (underBitmap)
+	MemFree(underBitmap);
+    sourceBitmap = underBitmap = 0;
+}
+
+/* PieceStart: the sizes; a black band at the top when smearing */
+static void PieceStart(PiecesApplicationInstance *pself)
+{
+    GStateHandle gs = pself->SAI_curGState;
+    byte shift = pself->PAI_size;
+
+    GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    winWidth = (word) (pself->SAI_bounds.R_right - pself->SAI_bounds.R_left);
+    winHeight = (word) (pself->SAI_bounds.R_bottom - pself->SAI_bounds.R_top);
+    blitWidth = (word) (((word) (winWidth + 1) >> shift) & 0xfff8);
+    blitHeight = winHeight >> shift;
+    winCheckWidth = (word) (winWidth - blitWidth);
+    posWidth = (word) (winWidth - blitWidth);
+    posHeight = (word) (winHeight - blitHeight);
+    if (pself->PAI_even && blitWidth && blitHeight) {
+	/* the pieces on a grid of their size */
+	posWidth = (word) (winWidth / blitWidth + (winWidth % blitWidth != 0));
+	posHeight = (word) (winHeight / blitHeight +
+			    (winHeight % blitHeight != 0));
+    }
+    curSpeed.P_y = PIECES_DONE_FLAG;
+    sourceBitmap = underBitmap = 0;
+    if (pself->PAI_smear)
+	GrFillRect(gs, 0, 0, (sword) winWidth, (sword) blitHeight);
+}
+
+/* MSG_SAVER_APP_SET_WIN: the random generator, the sizes */
+@method PiecesApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->PAI_random = SaverSeedRandom(TimerGetCount(), 0);
+    PieceStart(pself);
+    PieceSetTimer(oself);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: the timer, the generator, the pictures gone */
+@method PiecesApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->PAI_timerHandle;
+    RandomToken r = pself->PAI_random;
+
+    pself->PAI_timerHandle = 0;
+    pself->PAI_random = 0;
+    TimerStop(t, pself->PAI_timerID);
+    SaverEndRandom(r);
+    FreeBitmaps();
+    return @callsuper();
+}
+
+/* LockAndDrawBitmap: a picture drawn at (x, y) */
+static void LockAndDrawBitmap(GStateHandle gs, MemHandle bm, sword x,
+			      sword y)
+{
+    GrDrawBitmap(gs, x, y, (const Bitmap *) MemLock(bm), NULL);
+    MemUnlock(bm);
+}
+
+/* SetupSource: a new piece: where it starts sliding to, which it is
+ * (black left where it was unless smearing) */
+static void SetupSource(PiecesApplicationInstance *pself)
+{
+    GStateHandle gs = pself->SAI_curGState;
+    RandomToken r = pself->PAI_random;
+    word x, y;
+    sword dx;
+    MemHandle bm;
+
+    numBounces = 0;
+    do
+	dx = (sword) (SaverRandom(MAX_SLIDE_DISTANCE * 2, r) -
+		      MAX_SLIDE_DISTANCE);
+    while (!dx);
+    curSpeed.P_x = dx;
+    curSpeed.P_y = 1;
+    y = SaverRandom(posHeight, r);
+    x = SaverRandom(posWidth, r);
+    if (pself->PAI_even) {
+	x = (word) (x * blitWidth);
+	y = (word) (y * blitHeight);
+    }
+    curPos.P_x = (sword) x;
+    curPos.P_y = (sword) y;
+    bm = GrGetBitmap(gs, (sword) x, (sword) y, blitWidth, blitHeight, NULL);
+    if (!pself->PAI_smear)
+	GrFillRect(gs, (sword) x, (sword) y, (sword) (x + blitWidth),
+		   (sword) (y + blitHeight));
+    FreeBitmaps();
+    sourceBitmap = bm;
+}
+
+/* CheckXBounces: off the walls */
+static void CheckXBounces(void)
+{
+    sword x = (sword) (curPos.P_x + curSpeed.P_x);
+
+    if (x >= (sword) winCheckWidth || x < 0)
+	curSpeed.P_x = (sword) -curSpeed.P_x;
+}
+
+/* CheckYBounces: falling faster; off the bottom unless too slow or
+ * bounced enough: TRUE when the piece is done */
+static Boolean CheckYBounces(PiecesApplicationInstance *pself)
+{
+    sword y = (sword) (curPos.P_y + curSpeed.P_y);
+    sword g = pself->PAI_gravity;
+
+    if (y >= (sword) winHeight) {
+	if (curSpeed.P_y < g || ++numBounces >= pself->PAI_bounces) {
+	    curSpeed.P_y = PIECES_DONE_FLAG;
+	    return TRUE;
+	}
+	curSpeed.P_y = (sword) -curSpeed.P_y;
+    }
+    curSpeed.P_y = (sword) (curSpeed.P_y + g);
+    return FALSE;
+}
+
+/* RecoverUnderPiece: what was under the piece back (unless smearing) */
+static void RecoverUnderPiece(PiecesApplicationInstance *pself)
+{
+    MemHandle bm = underBitmap;
+
+    if (pself->PAI_smear || !bm)
+	return;
+    underBitmap = 0;
+    LockAndDrawBitmap(pself->SAI_curGState, bm, underPos.P_x, underPos.P_y);
+    MemFree(bm);
+}
+
+/* SaveUnderPiece: what the piece will cover (unless smearing, or below
+ * the window) */
+static void SaveUnderPiece(PiecesApplicationInstance *pself)
+{
+    if (pself->PAI_smear || (word) curPos.P_y >= winHeight)
+	return;
+    underPos = curPos;
+    underBitmap = GrGetBitmap(pself->SAI_curGState, curPos.P_x, curPos.P_y,
+			      blitWidth, blitHeight, NULL);
+}
+
+/* MSG_PIECES_APP_DRAW: a new piece when the last is done; the piece a
+ * step on */
+@method PiecesApplicationClass, MSG_PIECES_APP_DRAW
+{
+    if (!pself->SAI_curGState)
+	return;
+    if (curSpeed.P_y == PIECES_DONE_FLAG)
+	SetupSource(pself);
+    RecoverUnderPiece(pself);
+    CheckXBounces();
+    if (!CheckYBounces(pself)) {
+	curPos.P_x = (sword) (curPos.P_x + curSpeed.P_x);
+	curPos.P_y = (sword) (curPos.P_y + curSpeed.P_y);
+	SaveUnderPiece(pself);
+	if (sourceBitmap)
+	    LockAndDrawBitmap(pself->SAI_curGState, sourceBitmap, curPos.P_x,
+			      curPos.P_y);
+    }
+    PieceSetTimer(oself);
+}

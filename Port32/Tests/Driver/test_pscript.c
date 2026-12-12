@@ -274,7 +274,26 @@ int main(int argc, char **argv)
     deis = (DriverExtendedInfoStruct *) dis;
     CHECK(dis->DIS_driverType == DRIVER_TYPE_PRINTER &&
 	  (dis->DIS_driverAttributes & DA_HAS_EXTENDED_INFO) &&
-	  deis->DEIS_resource == 0);
+	  deis->DEIS_resource != 0);
+    /* the device table the kernel made of DriverDevices (ABI.md 7.2):
+     * the 109 devices in the order of the PD_ enum, each with its
+     * PrinterConnections as the info word */
+    if (deis->DEIS_resource) {
+	DriverExtendedInfoTable *t = MemLock(deis->DEIS_resource);
+	word *names = LMemDerefHandles(deis->DEIS_resource,
+				       t->DEIT_ChunkHandle);
+	word *infos = (word *) ((byte *) t + t->DEIT_infoTable);
+
+	printf("device table: %u devices, the first \"%s\" (0x%x)\n",
+	       t->DEIT_numDevices,
+	       (char *) LMemDerefHandles(deis->DEIS_resource, names[0]),
+	       t->DEIT_infoTable ? infos[0] : 0);
+	CHECK(t->DEIT_numDevices == 109 && t->DEIT_infoTable &&
+	      !strcmp(LMemDerefHandles(deis->DEIS_resource, names[0]),
+		      "Adobe LaserJet II Cartridge (PostScript)") &&
+	      infos[0] == 0x0f && names[109] == 0);
+	MemUnlock(deis->DEIS_resource);
+    }
 
     /* without a PState */
     memset(&r, 0, sizeof(r));

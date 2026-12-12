@@ -13,7 +13,8 @@
  * a row, so that the offsets the asm stored (PI_hiRes, PSIS_prolog) are
  * offsets from the start of the PrinterInfo, as in the resource; and
  * the table "printDevices" of {name, info} (PrintCom/printcom.h) in the
- * order of the PD_ enum.
+ * order of the PD_ enum, with the kernel's DriverDevices of it (each
+ * device's PrinterConnections as its info word).
  *
  * Records are filled by position, as esp does: the asm's paper input
  * initializers are written "< MF_x, TF_x, ASF_x >" but the record's
@@ -999,6 +1000,24 @@ main(int argc, char **argv)
     }
     fprintf(f, "};\n\n");
     fprintf(f, "const word printNumDevices = %d;\n", numDevices);
+    /* the kernel's device table (Port32/ABI.md 7.2): the names of
+     * printDevices; a device's info word is its PrinterConnections,
+     * which the TOC keeps (the asm's word was the info resource, which
+     * TocMapPrinterInfo read the PI_connect of) */
+    fprintf(f, "\nstatic const word printDeviceConnections[] = {\n");
+    for (i = 0; i < numDevices; i++) {
+	for (k = 0; k < numInfos; k++) {
+	    if (strcmp(infos[k].name, devices[i].info) == 0) {
+		break;
+	    }
+	}
+	fprintf(f, "    0x%02lx,\t/* %s */\n", infos[k].connect,
+		devices[i].pd);
+    }
+    fprintf(f, "};\n\n"
+	    "const DriverDeviceTable DriverDevices = {\n"
+	    "    %d, &printDevices[0].PDE_name, printDeviceConnections,\n"
+	    "    sizeof(printDevices[0])\n};\n", numDevices);
     if (fclose(f) != 0) {
 	perror(argv[2]);
 	return 1;

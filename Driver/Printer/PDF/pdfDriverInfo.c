@@ -34,6 +34,16 @@ const PrintDeviceEntry printDevices[] = {
 };
 const word printNumDevices = sizeof(printDevices) / sizeof(printDevices[0]);
 
+/* the kernel's device table (Port32/ABI.md 7.2): a device's info word is
+ * its PrinterConnections, as the generated drivers give it */
+static const word printDeviceConnections[] = {
+    0x02			/* FC_FILE */
+};
+const DriverDeviceTable DriverDevices = {
+    1, &printDevices[0].PDE_name, printDeviceConnections,
+    sizeof(printDevices[0])
+};
+
 /* PrintDriverInfo: no ISO or ASCII tables (0ffffh and ";;") */
 const PrintDriverInfo printDriverInfo = {
     90,			/* timeout (sec) */

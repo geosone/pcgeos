@@ -5,3 +5,8 @@ add_subdirectory(VGA)
 add_subdirectory(VGA8)
 add_subdirectory(SVGA)
 add_subdirectory(VGA16)
+add_subdirectory(VGA15)
+add_subdirectory(VGA24)
+add_subdirectory(EGA)
+# the EGA monochrome driver, on Dumb/DumbCom's monochrome part
+add_subdirectory(MEGA)

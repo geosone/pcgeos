@@ -331,7 +331,7 @@ set_source_files_properties(test_ssmeta.c PROPERTIES
 # PrefTimeDateControl, the device list's video driver category.
 geos_test_program(test_config
                   EMBED ui motif hostvid vidmem styles text ruler color
-                        config cfgtest ansic math berkeley)
+                        config cfgtest ansic math berkeley epson9 pscript)
 geos_add_test(library.config test_config DISPLAY)
 # The preference modules video, mouse, lights out, computer and
 # background (SYSTEM/PREF): each loaded by Geode/pfmbtest.goc as PrefMgr
@@ -365,3 +365,60 @@ geos_test_program(test_parentc
                         config parentc pctest ansic math berkeley prefpntc)
 geos_add_test(library.parentc test_parentc DISPLAY lib)
 geos_add_test(library.pref.prefpntc test_parentc DISPLAY prefpntc)
+# The screen savers of Appl/Saver, each on the saver library: started
+# by the Lights Out Launcher as the master saver, the screen saved
+# (drawn in, changing but for the still ones), woken by the pointer,
+# quit; its options module (SYSTEM/SAVERS) loaded and its tree built as
+# Lights Out's PrefContainer does.  <saver>:<module or ->:<still or ->
+# for every saver the build has; test_savers_list.h names their geodes.
+set(_savers_tests
+    blank:-:still bobbin:bobbinpr:- circles:circlesp:- dribble:dribblep:-
+    dust:dustpref:- "fades:fadespre:still:[fades]/type=16" flame:flamepre:-
+    "lastword:lwpref:-:[lastwords]/message=Port32" maze:-:- melt:meltpref:- noodle:noodlepr:-
+    pieces:piecespr:- qix:qixpref:- sand:sandpref:- stars:starspre:-
+    string:stringpr:- swarm:swarmpre:- tickerta:ttpref:-
+    tiles:tilespre:- worms:wormspre:-)
+set(_savers_embed)
+set(_savers_list "/* made by CMake (Port32/Tests/Library) */\n#define SVS_SAVERS(X)")
+set(_savers_run)
+foreach(t IN LISTS _savers_tests)
+  string(REPLACE ":" ";" t ${t})
+  list(GET t 0 _s)
+  list(GET t 1 _m)
+  list(GET t 2 _still)
+  set(_ini)
+  list(LENGTH t _n)
+  if(_n GREATER 3)
+    list(GET t 3 _ini)
+  endif()
+  if(NOT TARGET geode_${_s})
+    continue()
+  endif()
+  list(APPEND _savers_embed ${_s})
+  string(APPEND _savers_list " X(${_s})")
+  if(NOT _m STREQUAL "-" AND TARGET geode_${_m})
+    list(APPEND _savers_embed ${_m})
+    string(APPEND _savers_list " X(${_m})")
+  else()
+    set(_m -)
+  endif()
+  list(APPEND _savers_run "${_s}:${_m}:${_still}:${_ini}")
+endforeach()
+if(_savers_embed)
+  file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/savers/test_savers_list.h
+       CONTENT "${_savers_list}\n" @ONLY)
+  geos_test_program(test_savers
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          ansic math config berkeley saver lol svdrv
+                          ${_savers_embed}
+                    INCLUDES ${CMAKE_CURRENT_BINARY_DIR}/savers)
+  foreach(r IN LISTS _savers_run)
+    string(REPLACE ":" ";" r "${r}")
+    list(GET r 0 _s)
+    list(GET r 1 _m)
+    list(GET r 2 _still)
+    list(GET r 3 _ini)
+    geos_add_test(library.saver.${_s} test_savers DISPLAY ${_s} ${_m}
+                  ${_still} ${_ini})
+  endforeach()
+endif()

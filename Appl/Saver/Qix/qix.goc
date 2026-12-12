@@ -1,0 +1,222 @@
+/***********************************************************************
+ * qix.goc -- the Qix screen saver in C, beside qix.asm: one or more
+ * qixes, lines (or rectangles, X's, ovals, triangles, V's, butterflies)
+ * whose ends bounce about, drawn in XOR and taken away again in the
+ * same way after a number of them.  Options "[qix] numLines, doColor,
+ * object, speed, numQixes".
+ ***********************************************************************/
+@include "qixInt.goh"
+@include "qixObjs.goh"
+
+@classdecl QixProcessClass, neverSaved;
+@classdecl QixApplicationClass;
+
+/* the options of "[qix]" */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[5];
+} qixOptions = {
+    {(char *) "qix", 5},
+    {
+	{(char *) "numLines", sizeof(word),
+	 word_offsetof(QixApplicationInstance, QAI_numLines)},
+	{(char *) "doColor", sizeof(byte),
+	 word_offsetof(QixApplicationInstance, QAI_doColor)},
+	{(char *) "object", sizeof(QixObjectType),
+	 word_offsetof(QixApplicationInstance, QAI_object)},
+	{(char *) "speed", sizeof(word),
+	 word_offsetof(QixApplicationInstance, QAI_speed)},
+	{(char *) "numQixes", sizeof(word),
+	 word_offsetof(QixApplicationInstance, QAI_numQixes)},
+    }
+};
+
+/* MSG_META_LOAD_OPTIONS: our options from the ini file */
+@method QixApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    SaverApplicationGetOptions((SAOptionTable *) &qixOptions, oself);
+    @callsuper();
+}
+
+/* the number of qixes and of their lines, in what the structures hold */
+static word NumQixes(QixApplicationInstance *pself)
+{
+    word n = pself->QAI_numQixes;
+
+    return n < 1 ? 1 : n > QIX_MAX_QIXES ? QIX_MAX_QIXES : n;
+}
+
+static word NumLines(QixApplicationInstance *pself)
+{
+    word n = pself->QAI_numLines;
+
+    return n < 1 ? 1 : n > QIX_MAX_LINES ? QIX_MAX_LINES : n;
+}
+
+/* QixInit: qix number num: its ends anywhere in the window, no lines */
+static void QixInit(QixApplicationInstance *pself, QixStruct *q, byte num)
+{
+    RandomToken r = pself->QAI_random;
+    Rectangle *b = &pself->SAI_bounds;
+
+    q->QS_qixNum = num;
+    SaverVectorInit(&q->QS_y1, SVRT_RANDOM, (word) b->R_top,
+		    (word) b->R_bottom, QIX_DELTA_MAX, QIX_DELTA_BASE, r);
+    SaverVectorInit(&q->QS_y2, SVRT_RANDOM, (word) b->R_top,
+		    (word) b->R_bottom, QIX_DELTA_MAX, QIX_DELTA_BASE, r);
+    SaverVectorInit(&q->QS_x1, SVRT_RANDOM, (word) b->R_left,
+		    (word) b->R_right, QIX_DELTA_MAX, QIX_DELTA_BASE, r);
+    SaverVectorInit(&q->QS_x2, SVRT_RANDOM, (word) b->R_left,
+		    (word) b->R_right, QIX_DELTA_MAX, QIX_DELTA_BASE, r);
+    q->QS_nlines = NumLines(pself);
+    q->QS_queueSize = q->QS_nlines;
+    q->QS_last = 0;
+    q->QS_first = 0;
+    q->QS_lineq[0].QL_color = C_WHITE;
+    q->QS_pixel = C_WHITE;
+}
+
+/* QixSetTimer: the next frame in speed ticks */
+static void QixSetTimer(optr oself)
+{
+    QixApplicationInstance *pself = ObjDerefGen(oself);
+
+    pself->QAI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, pself->QAI_speed,
+		   MSG_QIX_APP_DRAW, 0, &pself->QAI_timerID);
+}
+
+/* MSG_SAVER_APP_SET_WIN: the qixes, the random generator, XOR */
+@method QixApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    ChunkHandle ch;
+    QixStruct *q;
+    word i, n;
+
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    n = NumQixes(pself);
+    ch = LMemAlloc(OptrToHandle(oself), (word) (n * sizeof(QixStruct)));
+    pself = ObjDerefGen(oself);
+    pself->QAI_qixes = ch;
+    pself->QAI_random = SaverSeedRandom(TimerGetCount(), 0);
+    q = LMemDerefHandles(OptrToHandle(oself), ch);
+    for (i = 0; i < n; i++)
+	QixInit(pself, &q[i], (byte) (i + 1));
+    GrSetMixMode(pself->SAI_curGState, MM_XOR);
+    QixSetTimer(oself);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: the timer, the generator, the qixes gone */
+@method QixApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->QAI_timerHandle;
+    RandomToken r = pself->QAI_random;
+    ChunkHandle ch = pself->QAI_qixes;
+
+    pself->QAI_timerHandle = 0;
+    pself->QAI_random = 0;
+    pself->QAI_qixes = 0;
+    TimerStop(t, pself->QAI_timerID);
+    SaverEndRandom(r);
+    if (ch)
+	LMemFreeHandles(OptrToHandle(oself), ch);
+    return @callsuper();
+}
+
+/* QixDrawObject: a line, or what the object type makes of its ends */
+static void QixDrawObject(GStateHandle gs, QixObjectType obj, sword x1,
+			  sword y1, sword x2, sword y2)
+{
+    sword mid;
+
+    switch (obj) {
+    case QOT_RECTANGLES:
+	GrDrawRect(gs, x1, y1, x2, y2);
+	return;
+    case QOT_OVALS:
+	GrDrawEllipse(gs, x1, y1, x2, y2);
+	return;
+    case QOT_TRIANGLES:
+    case QOT_VS:
+	/* triangles: a V with its top */
+	if (obj == QOT_TRIANGLES)
+	    GrDrawHLine(gs, x1, y1, x2);
+	mid = (sword) (x1 + ((sword) (x2 - x1) >> 1));
+	GrDrawLine(gs, x1, y1, mid, y2);
+	GrDrawLine(gs, x2, y1, mid, y2);
+	return;
+    case QOT_BUTTERFLIES:
+	/* an X with its sides */
+	GrDrawVLine(gs, x1, y1, y2);
+	GrDrawVLine(gs, x2, y1, y2);
+	GrDrawLine(gs, x2, y1, x1, y2);
+	break;
+    case QOT_XS:
+	GrDrawLine(gs, x2, y1, x1, y2);
+	break;
+    default:
+	break;
+    }
+    GrDrawLine(gs, x1, y1, x2, y2);
+}
+
+/* QixDrawOne: the qix's ends a step on, the line between them drawn in
+ * the next color; the oldest taken away once there are enough */
+static void QixDrawOne(QixApplicationInstance *pself, QixStruct *q,
+		       GStateHandle gs)
+{
+    RandomToken r = pself->QAI_random;
+    Color c = q->QS_pixel;
+    word x1, y1, x2, y2;
+    QixLine *l;
+
+    if (pself->QAI_doColor) {
+	do
+	    c = (Color) ((c + q->QS_qixNum) & 0xf);
+	while (c == C_BLACK);
+	q->QS_pixel = c;
+    }
+    l = &q->QS_lineq[q->QS_last];
+    l->QL_color = c;
+    GrSetLineColor(gs, CF_INDEX, c, 0, 0);
+    (void) SaverVectorUpdate(&q->QS_y2, r, &y2);
+    (void) SaverVectorUpdate(&q->QS_y1, r, &y1);
+    (void) SaverVectorUpdate(&q->QS_x2, r, &x2);
+    (void) SaverVectorUpdate(&q->QS_x1, r, &x1);
+    QixDrawObject(gs, pself->QAI_object, (sword) x1, (sword) y1, (sword) x2,
+		  (sword) y2);
+    l->QL_bounds.R_left = (sword) x1;
+    l->QL_bounds.R_top = (sword) y1;
+    l->QL_bounds.R_right = (sword) x2;
+    l->QL_bounds.R_bottom = (sword) y2;
+    if (++q->QS_last >= q->QS_queueSize)
+	q->QS_last = 0;
+    if (q->QS_last != q->QS_first)
+	return;
+    l = &q->QS_lineq[q->QS_first];
+    if (pself->QAI_doColor)
+	GrSetLineColor(gs, CF_INDEX, l->QL_color, 0, 0);
+    QixDrawObject(gs, pself->QAI_object, l->QL_bounds.R_left,
+		  l->QL_bounds.R_top, l->QL_bounds.R_right,
+		  l->QL_bounds.R_bottom);
+    if (++q->QS_first >= q->QS_queueSize)
+	q->QS_first = 0;
+}
+
+/* MSG_QIX_APP_DRAW: every qix a step on */
+@method QixApplicationClass, MSG_QIX_APP_DRAW
+{
+    GStateHandle gs = pself->SAI_curGState;
+    QixStruct *q;
+    word i, n;
+
+    if (!gs || !pself->QAI_qixes)
+	return;
+    n = NumQixes(pself);
+    q = LMemDerefHandles(OptrToHandle(oself), pself->QAI_qixes);
+    for (i = 0; i < n; i++)
+	QixDrawOne(pself, &q[i], gs);
+    QixSetTimer(oself);
+}
