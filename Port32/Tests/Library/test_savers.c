@@ -303,11 +303,21 @@ int main(int argc, char **argv)
     POLL(2, V(0) && V(1));
     printf("saved: window %u, gstate %u\n", V(0), V(1));
     CHECK(V(0) && V(1));
-    TimerSleep(120);
-    Snap(1);
+    /* drawn in: wait for the first change (slow hosts start late), then
+     * for the next one */
+    for (i = 0; i < 100; i++) {
+	TimerSleep(i ? 10 : 120);
+	Snap(1);
+	if (Differ(0, 1) > 0)
+	    break;
+    }
     Shot(1);
-    TimerSleep(60);
-    Snap(2);
+    for (i = 0; i < (still ? 1 : 100); i++) {
+	TimerSleep(i ? 10 : 60);
+	Snap(2);
+	if (Differ(1, 2) > 0)
+	    break;
+    }
     Shot(2);
     {
 	int drawn = Differ(0, 1), moving = Differ(1, 2);
