@@ -24,7 +24,10 @@ dword shutdownConfirmCount;
 Boolean shutdownOK = TRUE;
 optr shutdownAckOD;
 Message shutdownAckMsg;
-ByteFlags sysConfig = SCF_RTC | SCF_COPROC;
+/* SCF_2ND_IC: Port32 needs a 486, and every such PC has the second
+ * interrupt controller (and DMA chip) of the AT (sysInit.asm found it
+ * through the BIOS); the DMA driver gives channels 5-7 by it */
+ByteFlags sysConfig = SCF_RTC | SCF_COPROC | SCF_2ND_IC;
 ErrorCheckingFlags sysECLevel;
 MemHandle sysECBlock;
 

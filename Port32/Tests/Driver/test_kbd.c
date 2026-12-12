@@ -3,8 +3,10 @@
  *
  * The boot loads kbd.geo (US) as "[keyboard] driver" from
  * SP_KEYBOARD_DRIVERS, the default keyboard driver; the test loads
- * kbde_gr.geo (German extended) itself.  It makes a queue their output, posts HID key events through
- * ghal_input and reads the scan codes (MSG_IM_KBD_SCAN) from the queue.
+ * kbde_gr.geo (German extended) itself.  It makes a queue their output,
+ * sends key events and reads the scan codes (MSG_IM_KBD_SCAN) from the
+ * queue.  The key events are HID events through ghal_input, or on dos32
+ * the PC keyboard's scan codes through the 8042 (IRQ 1, port 60h).
  * Each scan code goes through DR_KBD_XLATE_SCAN, as the input manager
  * does it:
  *   - US: letters, <Shift>, <Caps Lock>, <Ctrl>, the cursor keys (0xe0),
@@ -130,6 +132,58 @@ static int Shortcut(Key k, const word *tab, word n)
     return DriverCall(dis, DR_KBD_CHECK_SHORTCUT, &r) ? (int) r.DR_si : -1;
 }
 
+#ifdef GEOS_HOST_DOS32
+/*
+ * dos32: the driver reads the PC's keyboard (IRQ 1, port 60h).  A key
+ * event is its scan code (set 1) written into the 8042's output buffer
+ * as if the keyboard had sent it (command d2h): a real interrupt.
+ */
+static void Kbc(byte b)
+{
+    long n;
+
+    for (n = 0; n < 1000000L && (ghal_io_in8(0x64) & 2); n++)
+	;
+    ghal_io_out8(0x64, 0xd2);
+    for (n = 0; n < 1000000L && (ghal_io_in8(0x64) & 2); n++)
+	;
+    ghal_io_out8(0x60, b);
+    /* until the interrupt took it */
+    for (n = 0; n < 1000000L && (ghal_io_in8(0x64) & 1); n++)
+	;
+    CHECK(!(ghal_io_in8(0x64) & 1));
+}
+
+static void Hid(word usage, int down)
+{
+    static const struct { byte usage, ext, code; } set1[] = {
+	{ 0x04, 0, 0x1e }, { 0x08, 0, 0x12 }, { 0x14, 0, 0x10 },
+	{ 0x1c, 0, 0x15 }, { 0x1d, 0, 0x2c }, { 0x1e, 0, 0x02 },
+	{ 0x2e, 0, 0x0d }, { 0x39, 0, 0x3a }, { 0x4c, 1, 0x53 },
+	{ 0x52, 1, 0x48 }, { 0x53, 0, 0x45 }, { 0x60, 0, 0x48 },
+	{ 0xe0, 0, 0x1d }, { 0xe1, 0, 0x2a }, { 0xe2, 0, 0x38 },
+	{ 0xe6, 1, 0x38 }
+    };
+    unsigned i;
+
+    if (usage == 0x48) {
+	/* <Pause>: all on the press, nothing on the release */
+	static const byte pause[] = { 0xe1, 0x1d, 0x45, 0xe1, 0x9d, 0xc5 };
+	if (down)
+	    for (i = 0; i < sizeof(pause); i++)
+		Kbc(pause[i]);
+	return;
+    }
+    for (i = 0; i < sizeof(set1) / sizeof(set1[0]); i++)
+	if (set1[i].usage == usage) {
+	    if (set1[i].ext)
+		Kbc(0xe0);
+	    Kbc((byte) (set1[i].code | (down ? 0 : 0x80)));
+	    return;
+	}
+    CHECK(!"a key the test knows");
+}
+#else
 /* post a HID key event */
 static void Hid(word usage, int down)
 {
@@ -142,6 +196,7 @@ static void Hid(word usage, int down)
     e.source = GHAL_INPUT_SOURCE_KEYBOARD;
     CHECK(ghal_input_post(&e, 1) == GHAL_OK);
 }
+#endif
 
 /* a key pressed and released: the character of the press */
 static Key Tap(word usage)

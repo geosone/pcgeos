@@ -333,6 +333,43 @@ Ordered by dependency, each with host-side tests under `linux`:
   dialogs first. Also the browser of the minimal server GEOS on
   GonWare.
 
+### P8a: GEOS as a Linux desktop environment (after the port)
+
+Direction (2026-12-12). This comes only once the port is finished.
+Until then the rule "a difference from the 16-bit original is a port
+bug" holds. This step is the one **intended** deviation from the
+original:
+
+- **Host settings in the Preferences and the Setup.** Make the GHAL
+  backends choosable:
+  - the display: X11, SDL3, fbdev; the screen and the mode;
+  - the pointer and the keyboard: which device, through evdev or X11;
+  - the sound device.
+
+  The GHAL properties and the UI tools (Prefvid, Prefmous, Prefsnd,
+  Setup …) are extended so that this is configured where GEOS's own
+  video, mouse and sound drivers are configured on DOS. The settings
+  are written to the ini file and read by GHAL.
+- **Running Linux programs.** GEOS starts host programs (from GeoManager
+  and the Express menu), through GAPI, and shows them as tasks.
+- **Desktop integration.** This covers the rest of what a session needs:
+  - sessions and login;
+  - the host's files, devices and network;
+  - the clipboard with the host.
+- **A matching look for Linux programs.** GTK and KDE (Qt) themes close
+  to GEOS's Motif look, so that host programs fit beside GEOS ones.
+- **The Linux standards, nothing of our own.**
+  - Sound through PipeWire.
+  - Privileged actions through polkit, or whatever is the standard by
+    then.
+  - The systemd services (timedated, logind, localed) through D-Bus, as
+    GAPI already does for the time and the power.
+
+  This is a larger extension, planned only once the port is done.
+
+**Result:** GEOS can be the desktop of a Linux system. On DOS nothing
+changes.
+
 ### P9: Host `win32` / `win64`
 
 - GHAL core for Windows: Win32 threads, `VirtualAlloc`, Winsock, display via DIB or SDL3, HostFS with NTFS streams.

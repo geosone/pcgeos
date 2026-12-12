@@ -20,6 +20,13 @@
  *   - the XOR region: over drawing, following the pointer, cleared;
  *   - DR_VID_GETPIXEL, the palette, an escape, the screen off and on;
  * and reads the pixels back from the display (ghal_display_read_back).
+ *
+ * Built with TEST_VGA16 (dos32: ctest driver.video.vga16) the same runs
+ * on the VESA 64K-color driver (vga16.geo) at 800x600: the pixels are
+ * read from the frame buffer of the mode it set, the expected colors as
+ * 5:6:5 keeps them (Q).  TEST_VGA16_WIN (driver.video.vga16.window)
+ * makes the driver draw through the VESA window ([screen0] vesaLinear
+ * false) as on a VBE 1.2 BIOS.
  */
 #include "kernelC.h"
 #include "ghal.h"
@@ -27,14 +34,34 @@
 #include <Internal/videoDr.h>
 #include <Internal/window.h>
 #include <Internal/gstate.h>
+#include <initfile.h>
 
 #include <stddef.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
+#ifdef TEST_VGA16
+/* the VESA 64K-color driver on the PC's video BIOS and frame buffer
+ * (dos32, ctest driver.video.vga16): an 800x600 device (640x480 has the
+ * big pointer), the pixels read
+ * from the frame buffer, the colors as 5:6:5 keeps them */
+extern const unsigned char vga16_geode[];
+extern const unsigned long vga16_geode_size;
+#define DRIVER_GEODE	vga16_geode
+#define DRIVER_SIZE	vga16_geode_size
+#define DRIVER_NAME	"vga16.geo"
+#define DEVICE_NAME	"VESA Compatible SuperVGA: 800x600 64K-color"
+#define Q(c)		((unsigned long) (c) & 0xf8fcf8UL)
+#else
 extern const unsigned char hostvid_geode[];
 extern const unsigned long hostvid_geode_size;
+#define DRIVER_GEODE	hostvid_geode
+#define DRIVER_SIZE	hostvid_geode_size
+#define DRIVER_NAME	"hostvid.geo"
+#define DEVICE_NAME	"Host Display: 320x200"
+#define Q(c)		((unsigned long) (c))
+#endif
 
 static int fails;
 #define CHECK(c) \
@@ -46,9 +73,9 @@ static DriverInfoStruct *dis;
 static union { Window w; byte b[2048]; } win;
 static GState gs;
 
-#define WHITE	0xffffffUL
-#define RED	0xff0000UL
-#define BLUE	0x0000ffUL
+#define WHITE	Q(0xffffffUL)
+#define RED	Q(0xff0000UL)
+#define BLUE	Q(0x0000ffUL)
 
 static void Put(const char *rel, const void *data, unsigned long size)
 {
@@ -71,10 +98,105 @@ static void Put(const char *rel, const void *data, unsigned long size)
     ghal_fs_close(f);
 }
 
+#ifdef TEST_VGA16
+static const uint16_t *fb;
+static const byte *vesaWin;			/* no linear buffer: the window */
+static unsigned fbScan, winNum, winGran;
+
+/* the frame buffer of the mode the driver set, asked of the BIOS: the
+ * linear one, else (VBE 1.2, or TEST_VGA16_WIN) the window */
+static void MapFrameBuffer(void)
+{
+    ghal_dos_mem m;
+    ghal_dos_regs r;
+    const byte *b;
+    uint32_t lfb;
+    void *p;
+
+    CHECK(ghal_dos_mem_alloc(256, 0, &m) == GHAL_OK);
+    if (!m.ptr)
+	return;
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4f03;			/* the current mode */
+    CHECK(ghal_dos_int(0x10, &r) == GHAL_OK && (r.eax & 0xffff) == 0x4f);
+    r.ecx = r.ebx & 0x3fff;
+    r.eax = 0x4f01;
+    r.es = m.segment;
+    r.edi = 0;
+    CHECK(ghal_dos_int(0x10, &r) == GHAL_OK && (r.eax & 0xffff) == 0x4f);
+    b = m.ptr;
+    printf("mode %lx: %ux%u, %u bits\n", (unsigned long) r.ecx,
+	   b[0x12] | b[0x13] << 8, b[0x14] | b[0x15] << 8, b[0x19]);
+    CHECK((b[0x12] | b[0x13] << 8) == 800 && b[0x19] == 16);
+    fbScan = (unsigned) (b[0x10] | b[0x11] << 8);
+    lfb = (uint32_t) b[0x28] | (uint32_t) b[0x29] << 8 |
+	  (uint32_t) b[0x2a] << 16 | (uint32_t) b[0x2b] << 24;
+#ifndef TEST_VGA16_WIN
+    if ((b[0] & 0x80) && lfb) {
+	printf("linear frame buffer at %lx\n", (unsigned long) lfb);
+	CHECK(ghal_phys_map(lfb, fbScan * 600, &p) == GHAL_OK);
+	fb = p;
+    } else
+#endif
+    {
+	winNum = (b[2] & 7) == 7 ? 0 : 1;
+	winGran = (unsigned) (b[4] | b[5] << 8) * 1024;
+	lfb = (uint32_t) (b[8 + 2 * winNum] | b[9 + 2 * winNum] << 8) << 4;
+	printf("window %c at %lx, granularity %u\n", 'A' + winNum,
+	       (unsigned long) lfb, winGran);
+	CHECK(winGran && ghal_phys_map(lfb, 0x10000, &p) == GHAL_OK);
+	vesaWin = p;
+    }
+    ghal_dos_mem_free(&m);
+}
+
+/* the window at off: as the driver left it afterwards */
+static uint16_t WinRead(uint32_t off)
+{
+    ghal_dos_regs r;
+    unsigned was;
+    uint16_t v;
+
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4f05;
+    r.ebx = 0x100 | winNum;		/* get */
+    ghal_dos_int(0x10, &r);
+    was = r.edx & 0xffff;
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4f05;
+    r.ebx = winNum;
+    r.edx = off / winGran;
+    ghal_dos_int(0x10, &r);
+    v = *(const uint16_t *) (vesaWin + off % winGran);
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x4f05;
+    r.ebx = winNum;
+    r.edx = was;
+    ghal_dos_int(0x10, &r);
+    return v;
+}
+
+/* CLR24GetPixel of vga16Macro.def */
+static unsigned long Pixel(int x, int y)
+{
+    uint32_t off = (uint32_t) y * fbScan + (uint32_t) x * 2;
+    uint16_t v;
+
+    if (fb)
+	v = *(const uint16_t *) ((const byte *) fb + off);
+    else if (vesaWin)
+	v = WinRead(off);
+    else
+	return 0xdeadbe;
+    return (unsigned long) (v & 0xf800) << 8 | (unsigned long) (v & 0x07e0) << 5 |
+	   (unsigned long) (v & 0x001f) << 3;
+}
+#else
 static unsigned long Pixel(int x, int y)
 {
     return ghal_display_read_back(x, y) & 0xffffff;
 }
+#endif
 
 static void SetMask(sword l, sword t, sword r, sword b, Boolean simple)
 {
@@ -195,11 +317,11 @@ int main(int argc, char **argv)
     ghal_fs_mkdir(top);
     Put("SYSTEM", NULL, 0);
     Put("SYSTEM/VIDEO", NULL, 0);
-    Put("SYSTEM/VIDEO/hostvid.geo", hostvid_geode, hostvid_geode_size);
+    Put("SYSTEM/VIDEO/" DRIVER_NAME, DRIVER_GEODE, DRIVER_SIZE);
     CHECK(KernelBoot(top, "", &e) == 0 && e == GLE_OK);
 
     FileSetStandardPath(SP_VIDEO_DRIVERS);
-    drv = GeodeUseDriver("hostvid.geo", VIDEO_PROTO_MAJOR,
+    drv = GeodeUseDriver(DRIVER_NAME, VIDEO_PROTO_MAJOR,
 			 VIDEO_PROTO_MINOR, &e);
     CHECK(drv != 0);
     if (!drv) {
@@ -216,14 +338,22 @@ int main(int argc, char **argv)
     CHECK(DriverCall(dis, DR_VID_INFO, &r));
     CHECK(vdi->VDI_device == 0xffff);
     memset(&r, 0, sizeof(r));
-    r.DR_dsSi = "Host Display: 320x200";
+#ifdef TEST_VGA16_WIN
+    InitFileWriteBoolean("screen0", "vesaLinear", FALSE);
+#endif
+    r.DR_dsSi = DEVICE_NAME;
     CHECK(!DriverCall(dis, DRE_TEST_DEVICE, &r) && r.DR_ax == DP_PRESENT);
     CHECK(!DriverCall(dis, DRE_SET_DEVICE, &r) && r.DR_ax == DP_PRESENT);
     memset(&r, 0, sizeof(r));
     CHECK(!DriverCall(dis, DR_VID_INFO, &r) && r.DR_dsSi == vdi);
     CHECK(vdi->VDI_device == 0 && vdi->VDI_bmFormat == BMF_24BIT);
+#ifdef TEST_VGA16
+    CHECK(vdi->VDI_pageW == 800 && vdi->VDI_pageH == 600);
+    MapFrameBuffer();
+#else
     if (!getenv("GEOS_DISPLAY"))
 	CHECK(vdi->VDI_pageW == 320 && vdi->VDI_pageH == 200);
+#endif
 
     /* the window: the mask region is a chunk of its block */
     chunk = (word *) (win.b + 1024);
@@ -249,7 +379,7 @@ int main(int argc, char **argv)
     r.DR_ax = 5;
     r.DR_bx = 5;
     DriverCall(dis, DR_VID_GETPIXEL, &r);
-    CHECK((r.DR_ax & 0xff) == 0xff && r.DR_bx == 0);	/* al r, bl g, bh b */
+    CHECK((r.DR_ax & 0xff) == (RED >> 16) && r.DR_bx == 0);	/* al r, bl g, bh b */
     SetColor(WHITE);
     Rect(0, 0, 319, 199);
     SetMask(10, 10, 99, 59, TRUE);
@@ -352,7 +482,7 @@ int main(int argc, char **argv)
 	r.DR_dsSi = (void *) ptr;
 	CHECK(!DriverCall(dis, DR_VID_SETPTR, &r));
 	CHECK(Pixel(149, 119) == 0 && Pixel(150, 119) == WHITE &&
-	      Pixel(149, 120) == (~RED & 0xffffff) && Pixel(151, 121) == RED);
+	      Pixel(149, 120) == Q(~RED & 0xffffff) && Pixel(151, 121) == RED);
 	Call(DR_VID_HIDEPTR, 0, 0);
 	CHECK(Pixel(149, 119) == RED && Pixel(149, 120) == RED);
     }
@@ -413,9 +543,10 @@ int main(int argc, char **argv)
 	CHECK(!DriverCall(dis, DR_VID_GETBITS, &r));
 	CHECK(got.bm.B_width == 4 && got.bm.B_height == 2 &&
 	      got.bm.B_type == BMF_24BIT && got.bm.B_compact == 0);
-	CHECK(got.b[sizeof(Bitmap)] == 0xff && got.b[sizeof(Bitmap) + 1] == 0 &&
-	      got.b[sizeof(Bitmap) + 6] == 0xff &&
-	      got.b[sizeof(Bitmap) + 7] == 0xff);
+	CHECK(got.b[sizeof(Bitmap)] == (byte) (RED >> 16) &&
+	  got.b[sizeof(Bitmap) + 1] == 0 &&
+	  got.b[sizeof(Bitmap) + 6] == (byte) WHITE &&
+	  got.b[sizeof(Bitmap) + 7] == (byte) (WHITE >> 8));
 
 	memset(&pba, 0, sizeof(pba));
 	pba.PBA_bm.B_width = 4;
@@ -443,7 +574,7 @@ int main(int argc, char **argv)
 	pba.PBA_data = rgb;
 	pba.PBA_size = 9;
 	PutBits(20, 150, &pba);
-	CHECK(Pixel(20, 150) == 0x010203 && Pixel(22, 150) == 0x070809);
+	CHECK(Pixel(20, 150) == Q(0x010203) && Pixel(22, 150) == Q(0x070809));
 	/* 4 bits through the driver's palette (the standard colors) */
 	pba.PBA_bm.B_width = 2;
 	pba.PBA_bm.B_height = 2;
@@ -451,8 +582,8 @@ int main(int argc, char **argv)
 	pba.PBA_data = idx4;
 	pba.PBA_size = 1;
 	PutBits(30, 150, &pba);
-	CHECK(Pixel(30, 150) == 0xaa0000 && Pixel(31, 150) == WHITE &&
-	      Pixel(30, 151) == 0x0000aa && Pixel(31, 151) == 0);
+	CHECK(Pixel(30, 150) == Q(0xaa0000) && Pixel(31, 150) == WHITE &&
+	      Pixel(30, 151) == Q(0x0000aa) && Pixel(31, 151) == 0);
 	/* with a mask: only the masked-in pixels */
 	SetColor(WHITE);
 	Rect(40, 150, 49, 151);
@@ -634,7 +765,7 @@ int main(int argc, char **argv)
 	r.DR_esDi = &win.w;
 	r.DR_bpPtr = &pba;
 	CHECK(!DriverCall(dis, DR_VID_PUTLINE, &r));
-	CHECK(Pixel(100, 60) == RED && Pixel(101, 61) == 0x00ff00 &&
+	CHECK(Pixel(100, 60) == RED && Pixel(101, 61) == Q(0x00ff00) &&
 	      Pixel(102, 62) == BLUE && Pixel(103, 63) == WHITE &&
 	      Pixel(101, 60) == BLUE);
 	r.DR_ax = 100;				/* longer than the bitmap */
@@ -654,7 +785,7 @@ int main(int argc, char **argv)
 	r.DR_cx = 108;
 	r.DR_dx = 72;
 	DriverCall(dis, DR_VID_PUTLINE, &r);
-	CHECK(Pixel(108, 72) == RED && Pixel(108, 73) == 0x00ff00 &&
+	CHECK(Pixel(108, 72) == RED && Pixel(108, 73) == Q(0x00ff00) &&
 	      Pixel(108, 75) == WHITE);
     }
 
@@ -695,12 +826,12 @@ int main(int argc, char **argv)
 	/* drawing under it: it stays inverted on top */
 	SetColor(RED);
 	Rect(55, 55, 70, 70);
-	CHECK(Pixel(56, 56) == 0x00ffff && Pixel(65, 65) == RED &&
+	CHECK(Pixel(56, 56) == Q(0x00ffff) && Pixel(65, 65) == RED &&
 	      Pixel(50, 50) == 0);
 	/* the pointer moves 5 right: the right edge with it */
 	Call(DR_VID_MOVEPTR, 105, 100);
 	CHECK(Pixel(64, 50) == 0 && Pixel(50, 50) == 0 &&
-	      Pixel(65, 50) == WHITE && Pixel(62, 56) == 0x00ffff);
+	      Pixel(65, 50) == WHITE && Pixel(62, 56) == Q(0x00ffff));
 	memset(&r, 0, sizeof(r));
 	CHECK(!DriverCall(dis, DR_VID_CLEAR_XOR, &r));
 	CHECK(r.DR_cx == 14 && r.DR_dx == 9 && r.DR_si == 50 &&

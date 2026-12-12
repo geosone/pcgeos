@@ -30,6 +30,13 @@
 # is copied back over <dir> (what the program wrote).  The disk is made
 # big enough.  DOSRUN_MEM: the megabytes of the machine (default 32).
 #
+# GEOS_AUDIO goes to DOS as it is (ctest sets "null").  DOSRUN_SB16=1 (qemu
+# engines): a Sound Blaster 16 at 220h, line 5, DMA 1 and 5, and an
+# OPL2 (adlib) for its FM, with BLASTER set; their audio backend is
+# none, so nothing reaches the host.
+# DOSRUN_BLASTER replaces that BLASTER, DOSRUN_SB16_VERSION the DSP
+# version (e.g. 0x302: a Sound Blaster Pro's 8-bit commands).
+#
 # DOSRUN_ENGINE=qemu-hd|qemu|dosbox forces one, DOSRUN_QEMU_ACCEL=kvm|tcg the qemu
 # accelerator.  DOSRUN_TIMEOUT (seconds, default
 # 120). A run that KVM stops with an internal error (its emulation
@@ -46,6 +53,17 @@ if [ -z "$engine" ]; then
     else engine=dosbox; fi
 fi
 
+# the Sound Blaster 16 (never to the host's speakers: audio backend none)
+sb16=""
+if [ -n "${DOSRUN_SB16:-}" ]; then
+    sb16="-audiodev none,id=dosrunsnd -device sb16,audiodev=dosrunsnd"
+    if [ -n "${DOSRUN_SB16_VERSION:-}" ]; then
+        sb16="$sb16,version=$((DOSRUN_SB16_VERSION))"
+    fi
+    # its FM chip: an OPL2 at 220h (base + 8, 9 as the card's) and 388h
+    sb16="$sb16 -device adlib,audiodev=dosrunsnd"
+fi
+
 work=$(mktemp -d "${TMPDIR:-/tmp}/dosrun.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
@@ -58,6 +76,12 @@ write_batch() {
         printf '@echo off\r\n'
         # DOS/32A: no warning 9004 when no mouse driver is loaded
         printf 'set DOS32A=/NOWARN:9004\r\n'
+        if [ -n "${GEOS_AUDIO:-}" ]; then
+            printf 'set GEOS_AUDIO=%s\r\n' "$GEOS_AUDIO"
+        fi
+        if [ -n "${DOSRUN_SB16:-}" ]; then
+            printf 'set BLASTER=%s\r\n' "${DOSRUN_BLASTER:-A220 I5 D1 H5 T6}"
+        fi
         if [ -n "${DOSRUN_TREE:-}" ]; then
             printf 'D:\r\ncd \\TREE\r\n%s %s > %sOUT.TXT\r\n' \
                 "$prog_name" "$ARGS" "$p"
@@ -150,7 +174,7 @@ qemu-hd)
     fi
     timeout "${DOSRUN_TIMEOUT:-120}" qemu-system-i386 -accel "$accel" \
         -m "${DOSRUN_MEM:-32}" -display none -monitor none -serial none \
-        -parallel none \
+        -parallel none $sb16 \
         -drive "file=$base,if=ide,index=0,format=raw,snapshot=on" \
         -drive "file=$x,if=ide,index=1,format=raw" -boot c -no-reboot \
         -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
@@ -199,6 +223,7 @@ qemu)
     fi
     timeout "${DOSRUN_TIMEOUT:-120}" qemu-system-i386 -accel "$accel" \
         -m 32 -display none -monitor none -serial none -parallel none \
+        $sb16 \
         -drive "file=$img,if=floppy,format=raw" -boot a -no-reboot \
         -device isa-debug-exit,iobase=0xf4,iosize=0x01 \
         > "$work/engine.log" 2>&1 || true

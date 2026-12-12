@@ -82,8 +82,8 @@ int main(void) { pw_init(0, 0); return 0; }" GHAL_HAVE_PIPEWIRE)
   message(STATUS "ghal_audio: ${_audio}")
 elseif(GEOS_HOST STREQUAL "dos32")
   target_sources(ghal PRIVATE Dos32/ghal_dos32.c Dos32/ghal_fs_dos.c
-                              Dos32/ghal_port_dos.c
                               Display/ghal_display_null.c
+                              Dos32/ghal_port_dos.c
                               Audio/ghal_audio_none.c)
   # geodes are DXE3 modules (dxe3gen); the Watcom build has no loader
   if(CMAKE_C_COMPILER_ID STREQUAL "GNU")

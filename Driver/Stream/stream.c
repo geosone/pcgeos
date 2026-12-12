@@ -115,16 +115,25 @@ static void CheckDataNotify(StreamData *sd, StreamSideData *s)
 	    if (v >> 8)
 		(void) WriteByteInt(sd, (byte) v);
 	} else {
-	    word ptr = s->SSD_ptr;
-	    byte b = StreamBuffer(sd)[ptr];
+	    /* each byte there, while the routine takes them: a host (or a
+	     * UART with a FIFO) gives several bytes per interrupt, where
+	     * the asm had one interrupt, so one notification, per byte */
+	    while (s->SSD_sem.Sem_value > 0) {
+		word ptr = s->SSD_ptr;
+		byte b = StreamBuffer(sd)[ptr];
 
-	    if (r(s->SSD_data.SN_data, b, side) && ptr == s->SSD_ptr) {
+		if (!r(s->SSD_data.SN_data, b, side) || ptr != s->SSD_ptr)
+		    break;
 		/* taken: out of the stream */
 		UseByte(sd, s);
 		ghal_crit_enter();
 		s->SSD_sem.Sem_value--;
 		ghal_crit_leave();
 		KSemV(&sd->SD_writer.SSD_sem);
+		if (s->SSD_data.SN_type != SNM_ROUTINE ||
+		    (StreamSpecialDataNotifyRoutine *)
+		    s->SSD_data.SN_dest.SND_routine != r)
+		    break;		/* (the routine changed it) */
 	    }
 	}
 	return;

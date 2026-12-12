@@ -632,8 +632,29 @@ static void fault_uninstall(void);
 
 static void hw_cleanup(void);
 
+static void (*cleanup_fns[8])(void);
+static int cleanup_count;
+
+static void ensure_cleanup(void);
+
+void ghal_dos32_at_cleanup(void (*fn)(void))
+{
+    int i;
+
+    for (i = 0; i < cleanup_count; i++)
+        if (cleanup_fns[i] == fn)
+            return;
+    if (cleanup_count < (int) (sizeof cleanup_fns / sizeof cleanup_fns[0]))
+        cleanup_fns[cleanup_count++] = fn;
+    ensure_cleanup();
+}
+
 static void dos32_cleanup(void)
 {
+    int i;
+
+    for (i = cleanup_count; i-- > 0; )
+        cleanup_fns[i]();
     fault_uninstall();
     hw_cleanup();
     irq0_unhook();

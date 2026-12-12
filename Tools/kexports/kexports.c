@@ -82,6 +82,15 @@ static const char *const ghalExports[] = {
     "ghal_serial_kick",
     "ghal_parallel_open", "ghal_parallel_close", "ghal_parallel_write",
     "ghal_parallel_room", "ghal_parallel_pending", "ghal_parallel_status",
+    /* the keyboard and mouse drivers of dos32 (Driver/Keyboard,
+     * Driver/Mouse): the BIOS data area, INT 33h, SysLockBIOS */
+    "ghal_dos_ptr", "ghal_dos_int", "ghal_hostlock_enter",
+    "ghal_hostlock_leave",
+    /* the DOS drivers of PC hardware (video, Sound Blaster): the rest of
+     * the DOS host services */
+    "ghal_dos_mem_alloc", "ghal_dos_mem_free", "ghal_phys_map",
+    "ghal_phys_unmap", "ghal_io_in16", "ghal_io_out16", "ghal_io_in32",
+    "ghal_io_out32",
     NULL
 };
 /* gcc and clang require these of a freestanding environment */

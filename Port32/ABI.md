@@ -1597,6 +1597,47 @@ the stream paused after a second of it; a snare drum and a chord of
 three voices; master volume off; a 200 Hz square wave of half a second
 through a sample stream at 8000 Hz, its length and pitch.
 
+### 7.10 The PC's sound drivers of dos32 (`Driver/Sound/SoundBlaster`, `Standard`, `Driver/DMA/DOSReal`)
+
+On dos32 the DOS drivers of the card stay (GHAL-Concept.md section 5),
+ported to C one file per asm file beside it, the hardware through
+`ghal_io` and `GHAL_IRQ_HW`; built for dos32 only.
+
+- **`standard.geo`** (the PC speaker): timer 2 of the 8253 as a square
+  wave, the 8255's port B gating it to the speaker; one voice, no DAC.
+  The sound library's default driver.
+- **`sblaster.geo`** (`[sound] synthDriver = sblaster.geo`): BLASTER's
+  A, I, D (default 220h, 7, 1); the DSP reset, the OPL2 at base + 8 with
+  its 9 voices and the 175 instruments of `soundblasterVoice.asm`
+  (`sbigen -n sbInstruments`), the 8-bit DAC on DMA: 8-bit PCM of
+  Geoworks at 4000-23000 Hz, a block of a tick (rate / 60) per
+  interrupt. The asm let the 8237 read the stream itself; a GEOS block is
+  not DMA-able in Port32, so the 8237 reads a mirror of the stream's
+  buffer in conventional memory (`ghal_dos_mem_alloc`,
+  `GHAL_DOS_MEM_DMA`), auto-initialized over it as the asm did over the
+  stream; each block is copied into it before the DSP plays it. The
+  interrupt is a `GHAL_IRQ_HW` handler (GHAL sends the EOI). The
+  stream's routine notifier gets the stream from the driver (a 32-bit
+  token does not fit its data word). Kept from the asm: only Geoworks'
+  8-bit PCM without a reference byte is found (the format compared
+  with the manufacturer), `DRE_SOUND_DAC_FLUSH_DAC` masks DMA channel 0.
+  Not kept: the DSP's ports moved by every new initialization
+  (`DRE_SET_DEVICE`, `DR_UNSUSPEND`), the vector left hooked at exit.
+- **`dosreal.geo`** (SYSTEM\DMA, `CInclude/Internal/DMADrv.h`): the 8237s;
+  buffers as real-mode segment:offset, conventional memory being
+  physical 1:1. The kernel's `SysGetConfig` has `SCF_2ND_IC` (every 486
+  has the AT's second controllers): channels 5-7 are there.
+- Device tables for the preferences (`DriverExtendedInfoTable`) are not
+  there yet; `DRE_TEST_DEVICE`/`DRE_SET_DEVICE` look the names up in the
+  drivers' own tables.
+
+ctest `driver.sblaster` (djgpp, `dosrun.sh` with `DOSRUN_SB16`: QEMU's
+Sound Blaster 16 and OPL2 to the audio backend none): 9 voices and a
+DAC found, notes played, two seconds of 8000 Hz PCM through the DAC
+(121 interrupts in 1.99 s, the 8237 reading), the PC speaker's timer 2
+and gate. The same program on 86Box's Sound Blaster 16 (muted,
+`Port32/tools/86box-run.sh`'s machine) gives the same.
+
 ## 8. Kernel heap (`Library/Kernel/Heap`, P4)
 
 The C kernel starts with the handle table and the memory block API of
@@ -13306,6 +13347,36 @@ Comparison: the 16-bit original stops as its UI starts setup in QEMU
 (Loader32's text for any fault, "cannot load strings file
 (geos.str)"); the same tree without `continueSetup` comes up, so the
 script writes only the port's screens for now.
+
+## 13cr. DOS host services (`ghal_dos`, dos32)
+
+The DOS drivers of PC hardware (video, keyboard, mouse, Sound Blaster)
+are ported onto a few dos32 services in `ghal.h` instead of their 16-bit
+DPMI and BIOS calls (GHAL-Concept.md 4.6). Implemented in
+`Ghal/Dos32/ghal_port_dos.c` for DJGPP and Open Watcom; the other hosts
+return `GHAL_ERR_UNSUPPORTED` (`ghal_dos_ptr`: `NULL`).
+
+| 16-bit | dos32 |
+|---|---|
+| `int 10h`, `int 33h` ... from protected mode (DPMI 0300h) | `ghal_dos_int(vector, ghal_dos_regs *)`: the DPMI register block, carry in bit 0 of `flags` |
+| a segment of the first megabyte (`A000h`, `B800h`, `40h`) | `ghal_dos_ptr(linear)`: a C pointer |
+| DOS memory block (DPMI 0100h/0101h) | `ghal_dos_mem_alloc(size, flags, &m)` / `ghal_dos_mem_free`: `ptr`, `segment`, `phys`; `GHAL_DOS_MEM_DMA`: no 64K boundary in it |
+| physical memory (DPMI 0800h) | `ghal_phys_map(phys, size, &p)` / `ghal_phys_unmap` |
+| `in ax, dx` / `in eax, dx` | `ghal_io_in16/32`, `ghal_io_out16/32` |
+
+- Pointers are plain C pointers. DJGPP reaches memory outside the
+  program through near pointers: the first call switches them on
+  (`__djgpp_nearptr_enable`, the data segment's limit becomes 4G); linear
+  address *a* is *a* + `__djgpp_conventional_base`, which does not move
+  (`_CRT0_FLAG_NONMOVE_SBRK`). Watcom under DOS/32A is flat and
+  zero-based.
+- `ghal_dos32_at_cleanup(fn)` (`Ghal/ghal_internal.h`) runs `fn` at exit
+  and after a fatal fault, before the interrupts are given back, e.g. to
+  set text mode again.
+- ctest `ghal.dos`: int 12h against the BIOS data area, a real-mode
+  buffer filled by int 10h/1017h, DMA buffers, the text screen and the
+  VESA frame buffer of QEMU's VGA mapped, the PCI host bridge's IDs by
+  32-bit port I/O; on the other hosts the stubs.
 
 ## 14. Open
 

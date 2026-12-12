@@ -47,10 +47,26 @@ void MouseSendEvents(byte buttons, sword x, sword y, Boolean absolute);
 /* the wheel: < 0 up, > 0 down (MouseSendWheelEventNative) */
 void MouseSendWheel(sbyte turns);
 
-/* the device part */
+/*
+ * The device part.  MouseDevInit runs at DR_INIT, before the device is
+ * set (the drivers on hardware turn it on in MouseSetDevice, as DOS16);
+ * DR_UNSUSPEND is DR_INIT, MouseTestDevice and MouseSetDevice again.
+ */
 Boolean MouseDevInit(void);			/* carry */
 Boolean MouseDevExit(void);
 word MouseTestDevice(DriverRegs *r);		/* DevicePresent */
 Boolean MouseSetDevice(DriverRegs *r);
+
+/*
+ * Compiled with MOUSE_HAS_RATES (DEFINITIONS of the geode), the device
+ * part has the report rates it can do, ascending and ending with 255
+ * (mouseRates, MOUSE_NUM_RATES of the asm), and MouseDevSetRate sets the
+ * one of an index into them; without, DR_MOUSE_SET_RATE fails
+ * (MOUSE_CANT_SET_RATE).  MIDDLE_IS_DOUBLE_PRESS: the middle button is a
+ * double press of the left one.
+ */
+extern const byte mouseRates[];
+extern const word mouseNumRates;
+void MouseDevSetRate(word index);
 
 #endif /* MOUSECOMMON_H */

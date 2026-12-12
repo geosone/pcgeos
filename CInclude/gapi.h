@@ -78,7 +78,8 @@ typedef enum gapi_power_action {
 ghal_status gapi_power_can(gapi_power_action a);
 
 /* Do it.  dos32: reboot through the keyboard controller (as EndGeos of
- * bootBoot.asm), off through APM; neither returns when it works.  linux:
+ * bootBoot.asm), off through APM (neither returns when it works), suspend
+ * through APM (returns GHAL_OK when the machine is awake again).  linux:
  * org.freedesktop.login1 (PowerOff, Reboot, Suspend, Hibernate), which
  * returns: the host then ends the session and GEOS with it. */
 ghal_status gapi_power_do(gapi_power_action a);

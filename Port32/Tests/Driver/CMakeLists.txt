@@ -10,6 +10,20 @@ geos_add_test(driver.keyboard test_kbd)
 geos_test_program(test_mouse EMBED hostmse)
 geos_add_test(driver.mouse test_mouse)
 
+# dos32: the PS/2 mouse drivers (Driver/Mouse/PS2, imps2) on the 8042
+if(GEOS_HOST STREQUAL "dos32")
+  geos_test_program(test_ps2mouse EMBED ps2 imps2)
+  geos_add_test(driver.mouse.ps2 test_ps2mouse)
+endif()
+
+# the serial mouse drivers (Driver/Mouse/MSSer, LogiSer, MSys) on the C
+# serial driver, COM1 a pseudo terminal of the host, the test the mouse
+if(GEOS_HOST STREQUAL "linux")
+  geos_test_program(test_sermouse EMBED stream serial msser logiser msys
+    LIBS geos_kernel util pthread)
+  geos_add_test(driver.mouse.serial test_sermouse)
+endif()
+
 # the C host power driver (Driver/Power) on GAPI, the notifications
 geos_test_program(test_power EMBED hostpwr)
 geos_add_test(driver.power test_power)
@@ -21,6 +35,14 @@ geos_add_test(driver.stream test_stream)
 # the C host video driver (Driver/Video) on ghal_display
 geos_test_program(test_video EMBED hostvid)
 geos_add_test(driver.video test_video DISPLAY)
+if(TARGET geode_vga16)
+  # the VESA 64K-color driver (Driver/Video/VGAlike/VGA16) on QEMU's VGA
+  geos_test_program(test_vga16 EMBED vga16)
+  geos_add_test(driver.video.vga16 test_vga16)
+  # and through the VESA window, as on a VBE 1.2 BIOS (the S3 ViRGE)
+  geos_test_program(test_vga16_win EMBED vga16)
+  geos_add_test(driver.video.vga16.window test_vga16_win)
+endif()
 
 # the CUPS port driver (Driver/Stream/Cups) against a stand-in for CUPS
 if(GEOS_HOST STREQUAL "linux")
@@ -44,6 +66,18 @@ if(GEOS_HOST STREQUAL "linux")
   geos_test_program(test_hostsnd EMBED sound stream hostsnd LIBS geos_kernel m
     INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
   geos_add_test(driver.hostsnd test_hostsnd)
+endif()
+
+# the PC's sound drivers of dos32 (Driver/Sound/SoundBlaster with the DMA
+# driver Driver/DMA/DOSReal, Driver/Sound/Standard) on QEMU's Sound
+# Blaster 16, OPL2 and PC speaker (dosrun.sh DOSRUN_SB16: no audio
+# backend, never heard)
+if(GEOS_HOST STREQUAL "dos32")
+  geos_test_program(test_sblaster EMBED sound stream sblaster standard dosreal
+    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(driver.sblaster test_sblaster)
+  set_tests_properties(driver.sblaster PROPERTIES
+                       ENVIRONMENT "GEOS_AUDIO=null;DOSRUN_SB16=1")
 endif()
 
 # the C serial driver (Driver/Stream/Serial) with a pseudo terminal of

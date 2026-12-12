@@ -142,8 +142,8 @@ ghal_status gapi_power_can(gapi_power_action a)
     case GAPI_POWER_REBOOT:
         return GHAL_OK;
     case GAPI_POWER_OFF:
-        return HaveApm() ? GHAL_OK : GHAL_ERR_UNSUPPORTED;
     case GAPI_POWER_SUSPEND:
+        return HaveApm() ? GHAL_OK : GHAL_ERR_UNSUPPORTED;
     case GAPI_POWER_HIBERNATE:
         return GHAL_ERR_UNSUPPORTED;
     default:
@@ -165,7 +165,8 @@ static void Reboot(void)
     _enable();                  /* still alive */
 }
 
-static void PowerOff(void)
+/* APM: all devices to a state (2 suspend, 3 off); the carry flag */
+static int ApmSetState(unsigned short state)
 {
     unsigned short ax, bx;
 
@@ -173,8 +174,8 @@ static void PowerOff(void)
     (void)Int15(&ax, &bx, 0);
     ax = 0x530e; bx = 0;        /* driver version 1.2 */
     (void)Int15(&ax, &bx, 0x0102);
-    ax = 0x5307; bx = 1;        /* all devices: off */
-    (void)Int15(&ax, &bx, 3);
+    ax = 0x5307; bx = 1;        /* all devices */
+    return Int15(&ax, &bx, state);
 }
 
 ghal_status gapi_power_do(gapi_power_action a)
@@ -185,8 +186,10 @@ ghal_status gapi_power_do(gapi_power_action a)
         return st;
     if (a == GAPI_POWER_REBOOT)
         Reboot();
+    else if (a == GAPI_POWER_SUSPEND)
+        return ApmSetState(2) ? GHAL_ERR_HOST : GHAL_OK;   /* woken up */
     else
-        PowerOff();
+        (void)ApmSetState(3);
     return GHAL_ERR_HOST;       /* it did not happen */
 }
 

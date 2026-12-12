@@ -12,11 +12,14 @@
  * of the keyboard map (kbdKeyboardMap, from kmap*.def); the driver keeps
  * the state: modifiers, toggles, the keys that are down, the accent.
  *
- * Not in the C driver (nothing on the host to talk to): the BIOS shift
- * and toggle bytes (KeyboardTrackBios*), the LEDs and the typematic rate
- * of the 8042 (SetIndicatorState, SetTypematicState: the states are kept,
- * the host repeats keys itself).  Not yet: hotkeys (DR_KBD_ADD_HOTKEY,
- * ...).
+ * dos32 has the PC's keyboard as DOS16: KbdInterrupt is the handler of
+ * IRQ 1 and reads port 60h; the LEDs and the typematic rate go to the
+ * keyboard through a send queue (SetIndicatorState, SetTypematicState,
+ * AddToSendQueue), its acknowledges come back in the interrupt; the
+ * BIOS's shift and toggle bytes follow ours (KeyboardTrackBios*).  On
+ * the other hosts the keys come from ghal_input (KbdInputHandler), and
+ * there are no LEDs, no typematic rate (the host repeats keys) and no
+ * BIOS.  Not yet: hotkeys (DR_KBD_ADD_HOTKEY, ...; KbdCheckHotkey).
  */
 #include "keyboard.h"
 
@@ -27,9 +30,18 @@
 
 KbdVars kbd;
 
-/* the LEDs: the host has none to set (SetIndicatorState) */
+/* SetIndicatorState: the LEDs as kbdModeIndState says */
 static void SetIndicatorState(void)
 {
+    SetKbdState(KBD_CMD_SET_LED,
+		(byte) (kbd.KV_modeIndState &
+			(TS_CAPSLOCK | TS_NUMLOCK | TS_SCROLLLOCK)));
+}
+
+/* SetTypematicState: the delay and repeat rate (kbdTypematicState) */
+static void SetTypematicState(void)
+{
+    SetKbdState(KBD_CMD_SET_TYPEMATIC, kbd.KV_typematicState);
 }
 
 static void ClearSticks(void)
@@ -153,6 +165,7 @@ static void HandleToggle(const KeyDef *kd, byte bits)
 {
     if (kd->KD_keyType & KD_SET_LED) {
 	kbd.KV_modeIndState ^= bits;
+    KeyboardTrackBiosShift();
 	SetIndicatorState();
     }
 }
@@ -164,6 +177,7 @@ static void CaseShift(byte bits)
     if ((kbd.KV_options & KO_SHIFT_RELEASE) && (bits & SHIFT_KEYS)) {
 	/* the European way: <Shift> ends <Caps Lock> */
 	kbd.KV_toggleState &= (byte) ~TOGGLE_CAPSLOCK;
+	KeyboardTrackBiosToggle();
 	kbd.KV_modeIndState &= (byte) ~TOGGLE_CAPSLOCK;
 	SetIndicatorState();
     }
@@ -241,6 +255,7 @@ static word ProcessScanCode(Boolean extended, KeyDownElement *elem,
 	return ax;
     case KEY_TOGGLE:
 	kbd.KV_toggleState ^= kd->KD_shiftChar;
+	KeyboardTrackBiosToggle();
 	HandleToggle(kd, kd->KD_shiftChar);
 	return ax;
     case KEY_XSHIFT:
@@ -264,6 +279,7 @@ static void ProcessStateRelease(const KeyDef *kd)
     if (kbdKeyboardMap.KBM_flags & KCF_KBD_HANDLES_TOGGLES) {
 	if (type == KEY_TOGGLE) {
 	    kbd.KV_toggleState ^= bits;
+	    KeyboardTrackBiosToggle();
 	    HandleToggle(kd, bits);
 	    return;
 	}
@@ -273,9 +289,10 @@ static void ProcessStateRelease(const KeyDef *kd)
 	    return;
 	}
     }
-    if (type == KEY_SHIFT || type == KEY_SHIFT_STICK)
+    if (type == KEY_SHIFT || type == KEY_SHIFT_STICK) {
 	kbd.KV_shiftState &= (byte) ~bits;
-    else if (type == KEY_XSHIFT)
+	KeyboardTrackBiosShift();
+    } else if (type == KEY_XSHIFT)
 	kbd.KV_xState1 &= (byte) ~bits;
 }
 
@@ -440,8 +457,10 @@ static void KbdSetState(DriverRegs *r)
 	kbd.KV_toggleState ^= diff;
 	SetIndicatorState();
     }
-    if (ah & KSF_NEW_TYPEMATIC)
-	kbd.KV_typematicState = ch;	/* the host repeats keys itself */
+    if (ah & KSF_NEW_TYPEMATIC) {
+	kbd.KV_typematicState = ch;
+	SetTypematicState();
+    }
 }
 
 /* KbdGetState (DR_KBD_GET_KBD_STATE) */
@@ -465,7 +484,9 @@ static Boolean KbdStrategy(word function, DriverRegs *r)
 	KbdExit();
 	return FALSE;
     case DR_SUSPEND:
+	return KbdSuspend();
     case DR_UNSUSPEND:
+	KbdUnsuspend();
 	return FALSE;
     case DR_KBD_GET_KBD_STATE:
 	KbdGetState(r);
@@ -497,45 +518,6 @@ static Boolean KbdStrategy(word function, DriverRegs *r)
 DriverInfoStruct DriverTable = {
     DRIVER_STRATEGY(KbdStrategy), 0, DRIVER_TYPE_INPUT
 };
-
-const char category[] = "keyboard";
-static ghal_irq_source *irq;
-
-Boolean KbdInit(void)
-{
-    word w;
-    word n = kbdKeyboardMap.KBM_maxScan;
-
-    if (irq)
-	return TRUE;			/* KBD_NESTED_INIT */
-    memset(&kbd, 0, sizeof(kbd));
-    kbd.KV_outputHandle = 0xffff;	/* no process yet */
-    if (n > KBD_NUM_KEYDEFS)
-	n = KBD_NUM_KEYDEFS;
-    memcpy(kbd.KV_keyDefs, kbdKeyboardMap.KBM_keyDefTab, n * sizeof(KeyDef));
-    CheckKeyboardOption("keyboardDoesLEDs", KO_DOES_LEDS);
-    if (!InitFileReadInteger(category, "keyboardTypematic", &w))
-	kbd.KV_typematicState = (byte) (w & 0x7f);
-    KbdSetOptions();
-    kbd.KV_outputHandle = ImAddMonitor(&kbdMonitor, ML_DRIVER,
-				       KbdMonRoutine);
-    if (ghal_irq_attach(GHAL_IRQ_INPUT, KbdInputHandler, NULL, &irq) !=
-	GHAL_OK) {
-	irq = NULL;
-	ImRemoveMonitor(&kbdMonitor, MF_REMOVE_IMMEDIATE);
-	return TRUE;
-    }
-    return FALSE;
-}
-
-void KbdExit(void)
-{
-    kbd.KV_shiftState = 0;		/* no modifiers down */
-    if (irq)
-	ghal_irq_detach(irq);
-    irq = NULL;
-    ImRemoveMonitor(&kbdMonitor, MF_REMOVE_IMMEDIATE);
-}
 
 /* ---------------------------------------------------------------------
  * The keyboard "interrupt" (KbdInterrupt, HARDWARE_TYPE PC).
@@ -619,3 +601,168 @@ void KbdInputHandler(void *ctx)
 			     release));
     }
 }
+
+#ifdef GEOS_HOST_DOS32
+/* ---------------------------------------------------------------------
+ * The PC's keyboard (HARDWARE_TYPE PC, dos32)
+ * ------------------------------------------------------------------- */
+
+/*
+ * KbdInterrupt: the handler of IRQ 1 (GHAL_IRQ_HW(1); the GHAL sends the
+ * end of interrupt).  A byte of port 60h is a scan code, sent to the
+ * output as MSG_IM_KBD_SCAN with the extension byte before it (0xe0
+ * ..., KbdExtendedScanCodes of the map) in the high byte; or, while the
+ * send queue is busy, the keyboard's acknowledge (the next byte of the
+ * queue goes out) or its request to send the last one again.
+ *
+ * An AT's interrupt without a byte (an IBM PS/2 model 40SX's BIOS makes
+ * one) only empties the data port.  A scan code the map does not know
+ * went to the previous handler in DOS16; the GHAL does not chain, so it
+ * is dropped.  The XT's acknowledge is a strobe of port 61h's high bit.
+ */
+void KbdInterrupt(void *ctx)
+{
+    byte al, ext;
+    int i;
+
+    (void) ctx;
+    if (!(kbd.KV_stratFlags & KSF_USE_PC_ACK) &&
+	!(ghal_io_in8(KBD_STATUS_PORT) & KSB_OUTPUT_BUFFER_FULL)) {
+	(void) ghal_io_in8(KBD_DATA_PORT);
+	return;
+    }
+    al = ghal_io_in8(KBD_DATA_PORT);
+    if (al == KBD_RESP_OVERRUN)
+	goto done;
+    if (al >= KBD_RESP_ACK && (kbd.KV_stratFlags & KSF_SENDING)) {
+	if (al != KBD_RESP_RESEND) {
+	    /* acknowledged: the queue moves up */
+	    if (--kbd.KV_sqSize == 0) {
+		kbd.KV_stratFlags &= (byte) ~KSF_SENDING;
+		goto done;
+	    }
+	    memmove(kbd.KV_sendQueue, kbd.KV_sendQueue + 1,
+		    SEND_QUEUE_SIZE - 1);
+	}
+	ghal_io_out8(KBD_DATA_PORT, kbd.KV_sendQueue[0]);
+	goto done;
+    }
+    for (i = 0; i < KBD_NUM_EXTSCANCODES; i++)
+	if (al == kbdKeyboardMap.KBM_extScanCodes[i]) {
+	    kbd.KV_scanExtension = al;
+	    goto done;
+	}
+    ext = kbd.KV_scanExtension;
+    if (!ext && (al & ~KEY_RELEASE) >= kbdKeyboardMap.KBM_maxScan)
+	goto done;			/* DOS16: to the previous handler */
+    kbd.KV_scanExtension = 0;
+    KbdScanEvent((word) ((ext << 8) | al));
+done:
+    if (kbd.KV_stratFlags & KSF_USE_PC_ACK) {
+	byte b = ghal_io_in8(KBD_PC_CTRL_PORT);
+	ghal_io_out8(KBD_PC_CTRL_PORT, (byte) (b | KBD_ACKNOWLEDGE));
+	ghal_io_out8(KBD_PC_CTRL_PORT, b);
+    }
+}
+
+/*
+ * AddToSendQueue: a byte for the keyboard; the first goes out at once,
+ * the others as the acknowledges come in.  FALSE if the queue is full.
+ * With the interrupts off.
+ */
+static Boolean AddToSendQueue(byte b)
+{
+    if (kbd.KV_sqSize == SEND_QUEUE_SIZE)
+	return FALSE;
+    kbd.KV_sendQueue[kbd.KV_sqSize] = b;
+    if (!kbd.KV_sqSize++) {
+	kbd.KV_stratFlags |= KSF_SENDING;
+	ghal_io_out8(KBD_DATA_PORT, b);
+    }
+    return TRUE;
+}
+
+/* SetKbdState: a command and its byte to the keyboard, if it can take
+ * them (an XT only with keyboardDoesLEDs) */
+void SetKbdState(byte cmd, byte data)
+{
+    if (!(kbd.KV_options & KO_DOES_LEDS))
+	return;
+    ghal_crit_enter();
+    AddToSendQueue(cmd);
+    AddToSendQueue(data);
+    ghal_crit_leave();
+}
+
+static volatile byte *BiosData(void)
+{
+    return (volatile byte *) ghal_dos_ptr(BIOS_DATA_AREA);
+}
+
+/*
+ * KeyboardTrackBiosShift: the BIOS's shift bits (BiosKbdState,
+ * BiosAltKbdState) as our kbdShiftState, so a DOS program run from GEOS
+ * and the BIOS after GEOS see the modifiers that are down.
+ */
+void KeyboardTrackBiosShift(void)
+{
+    volatile byte *bios = BiosData();
+    word ax;
+    byte bh, bl = kbd.KV_shiftState;
+
+    if (!bios)
+	return;
+    ax = (word) (*(volatile word *) (bios + BIOS_KBD_STATE) &
+		 ~(BKS_LEFT_ALT | BKS_LEFT_CTRL | BKS_ALT_ACTIVE |
+		   BKS_CTRL_ACTIVE | BKS_LEFT_SHIFT | BKS_RIGHT_SHIFT));
+    bh = (byte) (bios[BIOS_ALT_KBD_STATE] &
+		 ~(BAKS_RIGHT_ALT | BAKS_RIGHT_CTRL));
+    if (bl & ALT_KEYS) {
+	ax |= BKS_ALT_ACTIVE;
+	if (bl & LALT)
+	    ax |= BKS_LEFT_ALT;
+	if (bl & RALT)
+	    bh |= BAKS_RIGHT_ALT;
+    }
+    if (bl & CTRL_KEYS) {
+	ax |= BKS_CTRL_ACTIVE;
+	if (bl & LCTRL)
+	    ax |= BKS_LEFT_CTRL;
+	if (bl & RCTRL)
+	    bh |= BAKS_RIGHT_CTRL;
+    }
+    ax |= (bl >> 2) & 3;		/* the shifts: the same two bits */
+    *(volatile word *) (bios + BIOS_KBD_STATE) = ax;
+    bios[BIOS_ALT_KBD_STATE] = bh;
+}
+
+/* KeyboardTrackBiosToggle: the BIOS's toggle bits as our kbdToggleState */
+void KeyboardTrackBiosToggle(void)
+{
+    volatile byte *bios = BiosData();
+
+    if (!bios)
+	return;
+    bios[BIOS_KBD_STATE] = (byte) ((bios[BIOS_KBD_STATE] &
+				    ~(BKS_CAPS_LOCK_ACTIVE |
+				      BKS_NUM_LOCK_ACTIVE |
+				      BKS_SCROLL_LOCK_ACTIVE)) |
+				   (kbd.KV_toggleState <<
+				    BIOS_KBD_SCROLL_LOCK_OFFSET));
+}
+#else
+/* no keyboard of our own: no LEDs, no typematic rate, no BIOS */
+void SetKbdState(byte cmd, byte data)
+{
+    (void) cmd;
+    (void) data;
+}
+
+void KeyboardTrackBiosShift(void)
+{
+}
+
+void KeyboardTrackBiosToggle(void)
+{
+}
+#endif

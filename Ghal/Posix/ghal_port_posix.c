@@ -55,6 +55,51 @@ uint16_t ghal_bios_word(unsigned offset)
     return 0;
 }
 
+uint16_t ghal_io_in16(uint16_t port) { (void)port; return 0xffff; }
+void ghal_io_out16(uint16_t port, uint16_t value) { (void)port; (void)value; }
+uint32_t ghal_io_in32(uint16_t port) { (void)port; return 0xffffffffu; }
+void ghal_io_out32(uint16_t port, uint32_t value) { (void)port; (void)value; }
+
+/* ------------------------------------------------------------------ */
+/* ghal_dos: no DOS here                                              */
+/* ------------------------------------------------------------------ */
+
+ghal_status ghal_dos_int(unsigned vector, ghal_dos_regs *r)
+{
+    (void)vector;
+    (void)r;
+    return GHAL_ERR_UNSUPPORTED;
+}
+
+void *ghal_dos_ptr(uint32_t linear)
+{
+    (void)linear;
+    return NULL;
+}
+
+ghal_status ghal_dos_mem_alloc(uint32_t size, unsigned flags,
+                               ghal_dos_mem *out)
+{
+    (void)size;
+    (void)flags;
+    if (out)
+        memset(out, 0, sizeof(*out));
+    return GHAL_ERR_UNSUPPORTED;
+}
+
+void ghal_dos_mem_free(ghal_dos_mem *m) { (void)m; }
+
+ghal_status ghal_phys_map(uint32_t phys, uint32_t size, void **out)
+{
+    (void)phys;
+    (void)size;
+    if (out)
+        *out = NULL;
+    return GHAL_ERR_UNSUPPORTED;
+}
+
+void ghal_phys_unmap(void *p, uint32_t size) { (void)p; (void)size; }
+
 /* ------------------------------------------------------------------ */
 /* rings                                                              */
 /* ------------------------------------------------------------------ */

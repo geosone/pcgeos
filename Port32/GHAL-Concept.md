@@ -181,8 +181,8 @@ In the 32-bit C kernel (flat memory, no selectors) the GPMI calls map as follows
 | `GET/SET_EXCEPTION_HANDLER` | `ghal_fault_set_handler` | DPMI exceptions / `SIGSEGV`, `SIGFPE`, `SIGILL` / vectored exception handler |
 | `GET/SET_INTERRUPT_HANDLER` | `ghal_irq_*` (4.2) | real IRQs only under `dos32`; elsewhere event sources |
 | `GET_INFO` | `ghal_mem_info` | free / total memory, page size |
-| `ACCESS/MAP/UNMAP_REAL_SEGMENT`, `RELEASE_SEGMENT_ACCESS`, `MAP_PHYSICALL_ADDRESS` | `dos32` host service `ghal_dos_lowmem` / `ghal_phys_map` | only for `dos32` drivers (VGA at A000h, VESA LFB); not part of the portable core |
-| `REAL_INTERRUPT`, `ALLOCATE/FREE_DOS_BLOCK`, `ALLOCATE/FREE_REAL_MODE_CALLBACK` | `dos32` host service `ghal_dos_*` | DOS-specific drivers (IFS/DOS, mouse, packet driver) |
+| `ACCESS/MAP/UNMAP_REAL_SEGMENT`, `RELEASE_SEGMENT_ACCESS`, `MAP_PHYSICALL_ADDRESS` | `dos32` host services `ghal_dos_ptr`, `ghal_phys_map`/`ghal_phys_unmap` (implemented 2026-12-12) | only for `dos32` drivers (VGA at A000h, VESA LFB); not part of the portable core; plain C pointers (DJGPP: near pointers, switched on by the GHAL) |
+| `REAL_INTERRUPT`, `ALLOCATE/FREE_DOS_BLOCK`, `ALLOCATE/FREE_REAL_MODE_CALLBACK` | `dos32` host services `ghal_dos_int` (DPMI 0300h register block), `ghal_dos_mem_alloc`/`free` (with `GHAL_DOS_MEM_DMA`: no 64K boundary crossed, physical address for ISA DMA); real-mode callbacks not yet | DOS-specific drivers (video BIOS, IFS/DOS, mouse, Sound Blaster, packet driver); with `ghal_io_in16/32`, `out16/32` beside `in8/out8`; ctest `ghal.dos` |
 | `STARTUP`, `RESTART_LOADER` | `ghal_boot`, `ghal_exit(GHAL_EXIT_RESTART)` | |
 
 **Port I/O.** About 130 of the roughly 160 port accesses in kernel and loaders belong to handheld and XIP variants that are not built for the PC (`GULLIVER`, `EMMXIP`, `VG230`, `_GPCHW`, `_DOVEHW`, `ZOOMER`: `Loader/load.asm`, `Sys/sysUtilWindow.asm`, `kernelMacro.def`, the RTC code in `Timer/timerMisc.asm`). They are **not ported**; these variants end with the 16-bit code. The active PC accesses are routed: PIC in-service register and NMI status in `Thread/threadException.asm` (`GHAL_PicReadIsr`, `GHAL_NmiStatusAT/XT`); the COM1 probe in `Sys/sysInterrupt.asm` exists only for debugging (`CATCH_MISSED_COM1_INTERRUPTS`) and goes to `ghal_log`. The loader video probe (`Loader/video*.asm`) moves into the video driver or `ghal_display` (4.5) and stays asm only as long as the 16-bit loader exists.
@@ -270,8 +270,8 @@ and sample streams there.
   for later.
 - **`null`**: takes the frames in real time and plays them nowhere. ctest
   sets `GEOS_AUDIO=null` for every test.
-- dos32 has no `ghal_audio` (the Sound Blaster driver drives the card):
-  `GHAL_ERR_UNSUPPORTED`.
+- dos32 has no `ghal_audio` (the Sound Blaster driver drives the card,
+  ABI.md 7.10): `GHAL_ERR_UNSUPPORTED`.
 - `GEOS_AUDIO=null|pipewire` chooses; a tap sees what the device got.
 
 **Testing without sound.** ctest `ghal.audio` uses `null`;
@@ -314,12 +314,12 @@ hardware differ (Port32/ABI.md 13aw).
 
 | Driver class | `dos32` (from today's DOS parts, 32-bit) | `linux` | `win32/64` | `gonware` (later) |
 |---|---|---|---|---|
-| Video | VGA/SVGA/**VESA LFB** (from `VGAlike`, `VidCom`) | FB driver on `ghal_display` (SDL3/X11/fbdev) | FB driver on DIB/SDL3 | FB driver on GWVIDEO |
+| Video | VGA/SVGA/**VESA LFB** (from `VGAlike`, `VidCom`); `vga16.geo` (VESA 64K colors, LFB or window) in C since 2026-12-12, ctest `driver.video.vga16[.window]`, boots on 86Box (S3 ViRGE, VBE 1.2) | FB driver on `ghal_display` (SDL3/X11/fbdev) | FB driver on DIB/SDL3 | FB driver on GWVIDEO |
 | Keyboard | `Driver/Keyboard` (int 9, layouts) | driver on `ghal_input` | same | same |
 | Mouse | PS/2, serial (`Driver/Mouse`) | driver on `ghal_input` | same | same |
 | File system | **IFS/DOS** (+ MS7/LFN), IFS/GEOS | **HostFS** on `ghal_fs` | HostFS | HostFS (NSS) |
 | Serial/parallel | `Driver/Stream/Serial`, `Parallel` (C, UART/LPT through `ghal_io`, `GHAL_IRQ_HW`) | same drivers on `ghal_serial` (termios) / `ghal_parallel` (device or file), [serial]/[parallel] `deviceN`; printing also CUPS | COM API | – |
-| Sound | SoundBlaster (+ new AC'97) | on `ghal_audio` | same | GWSOUND |
+| Sound | SoundBlaster, PC speaker (`Driver/Sound/SoundBlaster`, `Standard`, DMA `Driver/DMA/DOSReal`: C, through `ghal_io`, `GHAL_IRQ_HW`, `ghal_dos_mem_alloc`; ctest `driver.sblaster`) (+ new AC'97) | on `ghal_audio` | same | GWSOUND |
 | Power | APM / hltpwr | NoPower | NoPower | ACPI via host |
 | Swap, task switcher | **dropped** (DPMI memory is enough; the task switcher is a DOS legacy) | dropped | dropped | dropped |
 | Fonts | FreeType (`Driver/Font/TrueType`, already C) | same | same | same |
@@ -333,7 +333,7 @@ hardware differ (Port32/ABI.md 13aw).
 | Step | Content | Result |
 |---|---|---|
 | **S0: pull the GHAL into the 16-bit code** | In *today's* asm kernel, put the direct accesses from 2.2 (Loader, kernel `Sys`, `Timer`, `FSD`, `File`, `Boot`, `Thread`) behind GHAL entry points, still in asm. `INT_OFF`/`INT_ON`, `SysLockBIOS` and `SysCatch*Interrupt` go through the GHAL macros and routines. | Unchanged 16-bit GEOS under DOS, but **every host contact is visible in one place** and named. Testable on real hardware and in the usual DOS environments. |
-| **S1: 32-bit under DOS** | Port the code above the GHAL to C/32-bit (see pilot). GHAL core `dos32` from the S0 parts via DPMI; DOS drivers to 32-bit (VESA LFB instead of bank switching, keyboard, mouse, IFS/DOS). | GEOS 32-bit under DOS/HX. DOS remains the reference platform. |
+| **S1: 32-bit under DOS** | Port the code above the GHAL to C/32-bit (see pilot). GHAL core `dos32` from the S0 parts via DPMI; DOS drivers to 32-bit (VESA LFB instead of bank switching where the BIOS has one, the VESA window on VBE 1.2 BIOSes such as the S3 ViRGE's, keyboard, mouse, IFS/DOS). | GEOS 32-bit under DOS/HX. DOS remains the reference platform. |
 | **S2: Linux** | GHAL core `linux`, host services, generic drivers (FB, HostFS, input, sockets); display X11 first (4.7), then SDL3 and fbdev | GEOS under Linux; gdb and ASan usable for all platforms |
 | **S3: Windows** | GHAL core `win32`/`win64`, same generic drivers | GEOS under Windows |
 | **S4: GonWare** | GHAL core `gonware` (see the GonDesk document) | GonDesk |

@@ -16,14 +16,18 @@
  * they come and the mode is only kept.  The input manager combines what
  * it sends on (ABI.md 13j).
  *
+ * The options of the asm that are compiled in (DEFINITIONS of a geode):
+ *   MOUSE_HAS_RATES         the device can set its report rate
+ *   MIDDLE_IS_DOUBLE_PRESS  the middle button double-clicks the left one
+ *
  * Not yet: ImSetPtrFlags (MOUSE_PTR_FLAGS), calibration, the coordinate
- * buffer escapes, wheel keys (MOUSE_HAS_WHEEL_KEYS), DR_MOUSE_SET_RATE
- * (as MOUSE_CANT_SET_RATE).
+ * buffer escapes, wheel keys (MOUSE_HAS_WHEEL_KEYS).
  */
 #include "mouseCommon.h"
 
 #include <initfile.h>
 #include <timer.h>
+#include <string.h>
 
 static Boolean mouseOn;
 static Handle mouseOutputHandle;
@@ -123,8 +127,16 @@ void MouseSendEvents(byte buttons, sword x, sword y, Boolean absolute)
     mouseButtons = buttons;
     if (changed & MOUSE_B0)
 	MouseSendButtonEvent(0, !(buttons & MOUSE_B0));
+#ifdef MIDDLE_IS_DOUBLE_PRESS
+    /* a press and a release of the left button for each change */
+    if (changed & MOUSE_B1) {
+	MouseSendButtonEvent(0, TRUE);
+	MouseSendButtonEvent(0, FALSE);
+    }
+#else
     if (changed & MOUSE_B1)
 	MouseSendButtonEvent(1, !(buttons & MOUSE_B1));
+#endif
     if (changed & MOUSE_B2)
 	MouseSendButtonEvent(2, !(buttons & MOUSE_B2));
     if (changed & MOUSE_B3)
@@ -179,7 +191,12 @@ static Boolean MouseExit(void)
 
 Boolean MouseStrategy(word function, DriverRegs *r)
 {
+#ifdef MOUSE_HAS_RATES
+    word i;
+#else
     static const byte noRates[1] = { 0 };
+#endif
+    DriverRegs u;
     Handle old;
 
     switch (function) {
@@ -189,19 +206,39 @@ Boolean MouseStrategy(word function, DriverRegs *r)
 	return MouseExit();
     case DR_SUSPEND:			/* MouseSuspend */
 	return MouseExit();
-    case DR_UNSUSPEND:
-	return MouseInit();
+    case DR_UNSUSPEND:			/* MouseUnsuspend */
+	if (MouseInit())
+	    return TRUE;
+	memset(&u, 0, sizeof(u));		/* the device we had */
+	(void) MouseTestDevice(&u);
+	(void) MouseSetDevice(&u);
+	return FALSE;
     case DRE_TEST_DEVICE:
 	r->DR_ax = MouseTestDevice(r);
 	return r->DR_ax == (word) DP_INVALID_DEVICE;
     case DRE_SET_DEVICE:
 	return MouseSetDevice(r);
+#ifdef MOUSE_HAS_RATES
+    case DR_MOUSE_SET_RATE:		/* MouseSetRate: the first one as fast */
+	for (i = 0; i < mouseNumRates; i++)
+	    if ((byte) r->DR_cx <= mouseRates[i]) {
+		MouseDevSetRate(i);
+		r->DR_cx = mouseRates[i];
+		return FALSE;
+	    }
+	return TRUE;
+    case DR_MOUSE_GET_RATES:
+	r->DR_esDi = (void *) mouseRates;
+	r->DR_cx = mouseNumRates;
+	return FALSE;
+#else
     case DR_MOUSE_SET_RATE:
 	return TRUE;			/* MOUSE_CANT_SET_RATE */
     case DR_MOUSE_GET_RATES:
 	r->DR_esDi = (void *) noRates;
 	r->DR_cx = 0;
 	return FALSE;
+#endif
     case DR_MOUSE_SET_ACCELERATION:
 	mouseAccelThreshold = (word) r->DR_cx;
 	mouseAccelMultiplier = (word) r->DR_dx;

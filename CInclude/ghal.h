@@ -574,6 +574,61 @@ uint8_t     ghal_io_in8(uint16_t port);
 void        ghal_io_out8(uint16_t port, uint8_t value);
 /* The word at 0040:offset (BIOS_SERIAL_PORTS 0, BIOS_PRINTER_PORTS 8) */
 uint16_t    ghal_bios_word(unsigned offset);
+/* 16- and 32-bit ports, as ghal_io_in8/out8 */
+uint16_t    ghal_io_in16(uint16_t port);
+void        ghal_io_out16(uint16_t port, uint16_t value);
+uint32_t    ghal_io_in32(uint16_t port);
+void        ghal_io_out32(uint16_t port, uint32_t value);
+
+/* ---------------------------------------------------------------------
+ * ghal_dos -- the DOS host services of dos32 (GHAL-Concept.md 4.6), for
+ * the drivers of PC hardware that DOS16 GEOS had (video, keyboard,
+ * mouse, Sound Blaster ...): real-mode interrupts (BIOS and DOS
+ * drivers), conventional memory (real-mode buffers, ISA DMA) and
+ * physical memory (VGA's A0000h, a VESA frame buffer).  Pointers they
+ * give are plain C pointers (DJGPP: near pointers, which these services
+ * switch on; Watcom: flat).  Elsewhere they fail with
+ * GHAL_ERR_UNSUPPORTED (ghal_dos_ptr: NULL).
+ * ------------------------------------------------------------------- */
+
+/* The registers of a real-mode call: the layout of DPMI function 0300h
+ * (__dpmi_regs of DJGPP).  flags: bit 0 is the carry out.  ss:sp 0: the
+ * DPMI host gives a stack. */
+typedef struct ghal_dos_regs {
+    uint32_t    edi, esi, ebp, reserved, ebx, edx, ecx, eax;
+    uint16_t    flags, es, ds, fs, gs, ip, cs, sp, ss;
+} ghal_dos_regs;
+
+/* Real-mode interrupt vector (10h video BIOS, 15h, 16h, 1Ah, 33h mouse
+ * driver ...) with r in and out. */
+ghal_status ghal_dos_int(unsigned vector, ghal_dos_regs *r);
+
+/* A pointer to a linear address of the first megabyte (1 .. 0xfffff;
+ * the BIOS data area is at 0x400, VGA memory at 0xa0000), or NULL. */
+void       *ghal_dos_ptr(uint32_t linear);
+
+/* A block of conventional memory (below 640K), paragraph aligned. */
+typedef struct ghal_dos_mem {
+    void       *ptr;        /* C pointer to it */
+    uint16_t    segment;    /* its real-mode segment (offset 0) */
+    uint16_t    handle;     /* the DPMI selector, for the free */
+    uint32_t    phys;       /* its physical address (= linear: DPMI hosts
+                               map the first megabyte 1:1), for ISA DMA */
+    uint32_t    size;       /* bytes */
+} ghal_dos_mem;
+
+/* size bytes; with GHAL_DOS_MEM_DMA the block does not cross a 64K
+ * boundary (8-bit ISA DMA; 16-bit DMA needs size <= 64K too: then no
+ * 128K boundary is crossed either). */
+enum { GHAL_DOS_MEM_DMA = 1u << 0 };
+ghal_status ghal_dos_mem_alloc(uint32_t size, unsigned flags,
+                               ghal_dos_mem *out);
+void        ghal_dos_mem_free(ghal_dos_mem *m);
+
+/* Physical memory as a C pointer: below 1M the first megabyte itself,
+ * above it a DPMI mapping (0800h).  Unmap with the same pointer. */
+ghal_status ghal_phys_map(uint32_t phys, uint32_t size, void **out);
+void        ghal_phys_unmap(void *p, uint32_t size);
 
 /* ---------------------------------------------------------------------
  * ghal_serial -- a serial port of the host (GHAL-Concept.md section 5),

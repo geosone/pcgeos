@@ -6,9 +6,14 @@
  * modulator's and carrier's timbre, scaling, attack/decay,
  * sustain/release, wave, and the feedback/connection byte) and writes
  * them as a C array, for the host sound driver (Driver/Sound/Host),
- * which plays the same instruments with its own FM synthesis.
+ * which plays the same instruments with its own FM synthesis, and the
+ * Sound Blaster driver in C (Driver/Sound/SoundBlaster).
  *
- *	sbigen -o hostInstruments.c soundblasterVoice.asm
+ *	sbigen [-n NAME] [-t TYPE] -o hostInstruments.c soundblasterVoice.asm
+ *
+ * NAME is the array's name (default hostInstruments): its length is
+ * NAMECount without the plural s (hostInstrumentCount), NAME.h the
+ * header it includes.  TYPE is its element's type (default HostSBI).
  ***********************************************************************/
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,6 +60,7 @@ int
 main(int argc, char **argv)
 {
     const char *out = NULL, *in = NULL;
+    const char *name = "hostInstruments", *type = "HostSBI";
     FILE *f, *o;
     int inTable = 0, inEntry = 0, count = 0;
     long bytes[SBI_SIZE], v;
@@ -64,11 +70,16 @@ main(int argc, char **argv)
     for (i = 1; i < argc; i++) {
 	if (!strcmp(argv[i], "-o") && i + 1 < argc)
 	    out = argv[++i];
+	else if (!strcmp(argv[i], "-n") && i + 1 < argc)
+	    name = argv[++i];
+	else if (!strcmp(argv[i], "-t") && i + 1 < argc)
+	    type = argv[++i];
 	else
 	    in = argv[i];
     }
     if (!out || !in)
-	Fail("usage: sbigen -o out.c soundblasterVoice.asm", NULL);
+	Fail("usage: sbigen [-n name] [-t type] -o out.c "
+	     "soundblasterVoice.asm", NULL);
     f = fopen(in, "r");
     if (!f)
 	Fail("cannot read", in);
@@ -131,8 +142,8 @@ done:
     if (!o)
 	Fail("cannot write", out);
     fprintf(o, "/* made by sbigen from soundblasterVoice.asm: do not edit */\n"
-	    "#include \"hostInstruments.h\"\n\n"
-	    "const HostSBI hostInstruments[%d] = {\n", count);
+	    "#include \"%s.h\"\n\n"
+	    "const %s %s[%d] = {\n", name, type, name, count);
     for (i = 0; i < count; i++) {
 	int k;
 
@@ -141,7 +152,14 @@ done:
 	    fprintf(o, "0x%02x%s", table[i][k], k < SBI_SIZE - 1 ? ", " : "");
 	fprintf(o, "}%s\n", i < count - 1 ? "," : "");
     }
-    fprintf(o, "};\nconst unsigned hostInstrumentCount = %d;\n", count);
+    {
+	size_t len = strlen(name);
+
+	if (len && name[len - 1] == 's')
+	    len--;
+	fprintf(o, "};\nconst unsigned %.*sCount = %d;\n", (int) len, name,
+		count);
+    }
     fclose(o);
     return 0;
 }
