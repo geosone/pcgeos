@@ -16,7 +16,7 @@
 #include <geode.h>
 
 #define GEOS_MODULE_MAGIC	0x444f4d47u	/* "GMOD" */
-#define GEOS_MODULE_VERSION	3
+#define GEOS_MODULE_VERSION	4
 
 /* a library the geode uses ("library" lines) */
 #define GML_NOLOAD		0x0001	/* "noload": loaded on demand */
@@ -93,6 +93,17 @@ typedef struct {
      * the .rev file with the next engineering number, as the 16-bit
      * build's "grev neweng" gave glue; 0.0.0.0 without a .rev file */
     ReleaseNumber		GM_release;
+    /* the copyright notice (FEA_NOTICE): glue's -N, which the local.mk
+     * gave (an options module of a screen saver names its saver there),
+     * else glue's "Copyright GeoWorks 1991"; the "usernotes" line
+     * (FEA_USER_NOTES), or 0.  HostFS gives them, and GM_longName as
+     * FEA_NAME, as the DOS16 file header did (Port32/ABI.md 7.1) */
+    const char			*GM_notice;
+    const char			*GM_userNotes;
+    /* &__geos_module: where the module's address 0 is in a copy that
+     * ghal_module_inspect laid out (its addresses start at 0), to read
+     * the strings above without loading the geode */
+    const void			*GM_self;
 } GeosModuleInfo;
 
 #endif /* GEOSMOD_H */

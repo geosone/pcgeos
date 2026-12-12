@@ -201,6 +201,23 @@ int main(int argc, char **argv)
 				       sizeof(ga)) == 0 &&
 	      (ga & (GA_LIBRARY | GA_PROCESS)) == GA_LIBRARY,
 	      "geode file: geode attributes");
+	{
+	    /* the long name, notice and notes as glue put them into the
+	     * DOS16 header; the file is found by its long name too, its
+	     * host name stays the DOS name */
+	    char s[FILE_LONGNAME_BUFFER_SIZE], notice[32];
+
+	    Check(FileGetPathExtAttributes("KGFILE.GEO", FEA_NAME, s,
+					   sizeof(s)) == 0 &&
+		  !strcmp(s, "Kernel Test Library"), "geode file: long name");
+	    Check(FileGetPathExtAttributes("KGFILE.GEO", FEA_NOTICE, notice,
+					   sizeof(notice)) == 0 &&
+		  !strcmp(notice, "Copyright GeoWorks 1991"),
+		  "geode file: glue's default notice");
+	    Check(FileGetPathExtAttributes("Kernel Test Library",
+					   FEA_DOS_NAME, s, sizeof(s)) == 0 &&
+		  !strcmp(s, "KGFILE.GEO"), "geode file: by its long name");
+	}
 	f = FileCreate("KGFILE.TXT", FCF_NATIVE | FILE_CREATE_TRUNCATE |
 		       FILE_ACCESS_RW, 0);
 	Check(f && FileWrite(f, "\177ELF", 4, FALSE) == 4 &&
@@ -229,7 +246,7 @@ int main(int argc, char **argv)
 	    params.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
 	    count = FileEnum(&params, &block, &noFit);
 	    Check(count == 1 && block &&
-		  !strcmp(MemLock(block), "KGFILE.GEO"),
+		  !strcmp(MemLock(block), "Kernel Test Library"),
 		  "FileEnum: the geode file by its token");
 	    if (block)
 		MemFree(block);

@@ -256,7 +256,9 @@ int main(int argc, char **argv)
 #define V(i)	(st->CLTS_vals[i])
 
     /* 1. up: the primary, a document, the year and the day plan */
-    POLL(1, V(0) && V(1) == 1);
+    /* the day plan is realized after the document opens: wait for it
+     * too (under load the first poll can land between the two) */
+    POLL(1, V(0) && V(1) == 1 && V(4));
     printf("up: primary %u, documents %u, year %u month %u (today %u-%u), "
 	   "day plan %u\n", V(0), V(1), V(2), V(3), V(5), V(6), V(4));
     CHECK(V(0) && V(1) == 1 && V(2) == V(5) && V(3) == V(6) && V(4));

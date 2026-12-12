@@ -41,6 +41,7 @@ static word VidTestHGC(void)
     byte old, now, sync;
     volatile int i;
     unsigned n;
+    uint64_t start;
 
     ghal_io_out8(CRTC_ADDRESS, 0x0f);
     old = ghal_io_in8(CRTC_ADDRESS + 1);
@@ -52,7 +53,13 @@ static word VidTestHGC(void)
     if (now != 0x66)
 	return DP_NOT_PRESENT;
     sync = (byte) (ghal_io_in8(HGC_STATUS) & 0x80);
-    for (n = 0; n < 0x8000; n++)
+    /* the asm read the status 8000h times, longer than a frame on the
+     * PCs of its day; under DPMI or in an emulator the reads can be
+     * much faster, so the wait is at least those reads and 100 ms (five
+     * frames at 50 Hz) */
+    start = ghal_time_monotonic_ns();
+    for (n = 0; n < 0x8000 ||
+		ghal_time_monotonic_ns() - start < 100000000ULL; n++)
 	if ((byte) (ghal_io_in8(HGC_STATUS) & 0x80) != sync)
 	    return DP_PRESENT;
     return DP_NOT_PRESENT;

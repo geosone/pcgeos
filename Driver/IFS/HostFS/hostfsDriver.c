@@ -68,6 +68,8 @@ static const char *RootOf(FSDDisk *disk)
     return ((HDrive *) disk->FDK_drive->FDR_private)->root;
 }
 
+static int GeodeLongName(const char *host, char *out, size_t size);
+
 static HFile *HFileOf(FSDFile *file)
 {
     return file->FF_private;
@@ -80,6 +82,7 @@ void *HostFSDriveData(const char *hostRoot)
 
     if (!d)
 	return NULL;
+    HostFSSetGeodeName(GeodeLongName);
     if (n >= sizeof(d->root))
 	n = sizeof(d->root) - 1;
     memcpy(d->root, hostRoot, n);
@@ -858,6 +861,9 @@ typedef struct {
     GeodeAttrs	geodeAttrs;
     ProtocolNumber geodeProtocol;
     ReleaseNumber geodeRelease;
+    char	geodeName[GFH_LONG_NAME_SIZE];	/* "" for none */
+    char	geodeNotice[GFH_NOTICE_SIZE + 1];
+    char	geodeNotes[GFH_USER_NOTES_SIZE + 1];
     Boolean	oldVM;		/* a 1.X VM file: its name below */
     char	oldName[GFH_LONG_NAME_SIZE];
 } EATarget;
@@ -907,10 +913,23 @@ static word ReadFileHdr(ghal_file *f, unsigned char *hdr, Boolean *geos)
  * a GEOS header: what glue put into the header is in its __geos_module.
  * Its type (GFT_EXECUTABLE), token, creator, protocol and geode
  * attributes come from there (ghal_module_inspect: the module is not
- * loaded); its GEOS name stays its host name, by which the kernel finds
- * libraries.  f is read from the start, its position kept.
+ * loaded); so do its long name (FEA_NAME), notice and user notes, as
+ * glue put them into the DOS16 header (ABI.md 7.1).  f is read from the
+ * start, its position kept.
  */
 #define GEODE_FILE_MAX	(16ul << 20)
+
+/* a string of an inspected module: its address p is from the module's
+ * 0, which is at base in the copy */
+static void ModString(uintptr_t base, const char *p, char *out,
+		      size_t size)
+{
+    out[0] = 0;
+    if (p) {
+	strncpy(out, (const char *) (base + (uintptr_t) p), size - 1);
+	out[size - 1] = 0;
+    }
+}
 
 static void ReadGeode(EATarget *t, ghal_file *f)
 {
@@ -920,8 +939,10 @@ static void ReadGeode(EATarget *t, ghal_file *f)
     unsigned char *img;
     ghal_module *m;
     const GeosModuleInfo *gm;
+    uintptr_t base;
 
     t->geode = FALSE;
+    t->geodeName[0] = t->geodeNotice[0] = t->geodeNotes[0] = 0;
     if (t->dir || t->info.size < sizeof(magic) ||
 	t->info.size > GEODE_FILE_MAX ||
 	ghal_fs_seek(f, 0, GHAL_FS_SEEK_CUR, &pos) != GHAL_OK)
@@ -948,6 +969,13 @@ static void ReadGeode(EATarget *t, ghal_file *f)
 	    t->geodeProtocol.PN_major = gm->GM_protoMajor;
 	    t->geodeProtocol.PN_minor = gm->GM_protoMinor;
 	    t->geodeRelease = gm->GM_release;
+	    base = (uintptr_t) gm - (uintptr_t) gm->GM_self;
+	    ModString(base, gm->GM_longName, t->geodeName,
+		      sizeof(t->geodeName));
+	    ModString(base, gm->GM_notice, t->geodeNotice,
+		      sizeof(t->geodeNotice));
+	    ModString(base, gm->GM_userNotes, t->geodeNotes,
+		      sizeof(t->geodeNotes));
 	}
 	ghal_module_unload(m);
     }
@@ -967,6 +995,70 @@ static void ReadGeodePath(EATarget *t)
 	return;
     ReadGeode(t, f);
     ghal_fs_close(f);
+}
+
+/*
+ * The long name of a geode file for HostFSLookup (hostfs.c): a name
+ * that is no host name is looked for among the GEOS names of the
+ * directory, which for a geode is its long name, as DOS16 GEOS found
+ * "Sand" for SAND.GEO by its header.  Reading a geode means laying out
+ * its module: the names are kept by host path, size and modification
+ * time.
+ */
+#define GEODE_NAME_CACHE 64
+static struct {
+    char	host[HPATH];
+    uint64_t	size;
+    ghal_datetime mtime;
+    char	name[GFH_LONG_NAME_SIZE];
+} geodeNames[GEODE_NAME_CACHE];
+static unsigned geodeNameNext;
+
+/* name into out: nonzero if there is one and it fits */
+static int Copy(char *out, size_t size, const char *name)
+{
+    if (!name[0] || strlen(name) >= size)
+	return 0;
+    strcpy(out, name);
+    return 1;
+}
+
+static int GeodeLongName(const char *host, char *out, size_t size)
+{
+    ghal_fs_info info;
+    EATarget *t;
+    unsigned i;
+    int ok = 0;
+
+    if (ghal_fs_stat(host, &info) != GHAL_OK ||
+	(info.attrs & GHAL_FS_ATTR_DIR) || strlen(host) >= HPATH)
+	return 0;
+    ghal_crit_enter();
+    for (i = 0; i < GEODE_NAME_CACHE; i++)
+	if (geodeNames[i].size == info.size &&
+	    !memcmp(&geodeNames[i].mtime, &info.mtime, sizeof(info.mtime)) &&
+	    !strcmp(geodeNames[i].host, host)) {
+	    ok = Copy(out, size, geodeNames[i].name);
+	    ghal_crit_leave();
+	    return ok;
+	}
+    ghal_crit_leave();
+    t = ghal_mem_alloc(sizeof(EATarget), GHAL_MEM_ZERO);
+    if (!t)
+	return 0;
+    strcpy(t->host, host);
+    t->info = info;
+    ReadGeodePath(t);
+    ghal_crit_enter();
+    i = geodeNameNext++ % GEODE_NAME_CACHE;
+    strcpy(geodeNames[i].host, host);
+    geodeNames[i].size = info.size;
+    geodeNames[i].mtime = info.mtime;
+    strcpy(geodeNames[i].name, t->geode ? t->geodeName : "");
+    ghal_crit_leave();
+    ok = t->geode && Copy(out, size, t->geodeName);
+    ghal_mem_free(t);
+    return ok;
 }
 
 static word Load(EATarget *t)
@@ -1210,8 +1302,19 @@ static word GetOne(EATarget *t, FileExtendedAttribute attr, void *buf,
 		  t->geode ? GFT_EXECUTABLE : 
 		  t->oldVM ? GFT_OLD_VM : GFT_NOT_GEOS_FILE;
 	    n = 2;
+	} else if (t->geode && (attr == FEA_NOTICE ||
+				attr == FEA_USER_NOTES)) {
+	    /* as in the header: the size of the field, zero padded */
+	    n = hdrAttrs[i].size;
+	    memset(v.s, 0, n);
+	    strncpy(v.s, attr == FEA_NOTICE ? t->geodeNotice : t->geodeNotes,
+		    n);
+	    string = TRUE;
 	} else if (attr == FEA_NAME) {
-	    strncpy(v.s, t->oldVM ? t->oldName : BaseName(t->host),
+	    /* a geode's is its long name, as glue put it into the header */
+	    strncpy(v.s, t->oldVM ? t->oldName :
+			 t->geode && t->geodeName[0] ? t->geodeName :
+			 BaseName(t->host),
 		    FILE_LONGNAME_BUFFER_SIZE - 1);
 	    v.s[FILE_LONGNAME_BUFFER_SIZE - 1] = 0;
 	    n = FILE_LONGNAME_BUFFER_SIZE;

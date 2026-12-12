@@ -38,6 +38,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef GEOS_HOST_DOS32
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #ifdef GEOS_TEST_CUPS
 /* a job through the CUPS port driver to the stand-in for CUPS */
@@ -3211,6 +3215,21 @@ int main(int argc, char **argv)
     } else
 	strcpy(top, "GSPOOLTOP");
     ghal_fs_mkdir(top);
+#ifndef GEOS_HOST_DOS32
+    /* one run at a time in this top: every spooler and printer driver
+     * test of a build shares it (and clears its files first), so two
+     * ctest runs of the same build at once (a matrix beside a check)
+     * would break each other's jobs; the lock is held to the exit */
+    {
+	char lock[300];
+	int fd;
+
+	snprintf(lock, sizeof(lock), "%s.lock", top);
+	fd = open(lock, O_RDWR | O_CREAT, 0644);
+	if (fd >= 0 && lockf(fd, F_LOCK, 0) != 0)
+	    perror(lock);
+    }
+#endif
     /* a fresh start: the test ends without a shutdown, so the last run
      * left GEOS_ACT.IVE (a crash to the spooler's restart) */
     {

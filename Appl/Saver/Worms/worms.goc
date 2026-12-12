@@ -1,0 +1,305 @@
+/***********************************************************************
+ * worms.goc -- the Worms screen saver in C, beside worms.asm: worms of
+ * round segments crawl about, wiggling as much as asked; when a worm is
+ * as long as it may be its tail is eaten up again.  Options "[worms]
+ * numWorms, length, wiggle, thickness, speed, clear".
+ ***********************************************************************/
+@include "wormsInt.goh"
+@include "wormsObjs.goh"
+
+@classdecl WormsProcessClass, neverSaved;
+@classdecl WormsApplicationClass;
+
+/* the worms (udata) */
+static CanOfWormsStruct canOfWorms;
+
+/* the segments: regions round (0, 0) */
+static const Region wormTinySegmentRegion[] = {
+    (word) -1, (word) -1, 1, 1,
+    (word) -1, EOREGREC,
+    0, (word) -1, 1, EOREGREC,
+    EOREGREC
+};
+static const Region wormSmallSegmentRegion[] = {
+    (word) -2, (word) -2, 2, 2,
+    (word) -2, EOREGREC,
+    (word) -1, (word) -1, 1, EOREGREC,
+    0, (word) -2, 2, EOREGREC,
+    1, (word) -1, 1, EOREGREC,
+    EOREGREC
+};
+static const Region wormMediumSegmentRegion[] = {
+    (word) -4, (word) -4, 4, 4,
+    (word) -4, EOREGREC,
+    (word) -3, (word) -1, 1, EOREGREC,
+    (word) -2, (word) -2, 2, EOREGREC,
+    (word) -1, (word) -3, 3, EOREGREC,
+    1, (word) -3, 3, EOREGREC,
+    2, (word) -2, 2, EOREGREC,
+    3, (word) -1, 1, EOREGREC,
+    EOREGREC
+};
+static const Region wormLargeSegmentRegion[] = {
+    (word) -6, (word) -6, 6, 6,
+    (word) -6, EOREGREC,
+    (word) -5, (word) -3, 3, EOREGREC,
+    (word) -4, (word) -4, 4, EOREGREC,
+    (word) -3, (word) -5, 5, EOREGREC,
+    (word) -1, (word) -6, 6, EOREGREC,
+    1, (word) -6, 6, EOREGREC,
+    3, (word) -5, 5, EOREGREC,
+    4, (word) -4, 4, EOREGREC,
+    5, (word) -3, 3, EOREGREC,
+    EOREGREC
+};
+
+static const Region *const segmentDataTable[] = {
+    wormTinySegmentRegion, wormSmallSegmentRegion,
+    wormMediumSegmentRegion, wormLargeSegmentRegion
+};
+
+/* a step of the head in each direction (0 up, clockwise), for each
+ * segment size */
+static const sword headMovementX[8] = {0, 1, 1, 1, 0, -1, -1, -1};
+static const sword headMovementY[8] = {-1, -1, 0, 1, 1, 1, 0, -1};
+static const sword segmentStep[] = {1, 2, 4, 6};
+
+/* what WormsSetSegmentSize chose */
+static const Region *wormSegmentRegion = wormMediumSegmentRegion;
+static sword wormStep = 4;
+
+#define NUMBER_OF_COLORS	13
+static const Color visibleColorTable[NUMBER_OF_COLORS] = {
+    C_BLUE, C_GREEN, C_CYAN, C_RED, C_VIOLET,
+    C_LIGHT_GRAY, C_LIGHT_BLUE, C_LIGHT_GREEN,
+    C_LIGHT_CYAN, C_LIGHT_RED, C_LIGHT_VIOLET,
+    C_YELLOW, C_WHITE
+};
+
+/* the options of "[worms]" */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[6];
+} wormsOptions = {
+    {(char *) "worms", 6},
+    {
+	{(char *) "numWorms", sizeof(word),
+	 word_offsetof(WormsApplicationInstance, WAI_numWorms)},
+	{(char *) "length", sizeof(word),
+	 word_offsetof(WormsApplicationInstance, WAI_length)},
+	{(char *) "wiggle", sizeof(word),
+	 word_offsetof(WormsApplicationInstance, WAI_wiggle)},
+	{(char *) "thickness", sizeof(WormSegmentSizes),
+	 word_offsetof(WormsApplicationInstance, WAI_thickness)},
+	{(char *) "speed", sizeof(word),
+	 word_offsetof(WormsApplicationInstance, WAI_speed)},
+	{(char *) "clear", sizeof(byte),
+	 word_offsetof(WormsApplicationInstance, WAI_clear)},
+    }
+};
+
+/* MSG_META_LOAD_OPTIONS: our options from the ini file */
+@method WormsApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    SaverApplicationGetOptions((SAOptionTable *) &wormsOptions, oself);
+    @callsuper();
+}
+
+/* MSG_SAVER_APP_GET_WIN_COLOR: transparent unless we clear the screen */
+@method WormsApplicationClass, MSG_SAVER_APP_GET_WIN_COLOR
+{
+    word color = @callsuper();
+
+    pself = ObjDerefGen(oself);
+    if (pself->WAI_clear != (byte) TRUE)
+	color |= WCF_TRANSPARENT << 8;
+    return color;
+}
+
+/* the numbers of worms and segments, in what the structure holds */
+static word NumWorms(WormsApplicationInstance *pself)
+{
+    word n = pself->WAI_numWorms;
+
+    return n < WORMS_MIN_WORMS ? WORMS_MIN_WORMS :
+	   n > WORMS_MAX_WORMS ? WORMS_MAX_WORMS : n;
+}
+
+static word WormLength(WormsApplicationInstance *pself)
+{
+    word n = pself->WAI_length;
+
+    return n < WORMS_MIN_LENGTH ? WORMS_MIN_LENGTH :
+	   n > WORMS_MAX_LENGTH ? WORMS_MAX_LENGTH : n;
+}
+
+/* WormsSetTimer: the next step in speed ticks */
+static void WormsSetTimer(optr oself)
+{
+    WormsApplicationInstance *pself = ObjDerefGen(oself);
+
+    pself->WAI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, pself->WAI_speed,
+		   MSG_WORMS_APP_DRAW, 0, &pself->WAI_timerID);
+}
+
+/* InitWorm: a worm of one segment at (x, y), headed anywhere, in a
+ * color one can see */
+static void InitWorm(Worm *w, sword x, sword y, RandomToken r)
+{
+    w->W_positions[0].P_x = x;
+    w->W_positions[0].P_y = y;
+    w->W_head = 0;
+    w->W_tail = 0;
+    w->W_direction = SaverRandom(WORMS_HIGHEST_DIRECTION, r);
+    w->W_wiggleChance = 0;
+    w->W_color = visibleColorTable[SaverRandom(NUMBER_OF_COLORS, r)];
+}
+
+/* WormsStart: all worms at one spot, the drawing set up */
+static void WormsStart(optr oself)
+{
+    WormsApplicationInstance *pself = ObjDerefGen(oself);
+    GStateHandle gs = pself->SAI_curGState;
+    RandomToken r = pself->WAI_random;
+    word i, n, size;
+    sword x, y;
+
+    canOfWorms.COWS_width = (sword) (pself->SAI_bounds.R_right -
+				     pself->SAI_bounds.R_left + 2);
+    canOfWorms.COWS_height = (sword) (pself->SAI_bounds.R_bottom -
+				      pself->SAI_bounds.R_top + 2);
+    GrSetMixMode(gs, MM_COPY);
+    GrSetAreaColorMap(gs, CMT_DITHER);
+
+    size = (word) (pself->WAI_thickness / 2);
+    if (size > 3)
+	size = WORMS_DEFAULT_SEGMENT_SIZE / 2;
+    wormSegmentRegion = segmentDataTable[size];
+    wormStep = segmentStep[size];
+
+    y = (sword) SaverRandom((word) (canOfWorms.COWS_height + 1), r);
+    x = (sword) SaverRandom((word) (canOfWorms.COWS_width + 1), r);
+    n = NumWorms(pself);
+    for (i = 0; i < n; i++)
+	InitWorm(&canOfWorms.COWS_worms[i], x, y, r);
+    WormsSetTimer(oself);
+}
+
+/* MSG_SAVER_APP_SET_WIN: the random generator, the worms */
+@method WormsApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->WAI_random = SaverSeedRandom(TimerGetCount(), 0);
+    WormsStart(oself);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: the timer and the generator gone */
+@method WormsApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->WAI_timerHandle;
+    RandomToken r = pself->WAI_random;
+
+    pself->WAI_timerHandle = 0;
+    pself->WAI_random = 0;
+    TimerStop(t, pself->WAI_timerID);
+    SaverEndRandom(r);
+    return @callsuper();
+}
+
+/* DrawWormSegment: a segment centered at (x, y) */
+static void DrawWormSegment(GStateHandle gs, sword x, sword y, Color c)
+{
+    GrSetAreaColor(gs, CF_INDEX, c, 0, 0);
+    GrDrawRegion(gs, x, y, wormSegmentRegion, 0, 0);
+}
+
+/* GetNewDirection: away from a wall (a turn of 3 to 5 eighths); a
+ * sedate worm also steps aside by one */
+static word GetNewDirection(WormsApplicationInstance *pself, word dir,
+			    sword *x)
+{
+    dir = (word) ((SaverRandom(3, pself->WAI_random) + dir + 3) & 7);
+    if (pself->WAI_wiggle)
+	return dir;
+    if (*x & 1) {
+	if (--*x < 0)
+	    *x = (sword) (*x + 2);
+    } else if (++*x > canOfWorms.COWS_width)
+	*x = (sword) (*x - 2);
+    return dir;
+}
+
+/* GetNewPosition: the head a step on in direction *dir, turning at the
+ * walls (as the asm: a turn for y keeps the x step already taken) */
+static void GetNewPosition(WormsApplicationInstance *pself, sword *px,
+			   sword *py, word *dir)
+{
+    sword x = *px, y = *py;
+
+    for (;;) {
+	x = (sword) (x + headMovementX[*dir] * wormStep);
+	if (x < -2 || x > canOfWorms.COWS_width) {
+	    x = (sword) (x - headMovementX[*dir] * wormStep);
+	    *dir = GetNewDirection(pself, *dir, &x);
+	    continue;
+	}
+	y = (sword) (y + headMovementY[*dir] * wormStep);
+	if (y < -2 || y > canOfWorms.COWS_height) {
+	    y = (sword) (y - headMovementY[*dir] * wormStep);
+	    *dir = GetNewDirection(pself, *dir, &x);
+	    continue;
+	}
+	break;
+    }
+    *px = x;
+    *py = y;
+}
+
+/* MSG_WORMS_APP_DRAW: every worm a segment on, its tail shorter once
+ * it is long enough */
+@method WormsApplicationClass, MSG_WORMS_APP_DRAW
+{
+    GStateHandle gs = pself->SAI_curGState;
+    RandomToken r = pself->WAI_random;
+    word i, n, len;
+
+    if (!gs)
+	return;
+    n = NumWorms(pself);
+    len = WormLength(pself);
+    for (i = 0; i < n; i++) {
+	Worm *w = &canOfWorms.COWS_worms[i];
+	word wiggle = pself->WAI_wiggle, dir = w->W_direction, head;
+	sword x, y;
+
+	if (!wiggle) {
+	    /* now and then even a sedate worm turns */
+	    if (!SaverRandom(WHIMSY_SEED, r))
+		wiggle = 1;
+	}
+	if (wiggle)
+	    dir = (word) ((SaverRandom((word) (wiggle * 2 + 1), r) - wiggle +
+			   w->W_direction) & 7);
+	x = w->W_positions[w->W_head].P_x;
+	y = w->W_positions[w->W_head].P_y;
+	GetNewPosition(pself, &x, &y, &dir);
+	DrawWormSegment(gs, x, y, (Color) w->W_color);
+
+	head = (word) (w->W_head + 1);
+	if (head >= len)
+	    head = 0;
+	if (w->W_tail == head) {
+	    DrawWormSegment(gs, w->W_positions[w->W_tail].P_x,
+			    w->W_positions[w->W_tail].P_y, WORMS_ERASE_COLOR);
+	    w->W_tail = (word) (w->W_tail + 1 >= len ? 0 : w->W_tail + 1);
+	}
+	w->W_head = head;
+	w->W_direction = dir;
+	w->W_positions[head].P_x = x;
+	w->W_positions[head].P_y = y;
+    }
+    WormsSetTimer(oself);
+}

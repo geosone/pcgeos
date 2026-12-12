@@ -338,7 +338,8 @@ int main(int argc, char **argv)
 	printf("module %s: loaded %u (error %u), root %u, %u generic "
 	       "objects\n", module, st->SVDS_module != 0, V(2), V(0), V(1));
 	CHECK(st->SVDS_module != 0);
-	CHECK(V(0) && V(1) > 1);
+	/* (Maze's options are an empty interaction, as mazepref.ui) */
+	CHECK(V(0) && V(1) > (strcmp(module, "mazepref") ? 1u : 0u));
 	step(7);
     }
 

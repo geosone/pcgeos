@@ -332,8 +332,16 @@ ghal_status HostFSNewName(const char *dir, const char *name, int kind,
     }
 }
 
+static HostFSGeodeNameFn geodeName;
+
+void HostFSSetGeodeName(HostFSGeodeNameFn fn)
+{
+    geodeName = fn;
+}
+
 /* the GEOS name in the header of an entry (a file, or the @DIRNAME.000
- * of a directory), or in the old header of a 1.X VM file */
+ * of a directory), in the old header of a 1.X VM file, or the long name
+ * of a geode file (geodeName) */
 static int HeaderName(const char *dir, const char *entry, char *out,
                       size_t size)
 {
@@ -352,7 +360,8 @@ static int HeaderName(const char *dir, const char *entry, char *out,
         return HostFSReadOldName(path, out, size) == GHAL_OK;
     if (HostFSReadHeader(path, hdr) != GHAL_OK)
         return !(info.attrs & GHAL_FS_ATTR_DIR) &&
-               HostFSReadOldName(path, out, size) == GHAL_OK;
+               (HostFSReadOldName(path, out, size) == GHAL_OK ||
+                (geodeName && geodeName(path, out, size)));
     snprintf(out, size, "%.*s", GFH_LONG_NAME_SIZE - 1,
              (const char *)hdr + GFH_LONG_NAME);
     return 1;

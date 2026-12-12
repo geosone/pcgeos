@@ -1,0 +1,354 @@
+/***********************************************************************
+ * swarm.goc -- the Swarm screen saver in C, beside swarm.asm: wasps fly
+ * about at random, a swarm of bees after the nearest wasp; each insect
+ * leaves a trail of a few line segments, the oldest wiped out again.
+ * Options "[swarm] numBees, numWasps, color, speed, clear, length".
+ ***********************************************************************/
+@include "swarmInt.goh"
+@include "swarmObjs.goh"
+
+@classdecl SwarmProcessClass, neverSaved;
+@classdecl SwarmApplicationClass;
+
+/* the options of "[swarm]" */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[6];
+} swarmOptions = {
+    {(char *) "swarm", 6},
+    {
+	{(char *) "numBees", sizeof(word),
+	 word_offsetof(SwarmApplicationInstance, SAI_numBees)},
+	{(char *) "numWasps", sizeof(word),
+	 word_offsetof(SwarmApplicationInstance, SAI_numWasps)},
+	{(char *) "color", sizeof(byte),
+	 word_offsetof(SwarmApplicationInstance, SAI_color)},
+	{(char *) "speed", sizeof(word),
+	 word_offsetof(SwarmApplicationInstance, SAI_speed)},
+	{(char *) "clear", sizeof(byte),
+	 word_offsetof(SwarmApplicationInstance, SAI_clear)},
+	{(char *) "length", sizeof(word),
+	 word_offsetof(SwarmApplicationInstance, SAI_swarmLength)},
+    }
+};
+
+/* the wasps' color of each SwarmColor; C_BLACK when erasing */
+static const Color waspColors[] = {
+    C_WHITE,		/* mono */
+    C_WHITE,		/* rainbow */
+    C_YELLOW,		/* primary */
+    C_YELLOW,		/* blue & gold */
+    C_BLACK		/* erase */
+};
+
+/* the bees' colors, taken in turn up to the 0 (as in the asm the
+ * rainbow runs on into the primary and blue & gold tables); 0xff is
+ * black (erasing) */
+static const byte beeColors[] = {
+    C_WHITE, 0,						/* mono */
+    C_LIGHT_GREEN, C_LIGHT_CYAN, C_LIGHT_VIOLET, C_YELLOW,	/* rainbow */
+    C_LIGHT_RED,					/* primary */
+    C_LIGHT_BLUE, 0,					/* blue & gold */
+    0xff, 0						/* erase */
+};
+static const byte beeColorStart[] = {0, 2, 6, 7, 9};
+
+/* MSG_META_LOAD_OPTIONS: our options from the ini file */
+@method SwarmApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    SaverApplicationGetOptions((SAOptionTable *) &swarmOptions, oself);
+    @callsuper();
+}
+
+/* MSG_SAVER_APP_GET_WIN_COLOR: transparent unless we clear the screen */
+@method SwarmApplicationClass, MSG_SAVER_APP_GET_WIN_COLOR
+{
+    word color = @callsuper();
+
+    pself = ObjDerefGen(oself);
+    if (pself->SAI_clear != (byte) TRUE)
+	color |= WCF_TRANSPARENT << 8;
+    return color;
+}
+
+/* the numbers of insects and points, in what the structure holds */
+static word Clamp(word n, word lo, word hi)
+{
+    return n < lo ? lo : n > hi ? hi : n;
+}
+
+/* the previous index of the ring of points */
+static word Prev(SwarmStruct *s, word i)
+{
+    return i ? (word) (i - 1) : (word) (s->SS_swarmLength - 1);
+}
+
+/* InitBzzzStruct: all points at (x, y), velocity v both ways */
+static void InitBzzzStruct(BzzzStruct *b, sword v, sword x, sword y)
+{
+    word i;
+
+    b->BS_vel.XYO_x = v;
+    b->BS_vel.XYO_y = v;
+    for (i = 0; i < SWARM_MAX_POINTS; i++) {
+	b->BS_points[i].P_x = x;
+	b->BS_points[i].P_y = y;
+    }
+}
+
+/* SwarmInit: the wasps near the top left, away from the border, the
+ * bees anywhere, slowly */
+static void SwarmInit(SwarmApplicationInstance *pself, SwarmStruct *s)
+{
+    RandomToken r = pself->SAI_random;
+    word i, x, y, max;
+
+    s->SS_width = (word) (pself->SAI_bounds.R_right -
+			  pself->SAI_bounds.R_left);
+    s->SS_height = (word) (pself->SAI_bounds.R_bottom -
+			   pself->SAI_bounds.R_top);
+    s->SS_nbees = Clamp(pself->SAI_numBees, 1, SWARM_MAX_BEES);
+    s->SS_nwasps = Clamp(pself->SAI_numWasps, 1, SWARM_MAX_WASPS);
+    GrSetLineColorMap(pself->SAI_curGState, CMT_DITHER);
+
+    for (i = 0; i < s->SS_nwasps; i++) {
+	x = (word) (SaverRandom(255, r) + SWARM_BORDER);
+	/* (unsigned, as the asm: a small window takes 255) */
+	max = (word) (s->SS_height - SWARM_BORDER * 2);
+	if (max >= 255)
+	    max = 255;
+	y = (word) (SaverRandom(max, r) + SWARM_BORDER);
+	InitBzzzStruct(&s->SS_wasp[i], 0, (sword) x, (sword) y);
+    }
+    s->SS_curPos = 0;
+
+    for (i = 0; i < s->SS_nbees; i++) {
+	sword v;
+
+	x = (word) (SaverRandom(255, r) << 2);	/* 0 to 1020 */
+	while (x >= s->SS_width && s->SS_width)
+	    x = (word) (x - s->SS_width);
+	y = (word) (SaverRandom(255, r) << 2);
+	while (y >= s->SS_height && s->SS_height)
+	    y = (word) (y - s->SS_height);
+	v = (sword) SaverRandom(7, r);
+	InitBzzzStruct(&s->SS_bees[i], v, (sword) x, (sword) y);
+    }
+}
+
+/* DrawWaspAndBees: each insect's segment from point p1 to point p2 */
+static void DrawWaspAndBees(GStateHandle gs, SwarmStruct *s, word p1,
+			    word p2)
+{
+    word i, c;
+    Color col;
+
+    col = waspColors[s->SS_color];
+    s->SS_lastColor = col;
+    GrSetLineColor(gs, CF_INDEX, col, 0, 0);
+    for (i = 0; i < s->SS_nwasps; i++)
+	GrDrawLine(gs, s->SS_wasp[i].BS_points[p1].P_x,
+		   s->SS_wasp[i].BS_points[p1].P_y,
+		   s->SS_wasp[i].BS_points[p2].P_x,
+		   s->SS_wasp[i].BS_points[p2].P_y);
+
+    c = beeColorStart[s->SS_color];
+    for (i = 0; i < s->SS_nbees; i++) {
+	byte b = beeColors[c];
+
+	if (!b) {			/* the end of the table: again */
+	    c = beeColorStart[s->SS_color];
+	    b = beeColors[c];
+	}
+	col = b == 0xff ? C_BLACK : (Color) b;
+	/* (the asm compares with the wasps' color only) */
+	if (col != s->SS_lastColor)
+	    GrSetLineColor(gs, CF_INDEX, col, 0, 0);
+	GrDrawLine(gs, s->SS_bees[i].BS_points[p1].P_x,
+		   s->SS_bees[i].BS_points[p1].P_y,
+		   s->SS_bees[i].BS_points[p2].P_x,
+		   s->SS_bees[i].BS_points[p2].P_y);
+	c++;
+    }
+}
+
+/* SwarmSetTimer: the next frame in speed ticks */
+static void SwarmSetTimer(optr oself)
+{
+    SwarmApplicationInstance *pself = ObjDerefGen(oself);
+
+    pself->SAI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, pself->SAI_speed,
+		   MSG_SWARM_APP_DRAW, 0, &pself->SAI_timerID);
+}
+
+/* MSG_SAVER_APP_SET_WIN: the swarm, the random generator, the insects
+ * drawn where they start */
+@method SwarmApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    MemHandle mh;
+    SwarmStruct *s;
+
+    @callsuper();
+    mh = MemAlloc(sizeof(SwarmStruct), HF_DYNAMIC,
+		  HAF_STANDARD_NO_ERR_LOCK | HAF_ZERO_INIT);
+    s = MemDeref(mh);
+    pself = ObjDerefGen(oself);
+    pself->SAI_swarmHan = mh;
+    pself->SAI_random = SaverSeedRandom(TimerGetCount(), 0);
+    s->SS_color = pself->SAI_color <= SC_BLUEGOLD ? pself->SAI_color :
+		  SC_MONO;
+    s->SS_swarmLength = Clamp(pself->SAI_swarmLength, 2, SWARM_MAX_POINTS);
+    SwarmInit(pself, s);
+    DrawWaspAndBees(pself->SAI_curGState, s, s->SS_curPos, s->SS_curPos);
+    SwarmSetTimer(oself);
+    MemUnlock(mh);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: the timer, the swarm, the generator gone */
+@method SwarmApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->SAI_timerHandle;
+    MemHandle mh = pself->SAI_swarmHan;
+    RandomToken r = pself->SAI_random;
+
+    pself->SAI_timerHandle = 0;
+    pself->SAI_swarmHan = 0;
+    pself->SAI_random = 0;
+    TimerStop(t, pself->SAI_timerID);
+    if (mh)
+	MemFree(mh);
+    SaverEndRandom(r);
+    return @callsuper();
+}
+
+/* the velocity kept within max either way */
+static sword CheckVelocity(sword v, sword max)
+{
+    return v >= max ? max : v <= -max ? (sword) -max : v;
+}
+
+/* the distance as the asm took it: |dx| + |dy|, at least 1 */
+static sword CalcDistance(sword dx, sword dy)
+{
+    sword d = (sword) ((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy));
+
+    return d ? d : 1;
+}
+
+/* FindWaspLeader: the wasp nearest the bee at point p (the last of
+ * equally near ones) */
+static BzzzStruct *FindWaspLeader(SwarmStruct *s, BzzzStruct *bee, word p)
+{
+    word i, best = 0, min = 0xffff;
+
+    for (i = 0; i < s->SS_nwasps; i++) {
+	word d = (word) CalcDistance(
+	    (sword) (s->SS_wasp[i].BS_points[p].P_x - bee->BS_points[p].P_x),
+	    (sword) (s->SS_wasp[i].BS_points[p].P_y - bee->BS_points[p].P_y));
+
+	if (d <= min) {
+	    min = d;
+	    best = i;
+	}
+    }
+    return &s->SS_wasp[best];
+}
+
+/* MoveWasp: one way of a wasp: its velocity changed a little; off it
+ * bounces (staying where it was) near the border */
+static sword MoveWasp(sword *vel, sword pos, word size, RandomToken r)
+{
+    sword n;
+
+    *vel = CheckVelocity((sword) (*vel + (sword) SaverRandom(
+				      SWARM_WASP_ACCEL, r) -
+				  SWARM_WASP_ACCEL / 2),
+			 SWARM_WASP_VELOCITY);
+    n = (sword) (*vel + pos);
+    /* (unsigned compares, as the asm) */
+    if ((word) n < SWARM_BORDER ||
+	(word) n >= (word) (size - (SWARM_BORDER + 1))) {
+	*vel = (sword) -*vel;
+	n = (sword) (n + *vel);
+    }
+    return n;
+}
+
+/* MoveBee: one way of a bee: towards its wasp, d the distance */
+static sword MoveBee(sword *vel, sword delta, sword d)
+{
+    *vel = CheckVelocity((sword) ((SWARM_BEE_ACCEL * delta) / d + *vel),
+			 SWARM_BEE_VELOCITY);
+    return *vel;
+}
+
+/* MSG_SWARM_APP_DRAW: the insects a step on, the oldest segments
+ * wiped out */
+@method SwarmApplicationClass, MSG_SWARM_APP_DRAW
+{
+    RandomToken r = pself->SAI_random;
+    GStateHandle gs = pself->SAI_curGState;
+    MemHandle mh = pself->SAI_swarmHan;
+    SwarmStruct *s;
+    word i, prev, cur, a, b;
+
+    if (!mh || !gs)
+	return;
+    s = MemLock(mh);
+
+    /* the newest point a step back in the ring */
+    prev = s->SS_curPos;
+    cur = s->SS_curPos = Prev(s, prev);
+
+    for (i = 0; i < s->SS_nwasps; i++) {
+	BzzzStruct *w = &s->SS_wasp[i];
+	sword x, y;
+
+	x = MoveWasp(&w->BS_vel.XYO_x, w->BS_points[prev].P_x, s->SS_width,
+		     r);
+	y = MoveWasp(&w->BS_vel.XYO_y, w->BS_points[prev].P_y,
+		     s->SS_height, r);
+	w->BS_points[cur].P_x = x;
+	w->BS_points[cur].P_y = y;
+    }
+
+    /* two random bees shaken up */
+    if (s->SS_nbees != 1) {
+	i = SaverRandom(s->SS_nbees, r);
+	s->SS_bees[i].BS_vel.XYO_x =
+	    (sword) (s->SS_bees[i].BS_vel.XYO_x + SaverRandom(4, r));
+	i = SaverRandom(s->SS_nbees, r);
+	s->SS_bees[i].BS_vel.XYO_y =
+	    (sword) (s->SS_bees[i].BS_vel.XYO_y + SaverRandom(4, r));
+    }
+
+    for (i = 0; i < s->SS_nbees; i++) {
+	BzzzStruct *bee = &s->SS_bees[i];
+	BzzzStruct *w = FindWaspLeader(s, bee, prev);
+	sword dx = (sword) (w->BS_points[prev].P_x - bee->BS_points[prev].P_x);
+	sword dy = (sword) (w->BS_points[prev].P_y - bee->BS_points[prev].P_y);
+	sword d = CalcDistance(dx, dy);
+
+	bee->BS_points[cur].P_x = (sword) (bee->BS_points[prev].P_x +
+					   MoveBee(&bee->BS_vel.XYO_x, dx, d));
+	bee->BS_points[cur].P_y = (sword) (bee->BS_points[prev].P_y +
+					   MoveBee(&bee->BS_vel.XYO_y, dy, d));
+    }
+
+    DrawWaspAndBees(gs, s, prev, cur);
+
+    /* the oldest segment in black */
+    a = Prev(s, cur);
+    b = Prev(s, a);
+    {
+	SwarmColor c = s->SS_color;
+
+	s->SS_color = SC_ERASE;
+	DrawWaspAndBees(gs, s, b, a);
+	s->SS_color = c;
+    }
+    MemUnlock(mh);
+    SwarmSetTimer(oself);
+}

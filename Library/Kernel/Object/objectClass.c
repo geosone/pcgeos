@@ -64,9 +64,16 @@ ClassStruct *ObjResolveVariant(optr o, ClassStruct *cls)
 int ObjCallClassLow(ClassStruct *cls, optr oself, int isObj, Message msg,
 		     const void *params, void *reply)
 {
+    /* a message sent without parameters to a method of an alias that
+     * takes some (MSG_META_ATTACH() to MSG_META_ATTACH_OBJECT's
+     * handler): the asm's method read whatever cx, dx and bp held;
+     * here it reads zeros instead of a null pointer */
+    static const byte noParams[256];
     byte scratch[256];
     void *rp = reply ? reply : scratch;
 
+    if (!params)
+	params = noParams;
     while (cls) {
 	word i;
 	if (isObj && cls->Class_masterOffset &&

@@ -341,7 +341,7 @@ geos_test_program(test_pref_mod
                   EMBED ui motif hostvid vidmem styles text ruler color
                         config pfmbtest ansic math berkeley stream serial
                         parallel prefcomp prefvid prefmous prefbg
-                        preflo saver svtest hostmse msser)
+                        preflo saver svtest sand sandpref hostmse msser)
 geos_add_test(library.pref.prefcomp test_pref_mod DISPLAY prefcomp)
 geos_add_test(library.pref.prefvid test_pref_mod DISPLAY prefvid)
 geos_add_test(library.pref.prefmous test_pref_mod DISPLAY prefmous)
@@ -374,7 +374,7 @@ geos_add_test(library.pref.prefpntc test_parentc DISPLAY prefpntc)
 set(_savers_tests
     blank:-:still bobbin:bobbinpr:- circles:circlesp:- dribble:dribblep:-
     dust:dustpref:- "fades:fadespre:still:[fades]/type=16" flame:flamepre:-
-    "lastword:lwpref:-:[lastwords]/message=Port32" maze:-:- melt:meltpref:- noodle:noodlepr:-
+    "lastword:lwpref:-:[lastwords]/message=Port32" maze:mazepref:- melt:meltpref:- noodle:noodlepr:-
     pieces:piecespr:- qix:qixpref:- sand:sandpref:- stars:starspre:-
     string:stringpr:- swarm:swarmpre:- tickerta:ttpref:-
     tiles:tilespre:- worms:wormspre:-)

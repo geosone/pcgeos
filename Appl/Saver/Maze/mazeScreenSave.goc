@@ -1,0 +1,139 @@
+/***********************************************************************
+ * mazeScreenSave.goc -- the Maze screen saver's window and steps in C,
+ * beside mazeScreenSave.asm: the size of the walls from the window, the
+ * window wiped at the start, a step every tick (a new maze, or the
+ * solvers on), the solvers chosen.
+ ***********************************************************************/
+@include "mazeInt.goh"
+@include "mazeObjs.goh"
+
+@classdecl MazeProcessClass, neverSaved;
+@classdecl MazeApplicationClass;
+
+/* MazeSetTimer: the next step in a tick */
+static void MazeSetTimer(optr oself)
+{
+    MazeApplicationInstance *pself = ObjDerefGen(oself);
+
+    pself->MAI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, 1, MSG_MAZE_APP_DRAW, 0,
+		   &pself->MAI_timerID);
+}
+
+/* MazeInitFreedom: how far the maze can move about in the window
+ * (right, bottom): what is left of it beside size + 2 walls */
+static void MazeInitFreedom(byte size, sword right, sword bottom,
+			    word *fx, word *fy)
+{
+    /* (byte products, as the asm's mul bl) */
+    word w = (word) ((byte) (size + 2) * (byte) maze.MZ_wallWidth);
+    word h = (word) ((byte) (size + 2) * (byte) maze.MZ_wallHeight);
+
+    *fx = (word) (right - w - 1);
+    *fy = (word) (bottom - h - 1);
+}
+
+/* MazeInitMazeSize: the maze's size; the walls as long as the smaller
+ * side of the window allows (even if that fits too tightly) */
+void MazeInitMazeSize(word size, word *fx, word *fy)
+{
+    Rectangle r;
+    word side, q, rem;
+    byte d;
+
+    maze.MZ_maxWidth = maze.MZ_maxHeight = (byte) (size - 1);
+    WinGetWinScreenBounds(maze.MZ_window, &r);
+    side = (word) (r.R_right >= r.R_bottom ? r.R_bottom : r.R_right);
+    d = (byte) (size + 3);
+    q = (word) (side / d);
+    rem = (word) (side % d);
+    if (!rem)
+	q = (word) ((q - 1) & ~1);	/* an even height */
+    q &= 0xff;
+    maze.MZ_wallHeight = maze.MZ_wallWidth = q;
+    MazeInitFreedom((byte) size, r.R_right, r.R_bottom, fx, fy);
+}
+
+/* MazeChooseSolver: which hand (or both) solves; now and then one
+ * cheats, walking round the outside */
+void MazeChooseSolver(void)
+{
+    word r;
+
+    do {
+	maze.MZ_rightSolver.MS_cheat = !(MazeFastRandom() & 15);
+	maze.MZ_leftSolver.MS_cheat = !(MazeFastRandom() & 15);
+	r = MazeFastRandom() & BOTHSOLVERS;
+    } while (!r);
+    maze.MZ_hand = (byte) r;
+    maze.MZ_leftSolver.MS_done = r == RIGHTSOLVER;
+    maze.MZ_rightSolver.MS_done = r == LEFTSOLVER;
+}
+
+/* MSG_SAVER_APP_SET_WIN: the window wiped, the nodes and the fringe,
+ * the random generator; the first step in a tick */
+@method MazeApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    maze.MZ_leftSolver.MS_whoami = LEFTSOLVER;
+    maze.MZ_rightSolver.MS_whoami = RIGHTSOLVER;
+    SaverFadeWipe(0, 0, pself->SAI_bounds.R_right,
+		  pself->SAI_bounds.R_bottom, (MemHandle) gstateHandle,
+		  SAVER_FADE_FAST_SPEED, SWT_TOP);
+    /* (kept locked while the saver runs) */
+    maze.MZ_dataBlock = MemAlloc(MAZE_DATA_SIZE, HF_DYNAMIC,
+				 HAF_STANDARD_NO_ERR_LOCK | HAF_ZERO_INIT);
+    maze.MZ_data = MemDeref(maze.MZ_dataBlock);
+    maze.MZ_fringeBlock = MemAlloc(MAZE_FRINGE_SIZE, HF_DYNAMIC,
+				   HAF_STANDARD_NO_ERR_LOCK | HAF_ZERO_INIT);
+    maze.MZ_fringe = MemDeref(maze.MZ_fringeBlock);
+    maze.MZ_random = SaverSeedRandom(TimerGetCount(), 0);
+    maze.MZ_gstate = gstateHandle;
+    maze.MZ_window = windowHandle;
+    maze.MZ_solving = 0;
+    MazeSetTimer(oself);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: the timer, the generator and the memory
+ * gone */
+@method MazeApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->MAI_timerHandle;
+
+    pself->MAI_timerHandle = 0;
+    TimerStop(t, pself->MAI_timerID);
+    maze.MZ_solving = 0;
+    maze.MZ_gstate = 0;
+    SaverEndRandom(maze.MZ_random);
+    maze.MZ_random = 0;
+    if (maze.MZ_dataBlock)
+	MemFree(maze.MZ_dataBlock);
+    if (maze.MZ_fringeBlock)
+	MemFree(maze.MZ_fringeBlock);
+    maze.MZ_dataBlock = maze.MZ_fringeBlock = 0;
+    maze.MZ_data = maze.MZ_fringe = NULL;
+    return @callsuper();
+}
+
+/* MSG_MAZE_APP_DRAW: a new maze, or the solvers on (four steps each) */
+@method MazeApplicationClass, MSG_MAZE_APP_DRAW
+{
+    (void) pself;
+    if (!maze.MZ_gstate || !maze.MZ_data)
+	return;
+    if (!maze.MZ_solving) {
+	MazeMakeGrid();
+	MazeChooseSolver();
+	MazeInitSolve();
+    }
+    maze.MZ_solving = 1;
+    if (maze.MZ_hand == BOTHSOLVERS) {
+	MazeSolveOneStepRight();
+	MazeSolveOneStepLeft();
+    } else if (maze.MZ_hand == RIGHTSOLVER)
+	MazeSolveOneStepRight();
+    else if (maze.MZ_hand == LEFTSOLVER)
+	MazeSolveOneStepLeft();
+    MazeSetTimer(oself);
+}

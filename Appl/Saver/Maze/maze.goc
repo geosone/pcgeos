@@ -1,0 +1,267 @@
+/***********************************************************************
+ * maze.goc -- the Maze screen saver in C, beside maze.asm: a maze grown
+ * at random from its middle (a fringe of nodes taken from either end),
+ * drawn as it grows; then mzsolve.goc walks it by the left hand, the
+ * right hand or both racing, and a new maze follows.  No options ([maze]
+ * is empty).
+ ***********************************************************************/
+@include "mazeInt.goh"
+MazeState maze;
+
+/* MazeFastRandom: a number from 0 to 0xffe */
+word MazeFastRandom(void)
+{
+    return SaverRandom(0xfff, maze.MZ_random);
+}
+
+/* MazeBlankScreen: the window black, lines one pixel wide, copied */
+void MazeBlankScreen(void)
+{
+    GStateHandle gs = maze.MZ_gstate;
+    Rectangle r;
+
+    GrSetLineColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    GrSetLineWidth(gs, MakeWWFixed(1));
+    GrSetMixMode(gs, MM_COPY);
+    WinGetWinScreenBounds(maze.MZ_window, &r);
+    GrFillRect(gs, r.R_left, r.R_top, r.R_right, r.R_bottom);
+}
+
+/* MazeIndexMaze: a node's byte (byte coordinates, as the asm) */
+static byte *MazeIndexMaze(word x, word y)
+{
+    word i = (word) ((byte) (x + 1) * (byte) (maze.MZ_maxHeight + 2) +
+		     (y & 0xff) + 1);
+
+    return &maze.MZ_data[i];
+}
+
+/* MazeSetNode: bits of a node set */
+static void MazeSetNode(word x, word y, byte bits)
+{
+    *MazeIndexMaze(x, y) |= bits;
+}
+
+/* MazeTestNode: bits of a node; none outside (negative byte
+ * coordinates) */
+byte MazeTestNode(word x, word y, byte bits)
+{
+    if ((sbyte) x < 0 || (sbyte) y < 0)
+	return 0;
+    return (byte) (*MazeIndexMaze(x, y) & bits);
+}
+
+/* MazeDrawNode: the walls of a node: a horizontal one above, a
+ * vertical one to the left */
+static void MazeDrawNode(word x, word y)
+{
+    GStateHandle gs = maze.MZ_gstate;
+    word ww = maze.MZ_wallWidth, wh = maze.MZ_wallHeight;
+    sword px = (sword) (x * ww + maze.MZ_xstart);
+    sword py = (sword) (y * wh + maze.MZ_ystart);
+
+    if (MazeTestNode(x, y, MZN_HORZ))
+	GrDrawLine(gs, px, py, (sword) (px + ww), py);
+    if (MazeTestNode(x, y, MZN_VERT))
+	GrDrawLine(gs, px, py, px, (sword) (py + wh));
+}
+
+/* MazeDoEdge: the outer walls at a node on the edge; the first node on
+ * the left edge is the entrance, the first on the right the exit */
+static void MazeDoEdge(word x, word y)
+{
+    if (!x) {
+	if (!maze.MZ_start)
+	    maze.MZ_start = (byte) (y + 1);
+	else {
+	    MazeSetNode(x, y, MZN_VERT);
+	    MazeDrawNode(x, y);
+	}
+    }
+    if (!y) {
+	MazeSetNode(x, y, MZN_HORZ);
+	MazeDrawNode(x, y);
+    }
+    if ((sbyte) x >= (sbyte) maze.MZ_maxWidth) {
+	if (!maze.MZ_exitY) {
+	    maze.MZ_exitY = (byte) (y + 1);
+	    maze.MZ_exitX = maze.MZ_maxWidth;
+	} else {
+	    MazeSetNode((word) (x + 1), y, MZN_VERT);
+	    MazeDrawNode((word) (x + 1), y);
+	}
+    }
+    if ((sbyte) y >= (sbyte) maze.MZ_maxHeight) {
+	MazeSetNode(x, (word) (y + 1), MZN_HORZ);
+	MazeDrawNode(x, (word) (y + 1));
+    }
+}
+
+/* MazeChooseWall: the walls of mask (MZN_RIGHT ... MZN_UP) put up,
+ * drawn unless drawMode is 0 */
+static void MazeChooseWall(word x, word y, byte mask, byte drawMode)
+{
+    if (mask & MZN_RIGHT) {
+	MazeSetNode((word) (x + 1), y, MZN_VERT);
+	if (drawMode)
+	    MazeDrawNode((word) (x + 1), y);
+    }
+    if (mask & MZN_LEFT) {
+	MazeSetNode(x, y, MZN_VERT);
+	if (drawMode)
+	    MazeDrawNode(x, y);
+    }
+    if (mask & MZN_DOWN) {
+	MazeSetNode(x, (word) (y + 1), MZN_HORZ);
+	if (drawMode)
+	    MazeDrawNode(x, (word) (y + 1));
+    }
+    if (mask & MZN_UP) {
+	MazeSetNode(x, y, MZN_HORZ);
+	if (drawMode)
+	    MazeDrawNode(x, y);
+    }
+}
+
+/* MazeDoWall: a node joins the maze: walls towards all its neighbors
+ * in the maze but one, chosen at random, the passage */
+static void MazeDoWall(word x, word y, byte drawMode)
+{
+    byte first = 0, second = 0, third = 0, mask = 0, n = 0, r, keep;
+
+    MazeDoEdge(x, y);
+    if (MazeTestNode((word) (x + 1), y, MZN_MAZE)) {
+	mask |= MZN_RIGHT;
+	first = 14;
+	n++;
+    }
+    if (MazeTestNode((word) (x - 1), y, MZN_MAZE)) {
+	mask |= MZN_LEFT;
+	n++;
+	if (first)
+	    second = 13;
+	else
+	    first = 13;
+    }
+    if (MazeTestNode(x, (word) (y + 1), MZN_MAZE)) {
+	mask |= MZN_DOWN;
+	n++;
+	if (!first)
+	    first = 11;
+	else if (!second)
+	    second = 11;
+	else
+	    third = 11;
+    }
+    if (MazeTestNode(x, (word) (y - 1), MZN_MAZE)) {
+	mask |= MZN_UP;
+	n++;
+	if (!first)
+	    first = 7;
+	else if (!second)
+	    second = 7;
+	else if (!third)
+	    third = 7;
+    }
+    r = (byte) MazeFastRandom();
+    if (n < 2)
+	return;
+    if (n == 2)
+	keep = (r & 1) ? second : first;
+    else {
+	if (n == 3) {
+	    do
+		r = (byte) (MazeFastRandom() & 3);
+	    while (!r);
+	} else {
+	    r = (byte) (MazeFastRandom() & 3);
+	    if (!r) {
+		/* four of them: the passage up */
+		MazeChooseWall(x, y, (byte) (mask & 7), drawMode);
+		return;
+	    }
+	}
+	keep = r == 3 ? third : r == 2 ? second : first;
+    }
+    MazeChooseWall(x, y, (byte) (mask & keep), drawMode);
+}
+
+/* MazeInputFringe: a node inside the maze into the fringe, at either
+ * end of it */
+static void MazeInputFringe(word x, word y)
+{
+    byte *f = maze.MZ_fringe;
+    word o;
+
+    if ((sword) x < 0 || (sword) y < 0 ||
+	(sbyte) x > (sbyte) maze.MZ_maxWidth ||
+	(sbyte) y > (sbyte) maze.MZ_maxHeight)
+	return;
+    MazeSetNode(x, y, MZN_FRINGE);
+    if (MazeFastRandom() & 1) {
+	if (maze.MZ_inputFringe <= MAXDATA * MAXDATA ||
+	    !maze.MZ_outputFringe) {
+	    o = maze.MZ_inputFringe;
+	    f[o] = (byte) x;
+	    f[o + 1] = (byte) y;
+	    maze.MZ_inputFringe = (word) (o + 2);
+	    return;
+	}
+    } else if (!maze.MZ_outputFringe) {
+	o = maze.MZ_inputFringe;
+	f[o] = (byte) x;
+	f[o + 1] = (byte) y;
+	maze.MZ_inputFringe = (word) (o + 2);
+	return;
+    }
+    o = maze.MZ_outputFringe = (word) (maze.MZ_outputFringe - 2);
+    f[o] = (byte) x;
+    f[o + 1] = (byte) y;
+}
+
+/* MazeFringeNeighbor: a node into the fringe unless it was in it */
+static void MazeFringeNeighbor(word x, word y)
+{
+    if (!MazeTestNode(x, y, MZN_FRINGE | MZN_MAZE))
+	MazeInputFringe(x, y);
+}
+
+/* MazeMakeGrid: a maze of a random size at a random place, grown and
+ * drawn */
+void MazeMakeGrid(void)
+{
+    byte size, drawMode;
+    word fx, fy, x, y;
+
+    do
+	size = (byte) (MAZE_SIZE & MazeFastRandom());
+    while (size < 8);
+    drawMode = (byte) (MazeFastRandom() & 15);
+    MazeInitMazeSize(size, &fx, &fy);
+    /* (the asm kept the size where the freedom in x would be) */
+    (void) fx;
+    maze.MZ_xstart = (word) ((MazeFastRandom() & size) + maze.MZ_wallWidth);
+    maze.MZ_ystart = (word) ((MazeFastRandom() & fy) + maze.MZ_wallHeight);
+
+    MazeBlankScreen();
+    GrSetLineColor(maze.MZ_gstate, CF_INDEX, C_WHITE, 0, 0);
+    maze.MZ_inputFringe = maze.MZ_outputFringe = 0;
+    maze.MZ_start = 0;
+    maze.MZ_exitY = 0;
+    memset(maze.MZ_data, 0, MAZE_DATA_SIZE);
+
+    MazeInputFringe((word) (size >> 1), (word) (size >> 1));
+    do {
+	word o = maze.MZ_outputFringe;
+
+	x = maze.MZ_fringe[o];
+	y = maze.MZ_fringe[o + 1];
+	maze.MZ_outputFringe = (word) (o + 2);
+	MazeSetNode(x, y, MZN_MAZE);
+	MazeDoWall(x, y, drawMode);
+	MazeFringeNeighbor((word) (x + 1), y);
+	MazeFringeNeighbor((word) (x - 1), y);
+	MazeFringeNeighbor(x, (word) (y + 1));
+	MazeFringeNeighbor(x, (word) (y - 1));
+    } while (maze.MZ_inputFringe != maze.MZ_outputFringe);
+}

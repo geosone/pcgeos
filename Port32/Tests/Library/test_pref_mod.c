@@ -30,7 +30,8 @@
     X(color) X(config) X(pfmbtest) X(ansic) X(math)
 #define PM_FILES(X) \
     X(stream) X(serial) X(parallel) X(prefcomp) X(prefvid) X(prefmous) \
-    X(prefbg) X(preflo) X(saver) X(svtest) X(hostmse) X(msser)
+    X(prefbg) X(preflo) X(saver) X(svtest) X(sand) X(sandpref) X(hostmse) \
+    X(msser)
 #define PM_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 PM_EMBEDDED(PM_DECL)
@@ -212,7 +213,8 @@ int main(int argc, char **argv)
 #define PM_PUT(n) Put(!strncmp(#n, "pref", 4) ? "SYSTEM/PREF/" #n ".geo" : \
 		      !strcmp(#n, "hostmse") || !strcmp(#n, "msser") ? \
 		      "SYSTEM/MOUSE/" #n ".geo" : \
-		      !strcmp(#n, "svtest") ? "SYSTEM/SAVERS/" #n ".geo" : \
+		      !strcmp(#n, "svtest") || !strncmp(#n, "sand", 4) ? \
+		      "SYSTEM/SAVERS/" #n ".geo" : \
 		      "SYSTEM/" #n ".geo", n##_geode, n##_geode_size);
     PM_FILES(PM_PUT)
     Put("PRIVDATA", NULL, 0);
@@ -315,6 +317,9 @@ int main(int argc, char **argv)
 	printf("password: confirm disabled %u, enabled after typing %u, "
 	       "saved %u bytes, encrypted as the library does %u\n", V(0),
 	       V(1), V(2), V(3));
+	step(54);
+	printf("Sand: options usable %u, named \"Sand Options\" %u, the "
+	       "test's saver none %u\n", V(0), V(2), V(1));
     }
 
     /* 3. closed */

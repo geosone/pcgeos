@@ -44,6 +44,8 @@
 #define GFH_CREATOR		62	/* 6 */
 #define GFH_USER_NOTES		68	/* 100 */
 #define GFH_NOTICE		168	/* 32 */
+#define GFH_NOTICE_SIZE		32
+#define GFH_USER_NOTES_SIZE	100
 #define GFH_CREATED		200	/* 4: FileDateAndTime */
 #define GFH_PASSWORD		204	/* 8 */
 #define GFH_DESKTOP		212	/* 16 */
@@ -105,5 +107,11 @@ ghal_status HostFSSetName(const char *hostPath, const char *name);
 /* the GEOS name of a host directory entry */
 ghal_status HostFSGeosName(const char *dir, const char *hostName, char *out,
                            size_t size);
+/* the long name of a geode file (no GEOS header: its __geos_module),
+ * nonzero if the file is a geode with one; set by the file system
+ * driver, so that names are looked up by it as DOS16 GEOS did */
+typedef int (*HostFSGeodeNameFn)(const char *hostPath, char *out,
+                                 size_t size);
+void        HostFSSetGeodeName(HostFSGeodeNameFn fn);
 
 #endif

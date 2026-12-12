@@ -443,9 +443,31 @@ from their modules:
   initializers; addresses stay those of the module): `FEA_FILE_TYPE` is
   `GFT_EXECUTABLE`, `FEA_TOKEN`, `FEA_RELEASE`, `FEA_PROTOCOL` and
   `FEA_GEODE_ATTR` are those of `__geos_module`, `FEA_CREATOR` is
-  `GEOS` (as glue set it). The GEOS name stays the host name, by which
-  libraries are found; notice and the other header fields are not
-  there.
+  `GEOS` (as glue set it).
+- **Long name, notice, user notes (`GEOS_MODULE_VERSION` 4).** In DOS16
+  glue wrote the `.gp` `longname` into the file header as the file's
+  GEOS name, the `-N` text of `local.mk` (default "Copyright GeoWorks
+  1991", 32 bytes at most) as its notice and `usernotes` as its user
+  notes, and every file list showed and matched those. Saver options
+  modules use the notice to name their saver (`LINKFLAGS += -N "Sand"`):
+  `PrefTocList` gives its `PrefContainer` the file of the directory
+  whose `FEA_NOTICE` is the selected saver's long name, and Preferences,
+  GeoManager, the TOC device lists and the impex format list show long
+  names. So gpgeode puts them into `__geos_module` (`GM_notice` from
+  `--notice` or the last `-N` of `local.mk`, which `geos_geode` passes;
+  `GM_userNotes`; `GM_self`, the record's own address, so the strings of
+  an inspected copy are found at copy - `GM_self` + pointer), and HostFS
+  returns them as `FEA_NAME`, `FEA_NOTICE` and `FEA_USER_NOTES` of a
+  geode, `FEA_DOS_NAME` stays the host name. Looking a name up that is
+  no host name (`HostFSLookup`) compares the long names of the geodes of
+  the directory too (a hook of the driver, cached by path, size and
+  modification time), so a geode opens by its long name as on DOS16
+  (`GeodeUseLibrary("Sand Options")` of the container). Libraries are
+  still found by their host names (below). Why not rename the files or
+  add a header: the files stay plain modules of the host that `ld`,
+  gdb and the host loader take as they are, their names stay those of
+  the build on every host, and nothing is kept twice (the module record
+  is what the kernel loads anyway).
 - **Libraries.** A library not loaded yet is the file of its permanent
   name, up to the first blank, plus `.geo`, in `SP_SYSTEM` (and so at
   every place of `SP_SYSTEM`, §13a), as `TryOpenLib` did. There are no

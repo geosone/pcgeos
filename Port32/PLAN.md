@@ -415,6 +415,7 @@ The pilot gave a ratio of about 1.9 : 1 for asm code to C. Most of the time goes
 4. Define how upstream is pulled in (P0).
 5. Align the Math pilot with #1239 (location, invocation). Done for the number format: GEOS-80 software float, not `double` (2026-12-05).
 6. GEOS32 on real DOS: **2026-11-11** `vga16` sets VESA modes without the host interface again (desktop at 1024×768 in QEMU, reference run in DOSBox-X too). Open: a run on real hardware, and a check of the kernel fixes in pcgeos-basebox (host interface). Candidates for the showcase issue upstream (draft first, confirm before posting).
+7. **What is left (2026-12-12):** `Port32/Port-Inventory.md` compares the 16-bit reference tree with what Port32 builds: 58 applications, 80 libraries, 27 drivers and 26 keyboard layouts are still missing, some of them obsolete by design (swap, task switchers, coprocessor libraries). It also lists the partial ports (`Port32: no …`) and the proposed order: games base, Impex translators, conview, the dos32 system gaps, networking, Term, the internet apps.
 
 ---
 

@@ -2,7 +2,8 @@
  * gpgeode.c -- the GEOS data of a geode module from its .gp file.
  *
  * Usage:  gpgeode [-o OUT.c] [--rev FILE.rev] [--protocol M.m]
- *		   [-D NAME]... [--res RES.h] [--objs OBJS.h]
+ *		   [-D NAME]... [--notice TEXT] [--local-mk FILE]
+ *		   [--res RES.h] [--objs OBJS.h]
  *		   GEODE.gp [FILE.goc...]
  *
  * Writes the C definition of __geos_module (CInclude/geosmod.h): what
@@ -19,8 +20,15 @@
  * multi-launchable), class, appobj, entry, heapspace, stack,
  * library [noload [fixed]], resource <name> <flags> (RESF_* as glue
  * computes them), export [x as y], publish, skip <n>, skip until <n>,
- * ifdef/ifndef/else/endif.  Ignored: usernotes, platform, ship, exempt,
+ * ifdef/ifndef/else/endif, usernotes.  Ignored: platform, ship, exempt,
  * nosort, incminor, load, rev.
+ *
+ * The copyright notice of the file header (FEA_NOTICE) came from glue's
+ * -N option, which a local.mk gave in LINKFLAGS (the options modules of
+ * the screen savers name their saver there): --notice gives it, else
+ * --local-mk reads the last uncommented "-N" of LINKFLAGS or XLINKFLAGS
+ * from that local.mk, \XX being a hex escape as for glue; glue's default
+ * "Copyright GeoWorks 1991" without either.
  *
  * The protocol comes from --protocol major.minor, else from the first
  * "P major.minor" line of the .rev file (0.0 without one).  The
@@ -77,6 +85,11 @@ typedef struct {
 
 static char	gpName[9], gpExt[5];
 static char	*longname = NULL;
+static char	*usernotes = NULL;
+static char	*notice = NULL;
+
+#define COPYRIGHT_SIZE	32		/* GFH_NOTICE_SIZE */
+#define DEFCOPYRIGHT	"Copyright GeoWorks 1991"	/* glue.h */
 static char	tokenchars[4];
 static long	tokenid = 0;
 static unsigned	attrs = 0;
@@ -99,7 +112,7 @@ Usage(void)
 {
     fprintf(stderr,
 	    "Usage: gpgeode [-o OUT.c] [--rev FILE.rev] [--protocol M.m] "
-	    "[-D NAME]...\n"
+	    "[-D NAME]... [--notice TEXT] [--local-mk FILE]\n"
 	    "               [--res RES.h] [--objs OBJS.h] GEODE.gp "
 	    "[FILE.goc...]\n");
     exit(1);
@@ -164,6 +177,87 @@ Unquote(const char *s)
 	n--;
     }
     return GpStrNDup(s, n);
+}
+
+static int
+HexDigit(int c)
+{
+    if (c >= '0' && c <= '9') {
+	return c - '0';
+    }
+    c = tolower(c);
+    return c >= 'a' && c <= 'f' ? c - 'a' + 10 : 0;
+}
+
+/* the -N argument as glue decodes it: \XX is the character of hex XX */
+static char *
+DecodeNotice(const char *s, size_t n)
+{
+    char *d = GpAlloc(n + 1), *p = d;
+    size_t i = 0;
+
+    while (i < n) {
+	if (s[i] == '\\' && i + 2 < n) {
+	    *p++ = (char) (HexDigit((unsigned char) s[i + 1]) * 16 +
+			   HexDigit((unsigned char) s[i + 2]));
+	    i += 3;
+	} else {
+	    *p++ = s[i++];
+	}
+    }
+    *p = '\0';
+    if (strlen(d) >= COPYRIGHT_SIZE) {
+	fprintf(stderr, "gpgeode: copyright notice is too long: %s\n", d);
+	exit(1);
+    }
+    return d;
+}
+
+/* the last "-N" of an uncommented LINKFLAGS or XLINKFLAGS line of a
+ * local.mk: a quoted argument (the shell's quotes) or one word */
+static char *
+LocalMkNotice(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    char line[1024], *found = NULL;
+
+    if (f == NULL) {
+	return NULL;
+    }
+    while (fgets(line, sizeof(line), f) != NULL) {
+	char *p = line, *q;
+
+	while (*p == ' ' || *p == '\t') {
+	    p++;
+	}
+	if (*p == 'X') {
+	    p++;
+	}
+	if (strncmp(p, "LINKFLAGS", 9) != 0) {
+	    continue;
+	}
+	q = strstr(p + 9, "-N");
+	if (q == NULL || (q[2] != ' ' && q[2] != '\t')) {
+	    continue;
+	}
+	q += 2;
+	while (*q == ' ' || *q == '\t') {
+	    q++;
+	}
+	free(found);
+	if (*q == '"') {
+	    char *e = strchr(q + 1, '"');
+
+	    q++;
+	    found = DecodeNotice(q, e != NULL ? (size_t) (e - q) : strlen(q));
+	} else {
+	    size_t n = strcspn(q, " \t\r\n");
+
+	    found = DecodeNotice(q, n);
+	}
+    }
+    fclose(f);
+    return found;
 }
 
 static long
@@ -469,8 +563,10 @@ Line(const char *kw, char **a, int n)
 	while (count-- > 0) {
 	    AddExport(NULL, NULL, 0);
 	}
-    } else if (strcmp(kw, "usernotes") == 0 ||
-	       strcmp(kw, "platform") == 0 || strcmp(kw, "ship") == 0 ||
+    } else if (strcmp(kw, "usernotes") == 0) {
+	Need(n, 1);
+	usernotes = Unquote(a[0]);
+    } else if (strcmp(kw, "platform") == 0 || strcmp(kw, "ship") == 0 ||
 	       strcmp(kw, "exempt") == 0 || strcmp(kw, "nosort") == 0 ||
 	       strcmp(kw, "incminor") == 0 || strcmp(kw, "load") == 0 ||
 	       strcmp(kw, "rev") == 0) {
@@ -679,6 +775,7 @@ main(int argc, char **argv)
 {
     const char	*out = NULL, *rev = NULL, *resH = NULL, *objsH = NULL;
     const char	*proto = NULL;
+    const char	*localMk = NULL;
     GpList	defines = {NULL, 0, 0};
     GpList	names = {NULL, 0, 0};	/* upper case, in number order */
     GpList	nameCase = {NULL, 0, 0};/* as first written */
@@ -718,6 +815,11 @@ main(int argc, char **argv)
 	    resH = argv[ac++];
 	} else if (strcmp(opt, "--objs") == 0) {
 	    objsH = argv[ac++];
+	} else if (strcmp(opt, "--notice") == 0) {
+	    notice = DecodeNotice(argv[ac], strlen(argv[ac]));
+	    ac++;
+	} else if (strcmp(opt, "--local-mk") == 0) {
+	    localMk = argv[ac++];
 	} else {
 	    Usage();
 	}
@@ -733,6 +835,9 @@ main(int argc, char **argv)
     gpName[0] = gpExt[0] = '\0';
     gpText = GpMustRead(argv[ac]);
     ParseGp(gpText, &defines);
+    if (notice == NULL && localMk != NULL) {
+	notice = LocalMkNotice(localMk);
+    }
 
     /* resource numbers exactly as gpres makes them */
     GpResources(gpText, &found);
@@ -927,8 +1032,16 @@ main(int argc, char **argv)
     fprintf(f, "    __goc_resource_handles,\n");
     fprintf(f, "    %s,\n", driver ? "(const void *) &DriverTable" : "0");
     RevRelease(rev, release);
-    fprintf(f, "    {%ld, %ld, %ld, %ld}\n};\n", release[0], release[1],
+    fprintf(f, "    {%ld, %ld, %ld, %ld},\n    ", release[0], release[1],
 	    release[2], release[3]);
+    CString(f, notice != NULL ? notice : DEFCOPYRIGHT);
+    fprintf(f, ",\n    ");
+    if (usernotes != NULL) {
+	CString(f, usernotes);
+    } else {
+	fprintf(f, "0");
+    }
+    fprintf(f, ",\n    &__geos_module\n};\n");
     if (out != NULL && fclose(f) != 0) {
 	perror(out);
 	return 1;

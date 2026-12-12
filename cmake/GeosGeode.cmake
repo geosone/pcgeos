@@ -105,11 +105,18 @@ function(geos_geode name)
     if(ARG_PROTOCOL)
       list(APPEND rev_args --protocol ${ARG_PROTOCOL})
     endif()
+    # the copyright notice glue had from -N in the local.mk beside the .gp
+    # (FEA_NOTICE, GM_notice)
+    set(mk_dep)
+    if(EXISTS ${gp_dir}/local.mk)
+      list(APPEND rev_args --local-mk ${gp_dir}/local.mk)
+      set(mk_dep ${gp_dir}/local.mk)
+    endif()
     add_custom_command(OUTPUT ${module_c}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${dir}
       COMMAND ${GEOS_GPGEODE} -o ${module_c} ${rev_args} --res ${geode}_res.h
               --objs ${geode}_objs.h ${gp} ${gocs}
-      DEPENDS ${gp} ${gocs} ${rev} ${GEOS_GPGEODE} geos_host_tools
+      DEPENDS ${gp} ${gocs} ${rev} ${mk_dep} ${GEOS_GPGEODE} geos_host_tools
       COMMENT "gpgeode ${geode}"
       VERBATIM)
     set_source_files_properties(${module_c} PROPERTIES

@@ -241,7 +241,8 @@ int main(int argc, char **argv)
 	   V(0), V(1), V(2), V(3), V(4));
     /* 6. the device list */
     step(6);
-    printf("device list: file %u, category %u, vidmem.geo element %u (of "
+    printf("device list: file %u, category %u, \"Memory Video Driver\" "
+	   "element %u (of "
 	   "%u, the first \"%s\")\n", V(0), V(1), V(2), V(3), st->CFTS_text);
     step(7);
     printf("video devices: category %u, %u devices, \"Host Display: "
