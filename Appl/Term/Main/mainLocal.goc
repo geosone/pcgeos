@@ -1,0 +1,775 @@
+/*
+ * mainLocal.goc -- after mainLocal.asm: the Main module's own routines:
+ * the variables set up, the table of the terminals' state machines, the
+ * error counters shown, the settings restored (from the state, else from
+ * the modem's category of the .ini), the port opened, the file
+ * selectors.  Not in the PC build: Telnet, Responder, DBCS.
+ */
+@include "termInt.goh"
+@include <Objects/clipbrd.goh>
+
+@extern object MacroFiles;
+@extern object ChatText;
+@extern object ReadErr;
+@extern object WriteErr;
+@extern object FrameErr;
+@extern object ParityErr;
+@extern object ScriptDisplay;
+@extern object ComList;
+@extern object BaudList;
+@extern object DataList;
+@extern object StopList;
+@extern object ParityList;
+@extern object FlowList;
+@extern object StopRemoteList;
+@extern object StopLocalList;
+@extern object ModemSpeaker;
+@extern object ModemVolume;
+@extern object VideoList;
+@extern object TermList;
+@extern object ModemDial;
+@extern object EchoList;
+@extern object ProtocolBox;
+@extern object SendFileSelector;
+@extern object RecvFileSelector;
+@extern object SaveAsFileSelector;
+@extern object TextRecvFileSelector;
+@extern object TextSendFileSelector;
+
+static const char geoCommDir[] = "COMMACRO";
+static const char modemStr[] = "modem";
+static const char modemKeyStr[] = "modems";
+static const char portStr[] = "port";
+static const char baudStr[] = "baudRate";
+static const char dataStr[] = "wordLength";
+static const char stopStr[] = "stopBits";
+static const char parityStr[] = "parity";
+static const char flowStr[] = "handshake";
+static const char stopRemoteStr[] = "stopRemote";
+static const char stopLocalStr[] = "stopLocal";
+static const char commCategory[] = "geoComm";
+static const char termTypeKey[] = "terminal";
+static const char tonePulseKey[] = "toneDial";
+
+#define FORMAT(bits, mask)	((word) (bits) | ((word) (mask) << 8))
+
+/*
+ * InitTerm: the defaults, the serial driver and thread, the macro
+ * directory, the clipboard notification; TRUE if there is no serial
+ * driver
+ */
+Boolean
+InitTerm(void)
+{
+    useChecksum = TRUE;
+    toneDial = TRUE;
+    halfDuplex = FALSE;
+    systemErr = FALSE;
+    recvProtocol = XMODEM;
+    sendProtocol = XMODEM;
+    modemSpeaker = MODEM_SPEAKER_CARRIER;
+    modemVolume = MODEM_VOLUME_MED;
+    termOptions = LAW_WRAP;
+    dataBits = FORMAT(SL_8BITS << SF_LENGTH_OFFSET, SF_LENGTH);
+    parity = FORMAT(SP_NONE << SF_PARITY_OFFSET, SF_PARITY);
+    stopBits = SBO_ONE;
+    handshake = SFC_SOFTWARE;
+    stopRemote = SMC_RTS;
+    stopLocal = SMS_CTS;
+    if (InitComUse()) {
+	return TRUE;
+    }
+    SetScreenInput();
+    termTable.TTS_numEntries = 0;
+    termTable.TTS_maxEntries = 5;
+    serialPort = NO_PORT;
+    GotoTermDir(SP_PUBLIC_DATA, geoCommDir);
+    diskHandle = FileGetCurrentPath(pathnameBuf, sizeof(pathnameBuf));
+    if (!restoreFromState) {
+	(void) @call MacroFiles::MSG_GEN_PATH_SET(pathnameBuf, diskHandle);
+    }
+    SelectAllText(@ChatText);
+    TermSerialReset();
+    ClipboardAddToNotificationList(ConstructOptr(termProcHandle, 0));
+    return FALSE;
+}
+
+/* InitHandleVars: the process (the resource handles are not kept) */
+void
+InitHandleVars(void)
+{
+    threadHandle = 0;
+    termProcHandle = GeodeGetProcessHandle();
+}
+
+/* ShiftTermEntries: the oldest terminal dropped (not freed) */
+static void
+ShiftTermEntries(void)
+{
+    memmove(&termTable.TTS_terminals[0], &termTable.TTS_terminals[1],
+	    (MAX_TERM_ENTRIES - 1) * sizeof(TermTableEntryStruct));
+    termTable.TTS_numEntries--;
+}
+
+/* UpdateTermTable: the new terminal's state machine added */
+void
+UpdateTermTable(void)
+{
+    TermTableEntryStruct *e;
+
+    if (termTable.TTS_numEntries >= MAX_TERM_ENTRIES) {
+	ShiftTermEntries();
+    }
+    e = &termTable.TTS_terminals[termTable.TTS_numEntries];
+    e->TTE_termType = termType;
+    e->TTE_termHandle = fsmBlockHandle;
+    termTable.TTS_numEntries++;
+}
+
+/* SearchTermTable: TRUE (the carry) if termType's machine is there (used) */
+Boolean
+SearchTermTable(void)
+{
+    byte i;
+
+    for (i = 0; i < termTable.TTS_numEntries; i++) {
+	if (termTable.TTS_terminals[i].TTE_termType == termType) {
+	    fsmBlockHandle = termTable.TTS_terminals[i].TTE_termHandle;
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+void
+DisplayReadErr(void)
+{
+    UpdateDisplayCounter(@ReadErr, numReadErr);
+}
+
+void
+DisplayWriteErr(void)
+{
+    UpdateDisplayCounter(@WriteErr, numWriteErr);
+}
+
+void
+DisplayFrameErr(void)
+{
+    UpdateDisplayCounter(@FrameErr, numFrameErr);
+}
+
+void
+DisplayParityErr(void)
+{
+    UpdateDisplayCounter(@ParityErr, numParityErr);
+}
+
+/* RunScriptFile: the script selected (pathnameBuf) run */
+void
+RunScriptFile(void)
+{
+    ScriptRunFile(pathnameBuf, @ScriptDisplay);
+}
+
+/* GetListExcl: the list's selection; TRUE (the carry) if none */
+static Boolean
+GetListExcl(optr list, word *sel)
+{
+    *sel = @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    return *sel == GIGS_NONE;
+}
+
+static word
+GetListSel(optr list)
+{
+    return @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+}
+
+static word
+GetBooleans(optr list)
+{
+    return @call list::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+}
+
+static void
+SetSel(optr list, word sel)
+{
+    @call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sel, FALSE);
+}
+
+/*
+ * FetchModemFromIni: the modem's name ([modem] modems) in modemNameBuf;
+ * TRUE if there is none
+ */
+static Boolean
+FetchModemFromIni(void)
+{
+    word size;
+
+    if (InitFileReadStringBuffer(modemStr, modemKeyStr, modemNameBuf,
+				 MODEM_CAT_SIZE, &size)) {
+	return TRUE;
+    }
+    return !size;
+}
+
+/*
+ * RestoreComPort: the port of the list (restored), else the modem's
+ * ("COMn") opened; 0 if none (the protocol dialog up)
+ */
+static word
+RestoreComPort(void)
+{
+    word sel, size, port;
+
+    if (!GetListExcl(@ComList, &sel) && !termLazarusing) {
+	return OpenPort(sel - 1);
+    }
+    if (!FetchModemFromIni() &&
+	!InitFileReadStringBuffer(modemNameBuf, portStr, frameErrBuf,
+				  DISP_BUF_SIZE, &size)) {
+	port = (word) ((byte) (frameErrBuf[3] - '0') - 1) << 1;
+	if (port <= SERIAL_COM4) {
+	    SetPortList(port);
+	    return OpenPort(port);
+	}
+    }
+    @call ProtocolBox::MSG_GEN_INTERACTION_INITIATE();
+    return 0;
+}
+
+static const struct {
+    sword	rate;
+    SerialBaud	baud;
+} BaudToConst[] = {
+    { 300, SB_300 }, { 600, SB_600 }, { 1200, SB_1200 }, { 2400, SB_2400 },
+    { 4800, SB_4800 }, { 9600, SB_9600 }, { 14400, SB_14400 },
+    { 19200, SB_19200 }, { 38400, SB_38400 }, { 57600, SB_57600 },
+    /* (115200 in the asm's sword: 0xc200, as the .ini's word reads it) */
+    { (sword) 115200, SB_115200 }
+};
+
+/*
+ * RestoreBaudRate: the list's rate (restored), else the modem's; 0 if
+ * none (the protocol dialog up)
+ */
+static word
+RestoreBaudRate(void)
+{
+    word rate, i;
+
+    if (!restoreFromState || GetListExcl(@BaudList, &rate)) {
+	if (InitFileReadInteger(modemNameBuf, baudStr, &rate)) {
+	    goto noBaud;
+	}
+	for (i = 0; i < sizeof(BaudToConst) / sizeof(BaudToConst[0]); i++) {
+	    if ((sword) rate == BaudToConst[i].rate) {
+		break;
+	    }
+	}
+	if (i == sizeof(BaudToConst) / sizeof(BaudToConst[0])) {
+	    goto noBaud;
+	}
+	rate = BaudToConst[i].baud;
+	SetBaudList(rate);
+    }
+    if (serialBaud != rate) {
+	serialBaud = rate;
+	SetSerialFormat();
+    }
+    return rate;
+noBaud:
+    @call ProtocolBox::MSG_GEN_INTERACTION_INITIATE();
+    return 0;
+}
+
+/* ConvertStopBitsFlags: the StopBitsOption as format bits and mask */
+static word
+ConvertStopBitsFlags(word stop)
+{
+    return stop == SBO_ONE ? FORMAT(0, SF_EXTRA_STOP)
+			   : FORMAT(SF_EXTRA_STOP, SF_EXTRA_STOP);
+}
+
+/*
+ * RepneScasb: the asm's "clr di; repne scasb" over *cx characters: TRUE
+ * (ZF) if c was found (also if *cx is 0: the clr's ZF); *cx and *di past
+ * it
+ */
+static Boolean
+RepneScasb(const char *buf, word *cx, char c, word *di)
+{
+    *di = 0;
+    if (!*cx) {
+	return TRUE;
+    }
+    while (*cx) {
+	(*cx)--;
+	if (buf[(*di)++] == c) {
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/* the modem's setting key, read into a block (downcased); 0 if none */
+static MemHandle
+ReadModemString(const char *key, InitFileCharConvert conv, word *size)
+{
+    MemHandle mh;
+
+    if (InitFileReadStringBlock(modemNameBuf, key, &mh,
+				conv << IFRF_CHAR_CONVERT_OFFSET, size)) {
+	return 0;
+    }
+    return mh;
+}
+
+/* UseIniDataSetting: the modem's word length (8 if none) */
+static word
+UseIniDataSetting(void)
+{
+    word len, cx;
+
+    cx = FORMAT(SL_8BITS << SF_LENGTH_OFFSET, SF_LENGTH);
+    if (!InitFileReadInteger(modemNameBuf, dataStr, &len)) {
+	if (len == 5) {
+	    cx = FORMAT(SL_5BITS << SF_LENGTH_OFFSET, SF_LENGTH);
+	} else if (len == 6) {
+	    cx = FORMAT(SL_6BITS << SF_LENGTH_OFFSET, SF_LENGTH);
+	} else if (len == 7) {
+	    cx = FORMAT(SL_7BITS << SF_LENGTH_OFFSET, SF_LENGTH);
+	}
+    }
+    SetSel(@DataList, cx);
+    TermAdjustUserFormat(cx);
+    return cx;
+}
+
+/* UseIniStopSetting: the modem's stop bits ("1.5", "2", else 1) */
+static word
+UseIniStopSetting(void)
+{
+    MemHandle mh;
+    word size, cx, di, stop = SBO_ONE;
+    const char *p;
+
+    if ((mh = ReadModemString(stopStr, IFCC_INTACT, &size)) != 0) {
+	p = MemLock(mh);
+	cx = size;
+	if (RepneScasb(p, &cx, '.', &di)) {
+	    stop = SBO_ONEANDHALF;
+	} else {
+	    cx = size;
+	    if (RepneScasb(p, &cx, '2', &di)) {
+		stop = SBO_TWO;
+	    }
+	}
+	MemFree(mh);
+    }
+    SetSel(@StopList, stop);
+    return ConvertStopBitsFlags(stop);
+}
+
+/* UseIniParitySetting: the modem's parity (odd, even, space, mark, none) */
+static word
+UseIniParitySetting(void)
+{
+    static const struct {
+	char c;
+	byte parity;
+    } chars[] = {
+	{ 'd', SP_ODD }, { 'v', SP_EVEN }, { 's', SP_SPACE }, { 'm', SP_MARK }
+    };
+    MemHandle mh;
+    word size, cx, di, i;
+    word par = FORMAT(SP_NONE << SF_PARITY_OFFSET, SF_PARITY);
+    const char *p;
+
+    if ((mh = ReadModemString(parityStr, IFCC_DOWNCASE, &size)) != 0) {
+	p = MemLock(mh);
+	cx = size;
+	for (i = 0; i < 4; i++) {
+	    cx = size;
+	    if (RepneScasb(p, &cx, chars[i].c, &di)) {
+		par = FORMAT(chars[i].parity << SF_PARITY_OFFSET, SF_PARITY);
+		break;
+	    }
+	}
+	MemFree(mh);
+    }
+    SetSel(@ParityList, par);
+    return par;
+}
+
+static void
+SetFlowListState(word entry)
+{
+    @call FlowList::MSG_GEN_BOOLEAN_GROUP_SET_BOOLEAN_STATE(entry, TRUE);
+}
+
+/*
+ * UseIniFlowSetting: the modem's handshake ("none", "hardware",
+ * "software"; software if none) in the list; the flow control
+ */
+static word
+UseIniFlowSetting(void)
+{
+    MemHandle mh;
+    word size, cx, di, flow = SFC_SOFTWARE;
+    const char *p;
+
+    if ((mh = ReadModemString(flowStr, IFCC_DOWNCASE, &size)) != 0) {
+	flow = 0;
+	p = MemLock(mh);
+	cx = size;
+	if (!RepneScasb(p, &cx, 'n', &di)) {
+	    cx = size;
+	    if (RepneScasb(p, &cx, 'h', &di)) {
+		flow |= SFC_HARDWARE;
+	    }
+	    cx = size;
+	    if (RepneScasb(p, &cx, 's', &di)) {
+		flow |= SFC_SOFTWARE;
+	    }
+	}
+	MemFree(mh);
+    }
+    if (!flow) {
+	SetFlowListState(FFB_NONE);
+	TermSetUserFlow(FFB_NONE, FFB_NONE);
+	return flow;
+    }
+    TermSetUserFlow(FFB_NONE, FFB_NONE);
+    if (flow & SFC_SOFTWARE) {
+	SetFlowListState(SFC_SOFTWARE);
+	TermSetUserFlow(SFC_SOFTWARE, SFC_SOFTWARE);
+    }
+    if (flow & SFC_HARDWARE) {
+	SetFlowListState(SFC_HARDWARE);
+	TermSetUserFlow(SFC_HARDWARE, SFC_HARDWARE);
+    }
+    return flow;
+}
+
+static void
+SetStopLocalListEntry(word entry)
+{
+    @call StopLocalList::MSG_GEN_BOOLEAN_GROUP_SET_BOOLEAN_STATE(entry, TRUE);
+}
+
+static void
+ClearHardwareSettings(void)
+{
+    @call StopRemoteList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(0, 0);
+    @call StopLocalList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(0, 0);
+}
+
+/*
+ * UseIniHardwareFlowSetting: the modem's stopRemote (DTR, RTS; RTS if
+ * none) and stopLocal (DSR, DCD, CTS; CTS if none) in the lists
+ */
+static void
+UseIniHardwareFlowSetting(void)
+{
+    MemHandle mh;
+    word size, cx, di;
+    Boolean dtr = FALSE, found;
+    const char *p;
+
+    ClearHardwareSettings();
+    if ((mh = ReadModemString(stopRemoteStr, IFCC_DOWNCASE, &size)) != 0) {
+	p = MemLock(mh);
+	cx = size;
+	if (RepneScasb(p, &cx, 'd', &di)) {
+	    SetStopRemoteListEntry(SMC_DTR);
+	    dtr = TRUE;
+	}
+	cx = size;
+	found = RepneScasb(p, &cx, 's', &di);
+	MemFree(mh);
+	if (found || !dtr) {
+	    SetStopRemoteListEntry(SMC_RTS);
+	}
+    } else {
+	SetStopRemoteListEntry(SMC_RTS);
+    }
+    if ((mh = ReadModemString(stopLocalStr, IFCC_DOWNCASE, &size)) != 0) {
+	p = MemLock(mh);
+	cx = size;
+	if (RepneScasb(p, &cx, 'r', &di)) {
+	    SetStopLocalListEntry(SMS_DSR);
+	}
+	cx = size;
+	/* (the asm did not restore cx after this search) */
+	if (RepneScasb(p, &cx, 'd', &di) && p[di] == 'c') {
+	    SetStopLocalListEntry(SMS_DCD);
+	}
+	found = RepneScasb(p, &cx, 't', &di);
+	MemFree(mh);
+	if (!found) {
+	    return;
+	}
+    }
+    SetStopLocalListEntry(SMS_CTS);
+}
+
+/*
+ * RestoreDataFormat: the data bits, stop bits and parity of the lists
+ * (restored), else the modem's, set
+ */
+static void
+RestoreDataFormat(void)
+{
+    word cx, dx;
+
+    if (!restoreFromState || GetListExcl(@DataList, &dataBits)) {
+	cx = UseIniDataSetting();
+    } else {
+	cx = dataBits;
+    }
+    dx = cx;
+    if (restoreFromState) {
+	stopBits = GetListSel(@StopList);
+	cx = ConvertStopBitsFlags(stopBits);
+    } else {
+	cx = UseIniStopSetting();
+    }
+    dx |= cx;
+    if (!restoreFromState || GetListExcl(@ParityList, &parity)) {
+	cx = UseIniParitySetting();
+    } else {
+	cx = parity;
+    }
+    cx |= dx;
+    AdjustSerialFormat((byte) cx, (byte) (cx >> 8));
+}
+
+/* GetFlowSettings: the flow control of the list */
+word
+GetFlowSettings(void)
+{
+    word dx = 0;
+
+    if (@call FlowList::MSG_GEN_BOOLEAN_GROUP_IS_BOOLEAN_SELECTED(FFB_NONE)) {
+	return dx;
+    }
+    if (@call FlowList::MSG_GEN_BOOLEAN_GROUP_IS_BOOLEAN_SELECTED(
+							SFC_HARDWARE)) {
+	dx = SFC_HARDWARE;
+    }
+    if (@call FlowList::MSG_GEN_BOOLEAN_GROUP_IS_BOOLEAN_SELECTED(
+							SFC_SOFTWARE)) {
+	dx |= SFC_SOFTWARE;
+    }
+    return dx;
+}
+
+static void
+RestoreFlowControl(void)
+{
+    word flow;
+
+    if (restoreFromState) {
+	flow = GetFlowSettings();
+    } else {
+	UseIniHardwareFlowSetting();
+	flow = UseIniFlowSetting();
+    }
+    (void) TermSerialSetFlowControl(flow);
+}
+
+/* RestoreTermType: the list's terminal (restored), else the .ini's */
+static void
+RestoreTermType(void)
+{
+    word term = VT100, sel;
+
+    if (restoreFromState == BB_TRUE) {
+	if (!GetListExcl(@TermList, &sel)) {
+	    term = sel;
+	}
+    } else if (!InitFileReadInteger(commCategory, termTypeKey, &sel) &&
+	       (byte) sel < TVI950 + 1) {
+	term = (byte) sel;
+    }
+    @call ConstructOptr(termProcHandle, 0)::MSG_TERM_SET_TERMINAL(term, 1, 0);
+}
+
+/* RestoreTonePulse: the list's (restored), else the modem's (tone) */
+static void
+RestoreTonePulse(void)
+{
+    Boolean tone;
+    word sel = TRUE;
+
+    if (restoreFromState != BB_TRUE && !FetchModemFromIni()) {
+	if (!InitFileReadBoolean(modemNameBuf, tonePulseKey, &tone)) {
+	    sel = (word) tone;
+	}
+    } else if (!GetListExcl(@ModemDial, &sel)) {
+	;
+    } else {
+	sel = TRUE;
+    }
+    toneDial = (byte) sel;
+    SetSel(@ModemDial, sel);
+}
+
+static void
+RestoreDuplex(void)
+{
+    word sel;
+
+    (void) GetListExcl(@EchoList, &sel);
+    halfDuplex = (byte) sel;
+}
+
+/*
+ * RestoreState: the settings (of the state or the .ini) applied, the
+ * port opened
+ */
+void
+RestoreState(void)
+{
+    DriverRegs r;
+
+    InitFileSelectPath();
+    RestoreTonePulse();
+    RestoreTermType();
+    RestoreDuplex();
+    if (!RestoreComPort()) {
+	return;
+    }
+    EnablePortStuff();
+    if (!RestoreBaudRate()) {
+	return;
+    }
+    RestoreDataFormat();
+    RestoreFlowControl();
+    modemSpeaker = GetListSel(@ModemSpeaker);
+    modemVolume = GetListSel(@ModemVolume);
+    termOptions = GetBooleans(@VideoList);
+    dataBits = GetListSel(@DataList);
+    parity = GetListSel(@ParityList);
+    stopBits = GetListSel(@StopList);
+    handshake = GetBooleans(@FlowList);
+    stopRemote = GetBooleans(@StopRemoteList);
+    stopLocal = GetBooleans(@StopLocalList);
+    if (serialFlowCtrl & SFC_SOFTWARE) {
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = STREAM_BLOCK;
+	r.DR_bx = serialPort;
+	r.DR_cx = CHAR_XON;
+	(void) CallSer(DR_STREAM_WRITE_BYTE, &r);
+    }
+}
+
+/*
+ * OpenPort: the port opened; 1, or 0 if it could not be (the error
+ * shown, the port items disabled)
+ */
+word
+OpenPort(word port)
+{
+    char name[2];
+    word err;
+
+    serialPort = port;
+    if (!(err = OpenComPort())) {
+	EnablePortStuff();
+	return 1;
+    }
+    @call ComList::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+    name[0] = (char) ('1' + (port >> 1));
+    name[1] = 0;
+    (void) DisplayErrorMessage(err == STREAM_NO_DEVICE
+			       ? ERR_COM_MISSING : ERR_COM_OPEN, name,
+			       NullOptr);
+    serialPort = NO_PORT;
+    DisablePortStuff();
+    return 0;
+}
+
+/*
+ * CheckFileSelect: TRUE (the carry) unless a file was opened in the
+ * selector; else its directory current, its name in pathnameBuf
+ */
+Boolean
+CheckFileSelect(optr fs, word entryFlags)
+{
+    DiskHandle disk;
+
+    if (!(entryFlags & GFSEF_OPEN) ||
+	GFS_GET_ENTRY_TYPE(entryFlags) != GFSET_FILE) {
+	return TRUE;
+    }
+    if (@call fs::MSG_GEN_PATH_GET(pathnameBuf, sizeof(pathnameBuf))) {
+	return TRUE;
+    }
+    disk = @call fs::MSG_GEN_PATH_GET_DISK_HANDLE();
+    (void) FileSetCurrentPath(disk, pathnameBuf);
+    (void) @call fs::MSG_GEN_FILE_SELECTOR_GET_SELECTION(pathnameBuf);
+    return FALSE;
+}
+
+/* InitFileSelectPath: the file selectors in SP_DOCUMENT (not restored) */
+void
+InitFileSelectPath(void)
+{
+    if (restoreFromState == BB_TRUE) {
+	return;
+    }
+    FileSetStandardPath(SP_DOCUMENT);
+    diskHandle = FileGetCurrentPath(pathnameBuf, sizeof(pathnameBuf));
+    (void) @call SendFileSelector::MSG_GEN_PATH_SET(pathnameBuf, diskHandle);
+    (void) @call RecvFileSelector::MSG_GEN_PATH_SET(pathnameBuf, diskHandle);
+    (void) @call SaveAsFileSelector::MSG_GEN_PATH_SET(pathnameBuf,
+						      diskHandle);
+    (void) @call TextRecvFileSelector::MSG_GEN_PATH_SET(pathnameBuf,
+							diskHandle);
+    (void) @call TextSendFileSelector::MSG_GEN_PATH_SET(pathnameBuf,
+							diskHandle);
+}
+
+/* TermFileRecvStart: a receive started; TRUE if not (on line only) */
+Boolean
+TermFileRecvStart(void)
+{
+    if (termStatus != ON_LINE) {
+	return TRUE;
+    }
+    if (!FileRecvStart()) {
+	return FALSE;
+    }
+    SetScreenInput();
+    return TRUE;
+}
+
+void
+EnablePortStuff(void)
+{
+    EnableFileTransfer();
+    EnableModemCmd();
+    EnableEditAndDial();
+}
+
+void
+DisablePortStuff(void)
+{
+    DisableFileTransfer();
+    DisableModemCmd();
+    DisableEditAndDial();
+}
+
+/* CheckPhoneNumber: TRUE if the text object has a number */
+Boolean
+CheckPhoneNumber(optr text)
+{
+    MemHandle mh = @call text::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+    word len = (word) @call text::MSG_VIS_TEXT_GET_TEXT_SIZE();
+
+    MemFree(mh);
+    return len != 0;
+}

@@ -1,0 +1,196 @@
+/*
+ * termtest.goc -- the driver of the app.term test
+ * (Port32/Tests/Appl/test_term.c): a process of its own that sends
+ * GeoComm's objects (Appl/Term, the application of "[ui]
+ * execOnStartup") what the user would and reads its screen buffer back
+ * (the screen object's SI_screenHandle: lines of LINE_LENGTH bytes),
+ * as clktest.goc does the Clock's.  The far end of the serial line (a
+ * pseudo terminal of the host as COM1) is the test's.  The checks made
+ * here count in tmtState, the test prints them.
+ */
+@include "termInt.goh"
+#include "term32_res.h"
+#include "term32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	TMTS_process;
+    word	TMTS_attached;
+    word	TMTS_checks, TMTS_fails, TMTS_failLine;
+    word	TMTS_failLines[32];
+    word	TMTS_vals[16];		/* of the last step, to print */
+    char	TMTS_line[MAX_LINE_CHARS + 1];	/* the cursor's line */
+} TMTState;
+
+TMTState tmtState;
+
+#define CHECK(c) \
+    do { tmtState.TMTS_checks++; if (!(c)) { \
+	if (tmtState.TMTS_fails < 32) \
+	    tmtState.TMTS_failLines[tmtState.TMTS_fails] = __LINE__; \
+	tmtState.TMTS_fails++; \
+	if (!tmtState.TMTS_failLine) tmtState.TMTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(tmtState.TMTS_vals[i] = (word) (v))
+
+@class TMTProcessClass, GenProcessClass;
+    @message void MSG_TMT_STEP(word step);
+@endc
+@classdecl TMTProcessClass, neverSaved;
+
+/* GeoComm's geode */
+static GeodeHandle tm;
+
+/* an object of GeoComm's by its name in termui.ui */
+#define TM(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(tm, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method TMTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    tmtState.TMTS_process = GeodeGetProcessHandle();
+    tmtState.TMTS_attached++;
+}
+
+/* o built by the specific UI and on the screen */
+static Boolean
+Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* GeoComm's queues worked off: its UI thread, its process thread */
+static void
+Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call TM(MyApp)::MSG_GEN_APPLICATION_GET_STATE();
+	@call ConstructOptr(tm, 0)::MSG_META_DUMMY();
+	TimerSleep(2);
+    }
+}
+
+/*
+ * the screen: in vals from i: the cursor's line and column, whether
+ * there is a buffer, the characters on the buffer's first line; the
+ * cursor's line in TMTS_line (trailing blanks dropped)
+ */
+static void
+ScreenVals(word i)
+{
+    optr o = TM(screenObject);
+    ScreenInstance *s;
+    MemHandle buf;
+    word line, col, n;
+    const byte *p;
+
+    ObjLockObjBlock(OptrToHandle(o));
+    s = (ScreenInstance *) ObjDerefVis(o);
+    buf = s->SI_screenHandle;
+    line = s->SI_curLine;
+    col = s->SI_curChar;
+    MemUnlock(OptrToHandle(o));
+    VAL(i, line);
+    VAL(i + 1, col);
+    VAL(i + 2, buf != 0);
+    memset(tmtState.TMTS_line, 0, sizeof(tmtState.TMTS_line));
+    if (!buf) {
+	return;
+    }
+    p = (const byte *) MemLock(buf) + (byte) line * LINE_LENGTH;
+    for (n = 0; n < MAX_LINE_CHARS; n++) {
+	tmtState.TMTS_line[n] = p[n] >= ' ' ? (char) p[n] : ' ';
+    }
+    /* the characters (not blanks) on the buffer's first line */
+    p = (const byte *) MemDeref(buf);
+    for (n = 0; n < MAX_LINE_CHARS; n++) {
+	if (p[n] > ' ') {
+	    tmtState.TMTS_vals[i + 3]++;
+	}
+    }
+    MemUnlock(buf);
+    while (n && tmtState.TMTS_line[n - 1] == ' ') {
+	tmtState.TMTS_line[--n] = 0;
+    }
+}
+
+@method TMTProcessClass, MSG_TMT_STEP
+{
+    memset(tmtState.TMTS_vals, 0, sizeof(tmtState.TMTS_vals));
+    if (!tm)
+	tm = GeodeFind("term    ", GEODE_NAME_SIZE, 0, 0);
+    if (!tm)
+	return;
+    switch (step) {
+    case 1:
+	/* up: the primary, the screen with its buffer */
+	Sync();
+	VAL(0, Realized(TM(TermPrimary)));
+	ScreenVals(1);
+	break;
+    case 2:
+	/* what came in shown (the test wrote it to the line) */
+	Sync();
+	ScreenVals(0);
+	break;
+    case 3:
+	/* a key typed: to the line (the test reads it there) */
+	@call TM(screenObject)::MSG_META_KBD_CHAR('a', CF_FIRST_PRESS, 0);
+	@call TM(screenObject)::MSG_META_KBD_CHAR('a', CF_RELEASE, 0);
+	Sync();
+	break;
+    case 4:
+	/* quit */
+	@send TM(MyApp)::MSG_META_QUIT();
+	break;
+    case 5:
+	/*
+	 * an XMODEM receive: the file's name typed (DOCUMENT, the
+	 * selector's folder), the trigger (the test sends)
+	 */
+	@call TM(RecvTextEdit)::MSG_VIS_TEXT_REPLACE_ALL_PTR("recv.bin", 0);
+	@send ConstructOptr(tm, 0)::MSG_XMODEM_RECV_START();
+	Sync();
+	break;
+    case 6:
+	/*
+	 * an XMODEM send: the box up, send.txt selected in it, the
+	 * trigger (the test receives)
+	 */
+	@call TM(SendXmodemBox)::MSG_GEN_INTERACTION_INITIATE();
+	Sync();
+	VAL(0, @call TM(SendFileSelector)::
+	    MSG_GEN_FILE_SELECTOR_SET_SELECTION("send.txt"));
+	Sync();
+	@send ConstructOptr(tm, 0)::MSG_XMODEM_SEND_START();
+	Sync();
+	break;
+    case 7:
+	/* the transfers' boxes down again */
+	Sync();
+	VAL(0, Realized(TM(RecvStatusSummons)));
+	VAL(1, Realized(TM(SendStatusSummons)));
+	VAL(2, Realized(TM(SendXmodemBox)));
+	break;
+    }
+}
+
+/* the test's entry: run a step on the driver's thread */
+void
+TMTStep(word step)
+{
+    @call ConstructOptr(tmtState.TMTS_process, 0)::MSG_TMT_STEP(step);
+}

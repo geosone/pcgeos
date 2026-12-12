@@ -1,0 +1,177 @@
+/*
+ * fsmMain.goc -- after fsmMain.asm: the FSM's interface: made
+ * (FSMCreate), its tables built from a termcap file (FSMParseDesc,
+ * FSMAugmentDesc), characters parsed (FSMParseString), freed
+ * (FSMDestroy).  fsmBlockHandle is the FSM's block (the asm's es:
+ * fsmBlockHandle).
+ */
+@include "termInt.goh"
+@include "FSM/fsmInt.goh"
+
+/* FSMCreate: a new FSM block (its handle) */
+MemHandle
+FSMCreate(void)
+{
+    MemHandle mh = MemAlloc(sizeof(FSMBlockHeader), HF_DYNAMIC,
+			    HAF_STANDARD_NO_ERR);
+
+    FSMInit();
+    return mh;
+}
+
+/*
+ * FSMAugmentDesc: the sequences of the termcap file (size bytes at desc)
+ * added to the tables; the FSM block locked
+ */
+void
+FSMAugmentDesc(const char *desc, word size)
+{
+    const char *si = desc;
+    byte token;
+    byte *matchPtr;
+    word bytesLeft, numEntries;
+    int r;
+
+    fileHead = si;
+    fileEnd = si + size;
+    StripHeader(&si);
+    ProcessFlags(&si);
+    fileHead = si;
+    for (;;) {
+	addToken = TRUE;
+	reuseAD = FALSE;
+	r = GetNextToken(&token);
+	if (r < 0) {
+	    break;
+	}
+	if (r > 0) {
+	    SetExternalFunc(&si, token);
+	    continue;
+	}
+	if (addToken == FALSE) {
+	    continue;
+	}
+	if (SearchCurTable(token, &matchPtr, &bytesLeft, &numEntries)) {
+	    (void) DoTokenAction(token, matchPtr, bytesLeft, numEntries);
+	} else {
+	    (void) SetNextState(token);
+	}
+    }
+}
+
+/* FSMParseDesc: the FSM's tables made from the termcap file */
+void
+FSMParseDesc(const char *desc, word size)
+{
+    FSMBlockHeader *hdr;
+    ActionDescStruct *act;
+    ChunkHandle ch;
+    byte *st;
+    SavedStateHeader *ssh;
+
+    (void) MemLock(fsmBlockHandle);
+    LMemInitHeap(fsmBlockHandle, LMEM_TYPE_GENERAL, 0,
+		 sizeof(FSMBlockHeader), INIT_FSM_STATES, INIT_FSM_SIZE);
+    ch = LMemAlloc(fsmBlockHandle, ACTION_BLOCK_SIZE);
+    FSMHeader()->FSM_actionHandle = ch;
+    act = (ActionDescStruct *) FSMChunk(ch);
+    act->AD_functionDesc.FD_internalFunc = NO_FUNC;
+    act->AD_functionDesc.FD_externalFunc = NO_FUNC;
+    curACoffset = 0;
+    maxACsize = ACTION_BLOCK_SIZE - (ACTION_DESC_SIZE * 2);
+
+    ch = LMemAlloc(fsmBlockHandle, INIT_LOCAL_STATE_SIZE);
+    hdr = FSMHeader();
+    hdr->FSM_groundHandle = ch;
+    hdr->FSM_curHandle = ch;
+    st = FSMChunk(ch);
+    st[0] = 0;
+    st[1] = INIT_TABLE_ENTRIES;
+    st[2] = st[3] = 0xff;		/* NULL_ACTION */
+    st[CHAR_TABLE_OFFSET] = 0;
+
+    ch = LMemAlloc(fsmBlockHandle, INIT_SAVED_STATE_SIZE);
+    FSMHeader()->FSM_savedStateHandle = ch;
+    ssh = (SavedStateHeader *) FSMChunk(ch);
+    ssh->SSH_numEntries = 0;
+    ssh->SSH_maxEntries = INIT_NUM_SAVED_STATES;
+    FSMHeader()->FSM_status = 0;
+
+    FSMAugmentDesc(desc, size);
+    MemUnlock(fsmBlockHandle);
+    FSMParseStrInit();
+}
+
+/*
+ * FSMParseString: the characters from the port parsed (in place: mapped
+ * and converted to GEOS characters first): the control sequences call
+ * the screen functions, the other characters go to the screen object
+ */
+void
+FSMParseString(char *buf, word count)
+{
+    char *si = buf;
+    byte *matchPtr;
+    word bytesLeft, numEntries;
+    FSMBlockHeader *hdr;
+
+    if (!count) {
+	return;
+    }
+    InputMapBuffer(buf, count);
+    if (count != 1 || (byte) *buf >= MIN_MAP_CHAR) {
+	LocalCodePageToGeos(buf, count, bbsCP, MAPPING_DEFAULT_CHAR);
+    }
+    fileHead = buf;
+    fileEnd = buf + count;
+    unParseStart = buf;
+    unParseBufHead = buf;
+    unParseNum = 0;
+    unParseBufNum = 0;
+    numParseChars = 0;
+    (void) MemLock(fsmBlockHandle);
+    fsmLocked = TRUE;
+
+    do {
+	byte ch = (byte) *si;
+
+	CheckFSMState(ch);
+	if (SearchCurTable(ch, &matchPtr, &bytesLeft, &numEntries)) {
+	    if (inParse == FALSE) {
+		inParse = TRUE;
+		numParseChars = 0;
+	    }
+	    numParseChars++;
+	    if (DoTokenAction(ch, matchPtr, bytesLeft, numEntries)) {
+		si++;
+		continue;
+	    }
+	    unParseStart += numParseChars;
+	} else {
+	    unParseNum++;
+	    if (inParse == BB_TRUE) {
+		unParseNum += numParseChars;
+	    }
+	}
+	inParse = FALSE;
+	numParseChars = 0;
+	hdr = FSMHeader();
+	hdr->FSM_curHandle = hdr->FSM_groundHandle;
+	argNum = 0;
+	si++;
+    } while (si < fileEnd);
+
+    StoreUnParsedChars();
+    if ((sword) unParseBufNum > 0) {
+	UpdateScreen();
+    }
+    MemUnlock(fsmBlockHandle);
+    fsmLocked = FALSE;
+}
+
+/* FSMDestroy: the FSM block freed */
+void
+FSMDestroy(MemHandle fsm)
+{
+    MemFree(fsm);
+}

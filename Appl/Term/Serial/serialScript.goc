@@ -1,0 +1,224 @@
+/*
+ * serialScript.goc -- after serialScript.asm: the serial thread while a
+ * script runs: the input suspended, or scanned a line at a time for the
+ * script's MATCH strings (PROMPT), or only shown (PAUSE).
+ */
+@include "termInt.goh"
+@include "Serial/serialInt.goh"
+
+/* MSG_SERIAL_ENTER_SCRIPT_MODE: the input to ScriptInput, suspended */
+@extern method SerialReaderClass, MSG_SERIAL_ENTER_SCRIPT_MODE
+{
+    restartFlag = FALSE;
+    inputLineTooLong = FALSE;
+    inputHead = inputLine;
+    ThreadPSem(inputDirectionSem);
+    termStatus = IN_SCRIPT;
+    inputRoutine = ScriptInput;
+    ThreadVSem(inputDirectionSem);
+    serialThreadMode = STM_SCRIPT_SUSPEND;
+}
+
+@extern method SerialReaderClass, MSG_SERIAL_ENTER_SCRIPT_SUSPEND_MODE
+{
+    serialThreadMode = STM_SCRIPT_SUSPEND;
+}
+
+/* MSG_SERIAL_EXIT_SCRIPT_MODE: the input to the screen again */
+@extern method SerialReaderClass, MSG_SERIAL_EXIT_SCRIPT_MODE
+{
+    serialThreadMode = STM_NORMAL;
+    ThreadPSem(inputDirectionSem);
+    termStatus = ON_LINE;
+    inputRoutine = ParseInput;
+    ThreadVSem(inputDirectionSem);
+    SerialFinishReadingData();
+}
+
+@extern method SerialReaderClass, MSG_SERIAL_ENTER_SCRIPT_PROMPT_MODE
+{
+    serialThreadMode = STM_SCRIPT_PROMPT;
+    SerialFinishReadingData();
+}
+
+@extern method SerialReaderClass, MSG_SERIAL_ENTER_SCRIPT_PAUSE_MODE
+{
+    serialThreadMode = STM_SCRIPT_PAUSE;
+    SerialFinishReadingData();
+}
+
+/*
+ * GetInput: the next characters of auxBuf (to a CR, at most what fits)
+ * added to inputLine; where they were and how many
+ */
+static word
+GetInput(char **start)
+{
+    Boolean full = FALSE;
+    word room = (word) (inputLine + MAX_LINE_CHARS - 1 - inputHead);
+    word cx = auxNumChars;
+    char *si = auxHead;
+    char *cr;
+
+    if ((sword) cx > (sword) room) {
+	cx = room;
+	full = TRUE;
+    }
+    cr = memchr(si, CHAR_CR, cx);
+    if (cr) {
+	cx = (word) (cr - si) + 1;
+	resetInput = TRUE;
+	if (inputLineTooLong == BB_TRUE) {
+	    inputLineTooLong = FALSE;
+	} else {
+	    checkInputLineForMatch = TRUE;
+	}
+    } else if (!full) {
+	checkInputLineForMatch = TRUE;
+    } else {
+	resetInput = TRUE;
+	if (inputLineTooLong != BB_TRUE) {
+	    inputLineTooLong = TRUE;
+	    checkInputLineForMatch = TRUE;
+	}
+    }
+    memcpy(inputHead, si, cx);
+    auxHead = si + cx;
+    auxNumChars -= cx;
+    inputHead += cx;
+    *inputHead = 0;
+    *start = si;
+    return cx;
+}
+
+/*
+ * StringSearch: the string at *str (to term or a CR) looked for in the
+ * count characters at buf; FALSE (no carry) if found, *str then at its
+ * end
+ */
+Boolean
+StringSearch(const char **str, const char *buf, word count, char term)
+{
+    const char *si = *str, *start = si, *di = buf, *end = buf + count;
+    char al;
+
+    for (;;) {
+	al = *si;
+	if (al == term || al == CHAR_CR) {
+	    *str = si;
+	    return FALSE;
+	}
+	for (;;) {
+	    if (al == *di) {
+		di++;
+		si++;
+		break;
+	    }
+	    if (si != start) {
+		di -= si - start;
+		si = start;
+		al = *si;
+	    }
+	    di++;
+	    if (di >= end) {
+		*str = si;
+		return TRUE;
+	    }
+	}
+    }
+}
+
+/*
+ * CheckMatch: the MATCH string in inputLine; its data (past the string's
+ * NUL and the size byte), NULL if none
+ */
+static const char *
+CheckMatch(void)
+{
+    const char *si = matchTable;
+
+    if (si == matchTableHead) {
+	return NULL;
+    }
+    for (;;) {
+	if (!StringSearch(&si, inputLine, (word) (inputHead - inputLine), 0)) {
+	    return si + MATCH_INFO_OFFSET;
+	}
+	do {
+	    si++;
+	} while (*si);
+	si++;
+	si += (byte) *si;
+	if (si == matchTableHead) {
+	    return NULL;
+	}
+    }
+}
+
+/* CheckInput: on a match, its GOTO's label (restartFlag set) */
+static word
+CheckInput(void)
+{
+    const char *data = CheckMatch();
+    word label;
+
+    if (!data) {
+	return 0;
+    }
+    memcpy(&label, data, sizeof(label));
+    restartFlag = TRUE;
+    resetInput = TRUE;
+    return label;
+}
+
+/* SerialRestartScriptUsingGoto: the script on at the MATCH's label */
+static void
+SerialRestartScriptUsingGoto(word label)
+{
+    matchTableHead = matchTable;
+    serialThreadMode = STM_SCRIPT_SUSPEND;
+    @call ConstructOptr(termProcHandle, 0)::
+	MSG_TERM_FOUND_MATCH_CONTINUE_SCRIPT(label);
+}
+
+/*
+ * ScriptInput: the input routine while a script runs: shown, and while
+ * it waits for a MATCH (STM_SCRIPT_PROMPT) looked at a line at a time;
+ * the characters not used (left when a MATCH restarts the script)
+ */
+word
+ScriptInput(char *buf, word count)
+{
+    char *si = auxHead;
+    word cx = auxNumChars;
+    word label = 0;
+
+    (void) buf;
+    (void) count;
+    if (serialThreadMode != STM_SCRIPT_PROMPT) {
+	auxNumChars = 0;
+	FSMParseString(si, cx);
+	return auxNumChars;
+    }
+    for (;;) {
+	cx = GetInput(&si);
+	if (checkInputLineForMatch) {
+	    label = CheckInput();
+	    checkInputLineForMatch = FALSE;
+	}
+	if (resetInput) {
+	    inputHead = inputLine;
+	    resetInput = FALSE;
+	}
+	FSMParseString(si, cx);
+	if (restartFlag) {
+	    restartFlag = FALSE;
+	    SerialRestartScriptUsingGoto(label);
+	    break;
+	}
+	if (!auxNumChars) {
+	    break;
+	}
+    }
+    return auxNumChars;
+}

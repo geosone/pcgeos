@@ -1,0 +1,1648 @@
+/*
+ * screenMain.goc -- after screenMain.asm: ScreenClass's methods: the
+ * screen functions the FSM calls (the arguments in args: the asm's ch
+ * in the high byte, cl in the low one), the characters to draw
+ * (MSG_SCR_DATA), the keyboard, the mouse (selection, quick transfer),
+ * the clipboard, the focus and the view.  The routines are in
+ * screenLocal.goc.  Not in the PC build: the FEP, the special keys
+ * (_SPECIAL_KEY), the character sets (_CHAR_SET), the clean capture
+ * (_CAPTURE_CLEAN_TEXT), the clear of the scroll buffer
+ * (_CLEAR_SCR_BUF).
+ */
+@include "termInt.goh"
+@include "Screen/screenInt.goh"
+
+@extern object TermView;
+@extern object TermPrimary;
+@extern object MyApp;
+@extern object WinLinesRange;
+@extern object SaveAsFileSelector;
+@extern object SaveAsTextEdit;
+@extern chunk keyCharErr;
+@extern chunk pasteErr;
+
+#define ARG_CH(a)	((byte) ((a) >> 8))
+#define ARG_CL(a)	((byte) (a))
+
+/* the asm's CGA_DISPLAY_TYPE (win.def) */
+#define TERM_CGA_DISPLAY_TYPE \
+    ((DS_TINY << DT_DISP_SIZE_OFFSET) | \
+     (DAR_VERY_SQUISHED << DT_DISP_ASPECT_RATIO_OFFSET) | \
+     (DC_GRAY_1 << DT_DISP_CLASS_OFFSET))
+
+/* SendSerialThread: a message to the serial thread */
+
+static void
+LockScr(ScreenInstance *s)
+{
+    s->SI_screenBuf = MemLock(s->SI_screenHandle);
+}
+
+static void
+UnlockScr(ScreenInstance *s)
+{
+    MemUnlock(s->SI_screenHandle);
+}
+
+/* ScreenResetInitialValues: the instance data as the object had it */
+static void
+ScreenResetInitialValues(ScreenInstance *s)
+{
+    memset(&s->SI_fontColor, 0,
+	   (byte *) (&s->SI_intFlags + 1) - (byte *) &s->SI_fontColor);
+    s->SI_fontColor = C_BLACK;
+    s->SI_gState = NO_GSTATE;
+    s->SI_lineHeight = DEF_FONT_HEIGHT;
+    s->SI_leading = DEF_FONT_LEADING;
+    s->SI_charWidth = DEF_FONT_WIDTH;
+    s->SI_backColor = C_WHITE;
+    s->SI_scrollRegBot = MAX_LINES - 1;
+    s->SI_autoWrap = TRUE;
+    s->SI_winWidth = INIT_WIDTH;
+    s->SI_winHeight = INIT_HEIGHT;
+    s->SI_capHandle = BOGUS_VAL;
+    s->SI_maxLines = MAX_LINES;
+    s->SI_maxCols = INIT_LINE_CHARS;
+}
+
+/*
+ * MSG_META_INITIALIZE: the buffers allocated, the document's size and
+ * the field's read; on a CGA, 12 lines.
+ */
+@extern method ScreenClass, MSG_META_INITIALIZE
+{
+    ScreenInstance *s = pself;
+    RectDWord bounds;
+    optr field;
+    SizeAsDWord size;
+    DisplayScheme scheme;
+
+    if (termLazarusing) {
+	ScreenResetInitialValues(s);
+    }
+    s->SI_cacheHandle = MemAlloc(FILE_CACHE_SIZE, HF_SWAPABLE, 0);
+    if (!s->SI_cacheHandle) {
+	goto error;
+    }
+    s->SI_scrollHandle = MemAlloc(SCROLL_BUF_SIZE, HF_SWAPABLE, 0);
+    if (!s->SI_scrollHandle) {
+	goto error;
+    }
+    s->SI_screenHandle = MemAlloc(SCREEN_SIZE, HF_SWAPABLE, HAF_ZERO_INIT);
+    if (!s->SI_screenHandle) {
+	goto error;
+    }
+    BufClear(s);
+    @call TermView::MSG_GEN_VIEW_GET_DOC_BOUNDS(&bounds);
+    s->SI_docWidth = (word) bounds.RD_right;
+    s->SI_docHeight = (word) bounds.RD_bottom;
+
+    field = @call MyApp::MSG_VIS_VUP_FIND_OBJECT_OF_CLASS(&GenFieldClass);
+    size = field ? @call field::MSG_VIS_GET_SIZE() : 0;
+    fieldWinWidth = DWORD_WIDTH(size);
+    fieldWinHeight = DWORD_HEIGHT(size);
+
+    if (restoreFromState != BB_TRUE) {
+	@call MyApp::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&scheme);
+	if ((scheme.DS_displayType & DT_DISP_CLASS) ==
+	    (DC_GRAY_1 << DT_DISP_CLASS_OFFSET) &&
+	    scheme.DS_displayType == TERM_CGA_DISPLAY_TYPE) {
+	    @call WinLinesRange::MSG_GEN_VALUE_SET_VALUE(MakeWWFixed(12),
+							 FALSE);
+	}
+    }
+    inCopy = FALSE;
+    curInSelect = FALSE;
+    inDragSelect = FALSE;
+    scrollLocked = FALSE;
+    ResetView();
+    DisableSaveScroll();
+    return;
+error:
+    (void) DisplayErrorMessage(ERR_NO_MEM_ABORT, 0, NullOptr);
+}
+
+/* MSG_META_EXPOSED: the gstate made the first time; the document drawn */
+@extern method ScreenClass, MSG_META_EXPOSED
+{
+    ScreenInstance *s = pself;
+    GStateHandle gs;
+    Rectangle r;
+
+    if (termStatus == DORKED || termStatus == OFF_LINE) {
+	return;
+    }
+    if (s->SI_iconified == BB_TRUE) {
+	return;
+    }
+    gs = s->SI_gState;
+    if (gs == NO_GSTATE) {
+	s->SI_winHandle = win;
+	gs = GrCreateState(win);
+	s->SI_gState = gs;
+	RestoreScreenState(s);
+	s = pself;
+    }
+    GrBeginUpdate(gs);
+    DrawDocument(s, gs);
+    GrEndUpdate(gs);
+    GrGetWinBounds(gs, &r);
+    s->SI_winBottom = r.R_bottom - 2 * s->SI_lineHeight + 1;
+}
+
+@extern method ScreenClass, MSG_META_CONTENT_VIEW_OPENING
+{
+    (void) view;
+    pself->SI_iconified = FALSE;
+}
+
+static void ScreenEndSelectCommon(ScreenInstance *s);
+
+/* ScreenViewClosingQT: a quick transfer aborted, a drag select ended */
+static void
+ScreenViewClosingQT(ScreenInstance *s)
+{
+    if (inCopy) {
+	ClipboardAbortQuickTransfer();
+    } else if (inDragSelect) {
+	ScreenEndSelectCommon(s);
+    }
+}
+
+@extern method ScreenClass, MSG_META_CONTENT_VIEW_CLOSING
+{
+    ScreenInstance *s = pself;
+
+    ScreenViewClosingQT(s);
+    if (termStatus == DORKED) {
+	return;
+    }
+    s = pself;
+    if (s->SI_gState == NO_GSTATE) {
+	return;
+    }
+    GrDestroyState(s->SI_gState);
+    s->SI_gState = NO_GSTATE;
+    s->SI_iconified = TRUE;
+}
+
+/*
+ * MSG_SCR_DATA: characters drawn at the cursor (those below
+ * CHAR_PRINT not), the line wrapped as the modes say
+ */
+@extern method ScreenClass, MSG_SCR_DATA
+{
+    ScreenInstance *s = pself;
+    GStateHandle gs;
+    const byte *p;
+    word saved, end, ax;
+    byte dl;
+
+    scrNumChars = numChars;
+    scrBlockToFree = block;
+    if (block) {
+	p = MemLock(block);
+    } else {
+	p = (const byte *) data;
+    }
+    LockScr(s);
+    if (!s->SI_winHandle) {
+	goto done;
+    }
+    gs = s->SI_gState;
+    EraseCursor(s, gs);
+    if (s->SI_curChar >= MAX_LINE_CHARS) {
+	if (s->SI_autoWrap) {
+	    DoNewLine(s, gs);
+	} else {
+	    if (termType != VT100) {
+		goto done;
+	    }
+	    s->SI_curChar--;
+	}
+    }
+    if (s->SI_inScroll != FALSE) {
+	ScrollResetView(s, gs);
+    }
+    saved = s->SI_curChar;
+    while (scrNumChars) {
+	dl = *p;
+	if (dl >= CHAR_PRINT) {
+	    if (s->SI_insertMode == BB_TRUE) {
+		BufShiftLineRight(s);
+	    }
+	    if (s->SI_ignoreNL && s->SI_curChar >= MAX_LINE_CHARS) {
+		if (!s->SI_autoWrap) {
+		    break;
+		}
+		DoNewLine(s, gs);
+	    }
+	    BufStoreData(s, dl);
+	    s->SI_curChar++;
+	    if (!s->SI_ignoreNL && s->SI_curChar >= MAX_LINE_CHARS &&
+		s->SI_autoWrap) {
+		DoNewLine(s, gs);
+	    }
+	}
+	p++;
+	scrNumChars--;
+    }
+    end = s->SI_curChar;
+    s->SI_curChar = saved;
+    if (wrapped) {
+	s->SI_curChar = 0;
+	wrapped = FALSE;
+    }
+    ax = end - s->SI_curChar;
+    if (ax) {
+	if (s->SI_insertMode) {
+	    ax = MAX_LINE_CHARS - s->SI_curChar;
+	}
+	EraseDrawLine(s, gs, ax);
+	DrawRemLine(s, gs, ax);
+    }
+    s->SI_curChar = end;
+    DrawCursor(s, gs);
+done:
+    UnlockScr(s);
+    if (scrBlockToFree) {
+	MemFree(scrBlockToFree);
+    }
+}
+
+static void
+ScreenSetViewSize(word width, word height)
+{
+    @send TermView::MSG_GEN_VIEW_SET_DOC_BOUNDS(height, width, 0, 0);
+}
+
+/* SetBison9 (the asm's setBison9): the font size 9 */
+void
+ScreenSetBison9(ScreenInstance *s)
+{
+    EraseCursor(s, s->SI_gState);
+    ScreenSetFont(s, s->SI_gState, TERM_FONT, TERM_FONT_9);
+    s->SI_docHeight = BISON_9_DOC_HEIGHT;
+    s->SI_docWidth = BISON_9_DOC_WIDTH;
+    ScreenSetViewSize(BISON_9_DOC_WIDTH, BISON_9_DOC_HEIGHT);
+    SetFontNewScreen(s);
+}
+
+/* SetBison12 (the asm's setBison12): the font size 12 */
+void
+ScreenSetBison12(ScreenInstance *s)
+{
+    EraseCursor(s, s->SI_gState);
+    ScreenSetFont(s, s->SI_gState, TERM_FONT, 12);
+    s->SI_docHeight = BISON_12_DOC_HEIGHT;
+    s->SI_docWidth = BISON_12_DOC_WIDTH;
+    ScreenSetViewSize(BISON_12_DOC_WIDTH, BISON_12_DOC_HEIGHT);
+    SetFontNewScreen(s);
+}
+
+@extern method ScreenClass, MSG_SCR_BISON_9_OR_12
+{
+    ScreenInstance *s = pself;
+
+    (void) numSelections;
+    (void) stateFlags;
+    if (selection == 9) {
+	if (s->SI_lineHeight != BISON_9_HEIGHT) {
+	    ScreenSetBison9(s);
+	}
+    } else if (s->SI_lineHeight != BISON_12_HEIGHT) {
+	ScreenSetBison12(s);
+    }
+}
+
+/* the keyboard's character written to the port */
+static void
+SerWriteByte(byte c)
+{
+    DriverRegs r;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = STREAM_BLOCK;
+    r.DR_bx = serialPort;
+    r.DR_cx = c;
+    (void) CallSer(DR_STREAM_WRITE_BYTE, &r);
+}
+
+/*
+ * MSG_META_KBD_CHAR: the arrow keys send their sequences, break a
+ * break; the other characters go to the port (to the screen too in
+ * half duplex); what is not used goes up to the view
+ */
+@extern method ScreenClass, MSG_META_KBD_CHAR
+{
+    ScreenInstance *s;
+    byte cl = (byte) character;
+    byte chs = (byte) (character >> 8);
+    byte cf = (byte) flags;
+    byte shift = (byte) (flags >> 8);
+    byte al, ah;
+
+    if ((cf & CF_TEMP_ACCENT) ||
+	!(cf & (CF_FIRST_PRESS | CF_REPEAT_PRESS))) {
+	goto unused;
+    }
+    if (chs == CS_CONTROL) {
+	if (cl >= VC_UP && cl <= VC_HOME) {
+	    DoArrowKey(pself, cl);
+	    return;
+	}
+	if (cl > VC_HOME) {
+	    if (cl == VC_BREAK) {
+		SendSerialBreak();
+		return;
+	    }
+	    goto unused;
+	}
+	if (cl >= 0x80) {
+	    goto unused;
+	}
+    } else if (shift & (SS_LCTRL | SS_RCTRL)) {
+	cl &= CTRL_MASK;
+    }
+    s = pself;
+    if (s->SI_inScroll != FALSE) {
+	ScrollResetView(s, s->SI_gState);
+	s = pself;
+    }
+    al = cl;
+    if (al >= MIN_MAP_CHAR) {
+	al = (byte) LocalGeosToCodePageChar(al, bbsCP, MAPPING_DEFAULT_CHAR);
+    }
+    al = OutputMapChar(al);
+    ah = (s->SI_modeFlags & SVTMF_LF_NEWLINE) ? TRUE : FALSE;
+    for (;;) {
+	if (serialPort == NO_PORT) {
+	    goto noPort;
+	}
+	cl = al;
+	SerWriteByte(al);
+	if (al != CHAR_CR || !ah) {
+	    break;
+	}
+	al = CHAR_LF;
+    }
+    if (halfDuplex == BB_TRUE) {
+	@send SERIAL_THREAD::MSG_READ_CHAR(cl);
+    }
+    return;
+noPort:
+    (void) DisplayErrorMessage(ERR_NO_COM, 0, @keyCharErr);
+unused:
+    (void) @call TermView::MSG_META_FUP_KBD_CHAR(character, flags, state);
+}
+
+@extern method ScreenClass, MSG_SCR_EXIT
+{
+    ScreenInstance *s = pself;
+
+    if (s->SI_cacheHandle) {
+	MemFree(s->SI_cacheHandle);
+    }
+    if (s->SI_screenHandle) {
+	MemFree(s->SI_screenHandle);
+    }
+    if (s->SI_scrollHandle) {
+	MemFree(s->SI_scrollHandle);
+    }
+}
+
+@extern method ScreenClass, MSG_SCR_SOUND_BELL
+{
+    (void) args;
+    if (pself->SI_visualBell == BB_TRUE) {
+	DoVisualBell(pself->SI_gState);
+    } else {
+	UserStandardSound(SST_CUSTOM_NOTE, BELL_FREQ, BELL_DUR);
+    }
+}
+
+@extern method ScreenClass, MSG_SCR_VISUAL_BELL
+{
+    (void) args;
+    DoVisualBell(pself->SI_gState);
+}
+
+static void
+CursorLeft(ScreenInstance *s)
+{
+    if (!s->SI_curChar) {
+	return;
+    }
+    EraseCursor(s, s->SI_gState);
+    s->SI_curChar--;
+    DrawCursor(s, s->SI_gState);
+}
+
+@extern method ScreenClass, MSG_SCR_CURSOR_LEFT
+{
+    (void) args;
+    CursorLeft(pself);
+}
+
+/* the count of a function's argument (ch): 0 is 1 */
+static word
+ArgCount(word args)
+{
+    word n = ARG_CH(args);
+
+    return n ? n : 1;
+}
+
+@extern method ScreenClass, MSG_SCR_CURSOR_LEFT_N
+{
+    ScreenInstance *s = pself;
+    word n = ArgCount(args);
+
+    if (!s->SI_curChar) {
+	return;
+    }
+    EraseCursor(s, s->SI_gState);
+    if ((sword) (s->SI_curChar -= n) < 0) {
+	s->SI_curChar = 0;
+    }
+    DrawCursor(s, s->SI_gState);
+}
+
+@extern method ScreenClass, MSG_SCR_TAB
+{
+    ScreenInstance *s = pself;
+    word cx;
+
+    (void) args;
+    EraseCursor(s, s->SI_gState);
+    cx = (byte) (TAB_STOP - ((byte) s->SI_curChar & DIV_8_MASK));
+    cx += s->SI_curChar;
+    if ((sword) cx <= MAX_LINE_CHARS) {
+	s->SI_curChar = cx;
+    }
+    DrawCursor(s, s->SI_gState);
+}
+
+static void
+CursorDownOrScroll(ScreenInstance *s)
+{
+    if (s->SI_curChar == MAX_LINE_CHARS) {
+	s->SI_curChar = 0;
+    }
+    EraseCursor(s, s->SI_gState);
+    (void) DoCursorDown(s, s->SI_gState);
+    DrawCursor(s, s->SI_gState);
+}
+
+@extern method ScreenClass, MSG_SCR_CURSOR_DOWN_OR_SCROLL
+{
+    (void) args;
+    CursorDownOrScroll(pself);
+}
+
+@extern method ScreenClass, MSG_SCR_CURSOR_DOWN_OR_SCROLL_N
+{
+    ScreenInstance *s = pself;
+    word n = ARG_CH(args);
+
+    if (!n) {
+	return;
+    }
+    EraseCursor(s, s->SI_gState);
+    while (n--) {
+	(void) DoCursorDown(s, s->SI_gState);
+    }
+    DrawCursor(s, s->SI_gState);
+}
+
+@extern method ScreenClass, MSG_SCR_CR
+{
+    ScreenInstance *s = pself;
+
+    (void) args;
+    EraseCursor(s, s->SI_gState);
+    s->SI_curChar = 0;
+    if (s->SI_autoLinefeed) {
+	(void) DoCursorDown(s, s->SI_gState);
+    }
+    DrawCursor(s, s->SI_gState);
+}
+
+@extern method ScreenClass, MSG_SCR_LF
+{
+    ScreenInstance *s = pself;
+
+    (void) args;
+    EraseCursor(s, s->SI_gState);
+    (void) DoCursorDown(s, s->SI_gState);
+    if (s->SI_modeFlags & SVTMF_LF_NEWLINE) {
+	s->SI_curChar = 0;
+    }
+    DrawCursor(s, s->SI_gState);
+}
+
+@extern method ScreenClass, MSG_SCR_NEXT_LINE
+{
+    ScreenInstance *s = pself;
+
+    (void) args;
+    EraseCursor(s, s->SI_gState);
+    s->SI_curChar = 0;
+    (void) DoCursorDown(s, s->SI_gState);
+    DrawCursor(s, s->SI_gState);
+}
+
+/* ScreenInsLine: a line inserted at the cursor */
+static void
+InsLine(ScreenInstance *s)
+{
+    GStateHandle gs = s->SI_gState;
+
+    EraseCursor(s, gs);
+    LockScr(s);
+    BufScrollDown(s);
+    BufClearLine(s);
+    WinScrollDown(s);
+    UnlockScr(s);
+    DrawCursor(s, gs);
+}
+
+@extern method ScreenClass, MSG_SCR_INS_LINE
+{
+    (void) args;
+    InsLine(pself);
+}
+
+@extern method ScreenClass, MSG_SCR_SCROLL_DOWN
+{
+    (void) args;
+    InsLine(pself);
+}
+
+@extern method ScreenClass, MSG_SCR_SCROLL_UP
+{
+    ScreenInstance *s = pself;
+    GStateHandle gs = s->SI_gState;
+
+    (void) args;
+    EraseCursor(s, gs);
+    LockScr(s);
+    BufScrollUp(s);
+    BufClearLine(s);
+    WinScrollUp(s);
+    UnlockScr(s);
+    DrawCursor(s, gs);
+}
+
+/* CursorUpDownCommon: the cursor to line cx */
+static void
+CursorUpDownCommon(ScreenInstance *s, word cx)
+{
+    if (s->SI_curChar >= MAX_LINE_CHARS) {
+	s->SI_curChar = MAX_LINE_CHARS - 1;
+    }
+    if (cx == s->SI_curLine) {
+	return;
+    }
+    EraseCursor(s, s->SI_gState);
+    s->SI_curLine = cx;
+    DrawCursor(s, s->SI_gState);
+}
+
+/* the cursor up n lines, kept in the scroll region if it was in it */
+static void
+CursorUp(ScreenInstance *s, word n)
+{
+    sword cx = (sword) s->SI_curLine - (sword) n;
+
+    if (cx < 0) {
+	cx = 0;
+    }
+    if (s->SI_curLine >= s->SI_scrollRegTop &&
+	(word) cx < s->SI_scrollRegTop) {
+	cx = s->SI_scrollRegTop;
+    }
+    CursorUpDownCommon(s, cx);
+}
+
+static void
+CursorDown(ScreenInstance *s, word n)
+{
+    word cx = n + s->SI_curLine;
+
+    if (s->SI_curLine <= s->SI_scrollRegBot && cx > s->SI_scrollRegBot) {
+	cx = s->SI_scrollRegBot;
+    }
+    if (cx >= MAX_LINES) {
+	cx = MAX_LINES - 1;
+    }
+    CursorUpDownCommon(s, cx);
+}
+
+@extern method ScreenClass, MSG_SCR_CURSOR_UP_OR_SCROLL
+{
+    ScreenInstance *s = pself;
+
+    (void) args;
+    if (s->SI_curLine == s->SI_scrollRegTop) {
+	InsLine(s);
+    } else {
+	CursorUp(s, 1);
+    }
+}
+
+@extern method ScreenClass, MSG_SCR_CURSOR_DOWN
+{
+    (void) args;
+    CursorDown(pself, 1);
+}
+
+@extern method ScreenClass, MSG_SCR_CURSOR_DOWN_N
+{
+    CursorDown(pself, ArgCount(args));
+}
+
+@extern method ScreenClass, MSG_SCR_CURSOR_UP
+{
+    (void) args;
+    CursorUp(pself, 1);
+}
+
+@extern method ScreenClass, MSG_SCR_CURSOR_UP_N
+{
+    CursorUp(pself, ArgCount(args));
+}
+
+static void
+HomeCursor(ScreenInstance *s)
+{
+    EraseCursor(s, s->SI_gState);
+    s->SI_curChar = 0;
+    s->SI_curLine = 0;
+    DrawCursor(s, s->SI_gState);
+}
+
+static void
+ClearToEndDisplay(ScreenInstance *s)
+{
+    GStateHandle gs = s->SI_gState;
+
+    EraseCursor(s, gs);
+    WinClearToEnd(s, gs);
+    LockScr(s);
+    BufClearToEndLine(s);
+    UnlockScr(s);
+    s->SI_curLine++;
+    BufClear(s);
+    s->SI_curLine--;
+    DrawCursor(s, gs);
+}
+
+@extern method ScreenClass, MSG_SCR_CLEAR_HOME_CURSOR
+{
+    (void) args;
+    HomeCursor(pself);
+    ClearToEndDisplay(pself);
+}
+
+static void
+CursorUpUnconstrained(ScreenInstance *s)
+{
+    if (!s->SI_curLine) {
+	return;
+    }
+    EraseCursor(s, s->SI_gState);
+    s->SI_curLine--;
+    DrawCursor(s, s->SI_gState);
+}
+
+@extern method ScreenClass, MSG_SCR_CURSOR_UP_UNCONSTRAINED
+{
+    (void) args;
+    CursorUpUnconstrained(pself);
+}
+
+@extern method ScreenClass, MSG_SCR_CURSOR_UP_N_UNCONSTRAINED
+{
+    ScreenInstance *s = pself;
+    word n = ARG_CH(args);
+
+    if (!n || !s->SI_curLine) {
+	return;
+    }
+    EraseCursor(s, s->SI_gState);
+    if ((sword) (s->SI_curLine -= n) < 0) {
+	s->SI_curLine = 0;
+    }
+    DrawCursor(s, s->SI_gState);
+}
+
+static void
+CursorRight(ScreenInstance *s)
+{
+    if (s->SI_curChar == MAX_LINE_CHARS - 1) {
+	return;
+    }
+    if ((sword) s->SI_curChar > MAX_LINE_CHARS - 1) {
+	s->SI_curChar = MAX_LINE_CHARS - 2;
+    }
+    EraseCursor(s, s->SI_gState);
+    s->SI_curChar++;
+    DrawCursor(s, s->SI_gState);
+}
+
+@extern method ScreenClass, MSG_SCR_CURSOR_RIGHT
+{
+    (void) args;
+    CursorRight(pself);
+}
+
+@extern method ScreenClass, MSG_SCR_CURSOR_RIGHT_N
+{
+    ScreenInstance *s = pself;
+    word n = ArgCount(args);
+
+    if (s->SI_curChar == MAX_LINE_CHARS - 1) {
+	return;
+    }
+    EraseCursor(s, s->SI_gState);
+    s->SI_curChar += n;
+    if ((sword) s->SI_curChar >= MAX_LINE_CHARS) {
+	s->SI_curChar = MAX_LINE_CHARS - 1;
+    }
+    DrawCursor(s, s->SI_gState);
+}
+
+@extern method ScreenClass, MSG_SCR_HOME_CURSOR
+{
+    (void) args;
+    HomeCursor(pself);
+}
+
+@extern method ScreenClass, MSG_SCR_CLEAR_TO_END_DISP
+{
+    (void) args;
+    ClearToEndDisplay(pself);
+}
+
+@extern method ScreenClass, MSG_SCR_CLEAR_TO_END_LINE
+{
+    ScreenInstance *s = pself;
+    GStateHandle gs = s->SI_gState;
+
+    (void) args;
+    EraseCursor(s, gs);
+    LockScr(s);
+    EraseRemLine(s, gs);
+    BufClearToEndLine(s);
+    DrawRemLine(s, gs, MAX_LINE_CHARS - s->SI_curChar);
+    UnlockScr(s);
+    DrawCursor(s, gs);
+}
+
+@extern method ScreenClass, MSG_SCR_CLEAR_TO_BEG_LINE
+{
+    ScreenInstance *s = pself;
+    GStateHandle gs = s->SI_gState;
+
+    (void) args;
+    EraseCursor(s, gs);
+    LockScr(s);
+    EraseBegLine(s, gs);
+    BufClearToBegLine(s);
+    UnlockScr(s);
+    DrawCursor(s, gs);
+}
+
+@extern method ScreenClass, MSG_SCR_CLEAR_TO_BEG_DISP
+{
+    ScreenInstance *s = pself;
+    GStateHandle gs = s->SI_gState;
+
+    (void) args;
+    EraseCursor(s, gs);
+    WinClearToBeg(s, gs);
+    LockScr(s);
+    BufClearToBegLine(s);
+    UnlockScr(s);
+    s->SI_curLine--;
+    if ((sword) s->SI_curLine >= 0) {
+	BufClearUpward(s);
+    }
+    s->SI_curLine++;
+    DrawCursor(s, gs);
+}
+
+@extern method ScreenClass, MSG_SCR_CLEAR_LINE
+{
+    ScreenInstance *s = pself;
+    GStateHandle gs = s->SI_gState;
+
+    (void) args;
+    EraseCursor(s, gs);
+    LockScr(s);
+    BufClearLine(s);
+    WinClearLine(s, gs);
+    UnlockScr(s);
+    DrawCursor(s, gs);
+}
+
+@extern method ScreenClass, MSG_SCR_SAVE_CURSOR
+{
+    (void) args;
+    pself->SI_saveCursorY = pself->SI_curLine;
+    pself->SI_saveCursorX = pself->SI_curChar;
+}
+
+@extern method ScreenClass, MSG_SCR_RESTORE_CURSOR
+{
+    ScreenInstance *s = pself;
+
+    (void) args;
+    EraseCursor(s, s->SI_gState);
+    s->SI_curChar = s->SI_saveCursorX;
+    s->SI_curLine = s->SI_saveCursorY;
+    DrawCursor(s, s->SI_gState);
+}
+
+static void
+ChangeScrollReg(ScreenInstance *s, word args)
+{
+    if (ARG_CH(args) >= ARG_CL(args)) {
+	return;
+    }
+    s->SI_scrollRegTop = ARG_CH(args);
+    s->SI_scrollRegBot = ARG_CL(args);
+}
+
+@extern method ScreenClass, MSG_SCR_CHANGE_SCROLLREG
+{
+    ChangeScrollReg(pself, args);
+}
+
+@extern method ScreenClass, MSG_SCR_RESET_SCROLLREG
+{
+    (void) args;
+    pself->SI_scrollRegTop = 0;
+    pself->SI_scrollRegBot = MAX_LINES - 1;
+}
+
+/* MSG_SCR_REL_CURSOR_MOVE: the cursor to line ch, column cl */
+@extern method ScreenClass, MSG_SCR_REL_CURSOR_MOVE
+{
+    ScreenInstance *s = pself;
+    byte ch = ARG_CH(args), cl = ARG_CL(args);
+
+    if (ch >= MAX_LINES) {
+	ch = (ch == 0xff) ? 0 : MAX_LINES - 1;
+    }
+    if (cl >= MAX_LINE_CHARS) {
+	cl = (cl == 0xff) ? 0 : MAX_LINE_CHARS - 1;
+    }
+    EraseCursor(s, s->SI_gState);
+    s->SI_curLine = ch;
+    s->SI_curChar = cl;
+    DrawCursor(s, s->SI_gState);
+}
+
+@extern method ScreenClass, MSG_SCR_BACK_TAB
+{
+    ScreenInstance *s = pself;
+    byte cl;
+    sword dx;
+
+    (void) args;
+    if (!s->SI_curChar) {
+	return;
+    }
+    EraseCursor(s, s->SI_gState);
+    cl = (byte) s->SI_curChar & DIV_8_MASK;
+    if (!cl) {
+	cl = TAB_STOP;
+    }
+    dx = (sword) s->SI_curChar - cl;
+    if (dx >= 0) {
+	s->SI_curChar = dx;
+    }
+    DrawCursor(s, s->SI_gState);
+}
+
+@extern method ScreenClass, MSG_SCR_DEL_LINE
+{
+    ScreenInstance *s = pself;
+    GStateHandle gs = s->SI_gState;
+
+    (void) args;
+    EraseCursor(s, gs);
+    BufDelLine(s);
+    WinDelLine(s, gs);
+    DrawCursor(s, gs);
+}
+
+@extern method ScreenClass, MSG_SCR_DEL_CHAR
+{
+    ScreenInstance *s = pself;
+    GStateHandle gs = s->SI_gState;
+
+    (void) args;
+    EraseCursor(s, gs);
+    LockScr(s);
+    BufShiftLineLeft(s);
+    EraseRemLine(s, gs);
+    DrawRemLine(s, gs, MAX_LINE_CHARS - s->SI_curChar);
+    UnlockScr(s);
+    DrawCursor(s, gs);
+}
+
+@extern method ScreenClass, MSG_SCR_INS_CHAR
+{
+    (void) args;
+    pself->SI_insertMode = TRUE;
+}
+
+@extern method ScreenClass, MSG_SCR_ENTER_INS_MODE
+{
+    (void) args;
+    pself->SI_insertMode = TRUE;
+}
+
+@extern method ScreenClass, MSG_SCR_EXIT_INS_MODE
+{
+    (void) args;
+    pself->SI_insertMode = FALSE;
+}
+
+@extern method ScreenClass, MSG_SCR_UP_ARROW
+{
+    (void) args;
+    CursorUpUnconstrained(pself);
+}
+
+@extern method ScreenClass, MSG_SCR_DOWN_ARROW
+{
+    (void) args;
+    CursorDownOrScroll(pself);
+}
+
+@extern method ScreenClass, MSG_SCR_RIGHT_ARROW
+{
+    (void) args;
+    CursorRight(pself);
+}
+
+@extern method ScreenClass, MSG_SCR_LEFT_ARROW
+{
+    (void) args;
+    CursorLeft(pself);
+}
+
+@extern method ScreenClass, MSG_SCR_FUNC_1, MSG_SCR_FUNC_2, MSG_SCR_FUNC_3,
+		     MSG_SCR_FUNC_4, MSG_SCR_CURSOR_OFF, MSG_SCR_CURSOR_ON,
+		     MSG_SCR_GO_STATUS_COL, MSG_SCR_TERM_INIT,
+		     MSG_SCR_SANE_RESET, MSG_SCR_SET_TAB, MSG_SCR_CLEAR_TAB,
+		     MSG_SCR_IGNORE_ESC_SEQ, MSG_SCR_RESPOND_STATUS
+{
+    (void) args;
+}
+
+@extern method ScreenClass, MSG_SCR_MACRO_1, MSG_SCR_MACRO_2, MSG_SCR_MACRO_3,
+		     MSG_SCR_MACRO_4, MSG_SCR_MACRO_5, MSG_SCR_MACRO_6,
+		     MSG_SCR_MACRO_7, MSG_SCR_MACRO_8
+{
+}
+
+@extern method ScreenClass, MSG_SCR_APPLICATION_KEYPAD
+{
+    (void) args;
+    pself->SI_modeFlags |= SVTMF_KEYPAD;
+}
+
+@extern method ScreenClass, MSG_SCR_NUMERIC_KEYPAD
+{
+    (void) args;
+    pself->SI_modeFlags &= ~SVTMF_KEYPAD;
+}
+
+@extern method ScreenClass, MSG_SCR_BOLD_ON
+{
+    (void) args;
+    pself->SI_attributes |= CA_BOLD_LO;
+}
+
+@extern method ScreenClass, MSG_SCR_UNDERSCORE_ON
+{
+    (void) args;
+    pself->SI_attributes |= CA_UNDER_LO;
+}
+
+@extern method ScreenClass, MSG_SCR_BLINK_ON
+{
+    (void) args;	/* (blinking is not done) */
+}
+
+@extern method ScreenClass, MSG_SCR_REV_ON
+{
+    (void) args;
+    pself->SI_attributes |= CA_REV_LO;
+}
+
+@extern method ScreenClass, MSG_SCR_UNDERSCORE_OFF
+{
+    (void) args;
+    pself->SI_attributes &= ~CA_UNDER_LO;
+}
+
+@extern method ScreenClass, MSG_SCR_REV_OFF
+{
+    (void) args;
+    pself->SI_attributes &= ~CA_REV_LO;
+}
+
+static void
+NormalMode(ScreenInstance *s)
+{
+    s->SI_attributes = 0;
+    SetNormalAttribute(s, s->SI_gState);
+}
+
+@extern method ScreenClass, MSG_SCR_NORMAL_MODE
+{
+    (void) args;
+    NormalMode(pself);
+}
+
+@extern method ScreenClass, MSG_SCR_SCROLLBUF_EMPTY
+{
+    ScreenInstance *s = pself;
+    GStateHandle gs = s->SI_gState;
+    Rectangle r;
+
+    EraseCursor(s, gs);
+    ScrollSelectRegion(s->SI_scrollLines);
+    s->SI_scrollLines = 0;
+    s->SI_scrollTop = 0;
+    s->SI_winTopLine = 0;
+    s->SI_wrap = FALSE;
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    GrGetWinBounds(gs, &r);
+    @call TermView::MSG_GEN_VIEW_SCROLL(-(sdword) r.R_top, 0);
+    WinInvalScreen(gs);
+}
+
+/*
+ * GraphicsOn: the attributes of the arguments (1 bold, 4 underline,
+ * 5 blink, 7 reverse, 0 normal)
+ */
+static void
+GraphicsOn(ScreenInstance *s)
+{
+    word i, n = argNum;
+
+    if (!n) {
+	n = 1;		/* (the asm's loop with cx 0: once at least) */
+    }
+    if (n > MAX_EMULATION_ARG) {
+	n = MAX_EMULATION_ARG;
+    }
+    for (i = 0; i < n; i++) {
+	switch (argArray[i]) {
+	case 1:
+	    s->SI_attributes |= CA_BOLD_LO;
+	    break;
+	case 4:
+	    s->SI_attributes |= CA_UNDER_LO;
+	    break;
+	case 7:
+	    s->SI_attributes |= CA_REV_LO;
+	    break;
+	case 0:
+	    NormalMode(s);
+	    break;
+	default:
+	    break;
+	}
+    }
+}
+
+@extern method ScreenClass, MSG_SCR_GRAPHICS_ON
+{
+    (void) args;
+    GraphicsOn(pself);
+}
+
+@extern method ScreenClass, MSG_SCR_RENEW_GRAPHICS_ON
+{
+    (void) args;
+    NormalMode(pself);
+    GraphicsOn(pself);
+}
+
+@extern method ScreenClass, MSG_SCR_RENEW_SCROLL_REG_BOTTOM
+{
+    ChangeScrollReg(pself, ARG_CH(args));
+}
+
+@extern method ScreenClass, MSG_SCR_AUTO_LINEFEED_AND_WRAP
+{
+    (void) indeterminateBooleans;
+    (void) modifiedBooleans;
+    termOptions = selectedBooleans;
+    pself->SI_autoWrap = (selectedBooleans & LAW_WRAP) ? TRUE : FALSE;
+    pself->SI_autoLinefeed = (selectedBooleans & LAW_LINEFEED) ? TRUE : FALSE;
+}
+
+@extern method ScreenClass, MSG_SCR_SET_ROW
+{
+    ScreenInstance *s = pself;
+    byte ch = ARG_CH(args);
+
+    if (ch >= MAX_LINES) {
+	ch = (ch == 0xff) ? 0 : MAX_LINES - 1;
+    }
+    *(byte *) &s->SI_curLine = ch;
+    *(byte *) &s->SI_curChar = 0;
+    EraseCursor(s, s->SI_gState);
+    DrawCursor(s, s->SI_gState);
+}
+
+@extern method ScreenClass, MSG_SCR_SET_COL
+{
+    ScreenInstance *s = pself;
+    byte ch = ARG_CH(args);
+
+    if (ch >= MAX_LINE_CHARS) {
+	ch = (ch == 0xff) ? 0 : MAX_LINE_CHARS - 1;
+    }
+    *(byte *) &s->SI_curChar = ch;
+    *(byte *) &s->SI_curLine = 0;
+    EraseCursor(s, s->SI_gState);
+    DrawCursor(s, s->SI_gState);
+}
+
+@extern method ScreenClass, MSG_SCR_SET_XN
+{
+    pself->SI_ignoreNL = xn ? TRUE : FALSE;
+}
+
+/*
+ * SendScreenFocusNotification: an editable text object has the focus
+ * (flags) or not, to the application's GCN list
+ */
+static void
+SendScreenFocusNotification(word flags)
+{
+    optr app = GeodeGetAppObject(0);
+    EventHandle event;
+    GCNListSendFlags sendFlags = GCNLSF_SET_STATUS;
+
+    if (ObjTestIfObjBlockRunByCurThread(OptrToHandle(app))) {
+	flags |= TFF_OBJECT_RUN_BY_UI_THREAD;
+    }
+    event = @record null::MSG_META_NOTIFY(MANUFACTURER_ID_GEOWORKS,
+					  GWNT_TEXT_OBJECT_HAS_FOCUS, flags);
+    if (!(flags & TFF_EDITABLE_TEXT_OBJECT_HAS_FOCUS)) {
+	sendFlags |= GCNLSF_IGNORE_IF_STATUS_TRANSITIONING;
+    }
+    if (@call app::MSG_GEN_APPLICATION_CHECK_IF_RUNNING_USER_DO_DIALOG()) {
+	@send app::MSG_META_GCN_LIST_SEND(sendFlags, event, 0,
+					  GAGCNLT_NOTIFY_FOCUS_TEXT_OBJECT,
+					  MANUFACTURER_ID_GEOWORKS);
+    } else {
+	@send ConstructOptr(GeodeGetProcessHandle(), 0)::
+	    MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST(sendFlags, event, 0,
+					GAGCNLT_NOTIFY_FOCUS_TEXT_OBJECT,
+					MANUFACTURER_ID_GEOWORKS);
+    }
+}
+
+@extern method ScreenClass, MSG_META_LOST_FOCUS_EXCL
+{
+    ScreenInstance *s = pself;
+    GStateHandle gs = s->SI_gState;
+
+    if (gs != NO_GSTATE) {
+	if (!CheckCursorInSelect(s)) {
+	    EraseCursor(s, gs);
+	}
+	s->SI_gotFocus = FALSE;
+	DrawSelectCursor(s, gs);
+    }
+    SendScreenFocusNotification(0);
+}
+
+@extern method ScreenClass, MSG_META_GAINED_FOCUS_EXCL
+{
+    ScreenInstance *s = pself;
+    GStateHandle gs = s->SI_gState;
+
+    if (!CheckCursorInSelect(s)) {
+	EraseCursor(s, gs);
+    }
+    s->SI_gotFocus = TRUE;
+    DrawSelectCursor(s, gs);
+    SendScreenFocusNotification(TFF_EDITABLE_TEXT_OBJECT_HAS_FOCUS);
+}
+
+@extern method ScreenClass, MSG_META_LOST_TARGET_EXCL
+{
+    ScreenInstance *s = pself;
+    word cx = selEndLine;
+
+    UnHighlightArea(s, s->SI_gState);
+    selEndLine = cx;
+    if (CheckCursorInSelect(s)) {
+	s->SI_cursorDrawn = FALSE;
+	DrawSelectCursor(s, s->SI_gState);
+    }
+}
+
+@extern method ScreenClass, MSG_META_GAINED_TARGET_EXCL
+{
+    word cx, dx;
+
+    if (!textSelected) {
+	return;
+    }
+    cx = selEndCol;
+    dx = selEndLine;
+    selEndCol = selStartCol;
+    selEndLine = selStartLine;
+    AdjustSelection(pself, pself->SI_gState, cx, dx);
+}
+
+@extern method ScreenClass, MSG_META_START_SELECT
+{
+    ScreenInstance *s = pself;
+    word x = xPosition, y = yPosition;
+
+    UnSelectArea(s, s->SI_gState);
+    ConvertToTextCoords(s, &x, &y);
+    selStartCol = selEndCol = x;
+    selStartLine = selEndLine = y;
+    if (inputState & BI_DOUBLE_PRESS) {
+	dblClickCtr++;
+	if (dblClickCtr == CLICK_SELECT_WORD) {
+	    SelectWord(s, s->SI_gState, y, x);
+	} else if (dblClickCtr == CLICK_SELECT_LINE) {
+	    SelectLine(s, s->SI_gState, y);
+	}
+    } else {
+	dblClickCtr = 0;
+    }
+    retVal->flags = MRF_PROCESSED;
+}
+
+@extern method ScreenClass, MSG_META_DRAG_SELECT
+{
+    ScreenInstance *s = pself;
+    word x = xPosition, y = yPosition;
+
+    (void) inputState;
+    inDragSelect = TRUE;
+    ConvertToTextCoords(s, &x, &y);
+    AdjustSelection(s, s->SI_gState, x, y);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/* CheckForTextItem: TRUE (the asm's carry clear) if text is offered */
+static Boolean
+CheckForTextItem(void)
+{
+    ClipboardQueryArgs query;
+    Boolean ok = FALSE;
+
+    ClipboardQueryItem(CIF_QUICK, &query);
+    if (query.CQA_numFormats) {
+	ok = ClipboardTestItemFormat(query.CQA_header,
+		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+						CIF_TEXT));
+    }
+    ClipboardDoneWithItem(query.CQA_header);
+    return ok;
+}
+
+@extern method ScreenClass, MSG_META_PTR
+{
+    ScreenInstance *s = pself;
+    word x = xPosition, y = yPosition;
+
+    if (inDragSelect) {
+	ConvertToTextCoords(s, &x, &y);
+	AdjustSelection(s, s->SI_gState, x, y);
+	CheckCursorErased(s);
+    } else if ((inputState & (UIFA_MOVE_COPY << 8)) &&
+	       ClipboardGetQuickTransferStatus()) {
+	ClipboardSetQuickTransferFeedback(CheckForTextItem() ? CQTF_COPY :
+					  CQTF_CLEAR, inputState >> 8);
+	pself->SI_intFlags |= SIF_FEEDBACK_ON;
+    }
+    retVal->flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+}
+
+static void
+ScreenEndSelectCommon(ScreenInstance *s)
+{
+    (void) s;
+    inDragSelect = FALSE;
+    CheckSelectTopBottom();
+    CheckCursorErased(s);
+}
+
+@extern method ScreenClass, MSG_META_END_SELECT
+{
+    (void) xPosition;
+    (void) yPosition;
+    (void) inputState;
+    ScreenEndSelectCommon(pself);
+    retVal->flags = MRF_PROCESSED;
+}
+
+@extern method ScreenClass, MSG_META_END_MOVE_COPY
+{
+    word qnf;
+
+    (void) xPosition;
+    (void) yPosition;
+    qnf = PasteText(pself, CIF_QUICK, inputState);
+    ClipboardEndQuickTransfer(qnf);
+    retVal->flags = MRF_PROCESSED;
+}
+
+static void
+StopQuickTransferFeedback(ScreenInstance *s)
+{
+    if (!(s->SI_intFlags & SIF_FEEDBACK_ON)) {
+	return;
+    }
+    ClipboardSetQuickTransferFeedback(CQTF_CLEAR, 0);
+    s->SI_intFlags &= ~SIF_FEEDBACK_ON;
+}
+
+@extern method ScreenClass, MSG_META_START_MOVE_COPY
+{
+    ScreenInstance *s = pself;
+    word x = xPosition, y = yPosition;
+
+    retVal->flags = MRF_PROCESSED;
+    if (!(inputState & (UIFA_MOVE_COPY << 8))) {
+	return;
+    }
+    if (inputState & (UIFA_MOVE << 8)) {
+	goto noCopy;
+    }
+    if (!textSelected) {
+	return;
+    }
+    ConvertToTextCoords(s, &x, &y);
+    if (!CheckCoordInSelect(x, y)) {
+	goto noCopy;
+    }
+    if (serialPort == NO_PORT) {
+	(void) DisplayErrorMessage(ERR_NO_COM, 0, @pasteErr);
+	return;
+    }
+    if (ClipboardStartQuickTransfer(CQTF_COPY_ONLY, CQTF_COPY, 0, 0, 0,
+				    NullOptr)) {
+	goto noCopy;
+    }
+    pself->SI_intFlags |= SIF_FEEDBACK_ON;
+    inCopy = TRUE;
+    if (ClipboardRegisterItem(MakeTransferItem(pself, oself), CIF_QUICK)) {
+	StopQuickTransferFeedback(pself);
+	(void) DisplayErrorMessage(ERR_NO_MEM_TRANS_OBJ, 0, NullOptr);
+	goto noCopy;
+    }
+    @send TermView::MSG_GEN_VIEW_ALLOW_GLOBAL_TRANSFER();
+    return;
+noCopy:
+    inCopy = FALSE;
+}
+
+@extern method ScreenClass, MSG_META_DRAG_MOVE_COPY
+{
+    (void) xPosition;
+    (void) yPosition;
+    (void) inputState;
+    if (inCopy == BB_TRUE) {
+	@send TermView::MSG_GEN_VIEW_ALLOW_GLOBAL_TRANSFER();
+    }
+    retVal->flags = 0;
+}
+
+@extern method ScreenClass, MSG_META_CLIPBOARD_CUT
+{
+}
+
+@extern method ScreenClass, MSG_META_CLIPBOARD_COPY
+{
+    if (!textSelected) {
+	return;
+    }
+    (void) ClipboardRegisterItem(MakeTransferItem(pself, oself), 0);
+}
+
+@extern method ScreenClass, MSG_META_CLIPBOARD_PASTE
+{
+    (void) PasteText(pself, 0, 0);
+}
+
+@extern method ScreenClass, MSG_META_CONTENT_VIEW_LOST_GADGET_EXCL
+{
+    (void) viewWindow;
+    StopQuickTransferFeedback(pself);
+}
+
+@extern method ScreenClass, MSG_SCR_SET_WIN_LINES
+{
+    ScreenInstance *s = pself;
+    byte cl = (byte) IntegerOf(value);
+    word ax;
+    byte cols;
+
+    (void) stateFlags;
+    s->SI_maxLines = cl;
+    *(byte *) &s->SI_scrollRegBot = cl;
+    s->SI_scrollRegBot--;
+    ax = (byte) s->SI_lineHeight * cl;
+    if (ax == s->SI_winHeight) {
+	return;
+    }
+    s->SI_winHeight = ax;
+    s->SI_winWidth = GetScreenWidth(s, &cols);
+    ResetWindow(pself->SI_winWidth, ax);
+}
+
+@extern method ScreenClass, MSG_SCR_SET_WIN_COLS
+{
+    ScreenInstance *s = pself;
+    byte cl = (byte) IntegerOf(value);
+    word ax;
+    byte lines;
+
+    (void) stateFlags;
+    s->SI_maxCols = cl;
+    ax = (byte) s->SI_charWidth * cl;
+    if (ax == s->SI_winWidth) {
+	return;
+    }
+    s->SI_winWidth = ax;
+    s->SI_winHeight = GetScreenHeight(s, &lines);
+    ResetWindow(ax, pself->SI_winHeight);
+}
+
+@extern method ScreenClass, MSG_META_CONTENT_VIEW_SIZE_CHANGED
+{
+    (void) viewWindow;
+    CheckViewSize(pself, viewWidth, viewHeight);
+}
+
+/* MSG_SCR_RECORD_ON: the screen captured to the file named */
+@extern method ScreenClass, MSG_SCR_RECORD_ON
+{
+    MemHandle mh;
+    char *name;
+    Boolean bad;
+    FileHandle fh;
+
+    if (SetFilePath(@SaveAsFileSelector)) {
+	return;
+    }
+    mh = GetFileName(@SaveAsTextEdit, &name);
+    if (!mh) {
+	return;
+    }
+    bad = CheckFileStatus(name);
+    MemFree(mh);
+    if (bad) {
+	return;
+    }
+    fh = GetFileHandle(@SaveAsTextEdit, FILE_OVERWRITE);
+    if (!fh) {
+	return;
+    }
+    StartCapture(pself, fh);
+}
+
+@extern method ScreenClass, MSG_META_BRING_UP_HELP
+{
+    @send TermPrimary::MSG_META_BRING_UP_HELP();
+}
+
+/* the answer to ESC Z / ESC [ c: a VT100 with advanced video */
+static const char WhatAreYouResponseSeq[] = "\033[?1;2c";
+
+@extern method ScreenClass, MSG_SCR_RESPOND_WHAT_ARE_YOU
+{
+    (void) args;
+    (void) SendBuffer(WhatAreYouResponseSeq,
+		      sizeof(WhatAreYouResponseSeq) - 1);
+}
+
+#define SEND_RESPONSE_BUF_SIZE	20
+#define SEND_MAX_ARG_SIZE	4
+
+/* SendResponse: the reply, %n the decimal value of argument n */
+static void
+SendResponse(const char *seq, const byte *argsArray)
+{
+    char sendBuf[SEND_RESPONSE_BUF_SIZE + 12];
+    word cx = 0, n;
+
+    for (;;) {
+	char c = *seq++;
+
+	if (!c) {
+	    break;
+	}
+	if (c == '%') {
+	    n = UtilHex32ToAscii(sendBuf + cx, argsArray[*seq++ - '0'], 0);
+	    cx += n;
+	} else {
+	    sendBuf[cx++] = c;
+	}
+	if (cx > SEND_RESPONSE_BUF_SIZE - SEND_MAX_ARG_SIZE) {
+	    (void) SendBuffer(sendBuf, cx);
+	    cx = 0;
+	}
+    }
+    if (cx) {
+	(void) SendBuffer(sendBuf, cx);
+    }
+}
+
+/* the cursor position reports per terminal (only the VT100 has one) */
+static const char vt100CursorPosReply[] = "\033[%0;%1R";
+
+@extern method ScreenClass, MSG_SCR_RESPOND_CURSOR_POSITION
+{
+    byte argsArray[8];
+
+    (void) args;
+    memset(argsArray, 0, sizeof(argsArray));
+    argsArray[0] = (byte) (pself->SI_curLine + 1);
+    argsArray[1] = (byte) (pself->SI_curChar + 1);
+    if (termType == VT100) {
+	SendResponse(vt100CursorPosReply, argsArray);
+    }
+}
+
+/* the VT100's modes (DiddleInstanceParams) */
+typedef struct {
+    byte	DIP_mode;
+    byte	DIP_autoWrap;	/* TRUE: SI_autoWrap, else SI_modeFlags */
+    word	DIP_set;
+} DiddleInstanceParams;
+
+static const DiddleInstanceParams vt100ModeTable[] = {
+    { TVTMT_CURSOR_KEY,	FALSE,	SVTMF_CURSOR_KEY },
+    { TVTMT_ANSI_VT52,	FALSE,	SVTMF_ANSI_VT52 },
+    { TVTMT_COLUMN,	FALSE,	SVTMF_COLUMN },
+    { TVTMT_SCROLLING,	FALSE,	SVTMF_SCROLLING },
+    { TVTMT_SCREEN,	FALSE,	SVTMF_SCREEN },
+    { TVTMT_ORIGIN,	FALSE,	SVTMF_ORIGIN },
+    { TVTMT_WRAPAROUND,	TRUE,	BB_TRUE },
+    { TVTMT_LINEFEED,	FALSE,	SVTMF_LF_NEWLINE },
+    { TVTMT_INTERLACE,	FALSE,	SVTMF_INTERLACE },
+    { TVTMT_AUTO_REPEAT, FALSE,	SVTMF_AUTO_REPEAT }
+};
+
+static void
+SetResetMode(ScreenInstance *s, byte mode, Boolean set)
+{
+    word i;
+
+    if (termType != VT100) {
+	return;
+    }
+    for (i = 0; i < sizeof(vt100ModeTable) / sizeof(vt100ModeTable[0]);
+	 i++) {
+	const DiddleInstanceParams *d = &vt100ModeTable[i];
+
+	if (d->DIP_mode != mode) {
+	    continue;
+	}
+	if (d->DIP_autoWrap) {
+	    if (set) {
+		s->SI_autoWrap |= (byte) d->DIP_set;
+	    } else {
+		s->SI_autoWrap &= (byte) ~d->DIP_set;
+	    }
+	} else if (set) {
+	    s->SI_modeFlags |= d->DIP_set;
+	} else {
+	    s->SI_modeFlags &= ~d->DIP_set;
+	}
+    }
+}
+
+@extern method ScreenClass, MSG_SCR_SET_MODE
+{
+    SetResetMode(pself, ARG_CH(args), TRUE);
+}
+
+@extern method ScreenClass, MSG_SCR_RESET_MODE
+{
+    SetResetMode(pself, ARG_CH(args), FALSE);
+}

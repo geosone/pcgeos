@@ -121,6 +121,13 @@ if(TARGET geode_clock)
                       ${CMAKE_BINARY_DIR}/Appl/Clock/goc/clock32)
   add_dependencies(geode_clktest geode_clock)
 endif()
+# the driver of app.term, as clktest the Clock's
+if(TARGET geode_term)
+  geos_geode(termtest GP termtest.gp GOC termtest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Term
+                      ${CMAKE_BINARY_DIR}/Appl/Term/goc/term32)
+  add_dependencies(geode_termtest geode_term)
+endif()
 # the driver of app.bigcalc, as tetest the Text File Editor's
 if(TARGET geode_bigcalc)
   geos_geode(bctest GP bctest.gp GOC bctest.goc

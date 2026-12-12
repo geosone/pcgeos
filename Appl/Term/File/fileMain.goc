@@ -1,0 +1,506 @@
+/*
+ * fileMain.goc -- after fileMain.asm: the file transfers started,
+ * stopped and fed: XMODEM (checksum or CRC, 128 or 1K packets) and ASCII
+ * (sent a line at a time, captured to a file).  The input routines are
+ * FileRecvData, FileSendData and AsciiRecvData; the asm's TIMER_EVENT
+ * calls of the first two are FileRecvTimeout and FileSendTimeout.
+ */
+@include "termInt.goh"
+@include "File/fileInt.goh"
+
+@extern object RecvFileSelector;
+@extern object TextRecvFileSelector;
+@extern object RecvTextEdit;
+@extern object TextRecvTextEdit;
+@extern object RecvFileDisp;
+@extern object AsciiRecvDisp;
+@extern object RecvXmodemBox;
+@extern object RecvAsciiBox;
+@extern object RecvStatusSummons;
+@extern object SendFileSelector;
+@extern object TextSendFileSelector;
+@extern object SendXmodemBox;
+@extern object SendAsciiBox;
+@extern object SendFileDisp;
+@extern object SendStatusSummons;
+
+/*
+ * FileRecvStart: the file to receive opened (overwritten), the packet
+ * buffer, the port set for the transfer, the box up, the first NAK (or
+ * CRC request) sent; TRUE (the carry) if it did not start
+ */
+Boolean
+FileRecvStart(void)
+{
+    MemHandle nameBlock;
+    char *name;
+    optr text;
+    FileHandle fh;
+
+    fileHandle = BOGUS_VAL;
+    if (SetFilePath(recvProtocol != NONE ? @RecvFileSelector
+					  : @TextRecvFileSelector)) {
+	return TRUE;
+    }
+    text = recvProtocol != NONE ? @RecvTextEdit : @TextRecvTextEdit;
+    if (!(nameBlock = GetFileName(text, &name))) {
+	return TRUE;
+    }
+    if (CheckFileStatus(name)) {
+	MemFree(nameBlock);
+	return TRUE;
+    }
+    SetFileName(recvProtocol == XMODEM ? @RecvFileDisp : @AsciiRecvDisp,
+		name);
+    MemFree(nameBlock);
+    packetHandle = MemAlloc(FILE_BUF_SIZE, HF_DYNAMIC, 0);
+    if (!packetHandle) {
+	(void) DisplayErrorMessage(ERR_NO_MEM_FTRANS, 0, NullOptr);
+	return TRUE;
+    }
+    packetHead = 0;
+    fh = GetFileHandle(recvProtocol == XMODEM ? @RecvTextEdit
+					      : @TextRecvTextEdit,
+		       FILE_OVERWRITE);
+    if (!fh) {
+	MemFree(packetHandle);
+	packetHandle = 0;
+	return TRUE;
+    }
+    fileHandle = fh;
+    termStatus = FILE_RECV;
+    softFlowCtrl = FALSE;
+    if (recvProtocol != NONE && InitSerialForFileTrans()) {
+	return TRUE;
+    }
+    SetFileRecvInput();
+    DisableFileTransfer();
+    DisableScripts();
+    DisableProtocol();
+    DisableModemCmd();
+    if (recvProtocol != NONE) {
+	(void) @call RecvXmodemBox::MSG_GEN_GUP_INTERACTION_COMMAND(
+							    IC_DISMISS);
+    } else {
+	(void) @call RecvAsciiBox::MSG_GEN_GUP_INTERACTION_COMMAND(
+							    IC_DISMISS);
+    }
+    if (recvProtocol != XMODEM) {
+	DoAsciiRecv();
+	return FALSE;
+    }
+    @call RecvStatusSummons::MSG_GEN_INTERACTION_INITIATE();
+    FileTransInit();
+    GetRecvProto();
+    sendACK = FALSE;
+    maxTimeouts = MAX_INIT_TIMEOUTS;
+    tranState = TM_GET_HOST;
+    if (useChecksum == BB_TRUE) {
+	FileStartTimer(TEN_SECOND);
+	FileWriteChar(CHAR_NAK);
+    } else {
+	FileStartTimer(THREE_SECOND);
+	FileWriteChar(CHAR_CRC);
+    }
+    return FALSE;
+}
+
+/* FileStopTimer: the transfer's timer stopped */
+void
+FileStopTimer(void)
+{
+    if (timerHandle == BOGUS_VAL) {
+	return;
+    }
+    (void) TimerStop(timerHandle, 0);
+    timerHandle = BOGUS_VAL;
+}
+
+/* FileRecvTimeout: the receive's timer (the asm's dx TIMER_EVENT) */
+void
+FileRecvTimeout(void)
+{
+    HandleRecvTimeout();
+    FileSendNakNow();
+}
+
+/*
+ * FileRecvData: the XMODEM receiver: what came in parsed (the start of
+ * a packet, its number, the packet, the checksum or CRC; EOT; CAN CAN)
+ */
+word
+FileRecvData(char *buf, word count)
+{
+    const char *si = buf;
+    word cx = count;
+    char al;
+
+    switch (tranState) {
+    case TM_IN_PACKET:
+	goto inPacket;
+    case TM_GOT_CAN_1:
+	if (*si == CHAR_CAN) {
+	    goto fileCancel;
+	}
+	tranState = TM_GET_SOH;
+	goto checkStart;
+    case TM_GET_EOT:
+	if (*si == CHAR_EOT) {
+	    goto fileEnd;
+	}
+	tranState = TM_GET_SOH;
+	goto checkStart;
+    case TM_GET_HOST:
+    case TM_GET_SOH:
+	goto checkStart;
+    case TM_GET_PAK_NUM:
+	goto packetNumber;
+    case TM_GET_PAK_CMPL:
+	goto packetCmpl;
+    case TM_GET_CHECK_1:
+	FileCheck1(&si, &cx);
+	goto exit;
+    case TM_GET_CHECK_2:
+	FileCheck2(si);
+	goto exit;
+    default:
+	goto exit;
+    }
+checkStart:
+    for (;;) {
+	al = *si;
+	if (al == CHAR_SOH || al == CHAR_STX) {
+	    break;
+	}
+	if (al == CHAR_EOT) {
+	    FileWriteChar(CHAR_NAK);
+	    tranState = TM_GET_EOT;
+	    goto exit;
+	}
+	if (al == CHAR_CAN) {
+	    goto gotCan;
+	}
+	si++;
+	if (!--cx) {
+	    goto exit;
+	}
+    }
+    cx--;
+    si++;
+    packetSize = al == CHAR_SOH ? PACKET_128 : PACKET_1K;
+    FileStopTimer();
+    timerInterval = TEN_SECOND;
+    tranState = TM_GET_PAK_NUM;
+    expChars = packetSize;
+    if (!cx) {
+	goto restartTimer;
+    }
+packetNumber:
+    {
+	Boolean err = FileCheckPacketNum(&si, &cx);
+
+	if (!cx) {
+	    goto restartTimer;
+	}
+	if (err) {
+	    goto checkStart;
+	}
+    }
+packetCmpl:
+    {
+	Boolean err = FileCheckPackCompl(&si, &cx);
+
+	if (!cx) {
+	    goto restartTimer;
+	}
+	if (err) {
+	    goto checkStart;
+	}
+    }
+inPacket:
+    FileProcessPacket(&si, &cx);
+    goto exit;
+restartTimer:
+    FileRestartTimer();
+    goto exit;
+gotCan:
+    cx--;
+    si++;
+    if (!cx) {
+	tranState = TM_GOT_CAN_1;
+	goto exit;
+    }
+    if (*si == CHAR_CAN) {
+	goto fileCancel;
+    }
+    tranState = TM_GET_SOH;
+    si++;
+    if (!--cx) {
+	goto exit;
+    }
+    goto checkStart;
+fileCancel:
+    FileWriteChar(CHAR_ACK);
+    FileStopTimer();
+    (void) DisplayErrorMessage(ERR_REMOTE_CAN, 0, NullOptr);
+    FileRecvEnd();
+    goto exit;
+fileEnd:
+    FileWriteChar(CHAR_ACK);
+    FileRecvEnd();
+exit:
+    FileSendNakNow();
+    return 0;
+}
+
+const char abortStr[LEN_CAN] = {
+    CHAR_CAN, CHAR_CAN, CHAR_CAN, CHAR_CAN, CHAR_CAN,
+    CHAR_CAN, CHAR_CAN, CHAR_CAN, CHAR_CAN, CHAR_CAN
+};
+
+/* FileRecvAbort: the receive stopped (CANs sent for XMODEM) */
+void
+FileRecvAbort(void)
+{
+    currentFileFlags |= FF_RECV_ABORT_TRIGGER_CLICKED;
+    if (recvProtocol != XMODEM) {
+	EndAsciiRecv();
+	return;
+    }
+    if (termStatus != FILE_RECV) {
+	(void) FileWriteBuf(abortStr, LEN_CAN);
+    }
+    if (!(currentFileFlags & FF_BEGAN_RECEIVING_PACKETS)) {
+	(void) FileWriteBuf(abortStr, LEN_CAN);
+	FileRecvEnd();
+    }
+}
+
+/* FileSendStart: the file selected sent */
+void
+FileSendStart(void)
+{
+    if (GetFileSelection(sendProtocol != NONE ? @SendFileSelector
+					      : @TextSendFileSelector)) {
+	return;
+    }
+    SendFile(pathnameBuf, 0);
+}
+
+/* FileSendAbort: the send stopped (once) */
+void
+FileSendAbort(void)
+{
+    if (fileSendAbortCalled == BB_TRUE) {
+	return;
+    }
+    fileSendAbortCalled = TRUE;
+    if (sendProtocol != XMODEM) {
+	if (fileDone == BB_TRUE) {
+	    return;
+	}
+	fileDone = TRUE;
+	EndAsciiSend();
+	return;
+    }
+    fileDone = TRUE;
+    if (FileWriteBuf(abortStr, LEN_CAN) || termStatus == FILE_SEND) {
+	FileSendEnd();
+    }
+}
+
+/* the end of FileSendData and FileSendTimeout */
+static word
+FileSendExit(void)
+{
+    if (fileTransferCancelled == BB_TRUE) {
+	FileSendAbort();
+    }
+    return 0;
+}
+
+static void
+EOTAcked(void)
+{
+    tranState = TM_FILE_DONE;
+    FileSendEnd();
+}
+
+/* FileSendTimeout: the send's timer (the asm's dx TIMER_EVENT) */
+void
+FileSendTimeout(void)
+{
+    if (fileTransferCancelled == BB_TRUE) {
+	FileSendAbort();
+    } else if (HandleSendTimeout()) {
+	EOTAcked();
+    }
+    (void) FileSendExit();
+}
+
+/*
+ * FileSendData: the XMODEM sender: the receiver's NAK or "C" (start),
+ * ACK (next packet), NAK (again), CAN CAN, the ACK of the EOT
+ */
+word
+FileSendData(char *buf, word count)
+{
+    const char *si = buf;
+    word cx = count;
+
+    if (fileTransferCancelled == BB_TRUE) {
+	FileSendAbort();
+	return FileSendExit();
+    }
+    switch (tranState) {
+    case TM_GOT_CAN_1:
+	goto checkCAN;
+    case TM_GET_REMOTE:
+	for (;;) {
+	    if (*si == CHAR_NAK) {
+		break;
+	    }
+	    if (*si == CHAR_CRC) {
+		useChecksum = FALSE;
+		break;
+	    }
+	    si++;
+	    if (!--cx) {
+		return FileSendExit();
+	    }
+	}
+	FileStopTimer();
+	ReadInPacket();
+	(void) SendPacket();
+	return FileSendExit();
+    case TM_GET_ACK:
+	for (;;) {
+	    if (*si == CHAR_ACK) {
+		IncSendPacket();
+		return FileSendExit();
+	    }
+	    if (*si == CHAR_CAN) {
+		tranState = TM_GOT_CAN_1;
+		si++;
+		if (!--cx) {
+		    return FileSendExit();
+		}
+		goto checkCAN;
+	    }
+	    if (*si == CHAR_NAK) {
+		break;
+	    }
+	    si++;
+	    if (!--cx) {
+		break;
+	    }
+	}
+	goto nakPacket;
+    case TM_ACK_EOT:
+	for (;;) {
+	    if (*si == CHAR_ACK) {
+		EOTAcked();
+		return FileSendExit();
+	    }
+	    si++;
+	    if (!--cx) {
+		break;
+	    }
+	}
+	if (SendEndOfFile()) {
+	    EOTAcked();
+	}
+	return FileSendExit();
+    default:
+	return FileSendExit();
+    }
+checkCAN:
+    if (*si == CHAR_CAN) {
+	FileSendEnd();
+	return FileSendExit();
+    }
+    tranState = TM_GET_ACK;
+nakPacket:
+    if (IncSendErrors()) {
+	FileSendEnd();
+    }
+    return FileSendExit();
+}
+
+/* SendFile: the file name (pathnameBuf) sent with sendProtocol */
+void
+SendFile(const char *name, word entryFlags)
+{
+    (void) entryFlags;
+    fileSendHandle = BOGUS_VAL;
+    if (SetFilePath(sendProtocol != NONE ? @SendFileSelector
+					 : @TextSendFileSelector)) {
+	return;
+    }
+    if (sendProtocol != NONE) {
+	(void) @call SendXmodemBox::MSG_GEN_GUP_INTERACTION_COMMAND(
+							    IC_DISMISS);
+    } else {
+	(void) @call SendAsciiBox::MSG_GEN_GUP_INTERACTION_COMMAND(
+							    IC_DISMISS);
+    }
+    SetFileName(@SendFileDisp, name);
+    if (FileOpenForSend(name)) {
+	return;
+    }
+    fileTransferCancelled = FALSE;
+    fileSendAbortCalled = FALSE;
+    softFlowCtrl = FALSE;
+    if (sendProtocol != NONE && InitSerialForFileTrans()) {
+	return;
+    }
+    DisableFileTransfer();
+    DisableScripts();
+    DisableProtocol();
+    DisableModemCmd();
+    if (sendProtocol != XMODEM) {
+	DoAsciiSend();
+	return;
+    }
+    SetFileSendInput();
+    @call SendStatusSummons::MSG_GEN_INTERACTION_INITIATE();
+    FileTransInit();
+    GetSendPacketSize();
+    tranState = TM_GET_REMOTE;
+    maxTimeouts = MAX_INIT_TIMEOUTS;
+    fileDone = FALSE;
+    packetHead = 0;
+    numEOTsent = 0;
+    FileStartTimer(ONE_MINUTE / 2);
+}
+
+/* FileSendAsciiPacket: the next ASCII packet (MSG_SEND_ASCII_PACKET) */
+void
+FileSendAsciiPacket(void)
+{
+    if (!fileDone || inMiddleOfPacket == BB_TRUE) {
+	SendAsciiPacket();
+    }
+}
+
+/*
+ * AsciiRecvData: the input routine of the capture: written to the file,
+ * then shown (the asm's MSG_READ_BUFFER to the serial thread: this one)
+ */
+word
+AsciiRecvData(char *buf, word count)
+{
+    if (WriteAsciiPacket(buf, count)) {
+	return count;
+    }
+    FSMParseString(buf, count);
+    return 0;
+}
+
+/* FileReset: the transfer boxes reset (detach) */
+void
+FileReset(void)
+{
+    FileSendReset();
+    FileRecvReset();
+}

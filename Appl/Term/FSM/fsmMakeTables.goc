@@ -1,0 +1,970 @@
+/*
+ * fsmMakeTables.goc -- after fsmMakeTables.asm: the FSM's tables, built
+ * from a termcap file (FSMAugmentDesc in fsmMain.goc), and their search
+ * while characters are parsed (SearchCurTable, DoTokenAction).
+ *
+ * A state is a chunk: StateHeader, then SH_numEntries characters, then an
+ * action word per character (TABLE_ENTRY_SIZE).  The actions are in the
+ * action chunk (FSM_actionHandle) at the byte offsets the asm had
+ * (curACoffset): the descriptors overlap as the asm's (an internal
+ * function takes FUNC_DESC_SIZE, ReusePrevAD writes the external one
+ * over it).  The saved states (FSM_savedStateHandle) let the search back
+ * up where a character is in a table twice (Backtrack).
+ *
+ * The termcap file: a line is the sequence, a tab, the decimal number of
+ * the screen function (FSMFunctionTable), CR LF.  ^X a control character;
+ * \e \E \n \r \t \b \f, \ooo octal (\200 is NUL), \x, \%d; %c a character
+ * argument, %d a decimal one, %i one more, %+x x added.  A first line
+ * starting with ';' is a comment, a line ":xx:..." has flags.
+ */
+@include "termInt.goh"
+@include "FSM/fsmInt.goh"
+
+@extern object screenObject;
+
+/* the external functions: a termcap line's number is the index */
+static const Message FSMFunctionTable[] = {
+    MSG_SCR_SOUND_BELL,			/* 0 */
+    MSG_SCR_CURSOR_LEFT,
+    MSG_SCR_TAB,
+    MSG_SCR_CURSOR_DOWN_OR_SCROLL,
+    MSG_SCR_CR,
+    MSG_SCR_SCROLL_DOWN,
+    MSG_SCR_UP_ARROW,
+    MSG_SCR_DOWN_ARROW,
+    MSG_SCR_RIGHT_ARROW,
+    MSG_SCR_LEFT_ARROW,
+    MSG_SCR_FUNC_1,			/* 10 */
+    MSG_SCR_FUNC_2,
+    MSG_SCR_FUNC_3,
+    MSG_SCR_FUNC_4,
+    MSG_SCR_CLEAR_HOME_CURSOR,
+    MSG_SCR_APPLICATION_KEYPAD,
+    MSG_SCR_NUMERIC_KEYPAD,
+    MSG_SCR_CURSOR_UP_UNCONSTRAINED,
+    MSG_SCR_CURSOR_RIGHT,
+    MSG_SCR_HOME_CURSOR,
+    MSG_SCR_CLEAR_TO_END_DISP,		/* 20 */
+    MSG_SCR_CLEAR_TO_END_LINE,
+    MSG_SCR_NORMAL_MODE,
+    MSG_SCR_SAVE_CURSOR,
+    MSG_SCR_RESTORE_CURSOR,
+    MSG_SCR_CHANGE_SCROLLREG,
+    MSG_SCR_REL_CURSOR_MOVE,
+    MSG_SCR_BOLD_ON,
+    MSG_SCR_UNDERSCORE_ON,
+    MSG_SCR_BLINK_ON,
+    MSG_SCR_REV_ON,			/* 30 */
+    MSG_SCR_INS_LINE,
+    MSG_SCR_BACK_TAB,
+    MSG_SCR_DEL_LINE,
+    MSG_SCR_DEL_CHAR,
+    MSG_SCR_INS_CHAR,
+    MSG_SCR_GO_STATUS_COL,
+    MSG_SCR_ENTER_INS_MODE,
+    MSG_SCR_EXIT_INS_MODE,
+    MSG_SCR_SCROLL_UP,
+    MSG_SCR_TERM_INIT,			/* 40 */
+    MSG_SCR_SANE_RESET,
+    MSG_SCR_GRAPHICS_ON,
+    MSG_SCR_SET_ROW,
+    MSG_SCR_SET_COL,
+    MSG_SCR_UNDERSCORE_OFF,
+    MSG_SCR_REV_OFF,
+    MSG_SCR_SET_TAB,
+    MSG_SCR_CLEAR_TAB,
+    MSG_SCR_VISUAL_BELL,
+    MSG_SCR_CURSOR_DOWN_OR_SCROLL_N,	/* 50 */
+    MSG_SCR_CURSOR_LEFT_N,
+    MSG_SCR_CURSOR_RIGHT_N,
+    MSG_SCR_CURSOR_UP_N_UNCONSTRAINED,
+    MSG_SCR_CURSOR_OFF,
+    MSG_SCR_CURSOR_ON,
+    MSG_SCR_IGNORE_ESC_SEQ,
+    MSG_SCR_RESPOND_WHAT_ARE_YOU,
+    MSG_SCR_RESET_SCROLLREG,
+    MSG_SCR_RENEW_GRAPHICS_ON,
+    MSG_SCR_RENEW_SCROLL_REG_BOTTOM,	/* 60 */
+    /* the character set selections (_CHAR_SET off) */
+    MSG_SCR_IGNORE_ESC_SEQ,
+    MSG_SCR_IGNORE_ESC_SEQ,
+    MSG_SCR_IGNORE_ESC_SEQ,
+    MSG_SCR_IGNORE_ESC_SEQ,
+    MSG_SCR_IGNORE_ESC_SEQ,
+    MSG_SCR_IGNORE_ESC_SEQ,
+    MSG_SCR_RESPOND_CURSOR_POSITION,
+    MSG_SCR_RESPOND_STATUS,
+    MSG_SCR_CLEAR_TO_BEG_LINE,
+    MSG_SCR_CLEAR_TO_BEG_DISP,		/* 70 */
+    MSG_SCR_CLEAR_LINE,
+    MSG_SCR_CURSOR_DOWN,
+    MSG_SCR_CURSOR_UP_OR_SCROLL,
+    MSG_SCR_CURSOR_DOWN_N,
+    MSG_SCR_CURSOR_UP,
+    MSG_SCR_CURSOR_UP_N,
+    MSG_SCR_NEXT_LINE,
+    MSG_SCR_RESET_MODE,
+    MSG_SCR_SET_MODE,
+    MSG_SCR_LF				/* 80 */
+};
+#define FSM_FUNCTION_TABLE_LENGTH \
+    (sizeof(FSMFunctionTable) / sizeof(FSMFunctionTable[0]))
+
+/* the asm's repne scasb: the index of ch in p[0..n), or -1 */
+static int
+ScanChar(const byte *p, word n, byte ch)
+{
+    word i;
+
+    for (i = 0; i < n; i++) {
+	if (p[i] == ch) {
+	    return i;
+	}
+    }
+    return -1;
+}
+
+static word
+ReadWord(const byte *p)
+{
+    return p[0] | (p[1] << 8);
+}
+
+static void
+WriteWord(byte *p, word w)
+{
+    p[0] = (byte) w;
+    p[1] = (byte) (w >> 8);
+}
+
+static void
+ResetSavedStateHeader(SavedStateHeader *ssh)
+{
+    ssh->SSH_numEntries = 0;
+    ssh->SSH_maxEntries = INIT_NUM_SAVED_STATES;
+    FSMHeader()->FSM_status &= ~FSMSF_SAVE_STATE;
+}
+
+static SavedStateHeader *
+SavedStates(void)
+{
+    return (SavedStateHeader *) FSMChunk(FSMHeader()->FSM_savedStateHandle);
+}
+
+static SavedStateDesc *
+SavedState(SavedStateHeader *ssh, word entry)
+{
+    return (SavedStateDesc *) ((byte *) ssh + SSH_STATES_OFFSET) + entry;
+}
+
+/*
+ * PushState: the current state and ch saved for a backtrack; remaining:
+ * the characters of the table after the second match (0: none)
+ */
+static void
+PushState(byte ch, word remaining)
+{
+    SavedStateHeader *ssh = SavedStates();
+    SavedStateDesc *d;
+
+    if ((sbyte) ssh->SSH_numEntries >= (sbyte) ssh->SSH_maxEntries) {
+	return;
+    }
+    d = SavedState(ssh, ssh->SSH_numEntries);
+    d->SSD_state = FSMHeader()->FSM_curHandle;
+    d->SSD_char = ch;
+    d->SSD_searchChar = (byte) remaining;
+    if (remaining) {
+	ssh->SSH_retryEntry = ssh->SSH_numEntries;
+    }
+    ssh->SSH_numEntries++;
+    FSMHeader()->FSM_status |= FSMSF_SAVE_STATE;
+}
+
+static void
+ResetSavedState(void)
+{
+    ResetSavedStateHeader(SavedStates());
+}
+
+/*
+ * SearchCharTable: ch in the n characters at p; TRUE with matchPtr after
+ * it and bytesLeft the characters after it
+ */
+static Boolean
+SearchCharTable(byte ch, byte *p, word n, byte **matchPtr, word *bytesLeft)
+{
+    int i = ScanChar(p, n, ch);
+    int j;
+
+    if (i < 0) {
+	return FALSE;
+    }
+    *bytesLeft = n - i - 1;
+    *matchPtr = p + i + 1;
+    if (*bytesLeft) {
+	j = ScanChar(*matchPtr, *bytesLeft, ch);
+	if (j >= 0) {
+	    PushState(ch, *bytesLeft - j - 1);
+	    return TRUE;
+	}
+    }
+    if (FSMHeader()->FSM_status & FSMSF_SAVE_STATE) {
+	PushState(ch, 0);
+    }
+    return TRUE;
+}
+
+static Boolean BacktrackFindMatch(word entry);
+
+/* BacktrackGetCharOffset: where the search in the current state goes on */
+static byte *
+BacktrackGetCharOffset(word searchChar, word *numEntries)
+{
+    byte *st = FSMChunk(FSMHeader()->FSM_curHandle);
+
+    *numEntries = st[0];
+    return st + CHAR_TABLE_OFFSET + st[0] - searchChar;
+}
+
+/*
+ * BacktrackNextSavedState: on to the next saved state; TRUE (the carry):
+ * no match, the saved states reset
+ */
+static Boolean
+BacktrackNextSavedState(SavedStateDesc **desc, word *entry)
+{
+    SavedStateHeader *ssh;
+    byte *st, *p;
+    byte ch;
+    int i;
+    word left;
+
+    (*desc)++;
+    (*entry)++;
+    ch = (*desc)->SSD_char;
+    st = FSMChunk(FSMHeader()->FSM_curHandle);
+    p = st + CHAR_TABLE_OFFSET;
+    if (*p == CHAR_WILD) {
+	return FALSE;
+    }
+    i = ScanChar(p, st[0], ch);
+    left = (i < 0) ? 0 : st[0] - i - 1;
+    (*desc)->SSD_searchChar = (byte) left;
+    ssh = SavedStates();
+    if (i < 0) {
+	ResetSavedStateHeader(ssh);
+	return TRUE;
+    }
+    if (ScanChar(p + i + 1, left, ch) < 0) {
+	return FALSE;
+    }
+    if (BacktrackFindMatch(*entry)) {
+	ResetSavedStateHeader(SavedStates());
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/* BacktrackHandleEOT: the entry to retry next time, or none */
+static void
+BacktrackHandleEOT(SavedStateDesc *desc, word firstEntry)
+{
+    SavedStateHeader *ssh = SavedStates();
+    word ax = firstEntry;
+
+    for (;;) {
+	if (desc->SSD_searchChar) {
+	    ssh->SSH_retryEntry = (byte) ax;
+	    /*
+	     * the asm stores the state at SSD_state of the header (over
+	     * SSH_numEntries and SSH_maxEntries)
+	     */
+	    WriteWord((byte *) ssh, FSMHeader()->FSM_curHandle);
+	    return;
+	}
+	if (ax == 0) {
+	    ResetSavedStateHeader(ssh);
+	    return;
+	}
+	desc--;
+	ax--;
+    }
+}
+
+/*
+ * BacktrackFindMatch: the characters of the saved states from entry on
+ * parsed again, taking the second match; TRUE (the carry): no match
+ */
+static Boolean
+BacktrackFindMatch(word entry)
+{
+    SavedStateHeader *ssh = SavedStates();
+    SavedStateDesc *desc = SavedState(ssh, entry);
+    word firstEntry = entry;
+    word numEntries;
+    byte *pos;
+    byte ch;
+    word cl;
+    int i;
+
+    FSMHeader()->FSM_curHandle = desc->SSD_state;
+    for (;;) {
+	ch = desc->SSD_char;
+	cl = desc->SSD_searchChar;
+	pos = BacktrackGetCharOffset(cl, &numEntries);
+	CheckFSMState(ch);
+	(void) DoTokenAction(ch, pos, cl, numEntries);
+	ssh = SavedStates();
+	desc = SavedState(ssh, entry);
+	i = ScanChar(pos, cl, ch);
+	desc->SSD_searchChar = (byte) ((i < 0) ? 0 : cl - i - 1);
+	if (entry + 1 >= ssh->SSH_numEntries) {
+	    BacktrackHandleEOT(desc, firstEntry);
+	    return FALSE;
+	}
+	if (BacktrackNextSavedState(&desc, &entry)) {
+	    return TRUE;
+	}
+    }
+}
+
+/* Backtrack: TRUE (the carry): nothing to retry */
+static Boolean
+Backtrack(void)
+{
+    SavedStateHeader *ssh = SavedStates();
+
+    if (!ssh->SSH_numEntries) {
+	return TRUE;
+    }
+    return BacktrackFindMatch(ssh->SSH_retryEntry);
+}
+
+/*
+ * SearchCurTable: ch in the current state's table; TRUE with the match
+ * (for DoTokenAction)
+ */
+Boolean
+SearchCurTable(byte ch, byte **matchPtr, word *bytesLeft, word *numEntries)
+{
+    byte *st, *p;
+
+    for (;;) {
+	st = FSMChunk(FSMHeader()->FSM_curHandle);
+	*numEntries = st[0];
+	p = st + CHAR_TABLE_OFFSET;
+	if (*p == CHAR_WILD) {
+	    *matchPtr = p + 1;
+	    *bytesLeft = 0;
+	    return TRUE;
+	}
+	if (SearchCharTable(ch, p, st[0], matchPtr, bytesLeft)) {
+	    return TRUE;
+	}
+	if (Backtrack()) {
+	    return FALSE;
+	}
+	CheckFSMState(ch);
+    }
+}
+
+/* AddTokenToTable: ch added to the current state's table */
+static void
+AddTokenToTable(byte ch)
+{
+    ChunkHandle cur = FSMHeader()->FSM_curHandle;
+    byte *st = FSMChunk(cur);
+    byte n = st[0];
+
+    if (n) {
+	if ((sbyte) n >= (sbyte) st[1]) {
+	    LMemReAllocHandles(fsmBlockHandle, cur,
+			       st[1] * TABLE_ENTRY_SIZE + EXPAND_STATE_SIZE);
+	    st = FSMChunk(cur);
+	    st[1] += ADD_TABLE_ENTRIES;
+	}
+	memmove(st + CHAR_TABLE_OFFSET + n + 1, st + CHAR_TABLE_OFFSET + n,
+		2 * n);
+    }
+    st[CHAR_TABLE_OFFSET + n] = ch;
+    st[0]++;
+}
+
+/* StoreActionWord: the action word of the last character of the table */
+static void
+StoreActionWord(word action)
+{
+    byte *st = FSMChunk(FSMHeader()->FSM_curHandle);
+    byte n = st[0];
+
+    WriteWord(st + CHAR_TABLE_OFFSET + n + (byte) ((byte) (n - 1) << 1),
+	      action);
+}
+
+static ChunkHandle
+MakeNewState(void)
+{
+    ChunkHandle ch = LMemAlloc(fsmBlockHandle, INIT_LOCAL_STATE_SIZE);
+    byte *st = FSMChunk(ch);
+
+    st[0] = 0;
+    st[1] = INIT_TABLE_ENTRIES;
+    WriteWord(st + 2, NULL_ACTION);
+    st[CHAR_TABLE_OFFSET] = 0;
+    return ch;
+}
+
+/* SetNextState: ch added, leading to a new state, which is current */
+Boolean
+SetNextState(byte token)
+{
+    ChunkHandle ch;
+
+    AddTokenToTable(token);
+    ch = MakeNewState();
+    StoreActionWord(ch);
+    FSMHeader()->FSM_curHandle = ch;
+    return TRUE;
+}
+
+/* the internal functions */
+static void
+GetChar(byte ch)
+{
+    /* (the asm has no check: argArray is MAX_EMULATION_ARG bytes) */
+    if (argNum < MAX_EMULATION_ARG) {
+	argArray[argNum] = ch;
+    }
+    argNum++;
+}
+
+static void
+CalcNumber(byte ch)
+{
+    if (argNum >= MAX_EMULATION_ARG) {
+	return;
+    }
+    if (inNumFlag != BB_TRUE) {
+	inNumFlag = TRUE;
+	argArray[argNum] = 0;
+    }
+    argArray[argNum] = (byte) (argArray[argNum] * DECIMAL_BASE +
+			       (byte) (ch - '0'));
+}
+
+/* LoadArgs: the arguments of the action (args: the asm's cx before) */
+static word
+LoadArgs(ActionDescStruct *act, word args)
+{
+    byte n;
+
+    n = act->AD_argumentDesc[0].SADS_argNum;
+    if (n != ARG_NOT_USED) {
+	args = (args & 0x00ff) |
+	    ((byte) (argArray[n] + act->AD_argumentDesc[0].SADS_argAdjust) << 8);
+    }
+    n = act->AD_argumentDesc[1].SADS_argNum;
+    if (n != ARG_NOT_USED) {
+	args = (args & 0xff00) |
+	    (byte) (argArray[n] + act->AD_argumentDesc[1].SADS_argAdjust);
+    }
+    return args;
+}
+
+/*
+ * DoTokenFunction: the action at off done; TRUE (the carry): the
+ * sequence goes on, FALSE: a screen function was called
+ */
+static Boolean
+DoTokenFunction(byte ch, word off)
+{
+    ActionDescStruct *act;
+    ChunkHandle next;
+    word func, args;
+
+    if ((sword) unParseNum > 0) {
+	StoreUnParsedChars();
+	UpdateScreen();
+    }
+    act = FSMAction(off);
+    next = act->AD_functionDesc.FD_nextState;
+    if (act->AD_functionDesc.FD_internalFunc != NO_FUNC) {
+	if (act->AD_functionDesc.FD_internalFunc == FSM_INT_GET_CHAR) {
+	    GetChar(ch);
+	} else {
+	    CalcNumber(ch);
+	}
+	act = FSMAction(off);
+	if (act->AD_functionDesc.FD_externalFunc == NO_FUNC) {
+	    FSMHeader()->FSM_curHandle = next;
+	    return TRUE;
+	}
+    }
+    ResetSavedState();
+    act = FSMAction(off);
+    args = LoadArgs(act, off);
+    func = act->AD_functionDesc.FD_externalFunc;
+    if (func && func <= FSM_FUNCTION_TABLE_LENGTH) {
+	Message m = FSMFunctionTable[func - 1];
+
+	@call screenObject::{MSG_SCR_SOUND_BELL}m(args);
+    }
+    FSMHeader()->FSM_curHandle = next;
+    return FALSE;
+}
+
+/*
+ * DoTokenAction: the action of the character matched (SearchCurTable):
+ * the next state or a function; TRUE (the carry): the sequence goes on
+ */
+Boolean
+DoTokenAction(byte ch, byte *matchPtr, word bytesLeft, word numEntries)
+{
+    byte idx = (byte) ((byte) numEntries - (byte) bytesLeft - 1);
+    word action = ReadWord(matchPtr + bytesLeft + (byte) (idx << 1));
+
+    if (action & AD_FLAG) {
+	action &= CLEAR_AD_FLAG;
+	if (termStatus == OFF_LINE) {
+	    return FALSE;
+	}
+	return DoTokenFunction(ch, action);
+    }
+    FSMHeader()->FSM_curHandle = action;
+    return TRUE;
+}
+
+static void InitArgDesc(void);
+static byte HandleEscape(const char **si);
+static void HandleParam(const char **si, byte *token);
+
+/* CheckToken: the token at si (^X, \x, %x), si at its last character */
+static byte
+CheckToken(const char **si)
+{
+    byte al = (byte) **si;
+
+    if (al == '^') {
+	(*si)++;
+	return (byte) **si & CTRL_MASK;
+    }
+    if (al == '\\') {
+	return HandleEscape(si);
+    }
+    if (al == '%') {
+	HandleParam(si, &al);
+    }
+    return al;
+}
+
+/*
+ * GetToken: the next token of the termcap file (fileHead); 0 a token,
+ * 1 a token before the end of a sequence (the tab), -1 the end of the
+ * file
+ */
+int
+GetNextToken(byte *token)
+{
+    const char *si = fileHead;
+
+    if (si >= fileEnd) {
+	return -1;
+    }
+    *token = CheckToken(&si);
+    curToken = *token;
+    si++;
+    fileHead = si;
+    return (*si == END_OF_SEQ) ? 1 : 0;
+}
+
+static byte
+ConvOctalNumber(const char **si)
+{
+    byte dl = (byte) (**si - '0');
+    int i;
+
+    for (i = 0; i < 2; i++) {
+	(*si)++;
+	dl = (byte) ((dl << 3) + (byte) (**si - '0'));
+    }
+    if (dl == 128) {
+	dl = CHAR_NULL;
+    }
+    return dl;
+}
+
+static byte
+HandleEscape(const char **si)
+{
+    byte al;
+
+    (*si)++;
+    al = (byte) **si;
+    switch (al) {
+    case 'e':
+    case 'E':
+	return CHAR_ESC;
+    case 'n':
+	return CHAR_NL;
+    case 'r':
+	return CHAR_CR;
+    case 't':
+	return CHAR_TAB;
+    case 'b':
+	return CHAR_BS;
+    case 'f':
+	return CHAR_FF;
+    case 'x':
+	inputBase = HEX;	/* SetInternalFunc does nothing */
+	return al;
+    case '%':
+	(*si)++;
+	al = (byte) **si;
+	if (al == 'd') {
+	    inputBase = DECIMAL; /* SetCaseFunc does nothing */
+	}
+	return al;
+    default:
+	inputBase = OCTAL;
+	if (CheckIfNum(al)) {
+	    return al;
+	}
+	al = ConvOctalNumber(si);
+	inputBase = DECIMAL;
+	return al;
+    }
+}
+
+/* UpdateACSize: the next action descriptor (type INTERNAL, EXTERNAL) */
+static void
+UpdateACSize(FuncType type)
+{
+    ActionDescStruct *act;
+    word cx = curACoffset;
+
+    if ((sword) cx >= (sword) maxACsize) {
+	LMemReAllocHandles(fsmBlockHandle, FSMHeader()->FSM_actionHandle,
+			   cx + 2 * ACTION_DESC_SIZE + EXPAND_ACTION_SIZE);
+	maxACsize += EXPAND_ACTION_SIZE;
+    }
+    curACoffset += (type == EXTERNAL) ? ACTION_DESC_SIZE : FUNC_DESC_SIZE;
+    act = FSMAction(curACoffset);
+    act->AD_functionDesc.FD_internalFunc = NO_FUNC;
+    act->AD_functionDesc.FD_externalFunc = NO_FUNC;
+}
+
+static void
+InitArgDesc(void)
+{
+    int i;
+
+    for (i = 0; i < MAX_EMULATION_ARG; i++) {
+	argumentDesc[i].SADS_argNum = ARG_NOT_USED;
+	argumentDesc[i].SADS_argAdjust = NO_ADJUST;
+    }
+    initAD = TRUE;
+}
+
+/* the argument descriptor of the next argument */
+static void
+NextArgDesc(void)
+{
+    if (initAD != BB_TRUE) {
+	InitArgDesc();
+    }
+    if (argNum < MAX_EMULATION_ARG) {
+	argumentDesc[argNum].SADS_argNum = (byte) argNum;
+    }
+    argNum++;
+}
+
+/* HandleCharParam: %c, a wildcard character */
+static void
+HandleCharParam(void)
+{
+    ActionDescStruct *act;
+    word off = curACoffset;
+    ChunkHandle ch;
+
+    AddTokenToTable(CHAR_WILD);
+    StoreActionWord(off | AD_FLAG);
+    FSMAction(off)->AD_functionDesc.FD_internalFunc = FSM_INT_GET_CHAR;
+    ch = MakeNewState();
+    act = FSMAction(off);
+    act->AD_functionDesc.FD_nextState = ch;
+    FSMHeader()->FSM_curHandle = ch;
+    NextArgDesc();
+    reuseAD = TRUE;
+    UpdateACSize(INTERNAL);
+}
+
+/* HandleDecParam: %d, digits '0'..'9', a state looping on them */
+static void
+HandleDecParam(void)
+{
+    byte *st;
+    word off, d;
+    ChunkHandle ch;
+
+    for (;;) {
+	st = FSMChunk(FSMHeader()->FSM_curHandle);
+	d = ReadWord(st + 2);
+	if (d != NULL_ACTION) {
+	    FSMHeader()->FSM_curHandle = FSMAction(d)->AD_functionDesc.FD_nextState;
+	    break;
+	}
+	off = curACoffset;
+	WriteWord(st + 2, off);
+	for (d = 0; d < 10; d++) {
+	    AddTokenToTable((byte) ('0' + d));
+	    StoreActionWord(off | AD_FLAG);
+	}
+	FSMAction(off)->AD_functionDesc.FD_internalFunc = FSM_INT_CALC_NUMBER;
+	reuseAD = TRUE;
+	UpdateACSize(INTERNAL);
+	if (secondState == BB_TRUE) {
+	    secondState = FALSE;
+	    FSMAction(off)->AD_functionDesc.FD_nextState =
+		FSMHeader()->FSM_curHandle;
+	    break;
+	}
+	ch = MakeNewState();
+	FSMAction(off)->AD_functionDesc.FD_nextState = ch;
+	FSMHeader()->FSM_curHandle = ch;
+	secondState = TRUE;
+    }
+    NextArgDesc();
+}
+
+static void
+UpdateArgOffset(byte dl)
+{
+    if (argNum < MAX_EMULATION_ARG) {
+	argumentDesc[argNum].SADS_argAdjust = (byte) -dl;
+    }
+}
+
+/* HandleOffset: %+x, %+\ooo */
+static void
+HandleOffset(const char **si)
+{
+    byte dl;
+
+    (*si)++;
+    dl = (byte) **si;
+    if (dl == '\\') {
+	(*si)++;
+	dl = ConvOctalNumber(si);
+    }
+    UpdateArgOffset(dl);
+}
+
+static void
+HandleParam(const char **si, byte *token)
+{
+    if (initAD != BB_TRUE) {
+	InitArgDesc();
+    }
+    (*si)++;
+    *token = (byte) **si;
+    switch (*token) {
+    case 'c':
+	HandleCharParam();
+	break;
+    case 'd':
+	HandleDecParam();
+	break;
+    case 'i':
+	UpdateArgOffset(1);	/* HandleIncrementParam */
+	break;
+    case '+':
+	HandleOffset(si);
+	break;
+    default:
+	return;
+    }
+    addToken = FALSE;
+}
+
+static void
+SkipWhiteSpace(const char **si)
+{
+    while ((sbyte) **si <= CHAR_SPACE) {
+	(*si)++;
+    }
+}
+
+/*
+ * GetFunction: the function number at si; the index in FSMFunctionTable
+ * plus one, 0 for none (the asm's 0, no message)
+ */
+static word
+GetFunction(const char *si)
+{
+    word n = ConvertDecNumber(&si);
+
+    if (n == ERROR_FLAG || n >= FSM_FUNCTION_TABLE_LENGTH) {
+	return 0;
+    }
+    do {
+	si++;
+    } while (*si != CHAR_NL);
+    fileHead = si + 1;
+    return n + 1;
+}
+
+/*
+ * SetExternalFunc: the last token of a sequence, its action the screen
+ * function after the tab
+ */
+void
+SetExternalFunc(const char **si, byte token)
+{
+    ActionDescStruct *act;
+    ChunkHandle ground;
+    word func;
+
+    AddTokenToTable(token);
+    StoreActionWord(curACoffset | AD_FLAG);
+    *si = fileHead;
+    SkipWhiteSpace(si);
+    ground = FSMHeader()->FSM_groundHandle;
+    if (reuseAD == BB_TRUE) {
+	curACoffset -= FUNC_DESC_SIZE;		/* ReusePrevAD */
+    }
+    act = FSMAction(curACoffset);
+    act->AD_functionDesc.FD_nextState = ground;
+    if (initAD != BB_TRUE) {
+	InitArgDesc();
+    }
+    memcpy(act->AD_argumentDesc, argumentDesc, sizeof(ArgDescStruct));
+    inputBase = DECIMAL;
+    func = GetFunction(*si);
+    FSMAction(curACoffset)->AD_functionDesc.FD_externalFunc =
+	func ? func : 0;
+    UpdateACSize(EXTERNAL);
+    initAD = FALSE;
+    argNum = 0;
+    FSMHeader()->FSM_curHandle = ground;
+}
+
+void
+FSMInit(void)
+{
+    initAD = FALSE;
+    inNumFlag = FALSE;
+    secondState = FALSE;
+    inParse = FALSE;
+    curACoffset = 0;
+    argNum = 0;
+    inputBase = DECIMAL;
+}
+
+/* CheckFSMState: a number argument ends at a character not a digit */
+void
+CheckFSMState(byte ch)
+{
+    if (inNumFlag == FALSE) {
+	return;
+    }
+    if (CheckIfNum(ch)) {
+	inNumFlag = FALSE;
+	if (argNum < MAX_EMULATION_ARG) {
+	    argNum++;
+	}
+    }
+}
+
+/* StoreUnParsedChars: the characters not parsed moved together */
+void
+StoreUnParsedChars(void)
+{
+    word n = unParseNum;
+
+    if (!n) {
+	return;
+    }
+    unParseBufNum += n;
+    if (unParseStart != unParseBufHead) {
+	memmove(unParseBufHead, unParseStart, n);
+    }
+    unParseStart += n;
+    unParseBufHead += n;
+    unParseNum = 0;
+}
+
+/*
+ * UpdateScreen: the characters not parsed (at fileHead) to the screen
+ * object, up to MAX_NUM_CHARS_PASSED_ON_STACK of them as they are, more
+ * in a block
+ */
+void
+UpdateScreen(void)
+{
+    word n = unParseBufNum;
+    MemHandle mh;
+    char *p;
+
+    if (n) {
+	if ((sword) n <= MAX_NUM_CHARS_PASSED_ON_STACK) {
+	    char buf[MAX_NUM_CHARS_PASSED_ON_STACK];
+
+	    memcpy(buf, fileHead, n);
+	    @call screenObject::MSG_SCR_DATA(0, n, buf);
+	} else {
+	    mh = MemAlloc(n, HF_SWAPABLE, HAF_LOCK | HAF_NO_ERR);
+	    p = MemDeref(mh);
+	    memcpy(p, fileHead, n);
+	    MemUnlock(mh);
+	    @call screenObject::MSG_SCR_DATA(mh, n, 0);
+	}
+    }
+    fileHead += unParseBufNum;
+    unParseBufNum = 0;
+}
+
+void
+FSMParseStrInit(void)
+{
+    fsmLocked = FALSE;
+    inNumFlag = FALSE;
+    argNum = 0;
+    memset(argArray, DEFAULT_ARGARRAY_ARG_VALUE, sizeof(argArray));
+}
+
+/*
+ * ProcessFlags: the flags line (":xn"): the asm compares each flag with
+ * its table word byte-swapped, so it never finds it: each flag sets xn
+ * (its table's first method); no flags: xn off (InitFlags)
+ */
+void
+ProcessFlags(const char **si)
+{
+    @call screenObject::MSG_SCR_SET_XN(FALSE);
+    if (**si != START_FLAG) {
+	return;
+    }
+    do {
+	(*si)++;
+	@call screenObject::MSG_SCR_SET_XN(TRUE);
+	*si += FLAG_SIZE;
+    } while (**si == START_FLAG);
+    while (**si != CHAR_LF) {
+	(*si)++;
+    }
+    (*si)++;
+}
+
+/* StripHeader: the comment line */
+void
+StripHeader(const char **si)
+{
+    if (**si != COMMENT_FLAG) {
+	return;
+    }
+    do {
+	(*si)++;
+    } while (**si != CHAR_LF);
+    (*si)++;
+}

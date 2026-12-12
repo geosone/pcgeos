@@ -1589,11 +1589,18 @@ EspData(const char *in, int *count, int bytes)
 			    StrAdd(&s, op, olen);
 			    StrAdd(&s, isChunk ? "))" : ")", -1);
 			}
-		    } else if (bytes && isChar && olen >= 2 &&
-			       (*op == '"' || *op == '\'') &&
+		    } else if (bytes && (isChar || (isPlain && width == 1)) &&
+			       olen >= 2 &&
+			       (*op == '"' || (isChar && *op == '\'')) &&
 			       op[olen - 1] == *op) {
+			/* (byte "text": Esp's bytes of the characters too,
+			 * GeoComm's termcapErr) */
 			/* a string ("" or Esp's ''), character by character */
 			int m = StrAddChars(&s, op + 1, olen - 2);
+
+			if (!isChar) {
+			    off += olen - 3;	/* (one counted above) */
+			}
 
 			if (m == 0) {
 			    n--;

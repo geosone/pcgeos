@@ -16,3 +16,5 @@ add_subdirectory(Perf)
 add_subdirectory(Preferences)
 add_subdirectory(LOL)
 add_subdirectory(Saver)
+# GeoComm
+add_subdirectory(Term)

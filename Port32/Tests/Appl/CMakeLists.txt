@@ -159,6 +159,19 @@ if(TARGET geode_clock)
                           berkeley truetype nsansre nsansbo)
   geos_add_test(app.clock test_clock DISPLAY)
 endif()
+# GeoComm (Appl/Term) the same way, driven by termtest; its COM1 a
+# pseudo terminal of the host, the test the far end of the line: text
+# shown, VT100 sequences, the cursor report, a key typed, quit
+if(TARGET geode_term AND GEOS_HOST STREQUAL "linux")
+  geos_test_embed(vt100tc ${PROJECT_SOURCE_DIR}/Appl/Term/Termcap/vt100.tc
+                  vt100_tc)
+  geos_test_program(test_term
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic term termtest compress stream
+                          serial berkeley vt100tc
+                    LIBS geos_kernel util)
+  geos_add_test(app.term test_term DISPLAY)
+endif()
 # The Calculator (Appl/BigCalc) the same way, driven by bctest: up,
 # sums typed and clicked, percent, the memory, the paper tape, RPN,
 # quit; its displays in the LED font, its paper tape in Bison

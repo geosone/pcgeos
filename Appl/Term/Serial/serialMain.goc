@@ -1,0 +1,362 @@
+/*
+ * serialMain.goc -- after serialMain.asm: the port opened, set up and
+ * closed; the serial thread's methods: what is read from the port given
+ * to the input routine (the screen, a file transfer, a script).  Not in
+ * the PC build: the login server and the modem status (_LOGIN_SERVER,
+ * _MODEM_STATUS: the modem commands and responses), the ECI (_VSER).
+ */
+@include "termInt.goh"
+@include "Serial/serialInt.goh"
+
+@extern object StopRemoteList;
+@extern object StopLocalList;
+@extern object screenObject;
+@extern chunk serialFormErr;
+@extern chunk serialLineErr;
+@extern chunk serialFlowErr;
+@extern chunk sendBufErr;
+
+/* CallSer: a function of the serial driver; TRUE (the carry) on error */
+Boolean
+CallSer(word function, DriverRegs *regs)
+{
+    if (!serialDriver) {
+	return TRUE;
+    }
+    return DriverCall(serialDriver, function, regs);
+}
+
+/*
+ * InitComUse: the port's defaults, the serial driver's strategy, the
+ * serial thread; TRUE if there is no serial driver
+ */
+Boolean
+InitComUse(void)
+{
+    serialBaud = SB_1200;
+    serialFormat = (SP_NONE << SF_PARITY_OFFSET) |
+	(SL_8BITS << SF_LENGTH_OFFSET);
+    serialFlowCtrl = SFC_SOFTWARE;
+    serialDriver = 0;
+    if (!serialHandle) {
+	return TRUE;
+    }
+    if (!startSem) {
+	startSem = ThreadAllocSem(0);
+    }
+    if (!serialMutex) {
+	serialMutex = ThreadAllocSem(1);
+    }
+    serialDriver = GeodeInfoDriver(serialHandle);
+    return InitThreads();
+}
+
+/*
+ * OpenComPort: serialPort opened (NO_PORT if it cannot be), its format
+ * set, errors to SerialErrorRoutine, the data to the serial thread; 0,
+ * else the StreamError (the asm's carry and ax)
+ */
+word
+OpenComPort(void)
+{
+    DriverRegs r;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = STREAM_OPEN_NO_BLOCK;
+    r.DR_bx = serialPort;
+    r.DR_cx = SERIAL_IN_SIZE;
+    r.DR_dx = SERIAL_OUT_SIZE;
+    if (CallSer(DR_STREAM_OPEN, &r)) {
+	serialPort = NO_PORT;
+	return (word) r.DR_ax ? (word) r.DR_ax : STREAM_NO_DEVICE;
+    }
+    SetSerialFormat();
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = SNT_READER | (SNE_ERROR << SNT_EVENT_OFFSET) | SNM_ROUTINE;
+    r.DR_bx = serialPort;
+    r.DR_farPtr = (void *) SerialErrorRoutine;
+    (void) CallSer(DR_STREAM_SET_NOTIFY, &r);
+    serialState = SERIAL_ACTIVE;
+    ConnectPortToThread();
+    return 0;
+}
+
+/* CloseComPort: the port closed (what was not sent thrown away) */
+void
+CloseComPort(void)
+{
+    DriverRegs r;
+
+    ThreadPSem(serialMutex);
+    serialState = SERIAL_EXIT;
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = STREAM_DISCARD;
+    r.DR_bx = serialPort;
+    (void) CallSer(DR_STREAM_CLOSE, &r);
+    serialPort = NO_PORT;
+    ThreadVSem(serialMutex);
+}
+
+/* the mode of serialFormat: raw with 8 bits, else cooked */
+static byte
+SerialLineMode(void)
+{
+    return (serialFormat & SF_LENGTH) == (SL_8BITS << SF_LENGTH_OFFSET)
+	? SM_RAW : SM_COOKED;
+}
+
+static void
+SetFormat(byte mode)
+{
+    DriverRegs r;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = serialFormat | ((word) mode << 8);
+    r.DR_bx = serialPort;
+    r.DR_cx = serialBaud;
+    (void) CallSer(DR_SERIAL_SET_FORMAT, &r);
+}
+
+/* SetSerialFormat: serialFormat, serialBaud and serialFlowCtrl set */
+void
+SetSerialFormat(void)
+{
+    if (serialPort == NO_PORT) {
+	(void) DisplayErrorMessage(ERR_NO_COM, 0, @serialFormErr);
+	return;
+    }
+    SetFormat(SerialLineMode());
+    (void) TermSerialSetFlowControl(serialFlowCtrl);
+}
+
+/* SetSerialLine: the format with the mode (SM_RAW, SM_COOKED) */
+void
+SetSerialLine(byte mode)
+{
+    if (serialPort == NO_PORT) {
+	(void) DisplayErrorMessage(ERR_NO_COM, 0, @serialLineErr);
+	return;
+    }
+    SetFormat(mode);
+}
+
+/* AdjustSerialFormat: the bits of mask in serialFormat set to bits */
+void
+AdjustSerialFormat(byte bits, byte mask)
+{
+    serialFormat = (serialFormat & ~mask) | bits;
+    SetSerialFormat();
+}
+
+/*
+ * GetHardwareFlowSettings: the stop signals (the high byte) and stop
+ * controls (the low byte) chosen
+ */
+static word
+GetHardwareFlowSettings(void)
+{
+    word remote = @call StopRemoteList::
+	MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    word local = @call StopLocalList::
+	MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+
+    return (byte) remote | ((word) (byte) local << 8);
+}
+
+/* TermSerialSetFlowControl: the flow control flow; TRUE if there is no port */
+Boolean
+TermSerialSetFlowControl(word flow)
+{
+    DriverRegs r;
+
+    if (serialPort == NO_PORT) {
+	(void) DisplayErrorMessage(ERR_NO_COM, 0, @serialFlowErr);
+	return TRUE;
+    }
+    SetSerialLine(SerialLineMode());
+    serialFlowCtrl = flow;
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = flow;
+    r.DR_bx = serialPort;
+    r.DR_cx = GetHardwareFlowSettings();
+    (void) CallSer(DR_SERIAL_SET_FLOW_CONTROL, &r);
+    return FALSE;
+}
+
+/* SendSerialBreak: a break of BREAK_LENGTH ticks */
+void
+SendSerialBreak(void)
+{
+    AdjustSerialFormat(SERIAL_FORMAT_BREAK, SERIAL_FORMAT_BREAK);
+    TimerSleep(BREAK_LENGTH);
+    AdjustSerialFormat(0, SERIAL_FORMAT_BREAK);
+}
+
+/* SerialDropCarrier: the modem told to hang up ("+++", "ATH0") */
+void
+SerialDropCarrier(void)
+{
+    static const char getModem[] = "+++";
+    static const char hangUpModem[] = "ATH0\r";
+
+    if (serialPort == NO_PORT) {
+	(void) DisplayErrorMessage(ERR_NO_COM, 0, @sendBufErr);
+	return;
+    }
+    TimerSleep(ONE_SECOND);
+    (void) SendBuffer(getModem, 3);
+    TimerSleep(TWO_SECOND);
+    (void) SendBuffer(hangUpModem, 5);
+    TimerSleep(120);
+}
+
+/*
+ * SerialReadData: what there is to read given to the input routine
+ * (none while a script runs: STM_SCRIPT_SUSPEND); a full buffer reads
+ * on later (MSG_READ_DATA queued)
+ */
+void
+SerialReadData(void)
+{
+    DriverRegs r;
+    InputRoutine *routine;
+    word cx;
+
+    if (serialThreadMode == STM_SCRIPT_SUSPEND || serialPort == NO_PORT) {
+	return;
+    }
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = STREAM_NO_BLOCK;
+    r.DR_bx = serialPort;
+    r.DR_cx = AUX_BUF_SIZE;
+    r.DR_dsSi = auxBuf;
+    ThreadPSem(serialMutex);
+    if (!serialDriver) {
+	r.DR_cx = 0;
+    } else {
+	(void) CallSer(DR_STREAM_READ, &r);
+    }
+    ThreadVSem(serialMutex);
+    cx = (word) r.DR_cx;
+    if (cx >= AUX_BUF_SIZE) {
+	@send, forceQueue SERIAL_THREAD::MSG_READ_DATA();
+    }
+    ThreadPSem(inputDirectionSem);
+    routine = inputRoutine;
+    ThreadVSem(inputDirectionSem);
+    /*
+     * The NULs out (for the LocalDosToGeos conversions, which stop at
+     * one).  Not for an XMODEM receive: the original stripped them there
+     * too, and so lost every NUL of a binary file (its packet one byte
+     * short, NAKed for ever).
+     */
+    if (routine != FileRecvData) {
+	cx = StripNULFromBuffer(auxBuf, cx);
+    }
+    auxHead = auxBuf;
+    auxNumChars = cx;
+    if (!cx) {
+	return;
+    }
+    auxNumChars = routine(auxBuf, cx);
+}
+
+@extern method SerialReaderClass, MSG_READ_DATA
+{
+    SerialReadData();
+}
+
+/* ParseInput: the input routine of the screen (FSMParseString) */
+word
+ParseInput(char *buf, word count)
+{
+    FSMParseString(buf, count);
+    return 0;
+}
+
+/*
+ * SerialFinishReadingData: what is left of the buffer to the script's
+ * input, then the port read on (not while the script runs)
+ */
+void
+SerialFinishReadingData(void)
+{
+    if (auxNumChars) {
+	(void) ScriptInput(auxHead, auxNumChars);
+	if (auxNumChars || serialThreadMode == STM_SCRIPT_SUSPEND) {
+	    return;
+	}
+    }
+    SerialReadData();
+}
+
+/* MSG_READ_BUFFER: characters (in the caller's buffer) shown */
+@extern method SerialReaderClass, MSG_READ_BUFFER
+{
+    FSMParseString((char *) buf, numChars);
+}
+
+/* MSG_READ_BLOCK: characters in a block (freed) shown */
+@extern method SerialReaderClass, MSG_READ_BLOCK
+{
+    if (numChars > AUX_BUF_SIZE) {
+	numChars = AUX_BUF_SIZE;
+    }
+    memcpy(auxBuf, MemLock(block), numChars);
+    MemFree(block);
+    FSMParseString(auxBuf, numChars);
+}
+
+/* MSG_READ_CHAR: a character shown */
+@extern method SerialReaderClass, MSG_READ_CHAR
+{
+    auxBuf[0] = (char) ch;
+    FSMParseString(auxBuf, 1);
+}
+
+/* SerialCheckPorts: the ports there are (SerialDeviceMap) */
+word
+SerialCheckPorts(void)
+{
+    DriverRegs r;
+
+    memset(&r, 0, sizeof(r));
+    if (CallSer(DR_STREAM_GET_DEVICE_MAP, &r) && !serialDriver) {
+	return 0;
+    }
+    return (word) r.DR_ax;
+}
+
+@extern method SerialReaderClass, MSG_NUKE_FSM
+{
+    @send, forceQueue SERIAL_THREAD::MSG_REALLY_NUKE_FSM();
+}
+
+/* MSG_REALLY_NUKE_FSM: the terminals' state machines freed, the screen */
+@extern method SerialReaderClass, MSG_REALLY_NUKE_FSM
+{
+    byte i;
+
+    for (i = 0; i < termTable.TTS_numEntries; i++) {
+	FSMDestroy(termTable.TTS_terminals[i].TTE_termHandle);
+    }
+    @call screenObject::MSG_SCR_EXIT();
+}
+
+/* EndComUse: the serial thread told to exit */
+void
+EndComUse(void)
+{
+    @send, forceQueue SERIAL_THREAD::MSG_PROCESS_EXIT();
+}
+
+@extern method SerialReaderClass, MSG_META_ATTACH
+{
+    serialThreadMode = STM_NORMAL;
+    ThreadVSem(startSem);
+}
+
+@extern method SerialReaderClass, MSG_READ_SET_TERMINAL
+{
+    ProcessTermcap(term);
+}

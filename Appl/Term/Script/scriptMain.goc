@@ -1,0 +1,143 @@
+/*
+ * scriptMain.goc -- after scriptMain.asm: a script run, stopped,
+ * continued (after a PAUSE, a PROMPT's timeout or MATCH, a line done)
+ * and reset.
+ */
+@include "termInt.goh"
+@include "Script/scriptInt.goh"
+
+@extern object OpenMacTrigger;
+@extern object CloseScrTrigger;
+@extern object AbortScrTrigger;
+@extern object ScriptSummons;
+
+/*
+ * ScriptRunFile: the script file loaded (DOS characters made GEOS ones)
+ * and its first line run; display is where it prints
+ */
+void
+ScriptRunFile(const char *name, optr display)
+{
+    word size;
+    MemHandle mh;
+    ErrorString err;
+
+    if (termStatus == IN_SCRIPT) {
+	return;
+    }
+    scriptDisp = display;
+    mh = LoadFile(name, &size);
+    if (!mh) {
+	if (loadFileError == ERROR_SHARING_VIOLATION) {
+	    (void) DisplayErrorMessage(ERR_FILE_OPEN_SHARING_DENIED, name,
+				       NullOptr);
+	    return;
+	}
+	err = loadFileError >= FILE_SIZE_MAX ? ERR_FILE_TOO_BIG
+					     : ERR_SCRIPT_FILE_OPEN;
+	(void) DisplayErrorMessage(err, 0, NullOptr);
+	return;
+    }
+    scriptSeg = MemDeref(mh);
+    LocalDosToGeos(scriptSeg, size, MAPPING_DEFAULT_CHAR);
+    scriptHandle = mh;
+    scriptSize = size;
+    scriptEnd = size;
+    scriptMode = SCRIPT_MODE_EXEC;
+    matchTableHead = matchTable;
+    DisableTrigger(@OpenMacTrigger);
+    DisableTrigger(@CloseScrTrigger);
+    EnableTrigger(@AbortScrTrigger);
+    DisableFileTransfer();
+    @call ScriptSummons::MSG_GEN_INTERACTION_INITIATE();
+    @send, forceQueue SERIAL_THREAD::MSG_SERIAL_ENTER_SCRIPT_MODE();
+    scriptES = scriptSeg;
+    scriptDI = 0;
+    (void) InterpretScriptFile();
+}
+
+/*
+ * ScriptTimeout: the PAUSE over, or the PROMPT not answered: the script
+ * on after it
+ */
+void
+ScriptTimeout(void)
+{
+    if (scriptMode == SCRIPT_MODE_EXEC) {
+	return;
+    }
+    if (!scriptHandle) {
+	/* (the script is over; the asm would run its freed buffer) */
+	return;
+    }
+    scriptMode = SCRIPT_MODE_EXEC;
+    @send, forceQueue SERIAL_THREAD::MSG_SERIAL_ENTER_SCRIPT_SUSPEND_MODE();
+    matchTableHead = matchTable;
+    scriptES = scriptSeg;
+    scriptDI = restartPtr;
+    (void) InterpretScriptFile();
+}
+
+/*
+ * ScriptAbort: the abort trigger: the script's ABORT section run, or the
+ * script ended
+ */
+void
+ScriptAbort(void)
+{
+    word si = 0;
+
+    DisableTrigger(@AbortScrTrigger);
+    if (scriptMode == SCRIPT_MODE_PROMPT || scriptMode == SCRIPT_MODE_PAUSE) {
+	(void) TimerStop(scriptTimerHandle, scriptTimerId);
+    }
+    scriptMode = SCRIPT_MODE_EXEC;
+    @send, forceQueue SERIAL_THREAD::MSG_SERIAL_ENTER_SCRIPT_SUSPEND_MODE();
+    matchTableHead = matchTable;
+    PrintAbort();
+    if (!scriptSeg ||
+	LabelSearch(scriptSeg, &si, scriptSize, abortLabel)) {
+	ScriptCancelAndNotifySerialThread();
+	EndScript();
+	return;
+    }
+    scriptES = scriptSeg;
+    scriptDI = si;
+    (void) InterpretScriptFile();
+}
+
+/* ScriptNextLine: the script's next line run */
+void
+ScriptNextLine(void)
+{
+    if (scriptMode == SCRIPT_MODE_OFF) {
+	return;
+    }
+    scriptES = scriptSeg;
+    scriptDI = restartPtr;
+    (void) InterpretScriptFile();
+}
+
+/* ScriptReset: the triggers back, the box down (detach) */
+void
+ScriptReset(void)
+{
+    ResetScriptTriggers();
+    (void) @call ScriptSummons::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+/*
+ * ScriptFoundMatchContinueScript: a MATCH string came while PROMPTing:
+ * the script on at its GOTO (matchOffset)
+ */
+void
+ScriptFoundMatchContinueScript(word matchOffset)
+{
+    if (scriptMode != SCRIPT_MODE_PROMPT) {
+	return;
+    }
+    (void) TimerStop(scriptTimerHandle, scriptTimerId);
+    scriptMode = SCRIPT_MODE_EXEC;
+    restartPtr = matchOffset;
+    ScriptNextLine();
+}

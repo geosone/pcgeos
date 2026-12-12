@@ -1,0 +1,2220 @@
+/*
+ * screenLocal.goc -- after screenLocal.asm: the screen object's routines:
+ * the screen buffer (Buf*), the window (Win*, Draw*), the cursor, the
+ * scroll buffer, the selection and the clipboard, the capture to a file
+ * and the view's size.  The byte operations on the buffers are the
+ * asm's (the attribute nibbles shifted by rcr/rcl chains included).
+ */
+@include "termInt.goh"
+@include "Screen/screenInt.goh"
+
+@extern object TermView;
+@extern object TermPrimary;
+@extern object WinLinesRange;
+@extern object WinColsRange;
+@extern object FontList;
+@extern object VideoList;
+@extern object CopySelect;
+@extern object PasteSelect;
+@extern object CaptureBox;
+@extern object SaveAsOptions;
+@extern chunk textTransferItemString;
+@extern chunk pasteErr;
+
+static byte *
+LineAt(ScreenInstance *s, word line)
+{
+    return s->SI_screenBuf + (byte) line * (LINE_LENGTH);
+}
+
+static void
+LockScreen(ScreenInstance *s)
+{
+    s->SI_screenBuf = MemLock(s->SI_screenHandle);
+}
+
+static void
+UnlockScreen(ScreenInstance *s)
+{
+    MemUnlock(s->SI_screenHandle);
+}
+
+static void
+ScrollView(sdword y)
+{
+    @call TermView::MSG_GEN_VIEW_SCROLL(y, 0);
+}
+
+/* GetDrawLines: the lines the mask has (first, past the last); FALSE: none */
+static Boolean
+GetDrawLines(ScreenInstance *s, GStateHandle gs, byte *bh, byte *bl)
+{
+    Rectangle r;
+    word lh = s->SI_lineHeight;
+
+    if (!lh) {
+	return FALSE;
+    }
+    if (!GrGetMaskBounds(gs, &r)) {
+	return FALSE;
+    }
+    if ((word) r.R_top >= UNDEF_MASK_BOUND ||
+	(word) r.R_bottom >= UNDEF_MASK_BOUND) {
+	return FALSE;
+    }
+    if (!((word) r.R_left > (word) (s->SI_lastCursorX + s->SI_charWidth) ||
+	  (word) r.R_right < s->SI_lastCursorX ||
+	  (word) r.R_top > (word) (s->SI_lastCursorY + lh) ||
+	  (word) r.R_bottom < s->SI_lastCursorY)) {
+	EraseCursor(s, gs);
+    }
+    *bh = (byte) ((word) r.R_top / (byte) lh);
+    *bl = (byte) ((word) r.R_bottom / (byte) lh + 1);
+    return TRUE;
+}
+
+static void ScrollDrawLines(ScreenInstance *s, GStateHandle gs, byte bh,
+			    byte bl);
+static void BufDrawLines(ScreenInstance *s, GStateHandle gs, byte bh,
+			 byte bl);
+
+/* DrawDocument: the lines exposed drawn (MSG_META_EXPOSED) */
+void
+DrawDocument(ScreenInstance *s, GStateHandle gs)
+{
+    byte ah, al, bh, bl;
+
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    LockScreen(s);
+    GrSetTextColor(gs, CF_INDEX, s->SI_fontColor, 0, 0);
+    if (GetDrawLines(s, gs, &bh, &bl)) {
+	ah = (byte) s->SI_winTopLine;
+	al = (byte) (ah + MAX_LINES);
+	if (bh < ah) {
+	    ScrollDrawLines(s, gs, bh, (bl < ah) ? bl : ah);
+	}
+	if (bl > al) {
+	    if (bh >= al) {
+		s->SI_inScroll = TRUE;
+		goto done;
+	    }
+	    bl = al;
+	} else {
+	    if (bl < ah) {
+		goto done;
+	    }
+	    if (bh < ah) {
+		bh = ah;
+	    }
+	}
+	BufDrawLines(s, gs, bh, bl);
+    }
+done:
+    UnlockScreen(s);
+}
+
+/* the attribute nibble of a column (the asm's StoreCharAttr & co.) */
+static byte *
+AttrByte(byte *buf, word lineOff, word col)
+{
+    return buf + lineOff + LINE_GRAFX_START + (col >> 1);
+}
+
+static void
+StoreCharAttr(byte *buf, word lineOff, word col, byte attr)
+{
+    byte *p = AttrByte(buf, lineOff, col);
+
+    if (col & 1) {
+	*p = (*p & EVEN_COL_MASK) | attr;
+    } else {
+	*p = (*p & ODD_COL_MASK) | (byte) (attr << 4);
+    }
+}
+
+static void
+AddCharAttr(byte *buf, word lineOff, word col, byte attr)
+{
+    byte *p = AttrByte(buf, lineOff, col);
+
+    if (col & 1) {
+	*p |= attr;
+    } else {
+	*p |= (byte) (attr << 4);
+    }
+}
+
+static void
+ClearCharAttr(byte *buf, word lineOff, word col, byte attr)
+{
+    byte *p = AttrByte(buf, lineOff, col);
+
+    if (col & 1) {
+	*p &= (byte) ~attr;
+    } else {
+	*p &= (byte) ~(byte) (attr << 4);
+    }
+}
+
+/* BufStoreData: ch at the cursor, with the current attributes */
+void
+BufStoreData(ScreenInstance *s, byte ch)
+{
+    word lineOff = (byte) s->SI_curLine * LINE_LENGTH;
+
+    s->SI_screenBuf[lineOff + s->SI_curChar] = ch;
+    StoreCharAttr(s->SI_screenBuf, lineOff, s->SI_curChar,
+		  s->SI_attributes);
+}
+
+/*
+ * CheckForScroll: the screen scrolled if the cursor is at its bottom;
+ * TRUE (the carry): not scrolled, the cursor may go down
+ */
+Boolean
+CheckForScroll(ScreenInstance *s, GStateHandle gs)
+{
+    word x, y, lh = s->SI_lineHeight;
+    word bp = 0, top = 0, width = 0, dx;
+    Rectangle r;
+    Boolean ret = TRUE;
+
+    LockScreen(s);
+    if (s->SI_scrollRegTop ||
+	s->SI_scrollRegBot != (word) (s->SI_maxLines - 1)) {
+	if (s->SI_curLine == s->SI_scrollRegBot) {
+	    BufScrollUp(s);
+	    BufClearLine(s);
+	    WinScrollUp(s);
+	    ret = FALSE;
+	}
+	goto done;
+    }
+    CalcCursorPos(s, &x, &y);
+    if (s->SI_gState == NO_GSTATE) {
+	top = y;
+	if (y > s->SI_winBottom) {
+	    goto yesScroll;
+	}
+	goto done;
+    }
+    if (gs == NO_GSTATE) {
+	goto done;
+    }
+    GrGetWinBounds(gs, &r);
+    dx = r.R_bottom;
+    if (dx <= (word) (s->SI_lastCursorY + lh)) {
+	dx = s->SI_lastCursorY + lh;
+    }
+    width = r.R_right - r.R_left;
+    top = r.R_top;
+    dx -= lh;
+    bp = dx;
+    dx -= lh;
+    if (forceScroll != BB_TRUE && y <= dx) {
+	goto done;
+    }
+yesScroll:
+    if (s->SI_wrap == BB_TRUE || s->SI_winTopLine >= SCROLL_LINES) {
+	s->SI_wrap = TRUE;
+	if (s->SI_gState != NO_GSTATE) {
+	    GrBitBlt(s->SI_gState, 0, top + lh, 0, top, width,
+		     bp - top, BLTM_CLEAR);
+	}
+    } else {
+	s->SI_winTopLine++;
+	ScrollView(lh);
+    }
+    BufScrollUp(s);
+    BufClearLine(s);
+    ret = FALSE;
+done:
+    UnlockScreen(s);
+    return ret;
+}
+
+/* CalcCursorPos: the cursor's position in document coordinates */
+void
+CalcCursorPos(ScreenInstance *s, word *x, word *y)
+{
+    word line = s->SI_winTopLine + s->SI_curLine;
+
+    if ((sword) line >= DOC_LINES) {
+	line = DOC_LINES - 1;
+    }
+    *y = (byte) line * (byte) s->SI_lineHeight;
+    *x = s->SI_charWidth * s->SI_curChar;
+}
+
+void
+EraseRemLine(ScreenInstance *s, GStateHandle gs)
+{
+    word x, y;
+
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    GrSetAreaColor(gs, CF_INDEX, s->SI_backColor, 0, 0);
+    CalcCursorPos(s, &x, &y);
+    GrFillRect(gs, x, y, 880 - 1, y + s->SI_lineHeight);
+}
+
+void
+EraseBegLine(ScreenInstance *s, GStateHandle gs)
+{
+    word x, y;
+
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    GrSetAreaColor(gs, CF_INDEX, s->SI_backColor, 0, 0);
+    CalcCursorPos(s, &x, &y);
+    GrFillRect(gs, 0, y, x + s->SI_charWidth, y + s->SI_lineHeight);
+}
+
+/* DrawTextLine: count characters of the screen buffer at off */
+static void
+DrawTextLine(ScreenInstance *s, GStateHandle gs, word off, word count)
+{
+    word x, y;
+
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    CalcCursorPos(s, &x, &y);
+    GrDrawText(gs, x, y + s->SI_leading,
+	       (const char *) s->SI_screenBuf + off, count);
+}
+
+/* ScreenSetFont: the font (size 9 or 12) and the view's increment */
+void
+ScreenSetFont(ScreenInstance *s, GStateHandle gs, FontID font, word size)
+{
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    GrSetFont(gs, font, MakeWWFixed(size));
+    GrSetTextMode(gs, TM_DRAW_ACCENT, 0);
+    if (size == 9) {
+	s->SI_lineHeight = BISON_9_HEIGHT;
+	s->SI_leading = BISON_9_LEADING;
+    } else {
+	s->SI_lineHeight = BISON_12_HEIGHT;
+	s->SI_leading = BISON_12_LEADING - 1;
+    }
+    s->SI_charWidth = (byte) (GrCharWidth(gs, 'A') >> 16);
+    @call TermView::MSG_GEN_VIEW_SET_INCREMENT(s->SI_lineHeight,
+					       s->SI_charWidth);
+}
+
+static void
+GetBoxCoord(ScreenInstance *s, word x, word y, word *r, word *b)
+{
+    *r = x + s->SI_charWidth;
+    *b = y + s->SI_lineHeight;
+}
+
+static void
+ToggleCursor(ScreenInstance *s, GStateHandle gs, word x, word y)
+{
+    word r, b;
+
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    GrSetMixMode(gs, MM_INVERT);
+    GetBoxCoord(s, x, y, &r, &b);
+    GrFillRect(gs, x, y, r, b);
+    GrSetMixMode(gs, MM_COPY);
+}
+
+static void
+DrawBoxCursor(ScreenInstance *s, GStateHandle gs, word x, word y)
+{
+    word r, b;
+
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    GrSetMixMode(gs, MM_INVERT);
+    GetBoxCoord(s, x, y, &r, &b);
+    GrFillRect(gs, x, y, r, b);
+    GrFillRect(gs, x + 1, y + 1, r - 1, b - 1);
+    GrSetMixMode(gs, MM_COPY);
+}
+
+static void
+EraseBoxCursor(ScreenInstance *s, GStateHandle gs, word x, word y)
+{
+    word r, b;
+
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    GrSetMixMode(gs, MM_INVERT);
+    GetBoxCoord(s, x, y, &r, &b);
+    GrFillRect(gs, x + 1, y + 1, r - 1, b - 1);
+    GrFillRect(gs, x, y, r, b);
+    GrSetMixMode(gs, MM_COPY);
+}
+
+void
+DrawCursor(ScreenInstance *s, GStateHandle gs)
+{
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    CheckSelectRegion(s, gs);
+    DrawSelectCursor(s, gs);
+}
+
+void
+DrawSelectCursor(ScreenInstance *s, GStateHandle gs)
+{
+    word x, y;
+
+    if (s->SI_cursorDrawn == BB_TRUE || gs == NO_GSTATE) {
+	return;
+    }
+    CalcCursorPos(s, &x, &y);
+    s->SI_cursorDrawn = TRUE;
+    s->SI_lastCursorX = x;
+    s->SI_lastCursorY = y;
+    if (s->SI_gotFocus) {
+	ToggleCursor(s, gs, x, y);
+    } else {
+	DrawBoxCursor(s, gs, x, y);
+    }
+}
+
+void
+EraseCursor(ScreenInstance *s, GStateHandle gs)
+{
+    if (s->SI_cursorDrawn == FALSE || gs == NO_GSTATE) {
+	return;
+    }
+    s->SI_cursorDrawn = FALSE;
+    if (s->SI_gotFocus) {
+	ToggleCursor(s, gs, s->SI_lastCursorX, s->SI_lastCursorY);
+    } else {
+	EraseBoxCursor(s, gs, s->SI_lastCursorX, s->SI_lastCursorY);
+    }
+}
+
+static void ScrollSaveLine(ScreenInstance *s);
+
+/* BufScrollUp: the lines from the scroll region's top to the cursor up */
+void
+BufScrollUp(ScreenInstance *s)
+{
+    word top = (byte) s->SI_scrollRegTop * LINE_LENGTH;
+    word cur = (byte) s->SI_curLine * LINE_LENGTH;
+
+    if (!(byte) s->SI_scrollRegTop) {
+	ScrollSaveLine(s);
+    }
+    memmove(s->SI_screenBuf + top, s->SI_screenBuf + top + LINE_LENGTH,
+	    (word) (cur - top));
+}
+
+/* BufScrollDown: the lines from the cursor to the region's bottom down */
+void
+BufScrollDown(ScreenInstance *s)
+{
+    sword n = (byte) s->SI_scrollRegBot - (byte) s->SI_curLine;
+    word end = ((byte) s->SI_scrollRegBot + 1) * LINE_LENGTH;
+
+    if (n <= 0) {
+	/* (the asm's count is the byte difference: none here) */
+	return;
+    }
+    memmove(s->SI_screenBuf + end - n * LINE_LENGTH,
+	    s->SI_screenBuf + end - n * LINE_LENGTH - LINE_LENGTH,
+	    n * LINE_LENGTH);
+}
+
+/* BufDelLine: the lines below the cursor up (the last one stays) */
+void
+BufDelLine(ScreenInstance *s)
+{
+    word di;
+
+    LockScreen(s);
+    di = (byte) s->SI_curLine * LINE_LENGTH;
+    memmove(s->SI_screenBuf + di, s->SI_screenBuf + di + LINE_LENGTH,
+	    SCREEN_SIZE - di - LINE_LENGTH);
+    UnlockScreen(s);
+}
+
+void
+BufClearLine(ScreenInstance *s)
+{
+    word cur = s->SI_curChar;
+
+    s->SI_curChar = 0;
+    BufClearToEndLine(s);
+    s->SI_curChar = cur;
+}
+
+void
+BufClearToEndLine(ScreenInstance *s)
+{
+    word lineOff = (byte) s->SI_curLine * LINE_LENGTH;
+    word cc = s->SI_curChar;
+    word cx = MAX_GRAFX_CHARS - cc;
+    byte *p;
+
+    memset(s->SI_screenBuf + lineOff + cc, CHAR_SPACE,
+	   (word) (MAX_LINE_CHARS - cc));
+    p = s->SI_screenBuf + lineOff + LINE_GRAFX_START + (cc >> 1);
+    if (cc & 1) {
+	*p++ &= ~ODD_COL_MASK;
+	cx--;
+    }
+    memset(p, NO_GRAFX, cx >> 1);
+}
+
+void
+BufClearToBegLine(ScreenInstance *s)
+{
+    word lineOff = (byte) s->SI_curLine * LINE_LENGTH;
+    word cx = s->SI_curChar + 1;
+    byte *p;
+
+    memset(s->SI_screenBuf + lineOff, CHAR_SPACE, cx);
+    p = s->SI_screenBuf + lineOff + LINE_GRAFX_START;
+    memset(p, NO_GRAFX, cx >> 1);
+    if (cx & 1) {
+	p[cx >> 1] &= ~EVEN_COL_MASK;
+    }
+}
+
+static void
+ClearLines(byte *p, word n)
+{
+    while (n--) {
+	memset(p, CHAR_SPACE, MAX_LINE_CHARS);
+	memset(p + MAX_LINE_CHARS, NO_GRAFX, LINE_DATA);
+	p += LINE_LENGTH;
+    }
+}
+
+/* BufClear: the lines from the cursor's down */
+void
+BufClear(ScreenInstance *s)
+{
+    if (s->SI_curLine >= MAX_LINES) {
+	return;
+    }
+    LockScreen(s);
+    ClearLines(LineAt(s, s->SI_curLine), MAX_LINES - (byte) s->SI_curLine);
+    UnlockScreen(s);
+}
+
+/* BufClearUpward: the lines up to the cursor's */
+void
+BufClearUpward(ScreenInstance *s)
+{
+    sbyte dh = (sbyte) s->SI_curLine;
+
+    if (dh < 0) {
+	return;
+    }
+    LockScreen(s);
+    dh++;
+    if ((byte) dh > MAX_LINES) {
+	dh = MAX_LINES;
+    }
+    ClearLines(s->SI_screenBuf, (byte) dh);
+    UnlockScreen(s);
+}
+
+void
+WinClearToEnd(ScreenInstance *s, GStateHandle gs)
+{
+    word x, y;
+    Rectangle r;
+
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    GrSetAreaColor(gs, CF_INDEX, s->SI_backColor, 0, 0);
+    CalcCursorPos(s, &x, &y);
+    GrGetWinBounds(gs, &r);
+    GrFillRect(gs, x, y, r.R_right, r.R_bottom);
+    GrFillRect(gs, r.R_left, y + s->SI_lineHeight, r.R_right, r.R_bottom);
+}
+
+void
+WinClearToBeg(ScreenInstance *s, GStateHandle gs)
+{
+    word x, y;
+    Rectangle r;
+
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    GrSetAreaColor(gs, CF_INDEX, s->SI_backColor, 0, 0);
+    CalcCursorPos(s, &x, &y);
+    GrGetWinBounds(gs, &r);
+    if ((word) r.R_top < y) {
+	GrFillRect(gs, r.R_left, r.R_top, r.R_right, y);
+    }
+    GrFillRect(gs, r.R_left, y, x + s->SI_charWidth, y + s->SI_lineHeight);
+}
+
+void
+WinClear(ScreenInstance *s, GStateHandle gs)
+{
+    Rectangle r;
+
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    GrSetAreaColor(gs, CF_INDEX, s->SI_backColor, 0, 0);
+    GrGetWinBounds(gs, &r);
+    GrFillRect(gs, r.R_left, r.R_top, r.R_right, r.R_bottom);
+}
+
+/* the asm's rcr/rcl chains over count attribute bytes, four passes */
+static void
+NibbleShiftRight(byte *p, word count)
+{
+    byte carry = 0, c;
+    word pass, i;
+
+    for (pass = 0; pass < NIBBLE_SIZE; pass++) {
+	for (i = 0; i < count; i++) {
+	    c = p[i] & 1;
+	    p[i] = (byte) ((p[i] >> 1) | (carry << 7));
+	    carry = c;
+	}
+    }
+}
+
+static void
+NibbleShiftLeft(byte *p, word count)
+{
+    byte carry = 0, c;
+    word pass, i;
+
+    for (pass = 0; pass < NIBBLE_SIZE; pass++) {
+	for (i = 0; i < count; i++) {
+	    c = (byte) (p[-(sword) i] >> 7);
+	    p[-(sword) i] = (byte) ((p[-(sword) i] << 1) | carry);
+	    carry = c;
+	}
+    }
+}
+
+/* BufShiftLineRight: the line from the cursor one column right */
+void
+BufShiftLineRight(ScreenInstance *s)
+{
+    word cc = s->SI_curChar;
+    word lineOff, bp;
+    byte *line, *p, dh;
+
+    if (cc >= MAX_LINE_CHARS) {
+	return;
+    }
+    lineOff = (byte) s->SI_curLine * LINE_LENGTH;
+    line = s->SI_screenBuf + lineOff;
+    if ((MAX_LINE_CHARS - cc) & 1) {
+	memmove(line + cc + 1, line + cc, MAX_LINE_CHARS - 1 - cc);
+    } else {
+	/* (the asm's word moves reach the byte after the characters) */
+	memmove(line + cc + 1, line + cc, MAX_LINE_CHARS - cc);
+    }
+    bp = (MAX_LINE_CHARS - cc) >> 1;
+    if ((MAX_LINE_CHARS - cc) & 1) {
+	bp++;
+	oddCol = TRUE;
+    } else {
+	oddCol = FALSE;
+    }
+    p = line + LINE_GRAFX_END - bp;
+    dh = *p;
+    NibbleShiftRight(p, bp);
+    if (oddCol == BB_TRUE) {
+	*p = dh & EVEN_COL_MASK;
+    } else {
+	*p &= ODD_COL_MASK;
+    }
+}
+
+/* BufShiftLineLeft: the line after the cursor one column left */
+void
+BufShiftLineLeft(ScreenInstance *s)
+{
+    word cc = s->SI_curChar;
+    word lineOff = (byte) s->SI_curLine * LINE_LENGTH;
+    byte *line = s->SI_screenBuf + lineOff;
+    byte *p, dh;
+    word cx;
+
+    memmove(line + cc, line + cc + 1, (byte) (MAX_LINE_CHARS - 1 - cc));
+    line[MAX_LINE_CHARS - 1] = CHAR_SPACE;
+    cx = cc >> 1;
+    oddCol = (cc & 1) ? TRUE : FALSE;
+    p = line + LINE_GRAFX_START + cx;
+    dh = *p;
+    NibbleShiftLeft(p, cx + 1);
+    *p = dh;
+    if (oddCol) {
+	*p &= EVEN_COL_MASK;
+    } else {
+	*p &= ODD_COL_MASK;
+    }
+}
+
+void
+WinScrollDown(ScreenInstance *s)
+{
+    GStateHandle gs = s->SI_gState;
+    word x, y, lh = s->SI_lineHeight;
+    sword n;
+    word bp = 0, dx;
+    Rectangle r;
+
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    CalcCursorPos(s, &x, &y);
+    n = (sword) (byte) (s->SI_maxLines - 1) - (sword) s->SI_scrollRegBot;
+    if (n > 0) {
+	bp = (byte) n * (byte) lh;
+    }
+    GrGetWinBounds(gs, &r);
+    dx = r.R_bottom - bp - (y + lh);
+    if (!dx) {
+	WinClearLine(s, gs);
+	return;
+    }
+    GrBitBlt(gs, 0, y, 0, y + lh, r.R_right - r.R_left + 1, dx, BLTM_CLEAR);
+}
+
+void
+WinScrollUp(ScreenInstance *s)
+{
+    GStateHandle gs = s->SI_gState;
+    word x, y, lh = s->SI_lineHeight;
+    word dst, h;
+    Rectangle r;
+
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    CalcCursorPos(s, &x, &y);
+    GrGetWinBounds(gs, &r);
+    dst = r.R_top + (byte) s->SI_scrollRegTop * (byte) lh;
+    h = y - dst;
+    if (!h) {
+	WinClearLine(s, gs);
+	return;
+    }
+    GrBitBlt(gs, 0, dst + lh, 0, dst, r.R_right - r.R_left + 1, h,
+	     BLTM_CLEAR);
+}
+
+void
+WinDelLine(ScreenInstance *s, GStateHandle gs)
+{
+    word x, y, h;
+    Rectangle r;
+
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    CalcCursorPos(s, &x, &y);
+    GrGetWinBounds(gs, &r);
+    h = r.R_bottom + 1 - (y + s->SI_lineHeight);
+    if (!h) {
+	WinClearLine(s, gs);
+	return;
+    }
+    GrBitBlt(gs, 0, y + s->SI_lineHeight, 0, y, r.R_right - r.R_left + 1,
+	     h, BLTM_CLEAR);
+}
+
+void
+WinClearLine(ScreenInstance *s, GStateHandle gs)
+{
+    word cur = s->SI_curChar;
+
+    s->SI_curChar = 0;
+    EraseRemLine(s, gs);
+    s->SI_curChar = cur;
+}
+
+static void DrawScrollLine(ScreenInstance *s, GStateHandle gs, byte *buf,
+			   word off, byte col, byte count, word x, word y);
+
+/* ScrollDrawLines: lines bh..bl (document lines) of the scroll buffer */
+static void
+ScrollDrawLines(ScreenInstance *s, GStateHandle gs, byte bh, byte bl)
+{
+    word lh = s->SI_lineHeight;
+    word y = bh * (byte) lh;
+    word end = bl * (byte) lh;
+    word line = bh + s->SI_scrollTop;
+    word off;
+    byte *buf;
+
+    s->SI_inScroll = TRUE;
+    if ((sword) line >= SCROLL_LINES) {
+	line -= SCROLL_LINES;
+    }
+    off = (byte) line * LINE_LENGTH;
+    buf = MemLock(s->SI_scrollHandle);
+    do {
+	DrawScrollLine(s, gs, buf, off, 0, MAX_LINE_CHARS, 0, y);
+	off += LINE_LENGTH;
+	if ((sword) off >= SCROLL_BUF_SIZE) {
+	    off = 0;
+	}
+	y += lh;
+    } while (y < end);
+    MemUnlock(s->SI_scrollHandle);
+}
+
+/* ScrollSaveLine: the screen's first line into the scroll buffer */
+static void
+ScrollSaveLine(ScreenInstance *s)
+{
+    word line = s->SI_scrollLines;
+    byte *buf;
+
+    if ((sword) line >= SCROLL_LINES) {
+	ScrollSelectRegion(1);
+	line = s->SI_scrollTop;
+	s->SI_scrollTop++;
+	if (s->SI_scrollTop == SCROLL_LINES) {
+	    s->SI_scrollTop = 0;
+	}
+    } else {
+	if (!s->SI_scrollLines) {
+	    EnableSaveScroll();
+	}
+	s->SI_scrollLines++;
+    }
+    buf = MemLock(s->SI_scrollHandle);
+    memcpy(buf + (byte) line * LINE_LENGTH, s->SI_screenBuf, LINE_LENGTH);
+    MemUnlock(s->SI_scrollHandle);
+}
+
+/* GetLineLength: the characters of the line without the blanks at its end */
+static word
+GetLineLength(const byte *line)
+{
+    word cx = MAX_LINE_CHARS;
+    const byte *p = line + MAX_LINE_CHARS;
+
+    while (cx) {
+	p--;
+	if (*p != CHAR_SPACE && *p != CHAR_NULL && *p != CHAR_CR &&
+	    *p != CHAR_LF) {
+	    break;
+	}
+	cx--;
+    }
+    return cx;
+}
+
+/*
+ * LinesToDisk: count lines of buf from off to the file, each with CR LF
+ * (written into the line's bytes after its characters, as the asm)
+ */
+static void
+LinesToDisk(byte *buf, word off, byte count, FileHandle fh)
+{
+    byte ah = 0;
+    word cx;
+    char tmp[MAX_LINE_CHARS];
+
+    for (;;) {
+	ah++;
+	cx = GetLineLength(buf + off);
+	if (cx) {
+	    memcpy(tmp, buf + off, cx);
+	    LocalGeosToDos(tmp, cx, MAPPING_DEFAULT_CHAR);
+	    if (WriteBufToDisk(fh, tmp, cx)) {
+		return;
+	    }
+	}
+	buf[off + MAX_LINE_CHARS] = CHAR_CR;
+	buf[off + MAX_LINE_CHARS + 1] = CHAR_LF;
+	(void) FileWrite(fh, buf + off + MAX_LINE_CHARS, 2, FALSE);
+	if (ah >= count) {
+	    return;
+	}
+	off += LINE_LENGTH;
+	if (saveScroll && off >= SCROLL_LAST_LINE) {
+	    off = 0;
+	}
+    }
+}
+
+static void
+ScrollLinesToDisk(ScreenInstance *s, byte top, byte count, FileHandle fh)
+{
+    byte *buf;
+
+    saveScroll = TRUE;
+    buf = MemLock(s->SI_scrollHandle);
+    LinesToDisk(buf, top * LINE_LENGTH, count, fh);
+    MemUnlock(s->SI_scrollHandle);
+}
+
+/* ScrollResetView: the view back to the screen from the scroll buffer */
+void
+ScrollResetView(ScreenInstance *s, GStateHandle gs)
+{
+    Rectangle r;
+    sword y;
+
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    s->SI_inScroll = FALSE;
+    y = (byte) s->SI_winTopLine * (byte) s->SI_lineHeight;
+    GrGetWinBounds(gs, &r);
+    ScrollView((sword) (y - r.R_top));
+}
+
+/* BufDrawLines: the screen's lines bh..bl (document lines) */
+static void
+BufDrawLines(ScreenInstance *s, GStateHandle gs, byte bh, byte bl)
+{
+    word saveLine = s->SI_curLine, saveChar = s->SI_curChar;
+    sword end;
+    word al;
+
+    s->SI_curChar = 0;
+    s->SI_curLine = (bh >= s->SI_winTopLine) ? bh - s->SI_winTopLine : 0;
+    end = (sword) bl - (sword) s->SI_winTopLine;
+    do {
+	DrawRemLine(s, gs, MAX_LINE_CHARS);
+	s->SI_curLine++;
+    } while ((sword) s->SI_curLine < end);
+    s->SI_curChar = saveChar;
+    s->SI_curLine = saveLine;
+    if (CheckCursorInSelect(s)) {
+	return;
+    }
+    al = (byte) (s->SI_winTopLine + s->SI_curLine);
+    if (al < bh || al > bl) {
+	return;
+    }
+    DrawSelectCursor(s, gs);
+}
+
+static void
+SetGraphicsMode(ScreenInstance *s, GStateHandle gs)
+{
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    GrSetTextColor(gs, CF_INDEX, s->SI_fontColor, 0, 0);
+    GrSetAreaColor(gs, CF_INDEX, s->SI_backColor, 0, 0);
+}
+
+static void CalcTextLines(ScreenInstance *s, byte *lines);
+static void RecalcSize(ScreenInstance *s, word *width, word *height,
+		       byte *lines, byte *cols);
+static void UpdateWinDisplay(word cols, word lines);
+
+/* SetFontNewScreen: the screen after a new font */
+void
+SetFontNewScreen(ScreenInstance *s)
+{
+    GStateHandle gs;
+    byte lines, cols;
+    word width, height, x, y, cur;
+    sword cx;
+
+    LockScreen(s);
+    CalcTextLines(s, &lines);
+    gs = s->SI_gState;
+    if (lines == MAX_LINES) {
+	WinClear(s, gs);
+    } else {
+	cx = (sword) s->SI_curLine - NUM_SHOW_LINES;
+	if (cx > 0) {
+	    word i;
+
+	    for (i = 0; i < (word) cx; i++) {
+		BufScrollUp(s);
+		BufClearLine(s);
+	    }
+	    s->SI_curLine = NUM_SHOW_LINES;
+	    cx += s->SI_winTopLine;
+	    if ((word) cx >= SCROLL_LINES) {
+		cx = SCROLL_LINES;
+	    }
+	    s->SI_winTopLine = cx;
+	}
+    }
+    RecalcSize(s, &width, &height, &lines, &cols);
+    ResetWindow(width, height);
+    UpdateWinDisplay(cols, lines);
+    cur = s->SI_curLine;
+    s->SI_curLine = 0;
+    CalcCursorPos(s, &x, &y);
+    s->SI_curLine = cur;
+    @call TermView::MSG_GEN_VIEW_SET_ORIGIN((sword) y, 0);
+    UnlockScreen(s);
+}
+
+void
+WinInvalScreen(GStateHandle gs)
+{
+    Rectangle r;
+
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    GrGetWinBounds(gs, &r);
+    WinInvalReg(GrGetWinHandle(gs), NULL, 0, 0, r.R_right - r.R_left,
+		r.R_bottom - r.R_top);
+}
+
+/* EraseDrawLine: count columns from the cursor erased */
+void
+EraseDrawLine(ScreenInstance *s, GStateHandle gs, word count)
+{
+    word w, x, y;
+
+    if (!count || gs == NO_GSTATE) {
+	return;
+    }
+    w = (byte) count * (byte) s->SI_charWidth;
+    GrSetAreaColor(gs, CF_INDEX, s->SI_backColor, 0, 0);
+    CalcCursorPos(s, &x, &y);
+    GrFillRect(gs, x, y, x + w, y + s->SI_lineHeight);
+}
+
+static void SetLineAttribute(ScreenInstance *s, GStateHandle gs, byte attr);
+
+/* CmpEvenOdd, CmpOddEven: a column's attributes (bl) and the next's */
+static Boolean
+CmpEvenOdd(const byte *buf, word bp, byte *bl)
+{
+    byte b = buf[bp];
+
+    newAttr = b & ODD_COL_MASK;
+    *bl = b >> 4;
+    return *bl == newAttr;
+}
+
+static Boolean
+CmpOddEven(const byte *buf, word *bp, byte *bl)
+{
+    *bl = buf[*bp] & ODD_COL_MASK;
+    (*bp)++;
+    newAttr = buf[*bp] >> 4;
+    return *bl == newAttr;
+}
+
+/*
+ * DrawRemLine: count columns of the cursor's line drawn from the cursor,
+ * in runs of the same attributes
+ */
+void
+DrawRemLine(ScreenInstance *s, GStateHandle gs, word count)
+{
+    word saveChar = s->SI_curChar;
+    word lineOff, bp;
+    byte dl, dh, bl = 0;
+    byte *buf;
+
+    if (gs == NO_GSTATE) {
+	goto exit;
+    }
+    buf = s->SI_screenBuf;
+    lineOff = (byte) s->SI_curLine * LINE_LENGTH;
+    headPtr = lineOff + s->SI_curChar;
+    oddCol = (s->SI_curChar & 1) ? TRUE : FALSE;
+    bp = lineOff + LINE_GRAFX_START + (s->SI_curChar >> 1);
+    dl = 0;
+    dh = (byte) count;
+    while (dl < dh) {
+	Boolean same;
+
+	dl++;
+	if (oddCol == BB_TRUE) {
+	    same = CmpOddEven(buf, &bp, &bl);
+	} else {
+	    same = CmpEvenOdd(buf, bp, &bl);
+	    bl &= ODD_COL_MASK;
+	}
+	if (!same) {
+	    SetLineAttribute(s, gs, bl);
+	    EraseDrawLine(s, gs, dl);
+	    DrawTextLine(s, gs, headPtr, dl);
+	    SetLineAttribute(s, gs, newAttr);
+	    dh -= dl;
+	    if (!dh) {
+		goto exit;
+	    }
+	    *(byte *) &s->SI_curChar += dl;
+	    *(byte *) &headPtr += dl;
+	    dl = 0;
+	}
+	oddCol = ~oddCol;
+    }
+    if (dh) {
+	SetLineAttribute(s, gs, bl);
+	EraseDrawLine(s, gs, dh);
+	DrawTextLine(s, gs, headPtr, dh);
+    }
+exit:
+    s->SI_curChar = saveChar;
+}
+
+static void SetReverseAttribute(ScreenInstance *s, GStateHandle gs);
+
+/* SetLineAttribute: the gstate for a column's attributes (no bold) */
+static void
+SetLineAttribute(ScreenInstance *s, GStateHandle gs, byte attr)
+{
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    SetNormalAttribute(s, gs);
+    if (!attr) {
+	return;
+    }
+    if ((attr & (CA_SELECTED_LO | CA_REV_LO)) !=
+	(CA_SELECTED_LO | CA_REV_LO)) {
+	if (attr & CA_SELECTED_LO) {
+	    SetReverseAttribute(s, gs);
+	}
+	if (attr & CA_REV_LO) {
+	    SetReverseAttribute(s, gs);
+	}
+    }
+    if (attr & CA_UNDER_LO) {
+	GrSetTextStyle(gs, TS_UNDERLINE, 0);	/* SetUnderlineAttribute */
+    }
+}
+
+void
+SetNormalAttribute(ScreenInstance *s, GStateHandle gs)
+{
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    if (s->SI_reverseVideo == BB_TRUE) {
+	s->SI_backColor = C_BLACK;
+	s->SI_fontColor = C_WHITE;
+    } else {
+	s->SI_backColor = C_WHITE;
+	s->SI_fontColor = C_BLACK;
+    }
+    SetGraphicsMode(s, gs);
+    GrSetTextStyle(gs, 0, TS_UNDERLINE | TS_BOLD);
+}
+
+static void
+SetReverseAttribute(ScreenInstance *s, GStateHandle gs)
+{
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    if (s->SI_reverseVideo == BB_TRUE) {
+	s->SI_backColor = C_WHITE;
+	s->SI_fontColor = C_BLACK;
+    } else {
+	s->SI_backColor = C_BLACK;
+	s->SI_fontColor = C_WHITE;
+    }
+    SetGraphicsMode(s, gs);
+}
+
+void
+DoVisualBell(GStateHandle gs)
+{
+    Rectangle r;
+
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    GrSetMixMode(gs, MM_INVERT);
+    GrGetWinBounds(gs, &r);
+    GrFillRect(gs, r.R_left, r.R_top, r.R_right, r.R_bottom);
+    GrFillRect(gs, r.R_left, r.R_top, r.R_right, r.R_bottom);
+    GrSetMixMode(gs, MM_COPY);
+}
+
+/* DoCursorDown: the cursor a line down, the screen scrolled at its end */
+Boolean
+DoCursorDown(ScreenInstance *s, GStateHandle gs)
+{
+    forceScroll = ((sword) s->SI_curLine >= MAX_LINES - 1) ? TRUE : FALSE;
+    if (s->SI_curChar == MAX_LINE_CHARS) {
+	s->SI_curChar = 0;
+    }
+    if (!CheckForScroll(s, gs)) {
+	return FALSE;
+    }
+    s->SI_curLine++;
+    if (s->SI_curLine >= MAX_LINES) {
+	s->SI_curLine = MAX_LINES - 1;
+    }
+    return TRUE;
+}
+
+void
+DoNewLine(ScreenInstance *s, GStateHandle gs)
+{
+    wrapped = TRUE;
+    s->SI_curChar = 0;
+    EraseDrawLine(s, gs, MAX_LINE_CHARS);
+    DrawRemLine(s, gs, MAX_LINE_CHARS);
+    (void) DoCursorDown(s, gs);
+}
+
+/* the arrow keys' sequences: up, down, right, left, home */
+static const char vt52Arrows[5][4] = {
+    "\033A", "\033B", "\033C", "\033D", "\033H"
+};
+static const char vt100Arrows[5][4] = {
+    "\033OA", "\033OB", "\033OC", "\033OD", "\033[H"
+};
+static const char vt100ResetArrows[5][4] = {
+    "\033[A", "\033[B", "\033[C", "\033[D", "\033[H"
+};
+static const char wyse50Arrows[5][4] = {
+    "\013", "\012", "\014", "\010", "^^"
+};
+static const char ansiArrows[5][4] = {
+    "\033[A", "\033[B", "\033[C", "\033[D", "\033[H"
+};
+static const char ibm3101Arrows[5][4] = {
+    "\033A", "\033B", "\033C", "\033D", "\033H"
+};
+static const char tvi950Arrows[5][4] = {
+    "\013", "\026", "\014", "\010", "^^"
+};
+static const char (*const TermArrowTable[NUM_TERMINALS])[4] = {
+    0, vt52Arrows, vt100Arrows, wyse50Arrows, ansiArrows, ibm3101Arrows,
+    tvi950Arrows
+};
+
+/*
+ * DoArrowKey: the sequence of an arrow key (VC_UP..VC_HOME) for the
+ * terminal sent
+ */
+void
+DoArrowKey(ScreenInstance *s, word key)
+{
+    const char (*table)[4];
+    const char *seq;
+
+    if (termType == TTY) {
+	return;
+    }
+    if (termType == VT100) {
+	table = vt100Arrows;
+	if ((s->SI_modeFlags & SVTMF_ANSI_VT52) &&
+	    !(s->SI_modeFlags & SVTMF_CURSOR_KEY)) {
+	    table = vt100ResetArrows;
+	}
+    } else {
+	table = TermArrowTable[termType];
+    }
+    seq = table[(byte) (key - VC_UP)];
+    if (strlen(seq)) {
+	(void) BufferedSendBuffer(seq, strlen(seq));
+    }
+}
+
+/* ConvertToTextCoords: document coordinates to a column and a line */
+void
+ConvertToTextCoords(ScreenInstance *s, word *x, word *y)
+{
+    byte al;
+    word dx;
+
+    if ((*x >> 8) == NEG_VALUE) {
+	al = 0;
+    } else {
+	al = (byte) (*x / (byte) s->SI_charWidth);
+	if (al > MAX_LINE_CHARS) {
+	    al = MAX_LINE_CHARS;
+	}
+    }
+    *x = al;
+    if ((*y >> 8) == NEG_VALUE) {
+	*y = 0;
+	return;
+    }
+    al = (byte) (*y / (byte) s->SI_lineHeight);
+    dx = s->SI_winTopLine;
+    dx = (dx & 0xff00) | (byte) (dx + MAX_LINES - 1);
+    if (al > (byte) dx) {
+	*y = dx;
+	return;
+    }
+    *y = (dx & 0xff00) | al;
+}
+
+/**********************************************************************
+ *		The selection
+ **********************************************************************/
+
+static void
+GetScreenLine(ScreenInstance *s, word line)
+{
+    selLinePtr = (byte) (line - s->SI_winTopLine) * LINE_LENGTH;
+    selSeg = s->SI_screenBuf;
+}
+
+static void
+GetScrollLine(ScreenInstance *s, word line)
+{
+    if (!scrollLocked) {
+	scrollLocked = TRUE;
+	scrollSeg = MemLock(s->SI_scrollHandle);
+    }
+    selSeg = scrollSeg;
+    line += s->SI_scrollTop;
+    if ((sword) line >= SCROLL_LINES) {
+	line -= SCROLL_LINES;
+    }
+    selLinePtr = (byte) line * LINE_LENGTH;
+}
+
+/* GetSelectLine: the line (document line) in the screen or scroll buffer */
+static void
+GetSelectLine(ScreenInstance *s, word line)
+{
+    if (line >= s->SI_winTopLine) {
+	GetScreenLine(s, line);
+    } else {
+	GetScrollLine(s, line);
+    }
+}
+
+static void
+FreeSelectLine(ScreenInstance *s)
+{
+    if (scrollLocked) {
+	MemUnlock(s->SI_scrollHandle);
+	scrollLocked = FALSE;
+    }
+}
+
+static void EnableCopy(void);
+static void DisableCopy(void);
+
+/*
+ * DoTextAttribute: the attribute set (clear FALSE) or cleared on count
+ * columns from col of the selected line, which is drawn again
+ */
+static void
+DoTextAttribute(ScreenInstance *s, GStateHandle gs, word col, word count,
+		byte attr, Boolean clear)
+{
+    word end = col + count;
+    word c;
+    word saveLine, saveChar;
+
+    for (c = col; c < end; c++) {
+	if (clear) {
+	    ClearCharAttr(selSeg, selLinePtr, c, attr);
+	} else {
+	    AddCharAttr(selSeg, selLinePtr, c, attr);
+	}
+    }
+    if ((sword) selEndLine >= (sword) s->SI_winTopLine) {
+	saveLine = s->SI_curLine;
+	saveChar = s->SI_curChar;
+	s->SI_curChar = col;
+	s->SI_curLine = selEndLine - s->SI_winTopLine;
+	DrawRemLine(s, gs, count);
+	s->SI_curChar = saveChar;
+	s->SI_curLine = saveLine;
+    } else {
+	DrawScrollLine(s, gs, selSeg, selLinePtr, (byte) col, (byte) count,
+		       (byte) col * (byte) s->SI_charWidth,
+		       (byte) selEndLine * (byte) s->SI_lineHeight);
+    }
+}
+
+static void
+HighlightText(ScreenInstance *s, GStateHandle gs, word col, word count)
+{
+    if (!count) {
+	return;
+    }
+    DoTextAttribute(s, gs, col, count, CA_SELECTED_LO, FALSE);
+    if (!textSelected) {
+	textSelected = TRUE;
+	EnableCopy();
+    }
+}
+
+static void
+UnHighlightText(ScreenInstance *s, GStateHandle gs, word col, word count)
+{
+    if (!count) {
+	return;
+    }
+    DoTextAttribute(s, gs, col, count, CA_SELECTED_LO, TRUE);
+}
+
+static Boolean
+IsWordBreak(byte c)
+{
+    return c == CHAR_SPACE || c == CHAR_TAB || c == CHAR_CR;
+}
+
+/* GetWordBounds: the word around col of the selected line; its length */
+static word
+GetWordBounds(word col)
+{
+    word bx = selLinePtr + col;
+    word cx = col + 1;
+    word dx;
+
+    for (;;) {
+	if (IsWordBreak(selSeg[bx])) {
+	    bx++;
+	    break;
+	}
+	bx--;
+	if (!--cx) {
+	    bx++;
+	    break;
+	}
+    }
+    selStartCol = cx;
+    selEndCol = cx;
+    cx = MAX_LINE_CHARS - selStartCol;
+    selTextPtr = bx;
+    dx = bx;
+    while (cx && !IsWordBreak(selSeg[bx])) {
+	bx++;
+	cx--;
+    }
+    selEndCol += bx - dx;
+    return bx - dx;
+}
+
+void
+SelectWord(ScreenInstance *s, GStateHandle gs, word line, word col)
+{
+    word n;
+
+    LockScreen(s);
+    selStartLine = line;
+    selEndLine = line;
+    GetSelectLine(s, line);
+    if (!IsWordBreak(selSeg[selLinePtr + col])) {
+	n = GetWordBounds(col);
+	HighlightText(s, gs, selStartCol, n);
+    }
+    FreeSelectLine(s);
+    UnlockScreen(s);
+}
+
+void
+SelectLine(ScreenInstance *s, GStateHandle gs, word line)
+{
+    LockScreen(s);
+    selStartLine = line;
+    selEndLine = line;
+    GetSelectLine(s, line);
+    selStartCol = 0;
+    selEndCol = MAX_LINE_CHARS;
+    HighlightText(s, gs, 0, MAX_LINE_CHARS);
+    FreeSelectLine(s);
+    UnlockScreen(s);
+}
+
+static void
+SelectRight(ScreenInstance *s, GStateHandle gs, word col, word line)
+{
+    GetSelectLine(s, line);
+    if (line < selStartLine ||
+	(line == selStartLine && col < selStartCol)) {
+	selectRout = UnHighlightText;
+    } else {
+	selectRout = HighlightText;
+	if (selStartLine == selEndLine && selStartCol > selEndCol) {
+	    UnSelectArea(s, gs);
+	}
+    }
+    selectRout(s, gs, selEndCol, col - selEndCol);
+    FreeSelectLine(s);
+}
+
+static void
+SelectLeft(ScreenInstance *s, GStateHandle gs, word col, word line)
+{
+    GetSelectLine(s, line);
+    if (line > selStartLine ||
+	(line == selStartLine && col >= selStartCol)) {
+	selectRout = UnHighlightText;
+    } else {
+	selectRout = HighlightText;
+	if (selStartLine == selEndLine && selStartCol < selEndCol) {
+	    UnSelectArea(s, gs);
+	}
+    }
+    selectRout(s, gs, col, selEndCol - col);
+    FreeSelectLine(s);
+}
+
+static void
+LineSelectUp(ScreenInstance *s, GStateHandle gs, word line)
+{
+    word cx = selEndCol;
+    word bx;
+
+    if (line >= selStartLine) {
+	selectRout = UnHighlightText;
+    } else {
+	if (selEndLine > selStartLine ||
+	    (selEndLine == selStartLine && cx >= selStartCol)) {
+	    UnSelectArea(s, gs);
+	    cx = selEndCol;
+	}
+	selectRout = HighlightText;
+    }
+    for (;;) {
+	GetSelectLine(s, selEndLine);
+	selectRout(s, gs, 0, cx);
+	FreeSelectLine(s);
+	selEndLine--;
+	if (selEndLine == mouseLine) {
+	    break;
+	}
+	cx = MAX_LINE_CHARS;
+    }
+    GetSelectLine(s, selEndLine);
+    if (selectRout != HighlightText && selStartLine == selEndLine &&
+	selStartCol >= selEndCol && selStartCol >= mouseCol) {
+	bx = MAX_LINE_CHARS - selStartCol;
+	UnHighlightText(s, gs, selStartCol, bx);
+	HighlightText(s, gs, mouseCol, selStartCol - mouseCol);
+    } else {
+	selectRout(s, gs, mouseCol, MAX_LINE_CHARS - mouseCol);
+    }
+    FreeSelectLine(s);
+}
+
+static void
+LineSelectDown(ScreenInstance *s, GStateHandle gs, word line)
+{
+    word cx = selEndCol;
+
+    if (selEndLine <= selStartLine && line > selStartLine) {
+	goto unselect;
+    }
+    if (line <= selStartLine) {
+	selectRout = UnHighlightText;
+	goto doAdjust;
+    }
+    if (selStartLine < selEndLine || mouseCol > selStartCol) {
+	goto incSelArea;
+    }
+unselect:
+    UnSelectArea(s, gs);
+    cx = selEndCol;
+incSelArea:
+    selectRout = HighlightText;
+doAdjust:
+    for (;;) {
+	GetSelectLine(s, selEndLine);
+	selectRout(s, gs, cx, MAX_LINE_CHARS - cx);
+	FreeSelectLine(s);
+	selEndLine++;
+	if (selEndLine == mouseLine) {
+	    break;
+	}
+	cx = 0;
+    }
+    GetSelectLine(s, selEndLine);
+    if (selectRout == UnHighlightText && selStartLine == selEndLine &&
+	selStartCol <= selEndCol && selStartCol <= mouseCol) {
+	UnHighlightText(s, gs, 0, selStartCol);
+	HighlightText(s, gs, selStartCol, mouseCol - selStartCol);
+    } else {
+	selectRout(s, gs, 0, mouseCol);
+    }
+    FreeSelectLine(s);
+}
+
+/* AdjustSelection: the selection's end to col, line (drag) */
+void
+AdjustSelection(ScreenInstance *s, GStateHandle gs, word col, word line)
+{
+    LockScreen(s);
+    if (line == selEndLine) {
+	if (col != selEndCol) {
+	    if (col < selEndCol) {
+		SelectLeft(s, gs, col, line);
+	    } else {
+		SelectRight(s, gs, col, line);
+	    }
+	    selEndCol = col;
+	}
+    } else {
+	mouseCol = col;
+	mouseLine = line;
+	if (line > selEndLine) {
+	    LineSelectDown(s, gs, line);
+	} else {
+	    LineSelectUp(s, gs, line);
+	}
+	selEndCol = col;
+	selEndLine = line;
+    }
+    if (s->SI_cursorDrawn != BB_TRUE && !CheckCursorInSelect(s)) {
+	DrawSelectCursor(s, gs);
+    }
+    UnlockScreen(s);
+}
+
+void
+UnSelectArea(ScreenInstance *s, GStateHandle gs)
+{
+    if (!textSelected) {
+	return;
+    }
+    if (CheckCursorInSelect(s)) {
+	s->SI_cursorDrawn = FALSE;
+	curInSelect = FALSE;
+    }
+    UnHighlightArea(s, gs);
+    DrawSelectCursor(s, gs);
+    selEndLine = selStartLine;
+    selEndCol = selStartCol;
+    textSelected = FALSE;
+    DisableCopy();
+}
+
+void
+UnHighlightArea(ScreenInstance *s, GStateHandle gs)
+{
+    word dx, bx;
+
+    LockScreen(s);
+    if (selEndLine == selStartLine) {
+	GetSelectLine(s, selEndLine);
+	dx = selStartCol;
+	bx = selEndCol;
+	if (dx >= bx) {
+	    word t = dx;
+	    dx = bx;
+	    bx = t;
+	}
+	UnHighlightText(s, gs, dx, bx - dx);
+	FreeSelectLine(s);
+	UnlockScreen(s);
+	return;
+    }
+    selectUp = (selEndLine < selStartLine) ? TRUE : FALSE;
+    GetSelectLine(s, selEndLine);
+    if (selectUp) {
+	UnHighlightText(s, gs, selEndCol, MAX_LINE_CHARS - selEndCol);
+    } else {
+	UnHighlightText(s, gs, 0, selEndCol);
+    }
+    FreeSelectLine(s);
+    for (;;) {
+	if (selectUp) {
+	    selEndLine++;
+	} else {
+	    selEndLine--;
+	}
+	if (selEndLine == selStartLine) {
+	    break;
+	}
+	GetSelectLine(s, selEndLine);
+	UnHighlightText(s, gs, 0, MAX_LINE_CHARS);
+	FreeSelectLine(s);
+    }
+    GetSelectLine(s, selEndLine);
+    if (selectUp) {
+	UnHighlightText(s, gs, 0, selStartCol);
+    } else {
+	UnHighlightText(s, gs, selStartCol, MAX_LINE_CHARS - selStartCol);
+    }
+    FreeSelectLine(s);
+    UnlockScreen(s);
+}
+
+/*
+ * DrawScrollLine: count columns from col of the line at off of buf (the
+ * scroll buffer) drawn at x, y, in runs of the same attributes
+ */
+static void
+DrawScrollLine(ScreenInstance *s, GStateHandle gs, byte *buf, word off,
+	       byte col, byte count, word x, word y)
+{
+    word bp;
+    byte dl = 0, dh = count, bl = 0;
+
+    if (gs == NO_GSTATE) {
+	return;
+    }
+    scrollCol = col;
+    headPtr = off + col;
+    oddCol = (col & 1) ? TRUE : FALSE;
+    bp = off + LINE_GRAFX_START + (col >> 1);
+    while (dl < dh) {
+	Boolean same;
+
+	dl++;
+	if (oddCol == BB_TRUE) {
+	    same = CmpOddEven(buf, &bp, &bl);
+	} else {
+	    same = CmpEvenOdd(buf, bp, &bl);
+	    bl &= ODD_COL_MASK;
+	}
+	if (!same) {
+	    SetLineAttribute(s, gs, bl);
+	    charCounter = (dh << 8) | dl;
+	    GrSetAreaColor(gs, CF_INDEX, s->SI_backColor, 0, 0);
+	    GrFillRect(gs, x, y, x + (byte) dl * (byte) s->SI_charWidth,
+		       y + s->SI_lineHeight);
+	    GrDrawText(gs, x, y + s->SI_leading,
+		       (const char *) buf + headPtr, dl);
+	    headPtr += dl;
+	    x += (byte) s->SI_charWidth * dl;
+	    SetLineAttribute(s, gs, newAttr);
+	    dh -= dl;
+	    if (!dh) {
+		return;
+	    }
+	    scrollCol += dl;
+	    dl = 0;
+	}
+	oddCol = ~oddCol;
+    }
+    if (dh) {
+	SetLineAttribute(s, gs, bl);
+	GrSetAreaColor(gs, CF_INDEX, s->SI_backColor, 0, 0);
+	GrFillRect(gs, x, y, x + (byte) dh * (byte) s->SI_charWidth,
+		   y + s->SI_lineHeight);
+	GrDrawText(gs, x, y + s->SI_leading, (const char *) buf + headPtr,
+		   dh);
+	headPtr += dh;
+    }
+}
+
+/**********************************************************************
+ *		The clipboard
+ **********************************************************************/
+
+/* SkipTrailWhiteSpace: count less the blanks before end (an offset) */
+static word
+SkipTrailWhiteSpace(word end, word count)
+{
+    while (count) {
+	byte c = selSeg[end];
+
+	if (c != CHAR_SPACE && c != CHAR_TAB) {
+	    break;
+	}
+	end--;
+	count--;
+    }
+    return count;
+}
+
+/* CopyText: count characters from off to the text object, then term */
+static void
+CopyText(word off, word count, char term)
+{
+    if (!count) {
+	return;
+    }
+    @call clipboardText::MSG_VIS_TEXT_APPEND_PTR(
+	(const char *) selSeg + off, count);
+    if (term) {
+	@call clipboardText::MSG_VIS_TEXT_APPEND_PTR(&term, 1);
+    }
+}
+
+/* CopySelectText: the selected text to clipboardText */
+static void
+CopySelectText(ScreenInstance *s)
+{
+    word dx, n, end;
+
+    if (selStartLine == selEndLine) {
+	GetSelectLine(s, selStartLine);
+	n = selEndCol - selStartCol;
+	end = selLinePtr + selEndCol - 1;
+	n = SkipTrailWhiteSpace(end, n);
+	CopyText(selLinePtr + selStartCol, n,
+		 (selEndCol - selStartCol == MAX_LINE_CHARS) ? CHAR_CR : 0);
+	FreeSelectLine(s);
+	return;
+    }
+    dx = selStartLine;
+    GetSelectLine(s, dx);
+    n = SkipTrailWhiteSpace(selLinePtr + MAX_LINE_CHARS - 1,
+			    MAX_LINE_CHARS - selStartCol);
+    CopyText(selLinePtr + selStartCol, n, CHAR_CR);
+    for (dx++; dx != selEndLine; dx++) {
+	GetSelectLine(s, dx);
+	n = SkipTrailWhiteSpace(selLinePtr + MAX_LINE_CHARS - 1,
+				MAX_LINE_CHARS);
+	CopyText(selLinePtr, n, CHAR_CR);
+    }
+    GetSelectLine(s, dx);
+    if (selEndCol) {
+	n = SkipTrailWhiteSpace(selLinePtr + selEndCol - 1, selEndCol);
+	CopyText(selLinePtr, n,
+		 (selEndCol == MAX_LINE_CHARS) ? CHAR_CR : 0);
+    }
+    FreeSelectLine(s);
+}
+
+/* CreateTransferItem: the selected text as a text transfer format */
+static VMBlockHandle
+CreateTransferItem(ScreenInstance *s, VMFileHandle vmf, optr owner)
+{
+    clipboardText = TextAllocClipboardObject(vmf, 0, 0);
+    LockScreen(s);
+    CopySelectText(s);
+    UnlockScreen(s);
+    return TextFinishWithClipboardObject(clipboardText,
+					 TCO_RETURN_TRANSFER_FORMAT,
+					 owner, "");
+}
+
+/* MakeTransferItem: the selection as a transfer item (to register) */
+TransferBlockID
+MakeTransferItem(ScreenInstance *s, optr owner)
+{
+    VMFileHandle vmf = ClipboardGetClipboardFile();
+    VMBlockHandle text = CreateTransferItem(s, vmf, owner);
+    MemHandle mh;
+    ClipboardItemHeader *hdr;
+    char *name;
+
+    mh = MemAlloc(sizeof(ClipboardItemHeader), HF_DYNAMIC | HF_SHARABLE,
+		  HAF_STANDARD_NO_ERR_LOCK);
+    hdr = MemDeref(mh);
+    hdr->CIH_owner = owner;
+    hdr->CIH_flags = CIF_QUICK;
+    hdr->CIH_sourceID = 0;
+    hdr->CIH_formatCount = 1;
+    hdr->CIH_formats[0].CIFI_format =
+	FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS, CIF_TEXT);
+    hdr->CIH_formats[0].CIFI_vmChain = VMCHAIN_MAKE_FROM_VM_BLOCK(text);
+    MemLock(OptrToHandle(@textTransferItemString));
+    name = LMemDeref(@textTransferItemString);
+    strncpy(hdr->CIH_name, name, CLIPBOARD_ITEM_NAME_LENGTH);
+    hdr->CIH_name[CLIPBOARD_ITEM_NAME_LENGTH] = 0;
+    MemUnlock(OptrToHandle(@textTransferItemString));
+    MemUnlock(mh);
+    return BlockIDFromFileAndBlock(vmf, VMAttach(vmf, 0, mh));
+}
+
+/* PasteTransferItem: the text of the transfer format sent */
+static void
+PasteTransferItem(VMFileHandle vmf, VMBlockHandle vmb)
+{
+    MemHandle mh;
+    TextTransferBlockHeader *ttbh;
+    VMBlockHandle huge;
+    dword elem = 0;
+    void *p;
+    word size, cx;
+    Boolean more;
+
+    ttbh = VMLock(vmf, vmb, &mh);
+    huge = VMCHAIN_GET_VM_BLOCK(ttbh->TTBH_text);
+    do {
+	(void) HugeArrayLock(vmf, huge, elem, &p, &size);
+	cx = size;
+	more = (((char *) p)[cx - 1] != 0);
+	if (!more) {
+	    cx--;
+	}
+	(void) BufferedSendBuffer(p, cx);
+	HugeArrayUnlock(p);
+	elem += cx;
+    } while (more);
+    VMUnlock(mh);
+}
+
+/*
+ * PasteText: the clipboard's (flags: CIF_QUICK for the quick transfer)
+ * text sent to the port; the ClipboardQuickNotifyFlags
+ */
+word
+PasteText(ScreenInstance *s, ClipboardItemFlags flags, word uifa)
+{
+    ClipboardQueryArgs query;
+    ClipboardRequestArgs req;
+    word qnf = CQNF_NO_OPERATION;
+
+    (void) s;
+    if (canPaste != BB_TRUE) {
+	return qnf;
+    }
+    if (serialPort == NO_PORT) {
+	(void) DisplayErrorMessage(ERR_NO_COM, 0, @pasteErr);
+	return qnf;
+    }
+    ClipboardQueryItem(flags, &query);
+    if (query.CQA_numFormats &&
+	ClipboardTestItemFormat(query.CQA_header,
+		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+						CIF_TEXT))) {
+	ClipboardRequestItemFormat(
+		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+						CIF_TEXT),
+		query.CQA_header, &req);
+	if (req.CRA_file) {
+	    PasteTransferItem(req.CRA_file, VMCHAIN_GET_VM_BLOCK(req.CRA_data));
+	    qnf = (uifa & (UIFA_MOVE << 8)) ? CQNF_MOVE : CQNF_COPY;
+	}
+    }
+    ClipboardDoneWithItem(query.CQA_header);
+    return qnf;
+}
+
+void
+CheckSelectTopBottom(void)
+{
+    word t;
+
+    if (selStartLine == selEndLine) {
+	if (selStartCol > selEndCol) {
+	    t = selStartCol;
+	    selStartCol = selEndCol;
+	    selEndCol = t;
+	}
+	return;
+    }
+    if (selStartLine < selEndLine) {
+	return;
+    }
+    t = selStartLine;
+    selStartLine = selEndLine;
+    selEndLine = t;
+    t = selStartCol;
+    selStartCol = selEndCol;
+    selEndCol = t;
+}
+
+/* ScrollSelectRegion: the selection lines up (the scroll buffer full) */
+void
+ScrollSelectRegion(word lines)
+{
+    if (!textSelected) {
+	return;
+    }
+    if (!selStartLine) {
+	/* (the asm calls UnSelectArea with the registers it has) */
+	textSelected = FALSE;
+	DisableCopy();
+	return;
+    }
+    selStartLine -= lines;
+    selEndLine -= lines;
+}
+
+void
+CheckSelectRegion(ScreenInstance *s, GStateHandle gs)
+{
+    if (!textSelected) {
+	return;
+    }
+    if (s->SI_curLine + s->SI_winTopLine > selEndLine) {
+	return;
+    }
+    UnSelectArea(s, gs);
+}
+
+/**********************************************************************
+ *		The view's size
+ **********************************************************************/
+
+void
+ResetWindow(word width, word height)
+{
+    @call TermView::MSG_GEN_SET_MAXIMUM_SIZE(VUM_NOW, 0, height, width);
+    @call TermView::MSG_GEN_SET_INITIAL_SIZE(VUM_NOW, 0, height, width);
+    @call TermPrimary::MSG_GEN_RESET_TO_INITIAL_SIZE(VUM_NOW);
+}
+
+static void
+CheckWinWidth(ScreenInstance *s, word *width, word *cols)
+{
+    word w = *width;
+    byte cw = (byte) s->SI_charWidth;
+    byte rem = (byte) (w % cw);
+
+    *cols = (byte) (w / cw) | (rem << 8);
+    if (rem) {
+	*width = w + cw - rem;
+	*cols = (byte) ((byte) (w / cw) + 1) | (rem << 8);
+    }
+}
+
+static void
+CheckWinHeight(ScreenInstance *s, word *height, word *lines)
+{
+    word h = *height;
+    byte lh = (byte) s->SI_lineHeight;
+    byte rem;
+
+    if (s->SI_lineHeight == BISON_9_HEIGHT) {
+	if (h >= MAX_BISON_9_WIN) {
+	    h = MAX_BISON_9_WIN;
+	}
+    } else if (h >= MAX_BISON_12_WIN) {
+	h = MAX_BISON_12_WIN;
+    }
+    rem = (byte) (h % lh);
+    *lines = (byte) (h / lh) | (rem << 8);
+    if (rem) {
+	h = h + lh - rem;
+	*lines = (byte) ((byte) (*lines) + 1) | (rem << 8);
+    }
+    *height = h;
+}
+
+static void
+UpdateWinDisplay(word cols, word lines)
+{
+    @call WinColsRange::MSG_GEN_VALUE_SET_VALUE(MakeWWFixed(cols), FALSE);
+    @call WinLinesRange::MSG_GEN_VALUE_SET_VALUE(MakeWWFixed(lines), FALSE);
+}
+
+/* CheckViewSize: the view's new size made whole lines and columns */
+void
+CheckViewSize(ScreenInstance *s, word width, word height)
+{
+    word w = width, h = height, cols, lines;
+
+    if (width == s->SI_winWidth && height == s->SI_winHeight) {
+	return;
+    }
+    CheckWinWidth(s, &w, &cols);
+    CheckWinHeight(s, &h, &lines);
+    s->SI_winWidth = w;
+    s->SI_winHeight = h;
+    s->SI_maxCols = (byte) cols;
+    s->SI_maxLines = (byte) lines;
+    *(byte *) &s->SI_scrollRegBot = (byte) lines;
+    s->SI_scrollRegBot--;
+    UpdateWinDisplay((byte) cols, (byte) lines);
+    if (w != width || h != height) {
+	ResetWindow(w, h);
+    }
+}
+
+/* CalcTextLines: the lines the field has room for (at most MAX_LINES) */
+static void
+CalcTextLines(ScreenInstance *s, byte *lines)
+{
+    byte al = (byte) (fieldWinHeight / (byte) s->SI_lineHeight);
+
+    if (al > MAX_LINES) {
+	al = MAX_LINES;
+    }
+    *lines = al;
+    @call WinLinesRange::MSG_GEN_VALUE_SET_MAXIMUM(MakeWWFixed(al));
+}
+
+word
+GetScreenHeight(ScreenInstance *s, byte *lines)
+{
+    WWFixedAsDWord v = @call WinLinesRange::MSG_GEN_VALUE_GET_VALUE();
+
+    *lines = (byte) IntegerOf(v);
+    return (byte) s->SI_lineHeight * *lines;
+}
+
+word
+GetScreenWidth(ScreenInstance *s, byte *cols)
+{
+    WWFixedAsDWord v = @call WinColsRange::MSG_GEN_VALUE_GET_VALUE();
+
+    *cols = (byte) IntegerOf(v);
+    return (byte) s->SI_charWidth * *cols;
+}
+
+static void
+RecalcSize(ScreenInstance *s, word *width, word *height, byte *lines,
+	   byte *cols)
+{
+    *height = GetScreenHeight(s, lines);
+    *width = GetScreenWidth(s, cols);
+}
+
+static void
+RestoreFontSize(ScreenInstance *s)
+{
+    if (@call FontList::MSG_GEN_ITEM_GROUP_GET_SELECTION() == 12) {
+	ScreenSetBison12(s);
+    } else {
+	ScreenSetBison9(s);
+    }
+}
+
+void
+RestoreScreenState(ScreenInstance *s)
+{
+    RestoreFontSize(s);
+    if (@call VideoList::MSG_GEN_BOOLEAN_GROUP_IS_BOOLEAN_SELECTED(
+	    LAW_LINEFEED)) {
+	s->SI_autoLinefeed = TRUE;
+    }
+    if (@call VideoList::MSG_GEN_BOOLEAN_GROUP_IS_BOOLEAN_SELECTED(
+	    LAW_WRAP)) {
+	s->SI_autoWrap = TRUE;
+    }
+}
+
+void
+ResetView(void)
+{
+    @call TermView::MSG_GEN_VIEW_SET_ORIGIN(0, 0);
+}
+
+/* CheckCursorInSelect: TRUE if the cursor is in the selection */
+Boolean
+CheckCursorInSelect(ScreenInstance *s)
+{
+    if (!textSelected) {
+	return FALSE;
+    }
+    return CheckCoordInSelect(s->SI_curChar,
+			      s->SI_winTopLine + s->SI_curLine);
+}
+
+Boolean
+CheckCoordInSelect(word col, word line)
+{
+    if (selStartLine == selEndLine) {
+	return line == selStartLine && col >= selStartCol &&
+	    col < selEndCol;
+    }
+    if (line < selStartLine) {
+	return FALSE;
+    }
+    if (line == selStartLine) {
+	return selStartCol <= col;
+    }
+    if (line > selEndLine) {
+	return FALSE;
+    }
+    if (line < selEndLine) {
+	return TRUE;
+    }
+    return selEndCol >= col;
+}
+
+static Boolean
+IsCursorInDragSelect(ScreenInstance *s)
+{
+    word a = selStartCol, b = selEndCol, c = selStartLine, d = selEndLine;
+    Boolean r;
+
+    CheckSelectTopBottom();
+    r = CheckCursorInSelect(s);
+    selStartCol = a;
+    selEndCol = b;
+    selStartLine = c;
+    selEndLine = d;
+    return r;
+}
+
+void
+CheckCursorErased(ScreenInstance *s)
+{
+    if (!textSelected) {
+	return;
+    }
+    if (IsCursorInDragSelect(s)) {
+	if (!curInSelect) {
+	    curInSelect = TRUE;
+	    s->SI_cursorDrawn = TRUE;
+	}
+    } else if (curInSelect) {
+	s->SI_cursorDrawn = FALSE;
+	curInSelect = FALSE;
+    }
+}
+
+/**********************************************************************
+ *		The capture
+ **********************************************************************/
+
+static void
+CaptureDone(ScreenInstance *s)
+{
+    UnregisterDocumentFar(s->SI_capHandle);
+    (void) FileClose(s->SI_capHandle, FALSE);
+    s->SI_capHandle = BOGUS_VAL;
+    SendFileCloseFileChange();
+}
+
+/* StartCapture: the scroll buffer and/or the screen to the file */
+void
+StartCapture(ScreenInstance *s, FileHandle fh)
+{
+    word opt;
+
+    s->SI_capHandle = fh;
+    LockScreen(s);
+    @send CaptureBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    capScroll = FALSE;
+    capScreen = FALSE;
+    opt = @call SaveAsOptions::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (opt == CSO_BOTH) {
+	capScroll = TRUE;
+	capScreen = TRUE;
+    } else if (opt == CSO_SCROLL_BACK) {
+	capScroll = TRUE;
+    } else {
+	capScreen = TRUE;
+    }
+    if (capScroll) {
+	ScrollLinesToDisk(s, (byte) s->SI_scrollTop,
+			  (byte) s->SI_scrollLines, s->SI_capHandle);
+    }
+    if (capScreen) {
+	saveScroll = FALSE;
+	LinesToDisk(s->SI_screenBuf, 0, MAX_LINES, s->SI_capHandle);
+    }
+    CaptureDone(s);
+    UnlockScreen(s);
+}
+
+/**********************************************************************
+ *		The edit menu
+ **********************************************************************/
+
+static void
+DorkCopy(Message msg)
+{
+    @send CopySelect::{MSG_GEN_SET_ENABLED}msg(VUM_NOW);
+}
+
+static void
+EnableCopy(void)
+{
+    DorkCopy(MSG_GEN_SET_ENABLED);
+}
+
+static void
+DisableCopy(void)
+{
+    DorkCopy(MSG_GEN_SET_NOT_ENABLED);
+}

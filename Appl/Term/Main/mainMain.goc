@@ -1,0 +1,1223 @@
+/*
+ * mainMain.goc -- after mainMain.asm: the process (TermClass): the
+ * application opened and closed, the serial driver loaded, the settings
+ * of the dialogs (port, format, flow control, terminal, modem) applied,
+ * the termcap files loaded, the file transfers and scripts started.  Not
+ * in the PC build: the front end processor (USE_FEP), Telnet (_TELNET),
+ * the login server (_LOGIN_SERVER), Responder (_VSER, RSP), the special
+ * keys (_SPECIAL_KEY), the modem status (_MODEM_STATUS), DBCS.
+ */
+@include "termInt.goh"
+@include <Objects/clipbrd.goh>
+
+@extern object FontList;
+@extern object CodePageList;
+@extern object CodePageBox;
+@extern object ProtocolBox;
+@extern object ComList;
+@extern object BaudList;
+@extern object DataList;
+@extern object OneHalfBits;
+@extern object TwoBits;
+@extern object ParityList;
+@extern object StopList;
+@extern object FlowList;
+@extern object StopRemoteList;
+@extern object StopLocalList;
+@extern object HardwareHandshakeGroup;
+@extern object TermList;
+@extern object EchoList;
+@extern object VideoList;
+@extern object TermBox;
+@extern object ModemDial;
+@extern object ModemSpeaker;
+@extern object ModemVolume;
+@extern object ModemBox;
+@extern object SendFileSelector;
+@extern object TextSendFileSelector;
+@extern object SerialBox;
+@extern object TermView;
+@extern object MacroFiles;
+@extern object ScriptSummons;
+@extern object ChatText;
+@extern object PhoneNum;
+@extern object HangingUpNotice;
+@extern object QuickDialBox;
+@extern object MyApp;
+@extern object PasteSelect;
+@extern object TextRecvTextEdit;
+@extern object RecvAsciiBox;
+@extern object RecvTextEdit;
+@extern object RecvXmodemBox;
+@extern object SaveAsTextEdit;
+@extern object CaptureBox;
+@extern object screenObject;
+@extern chunk hangUpVerifyStr;
+@extern chunk CaptureNotifyString;
+@extern chunk ProtocolWarningString;
+@extern chunk sendBufErr;
+@extern visMoniker Capture_OK;
+@extern visMoniker CaptureCancel;
+
+static const char bbsCodePageCategory[] = "geoComm";
+static const char bbsCodePageKey[] = "hostCodePage";
+static const char inputMapKey[] = "inputMap";
+static const char outputMapKey[] = "outputMap";
+static const char serialDriverName[] = "serial.geo";
+static const char commCategory[] = "geoComm";
+static const char termTypeKey[] = "terminal";
+const char termcapDir[] = "TERMCAP";
+
+#define PROC_OPTR	ConstructOptr(termProcHandle, 0)
+
+/* the list's selection (asm SetGenItem, SetGenBoolean: queued as sent) */
+static void
+SetGenItem(optr list, word sel)
+{
+    @call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sel, FALSE);
+}
+
+static void
+SetGenBoolean(optr list, word sel)
+{
+    @call list::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(sel, 0);
+}
+
+static void
+SetCodePageListEntry(word cp)
+{
+    SetGenItem(@CodePageList, cp);
+}
+
+/*
+ * SetUpCodePage: the code page of DOS, the host's (the list's when
+ * restored, else the .ini's, else DOS's)
+ */
+static void
+SetUpCodePage(void)
+{
+    word cp = LocalGetCodePage();
+
+    dosCP = cp;
+    if (restoreFromState == BB_TRUE) {
+	bbsCP = @call CodePageList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+	return;
+    }
+    (void) InitFileReadInteger(bbsCodePageCategory, bbsCodePageKey, &cp);
+    bbsCP = cp;
+    SetCodePageListEntry(cp);
+}
+
+/* PMFSkipWhiteSpace: past spaces, tabs, CRs and LFs */
+static void
+PMFSkipWhiteSpace(const char **si, word *cx)
+{
+    while (**si == ' ' || **si == '\t' || **si == '\r' || **si == '\n') {
+	(*si)++;
+	if (!--*cx) {
+	    return;
+	}
+    }
+}
+
+/* PMFConvertDecNumber: a decimal number; TRUE if there is none */
+static Boolean
+PMFConvertDecNumber(const char **si, word *cx, word *value)
+{
+    word ax = 0;
+
+    if (**si < '0' || **si > '9') {
+	return TRUE;
+    }
+    while (**si >= '0' && **si <= '9') {
+	ax = ax * DECIMAL_BASE + (byte) (**si - '0');
+	(*si)++;
+	if (!--*cx) {
+	    break;
+	}
+    }
+    *value = ax;
+    return FALSE;
+}
+
+/*
+ * ParseMapFile: "from = to" pairs (decimal) into the map; TRUE if the
+ * file is bad
+ */
+static Boolean
+ParseMapFile(const char *si, word cx, byte *map)
+{
+    word from, to;
+
+    for (;;) {
+	PMFSkipWhiteSpace(&si, &cx);
+	if (!cx) {
+	    return FALSE;
+	}
+	if (PMFConvertDecNumber(&si, &cx, &from) || !cx) {
+	    return TRUE;
+	}
+	PMFSkipWhiteSpace(&si, &cx);
+	if (!cx || *si != '=') {
+	    return TRUE;
+	}
+	si++;
+	if (!--cx) {
+	    return TRUE;
+	}
+	PMFSkipWhiteSpace(&si, &cx);
+	if (!cx || PMFConvertDecNumber(&si, &cx, &to)) {
+	    return TRUE;
+	}
+	if (!cx) {
+	    return FALSE;
+	}
+	map[(byte) from] = (byte) to;
+    }
+}
+
+/*
+ * CreateInputOutputMap: the identity, changed by the file the .ini key
+ * names (in TERMCAP)
+ */
+static void
+CreateInputOutputMap(byte *map, const char *key)
+{
+    MemHandle nameBlock, fileBlock;
+    word i, size;
+
+    for (i = 0; i < 256; i++) {
+	map[i] = (byte) i;
+    }
+    if (InitFileReadStringBlock(bbsCodePageCategory, key, &nameBlock,
+				IFCC_INTACT << IFRF_CHAR_CONVERT_OFFSET, &size)) {
+	return;
+    }
+    fileBlock = LoadFile(MemLock(nameBlock), &size);
+    MemFree(nameBlock);
+    if (fileBlock) {
+	Boolean bad = ParseMapFile(MemDeref(fileBlock), size, map);
+
+	MemFree(fileBlock);
+	if (!bad) {
+	    return;
+	}
+    }
+    (void) DisplayErrorMessage(ERR_INPUT_OUTPUT_MAP_ERROR, 0, NullOptr);
+}
+
+static void
+SetUpInputOutputMaps(void)
+{
+    FilePushDir();
+    GotoTermDir(SP_PUBLIC_DATA, termcapDir);
+    CreateInputOutputMap(inputMap, inputMapKey);
+    CreateInputOutputMap(outputMap, outputMapKey);
+    FilePopDir();
+}
+
+/*
+ * MSG_GEN_PROCESS_OPEN_APPLICATION: the code page, the serial driver,
+ * the variables, the screen, the settings; on an error the application
+ * quits (MSG_TERM_DORKED)
+ */
+@extern method TermClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    GeodeLoadError err;
+
+    if (!inputDirectionSem) {
+	inputDirectionSem = ThreadAllocSem(1);
+    }
+    SetUpCodePage();
+    @callsuper();
+    @send FontList::MSG_META_LOAD_OPTIONS();
+    DismissHangingUpBox();
+    InitHandleVars();
+    SetUpInputOutputMaps();
+    canPaste = TRUE;
+    EnableScripts();
+    serialHandle = 0;
+    FilePushDir();
+    FileSetStandardPath(SP_SYSTEM);
+    serialHandle = GeodeUseDriver(serialDriverName, SERIAL_PROTO_MAJOR,
+				  SERIAL_PROTO_MINOR, &err);
+    FilePopDir();
+    if (!serialHandle) {
+	(void) DisplayErrorMessage(ERR_USE_SERIAL_DR, 0, NullOptr);
+    } else if (InitTerm()) {
+	(void) DisplayErrorMessage(ERR_NO_MEM_ABORT, 0, NullOptr);
+    } else {
+	@call screenObject::MSG_META_INITIALIZE();
+	RestoreState();
+	@call ProtocolBox::MSG_PROTOCOL_INTERACTION_STORE_SETTINGS();
+	return;
+    }
+    termStatus = DORKED;
+    @send, forceQueue PROC_OPTR::MSG_TERM_DORKED();
+}
+
+@extern method TermClass, MSG_META_ATTACH
+{
+    restoreFromState = 0;
+    @callsuper();
+}
+
+@extern method TermClass, MSG_GEN_PROCESS_RESTORE_FROM_STATE
+{
+    restoreFromState = (byte) -1;
+    @callsuper();
+}
+
+/*
+ * MSG_GEN_PROCESS_CLOSE_APPLICATION: the state machines freed, the
+ * serial thread ended, the port closed, the serial driver freed
+ */
+@extern method TermClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    if (termStatus != DORKED) {
+	@send, forceQueue SERIAL_THREAD::MSG_NUKE_FSM();
+	EndComUse();
+	if (serialPort != NO_PORT) {
+	    CloseComPort();
+	    SetNullInput();
+	}
+	termStatus = OFF_LINE;
+    }
+    ClipboardRemoveFromNotificationList(PROC_OPTR);
+    if (serialHandle) {
+	/* (the asm's GeodeFreeLibrary: the kernel here wants the driver call) */
+	GeodeFreeDriver(serialHandle);
+    }
+    serialDriver = 0;
+    return @callsuper();
+}
+
+/* ProtocolReset: the protocol dialog's lists set to what is in use */
+static void
+ProtocolReset(void)
+{
+    if (serialPort == NO_PORT) {
+	@send ComList::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+    } else {
+	SetGenItem(@ComList, serialPort + 1);
+    }
+    SetGenItem(@BaudList, serialBaud);
+    SetGenItem(@DataList, dataBits);
+    if (dataBits == ((SL_5BITS << SF_LENGTH_OFFSET) | (SF_LENGTH << 8))) {
+	@call TwoBits::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@call OneHalfBits::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@call OneHalfBits::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@call TwoBits::MSG_GEN_SET_ENABLED(VUM_NOW);
+    }
+    SetGenItem(@ParityList, parity);
+    SetGenItem(@StopList, stopBits);
+    SetGenBoolean(@FlowList, handshake);
+    if (!(handshake & SFC_HARDWARE)) {
+	CallHardwareHandshake(MSG_GEN_SET_NOT_ENABLED);
+    }
+    SetGenBoolean(@StopRemoteList, stopRemote);
+    SetGenBoolean(@StopLocalList, stopLocal);
+}
+
+/* TerminalReset: the terminal dialog's lists */
+static void
+TerminalReset(void)
+{
+    SetGenItem(@TermList, termType);
+    SetGenItem(@EchoList, (word) halfDuplex | ((word) halfDuplex << 8));
+    SetGenBoolean(@VideoList, termOptions);
+}
+
+/* ModemDBReset: the modem dialog's lists */
+static void
+ModemDBReset(void)
+{
+    SetGenItem(@ModemDial, (word) toneDial | ((word) toneDial << 8));
+    SetGenItem(@ModemSpeaker, modemSpeaker);
+    SetGenItem(@ModemVolume, modemVolume);
+}
+
+/* MSG_META_DETACH: the dialogs reset to what is in use (for the state) */
+@extern method TermClass, MSG_META_DETACH
+{
+    ProtocolReset();
+    TerminalReset();
+    ModemDBReset();
+    FileReset();
+    ScriptReset();
+    termLazarusing = (byte) -1;
+    @callsuper();
+}
+
+@extern method TermClass, MSG_TERM_SET_BAUD
+{
+    (void) numSelections;
+    (void) stateFlags;
+    if (serialBaud != selection) {
+	serialBaud = selection;
+	SetSerialFormat();
+    }
+}
+
+/* MSG_TERM_SET_PORT: the port (the list's item: the port plus one) */
+@extern method TermClass, MSG_TERM_SET_PORT
+{
+    (void) numSelections;
+    (void) stateFlags;
+    if ((sword) selection < 0) {
+	return;
+    }
+    (void) TermSetPort(selection - 1);
+}
+
+/*
+ * TermSetPort: the port opened (the old one closed), XON sent with
+ * software flow control; 0 if it could not be opened
+ */
+word
+TermSetPort(word port)
+{
+    word cx;
+
+    if (serialPort != NO_PORT) {
+	if (serialPort == port) {
+	    return port + 1;
+	}
+	CloseComPort();
+    }
+    cx = OpenPort(port);
+    if (cx && (serialFlowCtrl & SFC_SOFTWARE)) {
+	DriverRegs r;
+
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = STREAM_BLOCK;
+	r.DR_bx = serialPort;
+	r.DR_cx = CHAR_XON;
+	(void) CallSer(DR_STREAM_WRITE_BYTE, &r);
+    }
+    return cx;
+}
+
+@extern method TermClass, MSG_TERM_SET_CODE_PAGE
+{
+    (void) numSelections;
+    (void) stateFlags;
+    bbsCP = selection;
+    InitFileWriteInteger(bbsCodePageCategory, bbsCodePageKey, selection);
+}
+
+@extern method TermClass, MSG_TERM_BRING_UP_CODE_PAGE_BOX
+{
+    SetCodePageListEntry(bbsCP);
+    @call CodePageBox::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* MSG_TERM_SET_TERMINAL: the termcap loaded by the serial thread */
+@extern method TermClass, MSG_TERM_SET_TERMINAL
+{
+    (void) numSelections;
+    (void) stateFlags;
+    if (threadHandle) {
+	@send, forceQueue SERIAL_THREAD::MSG_READ_SET_TERMINAL(
+						    (Terminals) selection);
+	return;
+    }
+    ProcessTermcap((Terminals) selection);
+}
+
+static const char *const termcapTable[] = {
+    "tty.tc", "vt52.tc", "vt100.tc", "wyse50.tc", "ansi.tc", "ibm3101.tc",
+    "tvi950.tc"
+};
+
+/* the VT100 description, if there is no termcap file */
+static const char defTermBuf[] =
+    ":xn\r\n"
+    "^G\t\t0\r\n"
+    "^H\t\t1\r\n"
+    "^I\t\t2\r\n"
+    "^J\t\t3\r\n"
+    "^M\t\t4\r\n"
+    "\\EM\t\t5\r\n"
+    "\\EOA\t\t6\r\n"
+    "\\EOB\t\t7\r\n"
+    "\\EOC\t\t8\r\n"
+    "\\EOD\t\t9\r\n"
+    "\\EOP\t\t10\r\n"
+    "\\EOQ\t\t11\r\n"
+    "\\EOR\t\t12\r\n"
+    "\\EOS\t\t13\r\n"
+    "\\E[;H\\E[2J\t14\r\n"
+    "\\E[?1h\\E=\t15\r\n"
+    "\\E[?1l\\E>\t16\r\n"
+    "\\E[A\t\t17\r\n"
+    "\\E[C\t\t18\r\n"
+    "\\E[H\t\t19\r\n"
+    "\\E[J\t\t20\r\n"
+    "\\E[K\t\t21\r\n"
+    "\\E[m\t\t22\r\n"
+    "\\E7\t\t23\r\n"
+    "\\E8\t\t24\r\n"
+    "\\E[%i%d;%i%dr\t25\r\n"
+    "\\E[%i%d;%i%dH\t26\r\n"
+    "\\E[L\t\t31\r\n"
+    "\\E[M\t\t33\r\n"
+    "\\E[P\t\t34\r\n"
+    "\\E[4h\t\t37\r\n"
+    "\\E[4l\t\t38\r\n"
+    "\\ED\t\t39\r\n"
+    "\\E[%dm\t42\r\n"
+    "\\E[%i%dH\t43\r\n"
+    "\\E[;%i%dH\t44\r\n"
+    "\\Evb\t\t49\r\n"
+    "\\E[%dB\t50\r\n"
+    "\\E[%dD\t51\r\n"
+    "\\E[%dC\t52\r\n"
+    "\\E[%dA\t53\r\n"
+    "\\E[1;7m\t30\r\n";
+
+/*
+ * ProcessTermcap: the terminal emulated: its state machine (kept for
+ * MAX_TERM_ENTRIES terminals) made from its termcap file (the built-in
+ * VT100 if there is none); the .ini and the list told
+ */
+void
+ProcessTermcap(Terminals term)
+{
+    MemHandle fsm, desc = 0;
+    word size;
+    const char *buf;
+
+    prevTermType = termType;
+    termType = term;
+    if (SearchTermTable()) {
+	@call screenObject::MSG_SCR_SET_XN(termType == VT52 ||
+					   termType == VT100 ||
+					   termType == TVI950);
+    } else if (!(fsm = FSMCreate())) {
+	(void) DisplayErrorMessage(ERR_NO_MEM_FSM, 0, NullOptr);
+    } else {
+	fsmBlockHandle = fsm;
+	GotoTermDir(SP_PUBLIC_DATA, termcapDir);
+	if (termType < sizeof(termcapTable) / sizeof(termcapTable[0])) {
+	    desc = LoadFile(termcapTable[termType], &size);
+	}
+	if (!desc) {
+	    (void) DisplayErrorMessage(ERR_TERMCAP_NOT_FOUND, 0, NullOptr);
+	    termType = VT100;
+	    buf = defTermBuf;
+	    size = sizeof(defTermBuf) - 1;
+	} else {
+	    buf = MemDeref(desc);
+	}
+	FSMParseDesc(buf, size);
+	if (!SearchTermTable()) {
+	    UpdateTermTable();
+	}
+	if (desc) {
+	    MemFree(desc);
+	}
+    }
+    InitFileWriteInteger(commCategory, termTypeKey, termType);
+    SetTermList(termType);
+}
+
+@extern method TermClass, MSG_FILE_SEND_STOP
+{
+    fileTransferCancelled = TRUE;
+    if (sendProtocol != XMODEM) {
+	FileSendAbort();
+    }
+}
+
+@extern method TermClass, MSG_FILE_RECV_STOP
+{
+    FileRecvAbort();
+}
+
+@extern method TermClass, MSG_ASCII_SEND_SELECT
+{
+    (void) entryNum;
+    sendProtocol = NONE;
+    if (termStatus == ON_LINE &&
+	!CheckFileSelect(@TextSendFileSelector, entryFlags)) {
+	SendFile(pathnameBuf, entryFlags);
+    }
+}
+
+@extern method TermClass, MSG_XMODEM_SEND_SELECT
+{
+    (void) entryNum;
+    sendProtocol = XMODEM;
+    if (termStatus == ON_LINE &&
+	!CheckFileSelect(@SendFileSelector, entryFlags)) {
+	SendFile(pathnameBuf, entryFlags);
+    }
+}
+
+/* MSG_TIMEOUT: the timer of the transfer or script going on */
+@extern method TermClass, MSG_TIMEOUT
+{
+    switch (termStatus) {
+    case IN_SCRIPT:
+	ScriptTimeout();
+	break;
+    case FILE_SEND:
+	FileSendTimeout();
+	break;
+    case FILE_RECV:
+	FileRecvTimeout();
+	break;
+    }
+}
+
+@extern method TermClass, MSG_UPDATE_SERIAL_ERRORS
+{
+    (void) errors;
+    DisplayReadErr();
+    DisplayWriteErr();
+    DisplayParityErr();
+    DisplayFrameErr();
+}
+
+/*
+ * SerialErrorRoutine: the serial driver's errors counted (at interrupt
+ * time); shown at most every UPDATE_SERIAL_ERRORS_THRESHOLD_TICKS
+ */
+void _pascal
+SerialErrorRoutine(word data, word errors, word bpValue)
+{
+    dword now;
+
+    (void) data;
+    (void) bpValue;
+    if (errors & SERIAL_ERROR_OVERRUN) {
+	numReadErr++;
+    }
+    if (errors & SERIAL_ERROR_BREAK) {
+	numWriteErr++;
+    }
+    if (errors & SERIAL_ERROR_PARITY) {
+	numParityErr++;
+    }
+    if (errors & SERIAL_ERROR_FRAME) {
+	numFrameErr++;
+    }
+    now = TimerGetCount();
+    if (now - lastUpdatedSerialErrors >= UPDATE_SERIAL_ERRORS_THRESHOLD_TICKS) {
+	lastUpdatedSerialErrors = now;
+	@send, forceQueue, checkDuplicate, canDiscardIfDesperate
+	    PROC_OPTR::MSG_UPDATE_SERIAL_ERRORS(errors);
+    }
+}
+
+@extern method TermClass, MSG_SERIAL_RESET
+{
+    TermSerialReset();
+}
+
+/* TermSerialReset: the error counters zeroed */
+void
+TermSerialReset(void)
+{
+    numFrameErr = 0;
+    DisplayFrameErr();
+    numParityErr = 0;
+    DisplayParityErr();
+    numReadErr = 0;
+    DisplayReadErr();
+    numWriteErr = 0;
+    DisplayWriteErr();
+}
+
+@extern method TermClass, MSG_SERIAL_STATUS
+{
+    @call SerialBox::MSG_GEN_INTERACTION_INITIATE();
+    @call TermView::MSG_META_GRAB_FOCUS_EXCL();	/* MSG_GEN_MAKE_FOCUS */
+}
+
+@extern method TermClass, MSG_TERM_SCRIPT_ABORTED
+{
+    ScriptAbort();
+}
+
+@extern method TermClass, MSG_TERM_SCRIPT_EXECUTE_NEXT_LINE
+{
+    ScriptNextLine();
+}
+
+/* the format messages: the bits (low byte) and the mask (high byte) */
+@extern method TermClass, MSG_TERM_ADJUST_FORMAT1
+{
+    (void) numSelections;
+    (void) stateFlags;
+    dataBits = selection;
+    AdjustSerialFormat((byte) selection, (byte) (selection >> 8));
+}
+
+@extern method TermClass, MSG_TERM_ADJUST_FORMAT2
+{
+    (void) numSelections;
+    (void) stateFlags;
+    stopBits = selection;
+    AdjustSerialFormat(selection == SBO_ONE ? 0 : SF_EXTRA_STOP,
+		       SF_EXTRA_STOP);
+}
+
+@extern method TermClass, MSG_TERM_ADJUST_FORMAT3
+{
+    (void) numSelections;
+    (void) stateFlags;
+    parity = selection;
+    AdjustSerialFormat((byte) selection, (byte) (selection >> 8));
+}
+
+static void
+SetOneBits(void)
+{
+    SetGenItem(@StopList, SBO_ONE);
+}
+
+/*
+ * MSG_TERM_ADJUST_USER_FORMAT: 1.5 stop bits only with 5 data bits, 2
+ * only with more
+ */
+@extern method TermClass, MSG_TERM_ADJUST_USER_FORMAT
+{
+    word stop;
+    Message halfMsg, twoMsg;
+
+    if (!(format & (SF_LENGTH << 8))) {
+	return;
+    }
+    stop = @call StopList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (format == ((SL_5BITS << SF_LENGTH_OFFSET) | (SF_LENGTH << 8))) {
+	halfMsg = MSG_GEN_SET_ENABLED;
+	twoMsg = MSG_GEN_SET_NOT_ENABLED;
+	if (stop == SBO_TWO) {
+	    SetOneBits();
+	}
+    } else {
+	halfMsg = MSG_GEN_SET_NOT_ENABLED;
+	twoMsg = MSG_GEN_SET_ENABLED;
+	if (stop == SBO_ONEANDHALF) {
+	    SetOneBits();
+	}
+    }
+    @call OneHalfBits::{MSG_GEN_SET_ENABLED}halfMsg(VUM_NOW);
+    @call TwoBits::{MSG_GEN_SET_ENABLED}twoMsg(VUM_NOW);
+}
+
+/* TermAdjustUserFormat: the message's handler called directly */
+void
+TermAdjustUserFormat(word format)
+{
+    @call PROC_OPTR::MSG_TERM_ADJUST_USER_FORMAT(format);
+}
+
+@extern method TermClass, MSG_TERM_SET_DUPLEX
+{
+    (void) numSelections;
+    (void) stateFlags;
+    halfDuplex = (byte) selection;
+}
+
+@extern method TermClass, MSG_TERM_TERM_RESET
+{
+    @send TermList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(termType, FALSE);
+    @send EchoList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+		(word) halfDuplex | ((word) halfDuplex << 8), FALSE);
+    @send VideoList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(termOptions, 0);
+    @call TermBox::MSG_GEN_MAKE_NOT_APPLYABLE();
+}
+
+@extern method TermClass, MSG_TERM_SET_DIAL
+{
+    (void) numSelections;
+    (void) stateFlags;
+    toneDial = (byte) selection;
+}
+
+/* SendModemCommand: a command (from the code) to the modem */
+static void
+SendModemCommand(const char *cmd)
+{
+    (void) SendBuffer(cmd, strlen(cmd));
+}
+
+@extern method TermClass, MSG_MODEM_SPEAKER
+{
+    (void) numSelections;
+    (void) stateFlags;
+    modemSpeaker = selection;
+    switch (selection) {
+    case MODEM_SPEAKER_ON:
+	SendModemCommand("ATM2\r");
+	break;
+    case MODEM_SPEAKER_OFF:
+	SendModemCommand("ATM\r");
+	break;
+    case MODEM_SPEAKER_DIALING:
+	SendModemCommand("ATM3\r");
+	break;
+    default:
+	SendModemCommand("ATM1\r");
+	break;
+    }
+}
+
+@extern method TermClass, MSG_MODEM_VOLUME
+{
+    (void) numSelections;
+    (void) stateFlags;
+    modemVolume = selection;
+    if (selection == MODEM_VOLUME_LO) {
+	SendModemCommand("ATL\r");
+    } else if (selection == MODEM_VOLUME_MED) {
+	SendModemCommand("ATL2\r");
+    } else {
+	SendModemCommand("ATL3\r");
+    }
+}
+
+@extern method TermClass, MSG_TERM_MODEM_RESET
+{
+    @send ModemDial::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+		(word) toneDial | ((word) toneDial << 8), FALSE);
+    @send ModemSpeaker::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+		modemSpeaker, FALSE);
+    @send ModemVolume::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+		modemVolume, FALSE);
+    @call ModemBox::MSG_GEN_MAKE_NOT_APPLYABLE();
+}
+
+@extern method TermClass, MSG_TERM_SCRIPT_FILE_SELECTED
+{
+    (void) entryNum;
+    if (termStatus != IN_SCRIPT && !CheckFileSelect(@MacroFiles, entryFlags)) {
+	RunScriptFile();
+    }
+}
+
+@extern method TermClass, MSG_TERM_SCRIPT_RUN
+{
+    if (GetFileSelection(@MacroFiles)) {
+	return;
+    }
+    (void) SetFilePath(@MacroFiles);
+    RunScriptFile();
+}
+
+@extern method TermClass, MSG_TERM_SCRIPT_DISPLAY_CLOSED
+{
+    (void) @call ScriptSummons::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+/* the input routines (the serial thread waits while they change) */
+static void
+SetInput(TermMode mode, InputRoutine *routine)
+{
+    ThreadPSem(inputDirectionSem);
+    termStatus = mode;
+    inputRoutine = routine;
+    ThreadVSem(inputDirectionSem);
+}
+
+void
+SetScreenInput(void)
+{
+    SetInput(ON_LINE, ParseInput);
+}
+
+void
+SetFileSendInput(void)
+{
+    SetInput(FILE_SEND, FileSendData);
+}
+
+void
+SetFileRecvInput(void)
+{
+    SetInput(FILE_RECV, recvProtocol == XMODEM ? FileRecvData
+					       : AsciiRecvData);
+}
+
+/* BitBucket: the input thrown away */
+static word
+BitBucket(char *buf, word count)
+{
+    (void) buf;
+    (void) count;
+    return count;
+}
+
+void
+SetNullInput(void)
+{
+    inputRoutine = BitBucket;
+}
+
+/* MSG_SEND_CHAT: the chat line sent */
+@extern method TermClass, MSG_SEND_CHAT
+{
+    MemHandle mh = @call ChatText::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+    word len = (word) @call ChatText::MSG_VIS_TEXT_GET_TEXT_SIZE();
+
+    if (len) {
+	(void) BufferedSendBuffer(MemLock(mh), len);
+    }
+    MemFree(mh);
+    if (len) {
+	@call ChatText::MSG_META_GRAB_FOCUS_EXCL();
+	SelectAllText(@ChatText);
+    }
+}
+
+@extern method TermClass, MSG_TERM_SET_FLOW
+{
+    (void) indeterminateBooleans;
+    (void) modifiedBooleans;
+    handshake = selectedBooleans;
+    (void) TermSerialSetFlowControl(GetFlowSettings());
+}
+
+void
+CallHardwareHandshake(Message msg)
+{
+    @call HardwareHandshakeGroup::{MSG_GEN_SET_ENABLED}msg(VUM_NOW);
+}
+
+static void
+DeselectFlowListEntry(word entry)
+{
+    @call FlowList::MSG_GEN_BOOLEAN_GROUP_SET_BOOLEAN_STATE(entry, FALSE);
+}
+
+/*
+ * TermSetUserFlow: "none" and the other entries exclusive; the hardware
+ * handshake group enabled with hardware flow control (changed: the
+ * booleans changed)
+ */
+void
+TermSetUserFlow(word selected, word changed)
+{
+    word flow = GetFlowSettings();
+    Message msg;
+
+    if (changed & selected) {
+	if (changed & FFB_NONE) {
+	    DeselectFlowListEntry(SFC_HARDWARE);
+	    DeselectFlowListEntry(SFC_SOFTWARE);
+	    msg = MSG_GEN_SET_NOT_ENABLED;
+	} else {
+	    DeselectFlowListEntry(FFB_NONE);
+	    msg = ((selected | flow) & SFC_HARDWARE)
+		? MSG_GEN_SET_ENABLED : MSG_GEN_SET_NOT_ENABLED;
+	}
+	CallHardwareHandshake(msg);
+	return;
+    }
+    if (changed & FFB_NONE) {
+	if (flow & (SFC_SOFTWARE | SFC_HARDWARE)) {
+	    return;
+	}
+    } else if (changed & SFC_HARDWARE) {
+	CallHardwareHandshake(MSG_GEN_SET_NOT_ENABLED);
+	if (flow & SFC_SOFTWARE) {
+	    return;
+	}
+    } else if (flow & SFC_HARDWARE) {
+	return;
+    }
+    @call FlowList::MSG_GEN_BOOLEAN_GROUP_SET_BOOLEAN_STATE(FFB_NONE, TRUE);
+}
+
+@extern method TermClass, MSG_TERM_SET_USER_FLOW
+{
+    TermSetUserFlow(flow, flow);
+}
+
+@extern method TermClass, MSG_TERM_STOP_REMOTE_SIGNAL
+{
+    (void) indeterminateBooleans;
+    (void) modifiedBooleans;
+    stopRemote = selectedBooleans;
+    (void) TermSerialSetFlowControl(GetFlowSettings());
+}
+
+void
+SetStopRemoteListEntry(word entry)
+{
+    @call StopRemoteList::MSG_GEN_BOOLEAN_GROUP_SET_BOOLEAN_STATE(entry,
+								   TRUE);
+}
+
+/* MSG_TERM_USER_STOP_REMOTE_SIGNAL: at least one of DTR and RTS */
+@extern method TermClass, MSG_TERM_USER_STOP_REMOTE_SIGNAL
+{
+    if (!(signal & SMC_DTR)) {
+	SetStopRemoteListEntry(SMC_RTS);
+    } else if (!(signal & SMC_RTS)) {
+	SetStopRemoteListEntry(SMC_DTR);
+    }
+}
+
+@extern method TermClass, MSG_TERM_STOP_LOCAL_SIGNAL
+{
+    (void) indeterminateBooleans;
+    (void) modifiedBooleans;
+    stopLocal = selectedBooleans;
+    (void) TermSerialSetFlowControl(GetFlowSettings());
+}
+
+/* MSG_TERM_QUICK_DIAL: "ATD", tone or pulse, the number, CR */
+@extern method TermClass, MSG_TERM_QUICK_DIAL
+{
+    MemHandle mh;
+    word len;
+    Boolean err;
+
+    if (!CheckPhoneNumber(@PhoneNum)) {
+	return;
+    }
+    systemErr = FALSE;
+    if (SendBuffer("ATD", DIAL_PREFIX_LEN)) {
+	systemErr = FALSE;
+	return;
+    }
+    (void) SendChar(toneDial ? CHAR_TONE : CHAR_PULSE);
+    mh = @call PhoneNum::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+    len = (word) @call PhoneNum::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    if (!len) {
+	MemFree(mh);
+	return;
+    }
+    err = SendBuffer(MemLock(mh), len);
+    MemFree(mh);
+    if (err) {
+	systemErr = FALSE;
+	return;
+    }
+    (void) SendChar(CHAR_CR);
+}
+
+/*
+ * HangUpCommon: asked; on yes the notice up and the carrier dropped
+ * once the output has gone (MSG_REALLY_HANG_UP)
+ */
+static void
+HangUpCommon(optr question)
+{
+    MemHandle strings = OptrToHandle(question);
+    DriverRegs r;
+
+    if (serialPort == NO_PORT) {
+	(void) DisplayErrorMessage(ERR_NO_COM, 0, @sendBufErr);
+	return;
+    }
+    MemLock(strings);
+    if (TermUserStandardDialog(
+	    (CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+	    (GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET),
+	    LMemDeref(question), 0, 0) == IC_YES) {
+	@call HangingUpNotice::MSG_GEN_INTERACTION_INITIATE();
+	allowHangUp = TRUE;
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = (SNE_DATA << SNT_EVENT_OFFSET) | SNM_MESSAGE;
+	r.DR_bx = serialPort;
+	r.DR_cx = termProcHandle;
+	r.DR_bp = MSG_REALLY_HANG_UP;
+	(void) CallSer(DR_STREAM_SET_NOTIFY, &r);
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = STREAM_WRITE;
+	r.DR_bx = serialPort;
+	r.DR_cx = SERIAL_OUT_SIZE;
+	(void) CallSer(DR_STREAM_SET_THRESHOLD, &r);
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = STREAM_WRITE;
+	r.DR_bx = serialPort;
+	(void) CallSer(DR_STREAM_QUERY, &r);
+	if ((word) r.DR_ax == SERIAL_OUT_SIZE) {
+	    @send, forceQueue, checkDuplicate PROC_OPTR::MSG_REALLY_HANG_UP();
+	}
+    }
+    MemUnlock(strings);
+}
+
+@extern method TermClass, MSG_HANG_UP
+{
+    HangUpCommon(@hangUpVerifyStr);
+}
+
+@extern method TermClass, MSG_REALLY_HANG_UP
+{
+    DriverRegs r;
+    byte allow;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = (SNE_DATA << SNT_EVENT_OFFSET) | SNM_NONE;
+    r.DR_bx = serialPort;
+    r.DR_cx = termProcHandle;
+    r.DR_bp = MSG_REALLY_HANG_UP;
+    (void) CallSer(DR_STREAM_SET_NOTIFY, &r);
+    allow = allowHangUp;
+    allowHangUp = FALSE;
+    if (allow == BB_TRUE) {
+	SerialDropCarrier();
+	DismissHangingUpBox();
+    }
+}
+
+void
+DismissHangingUpBox(void)
+{
+    @send HangingUpNotice::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+@extern method TermClass, MSG_TERM_QUICK_ABORT
+{
+    (void) @call QuickDialBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+/* MSG_TERM_DORKED: the application quits (it could not start) */
+@extern method TermClass, MSG_TERM_DORKED
+{
+    @send, forceQueue MyApp::MSG_META_QUIT();
+}
+
+@extern method TermClass, MSG_SEND_ASCII_PACKET
+{
+    FileSendAsciiPacket();
+}
+
+@extern method TermClass, MSG_BUFFERED_SEND
+{
+    (void) BufferedSend();
+}
+
+@extern method TermClass, MSG_ASCII_SEND_START
+{
+    sendProtocol = NONE;
+    if (termStatus == ON_LINE) {
+	FileSendStart();
+    }
+}
+
+@extern method TermClass, MSG_XMODEM_SEND_START
+{
+    sendProtocol = XMODEM;
+    if (termStatus == ON_LINE) {
+	FileSendStart();
+    }
+}
+
+/*
+ * MSG_ASCII_RECV_START: the capture started (asked first without
+ * software flow control: data may be lost)
+ */
+@extern method TermClass, MSG_ASCII_RECV_START
+{
+    static StandardDialog2ResponseTriggerTable triggers;
+    word flow = @call FlowList::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+
+    if (!(flow & SFC_SOFTWARE)) {
+	triggers.SD2RTT_numTriggers = 2;
+	triggers.SD2RTT_trigger1.SDRTE_moniker = @Capture_OK;
+	triggers.SD2RTT_trigger1.SDRTE_responseValue = IC_OK;
+	triggers.SD2RTT_trigger2.SDRTE_moniker = @CaptureCancel;
+	triggers.SD2RTT_trigger2.SDRTE_responseValue = IC_DISMISS;
+	if (UserStandardDialogOptr(0, &triggers, NullOptr, NullOptr,
+		@CaptureNotifyString,
+		CDBF_SYSTEM_MODAL | CDBF_DESTRUCTIVE_ACTION |
+		(CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_MULTIPLE_RESPONSE << CDBF_INTERACTION_TYPE_OFFSET))
+	    != IC_OK) {
+	    return;
+	}
+    }
+    recvProtocol = NONE;
+    (void) TermFileRecvStart();
+}
+
+@extern method TermClass, MSG_XMODEM_RECV_START
+{
+    recvProtocol = XMODEM;
+    (void) TermFileRecvStart();
+}
+
+/* the Paste item enabled while the clipboard has text */
+@extern method TermClass, MSG_META_CLIPBOARD_NOTIFY_NORMAL_TRANSFER_ITEM_CHANGED
+{
+    ClipboardQueryArgs qa;
+
+    ClipboardQueryItem(0, &qa);
+    if (qa.CQA_numFormats &&
+	ClipboardTestItemFormat(qa.CQA_header,
+		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+						CIF_TEXT))) {
+	@send, forceQueue PasteSelect::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@send, forceQueue PasteSelect::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+    ClipboardDoneWithItem(qa.CQA_header);
+}
+
+@extern method TermClass, MSG_MODEM_STATUS
+{
+}
+
+static void
+Summon(optr text, optr box)
+{
+    SelectAllText(text);
+    @call box::MSG_GEN_INTERACTION_INITIATE();
+}
+
+@extern method TermClass, MSG_ASCII_RECV_SUMMONS
+{
+    Summon(@TextRecvTextEdit, @RecvAsciiBox);
+}
+
+@extern method TermClass, MSG_XMODEM_RECV_SUMMONS
+{
+    Summon(@RecvTextEdit, @RecvXmodemBox);
+}
+
+@extern method TermClass, MSG_SAVE_BUF_SUMMONS
+{
+    Summon(@SaveAsTextEdit, @CaptureBox);
+}
+
+@extern method TermClass, MSG_QUICK_DIAL_SUMMONS
+{
+    Summon(@PhoneNum, @QuickDialBox);
+}
+
+@extern method TermClass, MSG_TERM_FOUND_MATCH_CONTINUE_SCRIPT
+{
+    ScriptFoundMatchContinueScript(matchOffset);
+}
+
+/*
+ * TermDisplayProtocolWarningBoxIfNeeded: 7 data bits, no parity, 1
+ * stop bit: some modems do not take it
+ */
+void
+TermDisplayProtocolWarningBoxIfNeeded(void)
+{
+    MemHandle strings;
+
+    if (dataBits != ((SL_7BITS << SF_LENGTH_OFFSET) | (SF_LENGTH << 8)) ||
+	parity != ((SP_NONE << SF_PARITY_OFFSET) | (SF_PARITY << 8)) ||
+	stopBits != SBO_ONE) {
+	return;
+    }
+    strings = OptrToHandle(@ProtocolWarningString);
+    MemLock(strings);
+    (void) TermUserStandardDialog(
+	(CDT_WARNING << CDBF_DIALOG_TYPE_OFFSET) |
+	(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET),
+	LMemDeref(@ProtocolWarningString), 0, 0);
+    MemUnlock(strings);
+}

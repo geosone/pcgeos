@@ -1,0 +1,1053 @@
+/*
+ * scriptLocal.goc -- after scriptLocal.asm: the script interpreter: a
+ * line (one command) run per MSG_TERM_SCRIPT_EXECUTE_NEXT_LINE, the
+ * commands (BELL CLEAR COMM DIAL ECHO END ERROR GOTO MATCH PAUSE PORT
+ * PRINT PROMPT PULSE SEND START TERM TONE), the tables they look words
+ * up in (as the asm's: string, NUL, size, data) and the ABORT section.
+ */
+@include "termInt.goh"
+@include "Script/scriptInt.goh"
+
+@extern object screenObject;
+@extern object OpenMacTrigger;
+@extern object CloseScrTrigger;
+@extern object AbortScrTrigger;
+@extern object ProtocolBox;
+@extern object ModemDial;
+@extern object DataList;
+@extern object ParityList;
+@extern object StopList;
+@extern object EchoList;
+@extern chunk scriptAbortString;
+
+#define ES	scriptES
+#define DI	scriptDI
+
+#define LABEL_FLAG	':'
+#define CHAR_DASH	'-'
+#define CHAR_COMMA	','
+#define CHAR_DBL_QUOTE	'"'
+#define MAX_LABEL_LEN	32
+
+#define FIVE_DATA_BITS	(SL_5BITS << SF_LENGTH_OFFSET)
+#define SIX_DATA_BITS	(SL_6BITS << SF_LENGTH_OFFSET)
+#define SEVEN_DATA_BITS	(SL_7BITS << SF_LENGTH_OFFSET)
+#define EIGHT_DATA_BITS	(SL_8BITS << SF_LENGTH_OFFSET)
+#define NO_PARITY	(SP_NONE << SF_PARITY_OFFSET)
+#define EVEN_PARITY	(SP_EVEN << SF_PARITY_OFFSET)
+#define ODD_PARITY	(SP_ODD << SF_PARITY_OFFSET)
+#define SPACE_PARITY	(SP_SPACE << SF_PARITY_OFFSET)
+#define MARK_PARITY	(SP_MARK << SF_PARITY_OFFSET)
+#define ONE_STOP	0
+#define ONE_HALF_STOP	SF_EXTRA_STOP
+#define TWO_STOP	SF_EXTRA_STOP
+
+/* a word of data in a table, low byte first (the asm's dw) */
+#define DW(w)		(byte) ((w) & 0xff), (byte) ((w) >> 8)
+
+static const byte MacroTable[] = {
+    'B','E','L','L',0, 2, BELL_PRIM,
+    'C','L','E','A','R',0, 2, CLEAR_PRIM,
+    'C','O','M','M',0, 2, COMM_PRIM,
+    'D','I','A','L',0, 2, DIAL_PRIM,
+    'E','C','H','O',0, 2, ECHO_PRIM,
+    'E','N','D',0, 2, END_PRIM,
+    'E','R','R','O','R',0, 2, ERROR_PRIM,
+    'G','O','T','O',0, 2, GOTO_PRIM,
+    'M','A','T','C','H',0, 2, MATCH_PRIM,
+    'P','A','U','S','E',0, 2, PAUSE_PRIM,
+    'P','O','R','T',0, 2, PORT_PRIM,
+    'P','R','I','N','T',0, 2, PRINT_PRIM,
+    'P','R','O','M','P','T',0, 2, PROMPT_PRIM,
+    'P','U','L','S','E',0, 2, PULSE_PRIM,
+    'S','E','N','D',0, 2, SEND_PRIM,
+    'S','T','A','R','T',0, 2, START_PRIM,
+    'T','E','R','M',0, 2, TERM_PRIM,
+    'T','O','N','E',0, 2, TONE_PRIM,
+};
+#define MAX_MACRO_LENGTH 6
+
+static const byte DataTable[] = {
+    '5',0, 2, FIVE_DATA_BITS,
+    '6',0, 2, SIX_DATA_BITS,
+    '7',0, 2, SEVEN_DATA_BITS,
+    '8',0, 2, EIGHT_DATA_BITS,
+};
+
+static const byte BaudTable[] = {
+    '3','0','0',0, 3, DW(SB_300),
+    '1','2','0','0',0, 3, DW(SB_1200),
+    '2','4','0','0',0, 3, DW(SB_2400),
+    '4','8','0','0',0, 3, DW(SB_4800),
+    '9','6','0','0',0, 3, DW(SB_9600),
+    '1','9','2','0','0',0, 3, DW(SB_19200),
+};
+
+static const byte ParityTable[] = {
+    'N',0, 2, NO_PARITY,
+    'E',0, 2, EVEN_PARITY,
+    'O',0, 2, ODD_PARITY,
+    'S',0, 2, SPACE_PARITY,
+    'M',0, 2, MARK_PARITY,
+};
+
+static const byte StopTable[] = {
+    '1',0, 2, ONE_STOP,
+    '1','.','5',0, 2, ONE_HALF_STOP,
+    '2',0, 2, TWO_STOP,
+};
+
+static const byte DuplexTable[] = {
+    'H','A','L','F',0, 2, BB_TRUE,
+    'F','U','L','L',0, 2, FALSE,
+};
+
+static const byte PortTable[] = {
+    '1',0, 3, DW(SERIAL_COM1),
+    '2',0, 3, DW(SERIAL_COM2),
+    '3',0, 3, DW(SERIAL_COM3),
+    '4',0, 3, DW(SERIAL_COM4),
+};
+
+static const byte TermTable[] = {
+    'T','T','Y',0, 2, TTY,
+    'V','T','5','2',0, 2, VT52,
+    'V','T','1','0','0',0, 2, VT100,
+    'W','Y','S','E','5','0',0, 2, WYSE50,
+    'A','N','S','I',0, 2, ANSI,
+    'I','B','M','3','1','0','1',0, 2, IBM3101,
+    'T','V','I','9','5','0',0, 2, TVI950,
+};
+
+static const byte CharTable[] = {
+    'C','R',0, 2, CHAR_CR,
+    'B','E','L','L',0, 2, C_BEL,
+    'L','F',0, 2, CHAR_LF,
+    'N','U','L','L',0, 2, CHAR_NULL,
+    'T','A','B',0, 2, CHAR_TAB,
+};
+
+static const char dialPrefix[DIAL_PREFIX_LEN] = { 'A', 'T', 'D' };
+static const char gotoCmd[] = "GOTO ";
+static const char gotoCmd2[] = "goto ";
+static const char nullStr[] = "";
+/*
+ * (es while the ABORT label is looked for; zeros after it, so that the
+ * GotoNextLine that may follow stays in it)
+ */
+const char abortLabel[LINE_LENGTH + 8] = "ABORT ";
+
+typedef void CommandRoutine(void);
+
+static CommandRoutine DoBell, DoClear, DoComm, DoDial, DoEcho, DoEnd,
+    DoError, DoGoto, DoMatch, DoPause, DoPort, DoPrint, DoPrompt, DoPulse,
+    DoSend, DoStart, DoTerm, DoTone;
+
+static CommandRoutine * const MacroRoutTable[] = {
+    DoBell, DoClear, DoComm, DoDial, DoEcho, DoEnd, DoError, DoGoto,
+    DoMatch, DoPause, DoPort, DoPrint, DoPrompt, DoPulse, DoSend, DoStart,
+    DoTerm, DoTone
+};
+
+static void DoCommand(void);
+static Boolean CheckCommentLabel(char ch);
+static void GotoNextLine(void);
+static void SkipSpaces(void);
+static void SkipWhiteSpace(void);
+static Boolean CheckCommand(const byte **si);
+static Boolean StringMatch(const byte *table, word size, char delim,
+			   const byte **si);
+static void DispErrMessage(ErrorString err, const char *arg);
+static Boolean StringCheck(word *cx);
+static Boolean WordCmp(const char *di, const char **si);
+static void StringCopyAndConvert(char **si, word cx, char dh);
+static Boolean ConvCharExp(byte *al);
+static Boolean ConvNumString(word *ax);
+static Boolean SetTimer(void);
+static Boolean ScriptAttemptBranchToAbortSection(void);
+static const char *NullTerminateWord(void);
+static void ConvUpperCase(void);
+
+/*
+ * InterpretScriptFile: one command run at es:di; the next line queued
+ * (MSG_TERM_SCRIPT_EXECUTE_NEXT_LINE) unless the script waits (PAUSE,
+ * PROMPT) or is over; FALSE (no carry) if it is over
+ */
+Boolean
+InterpretScriptFile(void)
+{
+    DoCommand();
+    if (scriptMode == SCRIPT_MODE_OFF) {
+	return FALSE;
+    }
+    if (scriptMode != SCRIPT_MODE_PROMPT && scriptMode != SCRIPT_MODE_PAUSE) {
+	restartPtr = DI;
+	@send, forceQueue ConstructOptr(termProcHandle, 0)::
+	    MSG_TERM_SCRIPT_EXECUTE_NEXT_LINE();
+    }
+    return TRUE;
+}
+
+/*
+ * the asm's "cmp di, ds:[scriptEnd]": es is not the script (the ABORT
+ * label was not found) counts as past it
+ */
+static Boolean
+PastScriptEnd(void)
+{
+    return ES != scriptSeg || (sword) DI >= (sword) scriptEnd;
+}
+
+/*
+ * DoCommand: comments, labels and empty lines skipped, the command run;
+ * at the end of the script (or a NUL) the script ended
+ */
+static void
+DoCommand(void)
+{
+    const byte *si;
+
+    for (;;) {
+	SkipWhiteSpace();
+	if (!ES[DI] || PastScriptEnd()) {
+	    goto done;
+	}
+	if (!CheckCommentLabel(ES[DI])) {
+	    break;
+	}
+    }
+    if (CheckCommand(&si)) {
+	PrintAbort();
+	goto done;
+    }
+    MacroRoutTable[*si]();
+    if (ES == scriptSeg && DI < scriptEnd) {
+	return;
+    }
+done:
+    ScriptCancelAndNotifySerialThread();
+    EndScript();
+}
+
+/* CheckCommentLabel: a comment, label or empty line skipped (TRUE) */
+static Boolean
+CheckCommentLabel(char ch)
+{
+    if (ch == COMMENT_FLAG || ch == LABEL_FLAG || ch == CHAR_CR) {
+	GotoNextLine();
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/* GotoNextLine: es:di past the next LF (at most LINE_LENGTH on) */
+static void
+GotoNextLine(void)
+{
+    word cx = LINE_LENGTH;
+
+    while (cx) {
+	cx--;
+	if (ES[DI++] == CHAR_LF) {
+	    break;
+	}
+    }
+}
+
+static void
+SkipSpaces(void)
+{
+    while (ES[DI] == CHAR_SPACE || ES[DI] == CHAR_TAB) {
+	DI++;
+    }
+}
+
+static void
+SkipWhiteSpace(void)
+{
+    while (ES[DI] == CHAR_SPACE || ES[DI] == CHAR_TAB ||
+	   ES[DI] == CHAR_CR || ES[DI] == CHAR_LF) {
+	DI++;
+    }
+}
+
+/*
+ * CheckPossibleCommand: as the asm's zero flag: TRUE (an undefined
+ * command) if the word ends within MAX_MACRO_LENGTH, FALSE (not a
+ * command at all) at a control character or a longer word
+ */
+static Boolean
+CheckPossibleCommand(const char *s)
+{
+    word cx;
+    char al = 0;
+
+    for (cx = MAX_MACRO_LENGTH; cx; cx--) {
+	al = *s++;
+	if (!al) {
+	    return TRUE;
+	}
+	if ((byte) al < ' ') {
+	    return FALSE;
+	}
+    }
+    return al == ' ';
+}
+
+/*
+ * CheckCommand: the command word (upcased) looked up, *si its routine
+ * number; TRUE (an error shown, the line skipped) if it is none
+ */
+static Boolean
+CheckCommand(const byte **si)
+{
+    const char *wd;
+    ErrorString err;
+
+    SkipSpaces();
+    ConvUpperCase();
+    if (!StringMatch(MacroTable, sizeof(MacroTable), CHAR_NULL, si)) {
+	return FALSE;
+    }
+    wd = NullTerminateWord();
+    err = CheckPossibleCommand(wd) ? ERR_UNDEF_MACRO : ERR_BAD_SCRIPT_MACRO;
+    DispErrMessage(err, wd);
+    GotoNextLine();
+    return TRUE;
+}
+
+/* DoBell: the bell */
+static void
+DoBell(void)
+{
+    GotoNextLine();
+    @call screenObject::MSG_SCR_SOUND_BELL(0);
+}
+
+/* DoClear: the script's display cleared */
+static void
+DoClear(void)
+{
+    @call scriptDisp::MSG_VIS_TEXT_REPLACE_ALL_PTR(nullStr, 0);
+    GotoNextLine();
+}
+
+static void
+SetDataList(word cx)
+{
+    @call DataList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(cx, FALSE);
+}
+
+static void
+SetParityList(word cx)
+{
+    @call ParityList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(cx, FALSE);
+}
+
+/* SetStopList: the stop bits shown (1.5 told from 2 by the string) */
+static void
+SetStopList(byte cl, const byte *si)
+{
+    word dx;
+
+    if (cl == ONE_STOP) {
+	dx = SBO_ONE;
+    } else if (si[-3] == '5') {
+	dx = SBO_ONEANDHALF;
+    } else {
+	dx = SBO_TWO;
+    }
+    @call StopList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(dx, FALSE);
+}
+
+static void
+SetDuplexList(byte cl)
+{
+    @call EchoList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+					(word) (sword) (sbyte) cl, FALSE);
+}
+
+/*
+ * DoComm: COMM baud-data-parity-stop-duplex: the lists set and the
+ * protocol box applied
+ */
+static void
+DoComm(void)
+{
+    const byte *si;
+    ErrorString err;
+
+    SkipSpaces();
+    if (StringMatch(BaudTable, sizeof(BaudTable), CHAR_DASH, &si)) {
+	err = ERR_UNDEF_BAUD;
+	goto error;
+    }
+    SetBaudList(si[0] | (si[1] << 8));
+    DI++;
+    if (StringMatch(DataTable, sizeof(DataTable), CHAR_DASH, &si)) {
+	err = ERR_UNDEF_DATA;
+	goto error;
+    }
+    SetDataList(*si | (SF_LENGTH << 8));
+    DI++;
+    if (StringMatch(ParityTable, sizeof(ParityTable), CHAR_DASH, &si)) {
+	err = ERR_UNDEF_PARITY;
+	goto error;
+    }
+    SetParityList(*si | (SF_PARITY << 8));
+    DI++;
+    if (StringMatch(StopTable, sizeof(StopTable), CHAR_DASH, &si)) {
+	err = ERR_UNDEF_STOP;
+	goto error;
+    }
+    SetStopList(*si, si);
+    DI++;
+    if (StringMatch(DuplexTable, sizeof(DuplexTable), CHAR_DASH, &si)) {
+	err = ERR_UNDEF_DUPLEX;
+	goto error;
+    }
+    halfDuplex = *si;
+    SetDuplexList(*si);
+    @send ProtocolBox::MSG_GEN_APPLY();
+    goto exit;
+error:
+    DispErrMessage(err, NullTerminateWord());
+exit:
+    GotoNextLine();
+}
+
+/* DoDial: DIAL "number": ATD, T or P, the number, CR */
+static void
+DoDial(void)
+{
+    word cx;
+
+    SkipSpaces();
+    if (!StringCheck(&cx)) {
+	systemErr = FALSE;
+	(void) SendBuffer(dialPrefix, DIAL_PREFIX_LEN);
+	if (systemErr) {
+	    systemErr = FALSE;
+	} else {
+	    (void) SendChar(toneDial ? CHAR_TONE : CHAR_PULSE);
+	    (void) SendBuffer(ES + DI, cx);
+	    (void) SendChar(CHAR_CR);
+	}
+    }
+    GotoNextLine();
+}
+
+/* DoEcho, DoError, DoStart: nothing (the line skipped) */
+static void
+DoEcho(void)
+{
+    GotoNextLine();
+}
+
+/* DoEnd: the script ended */
+static void
+DoEnd(void)
+{
+    ScriptCancelAndNotifySerialThread();
+    EndScript();
+    GotoNextLine();
+}
+
+static void
+DoError(void)
+{
+    GotoNextLine();
+}
+
+/* DoGoto: GOTO label: the script on after the label's line */
+static void
+DoGoto(void)
+{
+    word si = 0;
+
+    SkipSpaces();
+    if (ES[DI] == CHAR_CR) {
+	DispErrMessage(ERR_NO_LABEL, 0);
+    } else if (LabelSearch(ES, &si, scriptSize, ES + DI)) {
+	DispErrMessage(ERR_UNDEF_LABEL, NullTerminateWord());
+    } else {
+	DI = si;
+    }
+    GotoNextLine();
+}
+
+/*
+ * DoMatch: MATCH "string" GOTO label: the string (in the BBS code page)
+ * and where its GOTO is put in the match table
+ */
+static void
+DoMatch(void)
+{
+    word cx;
+    char *si, *data;
+    const char *cmd;
+
+    SkipSpaces();
+    if (StringCheck(&cx)) {
+	goto exit;
+    }
+    si = matchTableHead;
+    if ((sword) ((si - matchTable) + cx) >
+	MATCH_TABLE_SIZE - MATCH_DATA_BYTES - 2) {
+	DispErrMessage(ERR_MATCH_TABLE_FULL, 0);
+	goto exit;
+    }
+    StringCopyAndConvert(&si, cx, CHAR_DBL_QUOTE);
+    si++;
+    *si++ = MATCH_DATA_BYTES + 1;
+    DI++;
+    SkipSpaces();
+    if (ES[DI] == CHAR_CR) {
+	goto gotoErr;
+    }
+    data = si;
+    cmd = gotoCmd;
+    if (WordCmp(ES + DI, &cmd)) {
+	cmd = gotoCmd2;
+	if (WordCmp(ES + DI, &cmd)) {
+	    goto gotoErr;
+	}
+    }
+    SkipSpaces();
+    data[0] = (char) (DI & 0xff);
+    data[1] = (char) (DI >> 8);
+    matchTableHead = data + 2;
+    goto exit;
+gotoErr:
+    DispErrMessage(ERR_NO_GOTO, 0);
+exit:
+    GotoNextLine();
+}
+
+/* DoPause: PAUSE [ticks]: the script waits */
+static void
+DoPause(void)
+{
+    if (SetTimer()) {
+	return;
+    }
+    scriptMode = SCRIPT_MODE_PAUSE;
+    @send, forceQueue SERIAL_THREAD::MSG_SERIAL_ENTER_SCRIPT_PAUSE_MODE();
+}
+
+/*
+ * DoPort: PORT n: the port opened; if it cannot be, the ABORT section
+ * (or the script stopped).  As the asm, the line is not skipped when
+ * the port is unknown or could not be opened.
+ */
+static void
+DoPort(void)
+{
+    const byte *si;
+    word port;
+
+    SkipSpaces();
+    if (StringMatch(PortTable, sizeof(PortTable), CHAR_NULL, &si)) {
+	DispErrMessage(ERR_UNDEF_PORT, NullTerminateWord());
+	return;
+    }
+    port = si[0] | (si[1] << 8);
+    if (!TermSetPort(port)) {
+	if (ScriptAttemptBranchToAbortSection()) {
+	    ScriptCancelAndNotifySerialThread();
+	}
+	return;
+    }
+    SetPortList(port);
+    GotoNextLine();
+}
+
+/*
+ * DoPrint: PRINT "string" [, char]: to the script's display.  As the
+ * asm, a character after the string is printed, then the one after the
+ * next delimiter is skipped; a ^X character (the asm printed the byte at
+ * a stale si) is printed itself.
+ */
+static void
+DoPrint(void)
+{
+    word cx;
+    const char *text;
+    byte al;
+
+    SkipSpaces();
+    if (ES[DI] == CHAR_CR) {
+	goto charErr;
+    }
+    if (ES[DI] == CHAR_DBL_QUOTE) {
+	if (StringCheck(&cx)) {
+	    return;
+	}
+	text = ES + DI;
+	DI += cx;
+    } else {
+	goto convChar;
+    }
+    for (;;) {
+	DI++;
+	@call scriptDisp::MSG_VIS_TEXT_APPEND_PTR(text, cx);
+	SkipSpaces();
+	if (ES[DI] != CHAR_COMMA) {
+	    goto exit;
+	}
+	DI++;
+	SkipSpaces();
+convChar:
+	if (ConvCharExp(&al)) {
+	    goto charErr;
+	}
+	{
+	    static char ch;
+
+	    ch = (char) al;
+	    text = &ch;
+	    cx = 1;
+	}
+    }
+charErr:
+    DispErrMessage(ERR_UNDEF_CHAR, NullTerminateWord());
+exit:
+    GotoNextLine();
+}
+
+/* DoPrompt: PROMPT [ticks]: the script waits for a MATCH string */
+static void
+DoPrompt(void)
+{
+    if (SetTimer()) {
+	return;
+    }
+    scriptMode = SCRIPT_MODE_PROMPT;
+    @send, forceQueue SERIAL_THREAD::MSG_SERIAL_ENTER_SCRIPT_PROMPT_MODE();
+}
+
+static void
+SetDialList(word cx)
+{
+    @call ModemDial::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(cx, FALSE);
+}
+
+/* DoPulse, DoTone: the dial list set (as the asm: TRUE for PULSE) */
+static void
+DoPulse(void)
+{
+    SetDialList(TRUE);
+    GotoNextLine();
+}
+
+static void
+DoTone(void)
+{
+    SetDialList(FALSE);
+    GotoNextLine();
+}
+
+/* DoSend: SEND "string" [, char ...]: to the port */
+static void
+DoSend(void)
+{
+    word cx;
+    byte al;
+
+    SkipSpaces();
+    if (ES[DI] == CHAR_CR) {
+	goto charErr;
+    }
+    if (ES[DI] == CHAR_DBL_QUOTE) {
+	if (StringCheck(&cx)) {
+	    goto error;
+	}
+	systemErr = FALSE;
+	if (BufferedSendBuffer(ES + DI, cx)) {
+	    goto error;
+	}
+	if (systemErr) {
+	    goto error;
+	}
+	DI += cx + 1;
+    } else {
+	goto convChar;
+    }
+    for (;;) {
+	SkipSpaces();
+	if (ES[DI] != CHAR_COMMA) {
+	    goto exit;
+	}
+	DI++;
+convChar:
+	if (ConvCharExp(&al)) {
+	    goto charErr;
+	}
+	(void) SendChar(al);
+	if (halfDuplex == BB_TRUE) {
+	    @send, forceQueue SERIAL_THREAD::MSG_READ_CHAR(al);
+	}
+    }
+charErr:
+    DispErrMessage(ERR_UNDEF_CHAR, NullTerminateWord());
+error:
+    systemErr = FALSE;
+exit:
+    GotoNextLine();
+}
+
+static void
+DoStart(void)
+{
+    GotoNextLine();
+}
+
+/* DoTerm: TERM type: the terminal type set */
+static void
+DoTerm(void)
+{
+    const byte *si;
+
+    SkipSpaces();
+    if (StringMatch(TermTable, sizeof(TermTable), CHAR_NULL, &si)) {
+	DispErrMessage(ERR_UNDEF_TERM, NullTerminateWord());
+    } else {
+	termType = *si;
+	SetTermList(*si);
+    }
+    GotoNextLine();
+}
+
+/*
+ * StringMatch: the word at es:di looked up in a table (TableSearch);
+ * FALSE if found, di at its end, *si at its data
+ */
+static Boolean
+StringMatch(const byte *table, word size, char delim, const byte **si)
+{
+    const char *di = ES + DI;
+
+    *si = table;
+    if (TableSearch(&di, si, table + size, delim)) {
+	return TRUE;
+    }
+    DI = (word) (di - ES);
+    return FALSE;
+}
+
+/*
+ * DispErrMessage: the error shown; the ABORT section run, or the script
+ * stopped
+ */
+static void
+DispErrMessage(ErrorString err, const char *arg)
+{
+    (void) DisplayErrorMessage(err, arg, NullOptr);
+    if (ScriptAttemptBranchToAbortSection()) {
+	ScriptCancelAndNotifySerialThread();
+	EndScript();
+    }
+}
+
+/*
+ * StringCheck: a "string" at es:di: FALSE (the asm's zero flag), di at
+ * its first character, *cx its length; TRUE (an error shown) if there is
+ * no closing quote on the line
+ */
+static Boolean
+StringCheck(word *cx)
+{
+    word bx = DI, dx, n, i;
+    const char *wd;
+
+    if (ES[DI] != CHAR_DBL_QUOTE) {
+	goto strErr;
+    }
+    DI++;
+    dx = DI;
+    GotoNextLine();
+    n = DI - dx;
+    DI = dx;
+    for (i = 0; i < n; i++) {
+	if (ES[dx + i] == CHAR_DBL_QUOTE) {
+	    *cx = i;
+	    return FALSE;
+	}
+    }
+strErr:
+    DI = bx;
+    wd = NullTerminateWord();
+    DispErrMessage(*wd ? ERR_UNDEF_STR : ERR_MISSING_STR, wd);
+    return TRUE;
+}
+
+/*
+ * LabelSearch: the label (":word" at a line's start) in buf from *si up
+ * to end; FALSE if found, *si past it
+ */
+Boolean
+LabelSearch(const char *buf, word *siP, word end, const char *wd)
+{
+    word si = *siP;
+    const char *p;
+
+    for (;;) {
+	if (buf[si] == LABEL_FLAG) {
+	    si++;
+	    p = buf + si;
+	    if (!WordCmp(wd, &p)) {
+		*siP = (word) (p - buf);
+		return FALSE;
+	    }
+	    si = (word) (p - buf);
+	}
+	do {
+	    si++;
+	} while (si < end + PACKET_1K && buf[si] != CHAR_LF);
+	si++;
+	if (si >= end) {
+	    return TRUE;
+	}
+    }
+}
+
+/* the ends of a word for WordCmp */
+static Boolean
+WordEnd(char c)
+{
+    return c == CHAR_SPACE || c == CHAR_CR || c == CHAR_TAB || c == CHAR_NULL;
+}
+
+/*
+ * WordCmp: the word at di the same as the one at *si (case counts);
+ * FALSE if so; *si moved on as far as they matched
+ */
+static Boolean
+WordCmp(const char *di, const char **si)
+{
+    while (!WordEnd(*di)) {
+	if (*di != **si) {
+	    return TRUE;
+	}
+	di++;
+	(*si)++;
+    }
+    return !WordEnd(**si);
+}
+
+/*
+ * StringCopyAndConvert: cx characters from es:di to *si (made BBS code
+ * page ones, mapped), NUL-ended; if cx is 0, up to dh or white space
+ */
+static void
+StringCopyAndConvert(char **siP, word cx, char dh)
+{
+    char *si = *siP;
+    word bx = cx;
+    char al;
+
+    for (;;) {
+	al = ES[DI];
+	if (!bx && (al == dh || al == CHAR_SPACE || al == CHAR_TAB ||
+		    al == CHAR_CR || al == CHAR_NULL)) {
+	    break;
+	}
+	if ((byte) al >= MIN_MAP_CHAR) {
+	    al = (char) LocalGeosToCodePageChar((byte) al, bbsCP,
+						MAPPING_DEFAULT_CHAR);
+	    al = (char) OutputMapChar((byte) al);
+	}
+	*si++ = al;
+	DI++;
+	if (!--cx) {
+	    break;
+	}
+    }
+    *si = CHAR_NULL;
+    *siP = si;
+}
+
+/* ConvCharExp: ^X or a character's name (CR, LF ...); TRUE if neither */
+static Boolean
+ConvCharExp(byte *al)
+{
+    const byte *si;
+
+    SkipSpaces();
+    if (ES[DI] == CHAR_CTRL) {
+	DI++;
+	*al = (byte) ES[DI] & CTRL_MASK;
+	DI++;
+	return FALSE;
+    }
+    if (StringMatch(CharTable, sizeof(CharTable), CHAR_COMMA, &si)) {
+	return TRUE;
+    }
+    *al = *si;
+    return FALSE;
+}
+
+/* ConvNumString: a decimal number (ONE_SECOND if none); TRUE if bad */
+static Boolean
+ConvNumString(word *ax)
+{
+    const char *p;
+
+    SkipSpaces();
+    if (ES[DI] == CHAR_CR) {
+	*ax = ONE_SECOND;
+	return FALSE;
+    }
+    inputBase = DECIMAL;
+    p = ES + DI;
+    *ax = ConvertDecNumber(&p);
+    if (*ax == ERROR_FLAG) {
+	DispErrMessage(ERR_UNDEF_NUM, NullTerminateWord());
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/* EndScript: the script freed, the triggers and the input back */
+void
+EndScript(void)
+{
+    if (!scriptHandle) {
+	return;
+    }
+    MemFree(scriptHandle);
+    scriptHandle = 0;
+    scriptSeg = 0;
+    ResetScriptTriggers();
+    SetScreenInput();
+    if (serialPort != NO_PORT) {
+	EnableFileTransfer();
+    }
+}
+
+/*
+ * SetTimer: MSG_TIMEOUT after the line's ticks, the script to go on
+ * at the next line; TRUE (an error shown) if the number is bad
+ */
+static Boolean
+SetTimer(void)
+{
+    word ticks;
+
+    if (ConvNumString(&ticks)) {
+	return TRUE;
+    }
+    scriptTimerHandle = TimerStart(TIMER_EVENT_ONE_SHOT,
+				   ConstructOptr(termProcHandle, 0), ticks,
+				   MSG_TIMEOUT, 0, &scriptTimerId);
+    GotoNextLine();
+    restartPtr = DI;
+    return FALSE;
+}
+
+void
+EnableTrigger(optr trigger)
+{
+    @send, forceQueue trigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+void
+DisableTrigger(optr trigger)
+{
+    @send, forceQueue trigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/*
+ * ScriptAttemptBranchToAbortSection: the timer stopped, the matches
+ * dropped, "ABORT" printed, es:di at the ABORT label: FALSE; TRUE (the
+ * carry) if there is none (es:di then at the label's name)
+ */
+static Boolean
+ScriptAttemptBranchToAbortSection(void)
+{
+    word si = 0;
+
+    if (scriptMode == SCRIPT_MODE_PROMPT || scriptMode == SCRIPT_MODE_PAUSE) {
+	(void) TimerStop(scriptTimerHandle, scriptTimerId);
+	scriptMode = SCRIPT_MODE_EXEC;
+    }
+    matchTableHead = matchTable;
+    PrintAbort();
+    if (!scriptSeg || LabelSearch(scriptSeg, &si, scriptSize, abortLabel)) {
+	ES = (char *) abortLabel;
+	DI = 0;
+	return TRUE;
+    }
+    ES = scriptSeg;
+    DI = si;
+    return FALSE;
+}
+
+/* PrintAbort: the abort string to the script's display */
+void
+PrintAbort(void)
+{
+    MemLock(OptrToHandle(@scriptAbortString));
+    @call scriptDisp::MSG_VIS_TEXT_APPEND_PTR(LMemDeref(@scriptAbortString),
+					      0);
+    MemUnlock(OptrToHandle(@scriptAbortString));
+}
+
+/*
+ * NullTerminateWord: the word at es:di ended with a NUL (at white space,
+ * a CR, a dash or a comma); it is returned
+ */
+static const char *
+NullTerminateWord(void)
+{
+    word di = DI;
+    char c;
+
+    for (;;) {
+	c = ES[di];
+	if (c == CHAR_SPACE || c == CHAR_CR || c == CHAR_TAB ||
+	    c == CHAR_DASH || c == CHAR_COMMA || c == CHAR_NULL) {
+	    break;
+	}
+	di++;
+    }
+    if (ES != abortLabel) {
+	ES[di] = CHAR_NULL;
+    }
+    return ES + DI;
+}
+
+/* ConvUpperCase: the word at es:di upcased */
+static void
+ConvUpperCase(void)
+{
+    word di = DI;
+    char c;
+
+    for (;;) {
+	c = ES[di];
+	if (c == CHAR_SPACE || c == CHAR_CR || c == CHAR_TAB ||
+	    c == CHAR_NULL) {
+	    break;
+	}
+	ES[di] = (char) LocalUpcaseChar((byte) c);
+	di++;
+    }
+}
+
+/* ResetScriptTriggers: open and close on, abort off */
+void
+ResetScriptTriggers(void)
+{
+    EnableTrigger(@OpenMacTrigger);
+    EnableTrigger(@CloseScrTrigger);
+    DisableTrigger(@AbortScrTrigger);
+}
+
+/* ScriptCancelAndNotifySerialThread: the script off, the thread told */
+void
+ScriptCancelAndNotifySerialThread(void)
+{
+    scriptMode = SCRIPT_MODE_OFF;
+    @send, forceQueue SERIAL_THREAD::MSG_SERIAL_EXIT_SCRIPT_MODE();
+}

@@ -31,6 +31,9 @@
 # GEOSRUN_KEEP=DIR keeps the GEOS tree after the run and, with qemu, a
 # screenshot (screen.png) and the exchange disk; GEOSRUN_SHOT=1 stays at
 # the DOS prompt after GEOS ends, so the screenshot shows its messages.
+# GEOSRUN_SERIAL (qemu): the COM1 of the PC, a QEMU character device
+# (e.g. "unix:/path/sock,server,nowait": a test at the far end of the
+# line; default none).
 # GEOSRUN_MONITOR (qemu): QEMU monitor commands at given seconds after the
 # start, "SEC:COMMAND" separated by ";", e.g. "30:mouse_move 5 5;31:
 # mouse_button 1;31:mouse_button 0" (input to drive an application).
@@ -141,7 +144,7 @@ qemu)
     fi
     base=${DOSRUN_BASE_IMG:?set DOSRUN_BASE_IMG to an image made by mkdosbase.sh}
     qemu-system-i386 -accel "$accel" -m "${GEOSRUN_MEM:-64}" \
-        -display none -serial none -parallel none \
+        -display none -serial "${GEOSRUN_SERIAL:-none}" -parallel none \
         -monitor "unix:$work/mon.sock,server,nowait" \
         -drive "file=$base,if=ide,index=0,format=raw,snapshot=on" \
         -drive "file=$x,if=ide,index=1,format=raw" -boot c -no-reboot \
