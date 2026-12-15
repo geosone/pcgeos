@@ -103,6 +103,11 @@ if(GEOS_BUILD_GEODES)
   # the TrueType font driver, which no printer has
   geos_test_embed(berkeley ${PROJECT_SOURCE_DIR}/FontData/Berkeley.fnt
                   berkeley_fnt)
+  # the deck of the cards library, made by mkdeck (Appl/Art/Decks/GeoDeck)
+  if(TARGET deck_geodeck)
+    geos_test_embed(deck ${GEODECK_VM} geodeck_vm)
+    add_dependencies(embed_deck deck_geodeck)
+  endif()
   # University: GeoManager's font of the file names, Calendar's of
   # the month
   geos_test_embed(university ${PROJECT_SOURCE_DIR}/FontData/Universi.fnt

@@ -98,6 +98,11 @@ void HostFSFreeDriveData(void *data)
     ghal_mem_free(data);
 }
 
+const char *HostFSDriveRoot(const FSDDrive *drive)
+{
+    return ((const HDrive *) drive->FDR_private)->root;
+}
+
 /* the FileError of a ghal_fs status; a missing file is a missing path
  * when its directory is missing too */
 static word ErrorOf(ghal_status s, const char *host)

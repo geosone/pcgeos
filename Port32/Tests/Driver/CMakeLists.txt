@@ -2,8 +2,13 @@
 if(NOT GEOS_BUILD_GEODES)
   return()
 endif()
-# the C keyboard driver (Driver/Keyboard): US and German maps
-geos_test_program(test_kbd EMBED kbd kbde_gr)
+# the C keyboard driver (Driver/Keyboard): every layout, against tables read
+# from the asm maps by Port32/tools/kmaprows.awk
+set(KBD_LAYOUTS kbd kbd_dvrk t1000 kbdb_cf kbd_csa kbde_cf kbde_df kbdn_df kbde_be
+    kbde_fr kbdn_fr kps1_fr kbde_sf kbde_gr kbdn_gr kbde_sg kbdn_sg kbde_it
+    kbdn_it kbde_no kbdn_no kbde_po kbde_sp kbdn_sp kbde_sv kbdn_sv kbdt_sv
+    kbde_uk kbdn_uk)
+geos_test_program(test_kbd EMBED ${KBD_LAYOUTS})
 geos_add_test(driver.keyboard test_kbd)
 
 # the C host mouse driver (Driver/Mouse) through the input manager

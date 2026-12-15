@@ -1,0 +1,402 @@
+/*
+ * importDIB.goc -- after importDIB.asm: the DIB file into a huge bitmap.
+ *
+ * The bitmap is drawn by GrDrawBitmap into a huge bitmap of the transfer
+ * VM file (GrCreateBitmap with BMT_HUGE): a complex bitmap whose slices
+ * the callback reads from the file, as the asm.  A DIB has its origin at
+ * the lower left, so the file is read from its end, a strip of about 5K
+ * of scan lines at a time, and the scan lines of a strip go to the
+ * bitmap in reverse order, without the padding to a long boundary.  A
+ * bitmap of two colors is inverted if its color 0 is the lighter one
+ * (GEOS has 1 for black).
+ *
+ * What differs from the asm: the file positions are absolute (the asm
+ * seeks back and forth relative to the end of the bitmap), the sizes are
+ * dwords (the asm's 16-bit products wrapped around at 8192 pixels of 8
+ * bits), the block of the bitmap has room for the data behind its
+ * palette (the asm's was one scan line large), and the GState that
+ * GrCreateBitmap makes is destroyed, leaving the data.
+ */
+@include <stdapp.goh>
+@include <impex.goh>
+#include <string.h>
+#include "dibGeode.h"
+
+/* The complex bitmap that GrDrawBitmap takes with the data of the
+ * callback behind it (the asm's BitmapHeaderAndData).  The palette is
+ * last, the data of the strip follows its colors. */
+typedef struct {
+    CBitmap	BHD_CBM;
+    FileHandle	BHD_DIBFile;	/* the file to import */
+    dword	BHD_filePos;	/* the end of the scan lines not read yet */
+    byte	*BHD_buff;	/* a strip of the file */
+    word	BHD_scanlineSize;	/* in the file: to a long boundary */
+    word	BHD_scanlineDiff;	/* to the bytes of a scan line of the bitmap */
+    word	BHD_stripSize;		/* scan lines per strip */
+    word	BHD_initStripSize;	/* scan lines of the first strip */
+    word	BHD_invert;		/* the bitmap needs to be inverted */
+    word	BHD_paletteSize;	/* Palette: P_entries, then the RGBs */
+} BitmapHeaderAndData;
+
+/* where the RGBs of the palette are */
+#define BHD_PALETTE_OFFSET	(offsetof(BitmapHeaderAndData, BHD_paletteSize))
+#define BHD_RGB_OFFSET		(BHD_PALETTE_OFFSET + sizeof(word))
+
+/* what the asm kept in locals of ImportDIB */
+typedef struct {
+    DIBBitmapHeader	DBH_hdr;
+    dword		DBH_scanlineSize;
+    dword		DBH_scanlineDiff;
+    word		DBH_numColors;
+    word		DBH_stripSize;
+    word		DBH_initStripSize;
+    MemHandle		DBH_buffHandle;
+    Boolean		DBH_invert;
+} DIBBitmapHeaders;
+
+static const char dibError1[] = "24-Bit Bitmaps are not currently supported ";
+
+static dword
+Rd16(const byte *p)
+{
+    return p[0] | (p[1] << 8);
+}
+
+static dword
+Rd32(const byte *p)
+{
+    return p[0] | (p[1] << 8) | (p[2] << 16) | ((dword) p[3] << 24);
+}
+
+/***********************************************************************
+ *		DibParseHeaders
+ ***********************************************************************
+ * SYNOPSIS:	The DIBFileHeader and DIBBitmapInfo of the bytes of a DIB
+ *		file (DIB_HEADERS_SIZE of them), whose fields are
+ *		little-endian without padding
+ ***********************************************************************/
+void
+DibParseHeaders(const byte *buf, DIBBitmapHeader *hdr)
+{
+    DIBFileHeader *fh = &hdr->DB_fileHeader;
+    DIBBitmapInfo *bi = &hdr->DB_info;
+
+    fh->DBFH_type = Rd16(buf);
+    fh->DBFH_size = Rd32(buf + 2);
+    fh->DBFH_reserved = Rd32(buf + 6);
+    fh->DBFH_offBit = Rd32(buf + 10);
+    buf += DIB_FILE_HEADER_SIZE;
+    bi->DBI_size = Rd32(buf);
+    bi->DBI_width = Rd32(buf + 4);
+    bi->DBI_height = Rd32(buf + 8);
+    bi->DBI_planes = Rd16(buf + 12);
+    bi->DBI_bitCnt = Rd16(buf + 14);
+    bi->DBI_compress = Rd32(buf + 16);
+    bi->DBI_iSize = Rd32(buf + 20);
+    bi->DBI_xRes = Rd32(buf + 24);
+    bi->DBI_yRes = Rd32(buf + 28);
+    bi->DBI_colorUsed = Rd32(buf + 32);
+    bi->DBI_colorImp = Rd32(buf + 36);
+}
+
+/***********************************************************************
+ *		GetCustomErrorBlock
+ ***********************************************************************
+ * SYNOPSIS:	Allocate a block and copy in the custom error string
+ *		(the asm took it from the lmem resource DIBCustomErrorStrings)
+ * RETURN:	TE_CUSTOM and *customMsg, or TE_IMPORT_NOT_SUPPORTED if
+ *		there is no memory
+ ***********************************************************************/
+static TransError
+GetCustomErrorBlock(MemHandle *customMsg)
+{
+    MemHandle mh = MemAlloc(sizeof(dibError1), HF_SWAPABLE,
+			    HAF_STANDARD_LOCK);
+
+    if (!mh)
+	return TE_IMPORT_NOT_SUPPORTED;
+    memcpy(MemDeref(mh), dibError1, sizeof(dibError1));
+    MemUnlock(mh);
+    *customMsg = mh;
+    return TE_CUSTOM;
+}
+
+/***********************************************************************
+ *		CheckForValidDIBFormat
+ ***********************************************************************
+ * SYNOPSIS:	Check some of the header parameters to make sure it is a
+ *		DIB format we can import: "BM", sizes of 16 bits, one
+ *		plane, no compression, not 24 bits (a custom error)
+ ***********************************************************************/
+static TransError
+CheckForValidDIBFormat(const DIBBitmapHeader *h, MemHandle *customMsg)
+{
+    if (h->DB_fileHeader.DBFH_type != BITMAP_TYPE_DIB ||
+	(h->DB_info.DBI_width >> 16) || (h->DB_info.DBI_height >> 16) ||
+	h->DB_info.DBI_planes != 1 ||
+	h->DB_info.DBI_compress != NO_COMPRESS)
+	return TE_IMPORT_ERROR;
+    if (h->DB_info.DBI_bitCnt == DIB_24BIT)
+	return GetCustomErrorBlock(customMsg);
+    return TE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		GetBitmapType
+ ***********************************************************************
+ * SYNOPSIS:	The type of the bitmap of the DIB's bits per pixel (all
+ *		with a palette; 24 bits are not supported)
+ * RETURN:	TRUE if it is one
+ ***********************************************************************/
+static Boolean
+GetBitmapType(word bitCnt, byte *type)
+{
+    switch (bitCnt) {
+    case DIB_MONO:
+	*type = BMT_COMPLEX | BMT_PALETTE | BMF_MONO;
+	return TRUE;
+    case DIB_4BIT:
+	*type = BMT_COMPLEX | BMT_PALETTE | BMF_4BIT;
+	return TRUE;
+    case DIB_8BIT:
+	*type = BMT_COMPLEX | BMT_PALETTE | BMF_8BIT;
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		ConvertResolutionMeterToDPI
+ ***********************************************************************
+ * SYNOPSIS:	The DIB's resolution from pixels per meter to dpi (times
+ *		0.0254, as 1665/65536 of WWFixed); 72 if it has none
+ ***********************************************************************/
+static void
+ConvertResolutionMeterToDPI(const DIBBitmapInfo *bi, word *xres, word *yres)
+{
+    if (!(bi->DBI_xRes & 0xffff)) {
+	*xres = *yres = 72;
+	return;
+    }
+    *xres = (word) (GrMulWWFixed((dword) (bi->DBI_xRes & 0xffff) << 16,
+				 1665) >> 16);
+    *yres = (word) (GrMulWWFixed((dword) (bi->DBI_yRes & 0xffff) << 16,
+				 1665) >> 16);
+}
+
+/***********************************************************************
+ *		BuildColorTable
+ ***********************************************************************
+ * SYNOPSIS:	Read the DIB's color table (BGR and a reserved byte) into
+ *		the bitmap's palette (RGB).  GEOS ignores the palette of a
+ *		monochrome bitmap, so compare its two colors: if color 0
+ *		is the lighter, the bits are inverted; the palette then is
+ *		white and black.
+ * RETURN:	FALSE if the table can not be read
+ ***********************************************************************/
+static Boolean
+BuildColorTable(BitmapHeaderAndData *bhd, FileHandle dib, word numColors,
+		Boolean *invert)
+{
+    byte quads[256 * 4];
+    byte *rgb = (byte *) bhd + BHD_RGB_OFFSET;
+    word i;
+
+    bhd->BHD_paletteSize = numColors;
+    if (FileRead(dib, quads, numColors * 4, FALSE) != numColors * 4)
+	return FALSE;
+    for (i = 0; i < numColors; i++) {
+	rgb[i * 3 + 0] = quads[i * 4 + 2];	/* DIB: B, G, R, 0 */
+	rgb[i * 3 + 1] = quads[i * 4 + 1];
+	rgb[i * 3 + 2] = quads[i * 4 + 0];
+    }
+    *invert = FALSE;
+    if (numColors == 2) {
+	word d0 = rgb[0] + rgb[1] + rgb[2];	/* distance from black */
+	word d1 = rgb[3] + rgb[4] + rgb[5];
+
+	if (d1 > d0)
+	    *invert = TRUE;
+	/* index 0 is white and index 1 is black */
+	rgb[0] = rgb[1] = rgb[2] = 0xff;
+	rgb[3] = rgb[4] = rgb[5] = 0;
+    }
+    return TRUE;
+}
+
+/***********************************************************************
+ *		ImportDIBCallBack
+ ***********************************************************************
+ * SYNOPSIS:	The callback of GrDrawBitmap: the next strip of the file,
+ *		its scan lines last first (the first call gives the first
+ *		strip and takes the palette off the bitmap, which is
+ *		set as the huge bitmap was made)
+ * RETURN:	the bitmap with the next slice, NULL if it is done
+ ***********************************************************************/
+static Bitmap *
+ImportDIBCallBack(Bitmap *bm)
+{
+    BitmapHeaderAndData *bhd = (BitmapHeaderAndData *) bm;
+    CBitmap *cb = &bhd->BHD_CBM;
+    word n, i, line = bhd->BHD_scanlineSize - bhd->BHD_scanlineDiff;
+    dword start;
+    byte *dest;
+
+    if (!cb->CB_numScans) {
+	/* the first strip */
+	n = bhd->BHD_initStripSize;
+	cb->CB_startScan = 0;
+	cb->CB_palette = 0;
+	cb->CB_simple.B_type &= ~BMT_PALETTE;
+    } else {
+	cb->CB_startScan += cb->CB_numScans;
+	if (cb->CB_startScan == cb->CB_simple.B_height)
+	    return NULL;
+	n = bhd->BHD_stripSize;
+    }
+    cb->CB_numScans = n;
+    /* read the strip that ends where the last one began */
+    start = bhd->BHD_filePos - (dword) n * bhd->BHD_scanlineSize;
+    FilePos(bhd->BHD_DIBFile, start, FILE_POS_START);
+    FileRead(bhd->BHD_DIBFile, bhd->BHD_buff, n * bhd->BHD_scanlineSize,
+	     FALSE);
+    bhd->BHD_filePos = start;
+    /* the scan lines in reverse order, to the bytes of the bitmap */
+    dest = (byte *) bm + cb->CB_data;
+    for (i = 0; i < n; i++) {
+	const byte *src = bhd->BHD_buff +
+	    (dword) (n - 1 - i) * bhd->BHD_scanlineSize;
+
+	if (bhd->BHD_invert) {
+	    word j;
+
+	    for (j = 0; j < line; j++)
+		dest[j] = src[j] ^ 0xff;
+	} else
+	    memcpy(dest, src, line);
+	dest += line;
+    }
+    return bm;
+}
+
+/***********************************************************************
+ *		DibImport
+ ***********************************************************************
+ * SYNOPSIS:	Import a DIB file: create a huge bitmap in the VM file
+ *		and draw the DIB into it
+ * PASS:	dib = the open file, at its start
+ * RETURN:	the TransError (TE_CUSTOM: *customMsg), *xferFormat the
+ *		chain of the huge bitmap
+ ***********************************************************************/
+TransError
+DibImport(FileHandle dib, VMFileHandle xferFile, VMChain *xferFormat,
+	  MemHandle *customMsg)
+{
+    byte raw[DIB_HEADERS_SIZE];
+    DIBBitmapHeaders l;
+    DIBBitmapInfo *bi = &l.DBH_hdr.DB_info;
+    BitmapHeaderAndData *bhd;
+    MemHandle bmh;
+    byte type;
+    dword bits, scanlines, stripBytes, ctSize, total, bitmapEnd;
+    word colors, xres, yres, strip;
+    GStateHandle gs;
+    VMBlockHandle block;
+    TransError err;
+
+    memset(&l, 0, sizeof(l));
+    if (FileRead(dib, raw, DIB_HEADERS_SIZE, FALSE) != DIB_HEADERS_SIZE)
+	return TE_FILE_READ;
+    DibParseHeaders(raw, &l.DBH_hdr);
+    err = CheckForValidDIBFormat(&l.DBH_hdr, customMsg);
+    if (err != TE_NO_ERROR)
+	return err;
+    if (!GetBitmapType(bi->DBI_bitCnt, &type))
+	return TE_IMPORT_ERROR;
+
+    /* the scan line to a long boundary, and the bitmap's to a byte */
+    bits = bi->DBI_width * bi->DBI_bitCnt;
+    l.DBH_scanlineSize = ((bits + 31) / 32) * 4;
+    l.DBH_scanlineDiff = l.DBH_scanlineSize - ((bits + 7) / 8);
+    scanlines = bi->DBI_height;
+    if (!bi->DBI_width || !scanlines || l.DBH_scanlineSize > 0x8000)
+	return TE_IMPORT_ERROR;
+
+    /* a strip of about 5K, at least one scan line; the whole bitmap if
+     * that is smaller; the first strip takes the rest of the division */
+    strip = DIB_IMPORT_BUFF_SIZE / l.DBH_scanlineSize + 1;
+    if (strip > scanlines) {
+	l.DBH_stripSize = l.DBH_initStripSize = scanlines;
+    } else {
+	l.DBH_stripSize = strip;
+	l.DBH_initStripSize = scanlines % strip ? scanlines % strip : strip;
+    }
+    stripBytes = (dword) l.DBH_stripSize * l.DBH_scanlineSize;
+
+    /* the colors of the table: 2^bits, or the number used if it is
+     * more (the asm's rule) */
+    colors = 1 << bi->DBI_bitCnt;
+    if (bi->DBI_colorUsed && bi->DBI_colorUsed >= colors)
+	colors = (word) bi->DBI_colorUsed;
+    if (colors > 256 || bi->DBI_colorUsed > 256)
+	return TE_IMPORT_ERROR;
+    l.DBH_numColors = colors;
+    ctSize = colors * 3 + 1;	/* the asm's extra byte */
+
+    /* the block: the header, the palette and the data of a strip */
+    total = BHD_RGB_OFFSET + ctSize + stripBytes;
+    if (total > 0xff00UL)
+	return TE_OUT_OF_MEMORY;
+    bmh = MemAlloc((word) total, HF_DYNAMIC, HAF_ZERO_INIT | HAF_LOCK);
+    if (!bmh)
+	return TE_OUT_OF_MEMORY;
+    bhd = MemDeref(bmh);
+    l.DBH_buffHandle = MemAlloc((word) stripBytes, HF_DYNAMIC, HAF_STANDARD);
+    if (!l.DBH_buffHandle) {
+	MemFree(bmh);
+	return TE_OUT_OF_MEMORY;
+    }
+    bhd->BHD_buff = MemLock(l.DBH_buffHandle);
+
+    bhd->BHD_CBM.CB_simple.B_width = (word) bi->DBI_width;
+    bhd->BHD_CBM.CB_simple.B_height = (word) bi->DBI_height;
+    bhd->BHD_CBM.CB_simple.B_compact = BMC_UNCOMPACTED;
+    bhd->BHD_CBM.CB_simple.B_type = type;
+    bhd->BHD_CBM.CB_data = (word) (BHD_RGB_OFFSET + ctSize);
+    bhd->BHD_CBM.CB_palette = (word) BHD_PALETTE_OFFSET;
+    bhd->BHD_DIBFile = dib;
+    bhd->BHD_scanlineSize = (word) l.DBH_scanlineSize;
+    bhd->BHD_scanlineDiff = (word) l.DBH_scanlineDiff;
+    bhd->BHD_stripSize = l.DBH_stripSize;
+    bhd->BHD_initStripSize = l.DBH_initStripSize;
+    ConvertResolutionMeterToDPI(bi, &xres, &yres);
+    bhd->BHD_CBM.CB_xres = xres;
+    bhd->BHD_CBM.CB_yres = yres;
+
+    err = TE_IMPORT_ERROR;
+    if (!BuildColorTable(bhd, dib, colors, &l.DBH_invert))
+	goto free;
+    bhd->BHD_invert = l.DBH_invert;
+    /* the file pointer to the end of the bitmap: the origin of the DIB
+     * is at the lower left, that of the bitmap at the upper left */
+    bitmapEnd = l.DBH_hdr.DB_fileHeader.DBFH_offBit +
+	scanlines * l.DBH_scanlineSize;
+    bhd->BHD_filePos = bitmapEnd;
+
+    block = GrCreateBitmap(type | BMT_HUGE, (word) bi->DBI_width,
+			   (word) bi->DBI_height, xferFile, 0, &gs);
+    if (!block) {
+	err = TE_IMPORT_ERROR;
+	goto free;
+    }
+    GrSetBitmapRes(gs, xres, yres);
+    GrDrawBitmap(gs, 0, 0, &bhd->BHD_CBM.CB_simple, ImportDIBCallBack);
+    GrDestroyBitmap(gs, BMD_LEAVE_DATA);
+
+    *xferFormat = VMCHAIN_MAKE_FROM_VM_BLOCK(block);
+    err = TE_NO_ERROR;
+free:
+    MemFree(l.DBH_buffHandle);
+    MemFree(bmh);
+    return err;
+}

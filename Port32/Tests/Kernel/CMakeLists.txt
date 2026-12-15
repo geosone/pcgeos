@@ -89,3 +89,51 @@ if(Python3_Interpreter_FOUND AND NOT GEOS_HOST STREQUAL "dos32")
   set_tests_properties(kernel.draw.format
     PROPERTIES FIXTURES_REQUIRED bmfiles)
 endif()
+# DiskFormat: a floppy image as DOS drive A: on dos32 (made and checked
+# on the host by Port32/tools/floppyimg.sh); elsewhere nothing to format
+geos_test_program(test_kernel_format)
+if(GEOS_HOST STREQUAL "dos32")
+  set(_fmtimg ${GEOS_TESTS_DIR}/format-a.img)
+  add_test(NAME kernel.format.prepare
+    COMMAND ${PROJECT_SOURCE_DIR}/Port32/tools/floppyimg.sh prepare ${_fmtimg})
+  geos_add_test(kernel.format test_kernel_format)
+  set_tests_properties(kernel.format PROPERTIES
+    ENVIRONMENT "GEOS_AUDIO=null;DOSRUN_FLOPPY=${_fmtimg}")
+  add_test(NAME kernel.format.image
+    COMMAND ${PROJECT_SOURCE_DIR}/Port32/tools/floppyimg.sh check ${_fmtimg})
+  set_tests_properties(kernel.format.prepare PROPERTIES FIXTURES_SETUP fmtimg)
+  set_tests_properties(kernel.format PROPERTIES
+    FIXTURES_REQUIRED fmtimg FIXTURES_SETUP fmtdone)
+  set_tests_properties(kernel.format.image PROPERTIES
+    FIXTURES_REQUIRED fmtdone)
+else()
+  geos_add_test(kernel.format test_kernel_format)
+endif()
+# DiskCopy: two floppy images as DOS drives A: and B: on dos32, to a
+# formatted and to a blank destination
+geos_test_program(test_kernel_diskcopy)
+if(GEOS_HOST STREQUAL "dos32")
+  set(_fimg ${PROJECT_SOURCE_DIR}/Port32/tools/floppyimg.sh)
+  foreach(_v formatted blank)
+    set(_a ${GEOS_TESTS_DIR}/copy-${_v}-a.img)
+    set(_b ${GEOS_TESTS_DIR}/copy-${_v}-b.img)
+    add_test(NAME kernel.diskcopy.${_v}.prepare
+      COMMAND ${_fimg} copyprep ${_v} ${_a} ${_b})
+    set_tests_properties(kernel.diskcopy.${_v}.prepare PROPERTIES
+      FIXTURES_SETUP copy${_v})
+    if(_v STREQUAL "blank")
+      geos_add_test(kernel.diskcopy.${_v} test_kernel_diskcopy blank)
+    else()
+      geos_add_test(kernel.diskcopy.${_v} test_kernel_diskcopy)
+    endif()
+    set_tests_properties(kernel.diskcopy.${_v} PROPERTIES
+      ENVIRONMENT "GEOS_AUDIO=null;DOSRUN_FLOPPY=${_a};DOSRUN_FLOPPY_B=${_b}"
+      FIXTURES_REQUIRED copy${_v} FIXTURES_SETUP copydone${_v})
+    add_test(NAME kernel.diskcopy.${_v}.image
+      COMMAND ${_fimg} copycheck ${_a} ${_b})
+    set_tests_properties(kernel.diskcopy.${_v}.image PROPERTIES
+      FIXTURES_REQUIRED copydone${_v})
+  endforeach()
+else()
+  geos_add_test(kernel.diskcopy test_kernel_diskcopy)
+endif()

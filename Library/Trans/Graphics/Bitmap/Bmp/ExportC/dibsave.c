@@ -755,7 +755,7 @@ int RLE8CmprLine(char *src, char *dst, int n)
                    {               /* absolute run is 2 */
                    t = tmp-1;
                    *t++ = absolute-1;
-                   *t++ = *(t+1);
+                   *t = *(t+1); t++;  /* (*t++ = *(t+1) has no defined order) */
                    count=2;
                    }
                else
@@ -847,9 +847,9 @@ int RLE8CmprLine(char *src, char *dst, int n)
            {
            t = tmp-1;
            *t++ = 1;
-           *t++ = *(t+1);
+           *t = *(t+1); t++;
            *t++ = 1;
-           t++;
+           *t++ = c;     /* the last byte */
            }
        else
            {

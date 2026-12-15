@@ -30,6 +30,9 @@ add_subdirectory(FMTools)
 add_subdirectory(Breadbox)
 add_subdirectory(ParentC)
 add_subdirectory(Saver)
+add_subdirectory(Wav)
+add_subdirectory(Game)
+add_subdirectory(Cards)
 add_subdirectory(Pref)
 
 # The pictures (cvtpcx, cmake/GeosCvtpcx.cmake) of the libraries not in

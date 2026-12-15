@@ -164,5 +164,16 @@ FileDateAndTime FileNow(void);
 extern const FSDriver hostFSDriver;
 void *HostFSDriveData(const char *hostRoot);
 void HostFSFreeDriveData(void *data);
+/* the host directory a HostFS drive serves (a DOS floppy drive on dos32:
+ * "A:") */
+const char *HostFSDriveRoot(const FSDDrive *drive);
+
+/* the kernel (FSD/fsdInit.c): a HostFS drive whose root is a DOS floppy
+ * drive ("A:\\", dos32 only) gets removable-media status, type and
+ * media from the BIOS (Port32: floppies, DiskFormat, DiskCopy); FALSE
+ * where it is not a floppy drive of this host */
+Boolean FSDAddFloppyDrive(word number, const char *root);
+/* the DOS drive letter (0 = A:) of a floppy drive of that kind, or -1 */
+int FSDFloppyLetter(const FSDDrive *drive);
 
 #endif

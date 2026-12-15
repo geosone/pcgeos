@@ -3080,13 +3080,56 @@ functions (`CInclude/Internal/fsDriver.h`). Each function returns 0 or a
 - **Driver binding.** Until drivers are geodes, HostFS is linked into
   the kernel and the kernel makes drive `C`.
 
+- **Floppy drives (dos32).** `[hostfs] drives = A=A:\` serves the DOS
+  floppy drive A: (or `B=B:\`) through HostFS as a drive of removable
+  media (`FSDAddFloppyDrive`, `FSD/fsdInit.c`). The BIOS says whether the
+  unit exists and what it is (int 13h function 8): `DS_PRESENT |
+  DS_MEDIA_REMOVABLE | DRIVE_5_25/DRIVE_3_5`, `DES_FORMATTABLE`, the
+  highest-density medium as the default. `DriveTestMediaSupport` also
+  takes the lower densities (1.44M takes 720K, 1.2M takes 360K, 320K,
+  180K and 160K). The disk is not swapped under the kernel (`DiskRestore`
+  is never asked), and the HostFS disk keeps its made-up name.
+  - `DiskFormat` (`Library/Kernel/Format`) formats such a drive on the
+    IOCTL path of the asm (DOS category 08h: get and set the BPB, format
+    and verify track, read and write track), through `ghal_dos_int` and
+    parameter blocks in conventional memory (`Format/formatIoctl.c`). It
+    sets the BPB of the medium for the duration, formats and verifies
+    every track, writes boot sector, FATs and root directory (volume
+    label as a label entry there and in the boot sector), reads the
+    reserved area back, and puts the drive's own parameters back, also
+    after an error or a cancel. The callback gets 0, then the percentage
+    after each track (cancel with TRUE: `FMT_ABORTED`); it runs without
+    the host lock. Good and bad bytes come back, a track that does not
+    format makes the clusters on it bad (FAT12). Other drives:
+    `FMT_ERR_DRIVE_CANNOT_BE_FORMATTED`, a medium the drive does not
+    take: `FMT_ERR_DRIVE_CANNOT_SUPPORT_GIVEN_FORMAT`.
+  - `DiskCopy` (`Library/Kernel/Diskcopy`) copies the whole disk, sector
+    for sector, from one floppy drive to another (or the same: the
+    callback asks for the destination disk). The format is found in the
+    boot sector; a destination that is not formatted as the source is
+    formatted first (`DCC_REPORT_FORMAT_PCT`), a formatted one is
+    verified (`DCC_VERIFY_DEST_DESTRUCTION`). The destination keeps its
+    volume ID. Other drives:
+    `ERR_SOURCE_DRIVE_DOESNT_SUPPORT_DISK_COPY`.
+  - Tests (ctest `kernel.format`, `kernel.diskcopy.*`): QEMU gets raw
+    images as drives A: and B: (`DOSRUN_FLOPPY`, `DOSRUN_FLOPPY_B` of
+    `Port32/tools/dosrun.sh`), never a real device; the host checks the
+    images afterwards with `fsck.fat`, `mdir` and `minfo`
+    (`Port32/tools/floppyimg.sh`).
+  - Not done: fixed disks and partitions, the BIOS-only paths for DOS
+    before 3.2, floppies on Linux and GonWare, a test of GeoManager's
+    Format Disk and Copy Disk boxes on dos32.
+- **`DosExec`** still fails with `ERROR_UNSUPPORTED_FUNCTION` (the asm
+  shut GEOS down and let the loader restart it; Loader32 has no such
+  restart), and so do the DOS launchers of GeoManager.
+
 Not yet:
 
 - drivers as geodes, and their registration (`FSDRegister`);
-- the DOS file system driver (IFS) for dos32;
+- the DOS file system driver (IFS) for dos32 (decided 2026-12-15: HostFS stays, see Port-Inventory.md);
 - drive locks, aliases and removing drives;
-- removable media (the `DiskRestore` callback is never asked to swap
-  disks), formatting, copying and renaming disks, and real volume names;
+- removable media in general (the `DiskRestore` callback is never asked to swap
+  disks), renaming disks, and real volume names (formatting and copying: dos32 floppies, above);
 - a current directory per drive (`C:NAME` is relative to the root).
 
 The link part of the interface (`FSD_createLink`, `FSD_readLink`,

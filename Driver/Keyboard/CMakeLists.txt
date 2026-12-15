@@ -38,6 +38,80 @@ const DriverDeviceTable DriverDevices = { 1, kbdNames, 0, 0 };
              PROTOCOL 4.1 INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
 endfunction()
 
+# Every keyboard of the 16-bit build (the directories under
+# Driver/Keyboard): the geode is the name of the map's .gp, the device
+# name the one of the map's keyboard.asm.
 geos_keyboard(kbd kmapUS.def kbd.gp "U.S. Keyboard")
+geos_keyboard(kbd_dvrk Dvorak/kmapDvorak.def Dvorak/kbd_dvrk.gp
+              "Dvorak Keyboard")
+geos_keyboard(t1000 Tandy1000/kmapT1000.def Tandy1000/t1000.gp
+              "Tandy 1000 Keyboard")
+# Canadian
+geos_keyboard(kbdb_cf Canadian/Bilingual/kmapBilingualCanadian.def
+              Canadian/Bilingual/kbdb_cf.gp "Bilingual Canadian Keyboard")
+geos_keyboard(kbd_csa Canadian/CSA-z243.200-91/kmapCanCSA.def
+              Canadian/CSA-z243.200-91/kbd_csa.gp
+              "CAN/CSA-Z243.200-91 Keyboard")
+geos_keyboard(kbde_cf Canadian/FrenchExtended/kmapCanadianExt.def
+              Canadian/FrenchExtended/kbde_cf.gp "French Canadian Keyboard")
+# Danish
+geos_keyboard(kbde_df Danish/Extended/kmapDanishExt.def
+              Danish/Extended/kbde_df.gp "Danish Extended Keyboard")
+geos_keyboard(kbdn_df Danish/NonExtended/kmapDanish.def
+              Danish/NonExtended/kbdn_df.gp "Danish Keyboard")
+# Belgian
+geos_keyboard(kbde_be Dutch/Extended/kmapBelgianExt.def
+              Dutch/Extended/kbde_be.gp "Belgian Extended Keyboard")
+# French
+geos_keyboard(kbde_fr French/Extended/kmapFrenchExt.def
+              French/Extended/kbde_fr.gp "French Extended Keyboard")
+geos_keyboard(kbdn_fr French/NonExtended/kmapFrench.def
+              French/NonExtended/kbdn_fr.gp "French Keyboard")
+geos_keyboard(kps1_fr French/PS1/kmapFrenchPS1.def French/PS1/kps1_fr.gp
+              "French PS/1 Keyboard")
+geos_keyboard(kbde_sf French/SwissExtended/kmapSwissFrenchExt.def
+              French/SwissExtended/kbde_sf.gp
+              "Swiss-French Extended Keyboard")
+# German
 geos_keyboard(kbde_gr German/Extended/kmapGermanExt.def
               German/Extended/kbde_gr.gp "German Extended Keyboard")
+geos_keyboard(kbdn_gr German/NonExtended/kmapGerman.def
+              German/NonExtended/kbdn_gr.gp "German Keyboard")
+geos_keyboard(kbde_sg German/SwissExtended/kmapSwissGermanExt.def
+              German/SwissExtended/kbde_sg.gp
+              "Swiss-German Extended Keyboard")
+geos_keyboard(kbdn_sg German/SwissNonExtended/kmapSwissGerman.def
+              German/SwissNonExtended/kbdn_sg.gp "Swiss-German Keyboard")
+# Italian
+geos_keyboard(kbde_it Italian/Extended/kmapItalianExt.def
+              Italian/Extended/kbde_it.gp "Italian Extended Keyboard")
+geos_keyboard(kbdn_it Italian/NonExtended/kmapItalian.def
+              Italian/NonExtended/kbdn_it.gp "Italian Keyboard")
+# Norwegian
+geos_keyboard(kbde_no Norwegian/Extended/kmapNorwegianExt.def
+              Norwegian/Extended/kbde_no.gp "Norwegian Extended Keyboard")
+geos_keyboard(kbdn_no Norwegian/NonExtended/kmapNorwegian.def
+              Norwegian/NonExtended/kbdn_no.gp "Norwegian Keyboard")
+# Portuguese
+geos_keyboard(kbde_po Portuguese/Extended/kmapPortugueseExt.def
+              Portuguese/Extended/kbde_po.gp "Portuguese Extended Keyboard")
+# Spanish
+geos_keyboard(kbde_sp Spanish/Extended/kmapSpanishExt.def
+              Spanish/Extended/kbde_sp.gp "Spanish Extended Keyboard")
+geos_keyboard(kbdn_sp Spanish/NonExtended/kmapSpanish.def
+              Spanish/NonExtended/kbdn_sp.gp "Spanish Keyboard")
+# Swedish
+geos_keyboard(kbde_sv Swedish/Extended/kmapSwedishExt.def
+              Swedish/Extended/kbde_sv.gp "Swedish Extended Keyboard")
+geos_keyboard(kbdn_sv Swedish/NonExtended/kmapSwedish.def
+              Swedish/NonExtended/kbdn_sv.gp "Swedish Keyboard")
+geos_keyboard(kbdt_sv Swedish/Typewriter/kmapSwedishTypewriter.def
+              Swedish/Typewriter/kbdt_sv.gp "Swedish Typewriter")
+# UK
+geos_keyboard(kbde_uk UK/Extended/kmapUKExt.def UK/Extended/kbde_uk.gp
+              "UK Extended Keyboard")
+geos_keyboard(kbdn_uk UK/NonExtended/kmapUK.def UK/NonExtended/kbdn_uk.gp
+              "UK Keyboard")
+# The Toshiba maps (Toshiba84J, 101J, 101M, 101US, 106J) are DBCS maps: they
+# name their characters the Unicode way (C_DIGIT_ONE, C_SYS_ESCAPE, ...),
+# as kmapUSDBCS.def does.  They wait for the DBCS port.

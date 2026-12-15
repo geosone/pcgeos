@@ -30,11 +30,33 @@ MediaType DriveGetDefaultMedia(word driveNumber)
     return d ? d->FDR_media : MEDIA_NONEXISTENT;
 }
 
+/* the media a floppy drive takes besides its own (the usual compatibility of the densities) */
+static Boolean FloppyTakes(MediaType drive, MediaType media)
+{
+    switch (drive) {
+    case MEDIA_1M44:
+	return media == MEDIA_720K;
+    case MEDIA_1M2:
+	return media == MEDIA_360K || media == MEDIA_320K ||
+	       media == MEDIA_180K || media == MEDIA_160K;
+    case MEDIA_360K:
+	return media == MEDIA_320K || media == MEDIA_180K ||
+	       media == MEDIA_160K;
+    default:
+	return FALSE;
+    }
+}
+
 Boolean DriveTestMediaSupport(word driveNumber, MediaType media)
 {
     FSDDrive *d = FSDDriveOf(driveNumber);
 
-    return d && d->FDR_media == media;
+    if (!d)
+	return FALSE;
+    if (d->FDR_media == media)
+	return TRUE;
+    return (d->FDR_status & DS_MEDIA_REMOVABLE) &&
+	   FloppyTakes((MediaType) d->FDR_media, media);
 }
 
 char *DriveGetName(word driveNumber, char *buffer, word bufferSize)

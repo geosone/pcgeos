@@ -317,7 +317,7 @@ hardware differ (Port32/ABI.md 13aw).
 | Video | VGA/SVGA/**VESA LFB** (from `VGAlike`, `VidCom`); `vga16.geo` (VESA 64K colors, LFB or window) in C since 2026-12-12, ctest `driver.video.vga16[.window]`, boots on 86Box (S3 ViRGE, VBE 1.2) | FB driver on `ghal_display` (SDL3/X11/fbdev) | FB driver on DIB/SDL3 | FB driver on GWVIDEO |
 | Keyboard | `Driver/Keyboard` (int 9, layouts) | driver on `ghal_input` | same | same |
 | Mouse | PS/2, serial (`Driver/Mouse`) | driver on `ghal_input` | same | same |
-| File system | **IFS/DOS** (+ MS7/LFN), IFS/GEOS | **HostFS** on `ghal_fs` | HostFS | HostFS (NSS) |
+| File system | **IFS/DOS** (+ MS7/LFN), IFS/GEOS | **HostFS** on `ghal_fs` (decided 2026-12-15: IFS/DOS is not ported; floppies are HostFS drives on DOS letters, `DiskFormat`/`DiskCopy` through DOS IOCTL, `ghal_dos_int`) | HostFS | HostFS (NSS) |
 | Serial/parallel | `Driver/Stream/Serial`, `Parallel` (C, UART/LPT through `ghal_io`, `GHAL_IRQ_HW`) | same drivers on `ghal_serial` (termios) / `ghal_parallel` (device or file), [serial]/[parallel] `deviceN`; printing also CUPS | COM API | – |
 | Sound | SoundBlaster, PC speaker (`Driver/Sound/SoundBlaster`, `Standard`, DMA `Driver/DMA/DOSReal`: C, through `ghal_io`, `GHAL_IRQ_HW`, `ghal_dos_mem_alloc`; ctest `driver.sblaster`) (+ new AC'97) | on `ghal_audio` | same | GWSOUND |
 | Power | `apm11.geo`, `apmpwr.geo` (APM 1.0), `hltpwr.geo` in C (`Driver/Power`, int 15h/53xxh through `ghal_dos_int`, HLT in real mode through `ghal_dos_call`; ctest `driver.power.apm11`, `.hltpwr`), NoPower; `hostpwr.geo` on GAPI | `hostpwr.geo` (GAPI), NoPower | NoPower | ACPI via host |

@@ -169,7 +169,7 @@ static word now = 1000;
 
 /* a click of the first button at x, y on the screen, through the input
  * manager (as a mouse driver would send it) */
-static void Click(word x, word y)
+static void __attribute__((unused)) Click(word x, word y)
 {
     ToIM(MSG_IM_PTR_CHANGE, x, y, PI_absX | PI_absY);
     TimerSleep(2);
@@ -181,7 +181,7 @@ static void Click(word x, word y)
 }
 
 /* a drag with the first button from x1, y1 to x2, y2, in steps */
-static void Drag(word x1, word y1, word x2, word y2)
+static void __attribute__((unused)) Drag(word x1, word y1, word x2, word y2)
 {
     int i;
 

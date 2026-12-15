@@ -165,7 +165,7 @@ void GrBitmapDraw(BMFrame *f, sword x, sword y)
     const CBitmap *c = GrBMComplex(bm);
     Boolean complexBM = (Boolean) ((bm->B_type & BMT_COMPLEX) != 0 ||
 				   f->hfile);
-    Boolean fill = f->fill;
+    Boolean fill = f->fill, first;
     Boolean scaled, rotated;
 
     rotated = (Boolean) ((d->GD_w->W_curTMatrix.TM_flags & TM_ROTATED) !=
@@ -233,12 +233,14 @@ void GrBitmapDraw(BMFrame *f, sword x, sword y)
 	GrBMPutBits(f, f->y);
 	return;
     }
-    for (;;) {					/* handleComplex */
+    for (first = TRUE;; first = FALSE) {		/* handleComplex */
 	sword sy = f->y;
 	word n;
 	if (f->hfile)
 	    sy = (sword) (f->y + f->hfirst);
-	else if (bm != f->bm)
+	else if (!first)			/* the callback's slices: below the
+					 * first by their CB_startScan, also
+					 * when it gives the same bitmap */
 	    sy = (sword) (f->y + GrBMComplex(bm)->CB_startScan);
 	f->args.PBA_data = GrBMSliceData(f, bm, &n);
 	if (n) {

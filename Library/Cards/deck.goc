@@ -1,0 +1,1299 @@
+/***********************************************************************
+ * deck.goc -- DeckClass (deck.asm): a pile of cards (its visual
+ * children, the top card first) with the drag of cards between piles.
+ * The game above it (game.goc) knows the other decks.
+ ***********************************************************************/
+@include "cardsInt.goh"
+
+/* the card at position n (0: the top), 0 if none */
+static optr
+NthCard(optr deck, word n)
+{
+    return @call deck::MSG_VIS_FIND_CHILD_AT_POSITION(n);
+}
+
+/* the attributes of the nth card; FALSE if there is none */
+static Boolean
+NthCardAttrs(optr deck, word n, CardAttrs *attrs)
+{
+    optr card = NthCard(deck, n);
+
+    if (!card)
+	return FALSE;
+    *attrs = @call card::MSG_CARD_GET_ATTRIBUTES();
+    return TRUE;
+}
+
+/* the drag area of the deck as left, top, right, bottom */
+static void
+DragRect(DeckInstance *d, Rectangle *r)
+{
+    r->R_left = d->DI_prevLeft;
+    r->R_top = d->DI_prevTop;
+    r->R_right = d->DI_prevLeft + d->DI_dragWidth - 1;
+    r->R_bottom = d->DI_prevTop + d->DI_dragHeight - 1;
+}
+
+/***********************************************************************
+ *		DeckSaveState / DeckRestoreState
+ ***********************************************************************/
+@extern method DeckClass, MSG_DECK_SAVE_STATE
+{
+    (void) pself;
+    ObjMarkDirty(oself);
+}
+
+@extern method DeckClass, MSG_DECK_RESTORE_STATE
+{
+    (void) pself;
+}
+
+/* the file is the game's */
+@extern method DeckClass, MSG_DECK_GET_VM_FILE
+{
+    (void) pself;
+    return @call @visParent::MSG_GAME_GET_VM_FILE();
+}
+
+/***********************************************************************
+ *		DeckAddCardFirst	MSG_DECK_ADD_CARD_FIRST
+ ***********************************************************************
+ * The card to the top card's position, as the new first child.
+ */
+@extern method DeckClass, MSG_DECK_ADD_CARD_FIRST
+{
+    @call card::MSG_VIS_SET_POSITION(pself->DI_topCardLeft,
+				     pself->DI_topCardTop);
+    @call oself::MSG_VIS_ADD_CHILD(card, CCO_FIRST | CCF_MARK_DIRTY);
+}
+
+/***********************************************************************
+ *		DeckCardDoubleClicked	MSG_DECK_CARD_DOUBLE_CLICKED
+ ***********************************************************************
+ * The top card, if it is face up, is offered to the other decks.
+ */
+@extern method DeckClass, MSG_DECK_CARD_DOUBLE_CLICKED
+{
+    if (!(pself->DI_deckAttrs & DA_IGNORE_DOUBLE_CLICKS) && card == 0) {
+	CardAttrs attrs;
+
+	if (NthCardAttrs(oself, 0, &attrs) && (attrs & CA_FACE_UP)) {
+	    @call oself::MSG_DECK_SETUP_DRAG(1, mouseX, mouseY);
+	    if (@call @visParent::MSG_GAME_BROADCAST_DOUBLE_CLICK(oself,
+								  attrs)) {
+		pself = DeckInstOf(oself);
+		pself->DI_nDragCards = 0;
+		ObjMarkDirty(oself);
+		@call oself::MSG_DECK_REPAIR_SUCCESSFUL_TRANSFER();
+	    }
+	}
+    }
+    pself = DeckInstOf(oself);
+    pself->DI_nDragCards = 0;
+    ObjMarkDirty(oself);
+}
+
+/***********************************************************************
+ *		DeckDragOrFlip		MSG_DECK_DRAG_OR_FLIP
+ ***********************************************************************
+ * A face up card is dragged, a face down one turned.
+ */
+@extern method DeckClass, MSG_DECK_DRAG_OR_FLIP
+{
+    CardAttrs attrs = 0;
+
+    NthCardAttrs(oself, card, &attrs);
+    if (attrs & CA_FACE_UP) {
+	@call oself::MSG_DECK_UP_CARD_SELECTED(pself->DI_initLeft,
+					       pself->DI_initTop, card);
+    } else {
+	@call oself::MSG_DECK_DOWN_CARD_SELECTED(card);
+    }
+}
+
+/* the game is told which card was selected, and where */
+@extern method DeckClass, MSG_DECK_CARD_SELECTED
+{
+    pself->DI_initLeft = mouseX;
+    pself->DI_initTop = mouseY;
+    ObjMarkDirty(oself);
+    @call @visParent::MSG_GAME_DECK_SELECTED(oself, card);
+}
+
+/* the top card turns over, and the game knows */
+@extern method DeckClass, MSG_CARD_FLIP_CARD
+{
+    optr top = NthCard(oself, 0);
+
+    (void) pself;
+    if (top) {
+	@call top::MSG_CARD_FLIP();
+	@call top::MSG_CARD_FADE_REDRAW();
+    }
+    @call @visParent::MSG_GAME_NOTIFY_CARD_FLIPPED();
+}
+
+/***********************************************************************
+ *		DeckCheckDragCaught	MSG_DECK_CHECK_DRAG_CAUGHT
+ ***********************************************************************
+ * Do the drag area of deck and this deck's catch bounds overlap?
+ */
+@extern method DeckClass, MSG_DECK_CHECK_DRAG_CAUGHT
+{
+    Rectangle drag, catchR;
+
+    (void) pself;
+    @call deck::MSG_DECK_GET_DRAG_BOUNDS(&drag);
+    @call oself::MSG_DECK_GET_CATCH_BOUNDS(&catchR);
+    if (catchR.R_top > drag.R_bottom || catchR.R_left > drag.R_right ||
+	drag.R_top > catchR.R_bottom || drag.R_left > catchR.R_right)
+	return FALSE;
+    return TRUE;
+}
+
+/* the nth card (0: the top) clips its bounds to the deck's */
+@extern method DeckClass, MSG_DECK_CLIP_NTH_CARD
+{
+    optr c = NthCard(oself, card);
+
+    (void) pself;
+    if (c)
+	@call c::MSG_CARD_CLIP_BOUNDS(xPos, yPos);
+}
+
+/***********************************************************************
+ *		DeckDraggableCardSelected
+ ***********************************************************************
+ * The mouse is ours, a gstate for the drag; the drag data set up and the
+ * decks that would take the cards marked.  An outline drag draws its
+ * outline, a full drag makes the card under the dragged ones full size.
+ */
+@extern method DeckClass, MSG_DECK_DRAGGABLE_CARD_SELECTED
+{
+    GStateHandle gs;
+    DragType dt;
+    CardAttrs dropAttrs;
+
+    (void) pself;
+    VisForceGrabMouse(oself);
+    gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    pself = DeckInstOf(oself);
+    pself->DI_gState = gs;
+    ObjMarkDirty(oself);
+
+    @call oself::MSG_DECK_SETUP_DRAG(card, xPos, yPos);
+    @call @visParent::MSG_GAME_MARK_ACCEPTORS(oself, 0);
+    dt = @call @visParent::MSG_GAME_GET_DRAG_TYPE();
+    if (dt == DRAG_OUTLINE) {
+	GrSetMixMode(gs, MM_INVERT);
+	GrSetLineWidth(gs, 0);
+	@call oself::MSG_DECK_DRAW_DRAG_OUTLINE();
+    } else {
+	optr c = NthCard(oself, DeckInstOf(oself)->DI_nDragCards);
+
+	if (c)
+	    @call c::MSG_CARD_MAXIMIZE();
+    }
+    dropAttrs = @call oself::MSG_DECK_GET_DROP_CARD_ATTRIBUTES();
+    @call @visParent::MSG_GAME_INVERT_ACCEPTORS(oself, dropAttrs);
+    /* the game passes the exposes to the dragger */
+    @call @visParent::MSG_GAME_REGISTER_DRAG(oself);
+}
+
+/***********************************************************************
+ *		DeckDraw	MSG_VIS_DRAW
+ ***********************************************************************
+ * The marker of an empty deck, else the cards that are not dragged, the
+ * last one first.
+ */
+@extern method DeckClass, MSG_VIS_DRAW
+{
+    (void) drawFlags;
+    if (pself->DI_nCards - pself->DI_nDragCards)
+	@call oself::MSG_DECK_DRAW_REVERSE(gstate);
+    else
+	@call oself::MSG_DECK_DRAW_MARKER(gstate);
+}
+
+/***********************************************************************
+ *		DeckDrawDragOutline	MSG_DECK_DRAW_DRAG_OUTLINE
+ ***********************************************************************
+ * The outline of the drag area (in the invert mix mode: drawn, or
+ * erased if it is there), one line more for each dragged card.
+ */
+@extern method DeckClass, MSG_DECK_DRAW_DRAG_OUTLINE
+{
+    Rectangle r;
+    word extra = pself->DI_nDragCards - 1, i;
+    word step = pself->DI_offsetFromUpCardY;
+    GStateHandle gs = pself->DI_gState;
+    sword y;
+
+    DragRect(pself, &r);
+    GrSetLineWidth(gs, (dword) 5 << 16);
+    GrDrawRect(gs, r.R_left, r.R_top, r.R_right, r.R_bottom);
+    y = r.R_top;
+    for (i = 0; i < extra; i++) {
+	y += step;
+	GrDrawHLine(gs, r.R_left, y, r.R_right);
+    }
+}
+
+/* the dragged cards (the first nDragCards) are drawn on top */
+@extern method DeckClass, MSG_DECK_DRAW_DRAGS
+{
+    word i;
+
+    for (i = 0; i < pself->DI_nDragCards; i++) {
+	optr c = NthCard(oself, i);
+
+	if (!c)
+	    break;
+	@call c::MSG_VIS_DRAW(0, gstate);
+	pself = DeckInstOf(oself);
+    }
+}
+
+/*
+ * DeckDrawMarker: the blank card of the game in the deck's marker colour
+ * and mask, where the cards would lie.
+ */
+@extern method DeckClass, MSG_DECK_DRAW_MARKER
+{
+    Rectangle r;
+
+    GrSetAreaColor(gstate, CF_INDEX, pself->DI_markerColor, 0, 0);
+    GrSetAreaMaskSys(gstate, pself->DI_markerMask);
+    GrSetMixMode(gstate, MM_COPY);
+    GrSetAreaColorMap(gstate, CMT_DITHER);
+    VisGetBounds(oself, &r);
+    @call @visParent::MSG_GAME_DRAW_BLANK_CARD(r.R_left, r.R_top, gstate);
+    GrSetAreaMaskSys(gstate, SDM_100);
+}
+
+/***********************************************************************
+ *		DeckDrawReverse		MSG_DECK_DRAW_REVERSE
+ ***********************************************************************
+ * The cards that want to be drawn, the bottom one first.
+ */
+@extern method DeckClass, MSG_DECK_DRAW_REVERSE
+{
+    word n = pself->DI_nCards;
+
+    while (n--) {
+	optr c = NthCard(oself, n);
+
+	if (c && @call c::MSG_CARD_QUERY_DRAWABLE())
+	    @call c::MSG_VIS_DRAW(0, gstate);
+    }
+}
+
+/***********************************************************************
+ *		DeckDropDrags		MSG_DECK_DROP_DRAGS
+ ***********************************************************************
+ * The game offers the dragged cards to the decks; the visual repair
+ * depends on whether one took them.
+ */
+@extern method DeckClass, MSG_DECK_DROP_DRAGS
+{
+    CardAttrs attrs = @call oself::MSG_DECK_GET_DROP_CARD_ATTRIBUTES();
+
+    (void) pself;
+    if (@call @visParent::MSG_GAME_DROPPING_DRAG_CARDS(oself, attrs))
+	@call oself::MSG_DECK_REPAIR_SUCCESSFUL_TRANSFER();
+    else
+	@call oself::MSG_DECK_REPAIR_FAILED_TRANSFER();
+}
+
+/***********************************************************************
+ *		DeckEndDrag	MSG_META_END_SELECT, MSG_META_END_MOVE_COPY
+ ***********************************************************************
+ * The button is up: the outline gone (or the area of a full drag
+ * redrawn), the hilited deck cleared, the cards dropped, the mouse and
+ * the gstate released.
+ */
+static void
+DeckEndDrag(optr oself)
+{
+    DeckInstance *pself = DeckInstOf(oself);
+    DragType dt;
+    CardAttrs dropAttrs;
+    GStateHandle gs;
+
+    if (!pself->DI_gState)
+	return;
+    dt = @call @visParent::MSG_GAME_GET_DRAG_TYPE();
+    if (dt == DRAG_OUTLINE) {
+	@call oself::MSG_DECK_DRAW_DRAG_OUTLINE();
+    } else if (pself->DI_prevLeft != pself->DI_initLeft ||
+	       pself->DI_prevTop != pself->DI_initTop) {
+	Rectangle r;
+
+	DragRect(pself, &r);
+	GrInvalRect(pself->DI_gState, r.R_left, r.R_top, r.R_right,
+		    r.R_bottom);
+    }
+    if (@call @visParent::MSG_GAME_GET_USER_MODE() == INTERMEDIATE_MODE)
+	@call @visParent::MSG_GAME_REGISTER_HILITED(0);
+    dropAttrs = @call oself::MSG_DECK_GET_DROP_CARD_ATTRIBUTES();
+    @call @visParent::MSG_GAME_INVERT_ACCEPTORS(oself, dropAttrs);
+    @call oself::MSG_DECK_DROP_DRAGS();
+    VisReleaseMouse(oself);
+    pself = DeckInstOf(oself);
+    gs = pself->DI_gState;
+    if (gs)
+	GrDestroyState(gs);
+    pself->DI_gState = 0;
+    pself->DI_nDragCards = 0;
+    ObjMarkDirty(oself);
+}
+
+@extern method DeckClass, MSG_META_END_SELECT
+{
+    (void) pself; (void) xPosition; (void) yPosition; (void) inputState;
+    DeckEndDrag(oself);
+    retVal->flags = MRF_PROCESSED;
+}
+
+@extern method DeckClass, MSG_META_END_MOVE_COPY
+{
+    (void) pself; (void) xPosition; (void) yPosition; (void) inputState;
+    DeckEndDrag(oself);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		DeckFullPtr		MSG_DECK_FULL_PTR
+ ***********************************************************************
+ * A full drag: the dragged cards move by the mouse's change, and the
+ * drag area's pixels with them.
+ */
+@extern method DeckClass, MSG_DECK_FULL_PTR
+{
+    sword dx = xPos - pself->DI_dragOffsetX - pself->DI_prevLeft;
+    sword dy = yPos - pself->DI_dragOffsetY - pself->DI_prevTop;
+    word i, n = pself->DI_nDragCards;
+    dword old;
+    sword newLeft = xPos - pself->DI_dragOffsetX;
+    sword newTop = yPos - pself->DI_dragOffsetY;
+
+    for (i = 0; i < n; i++) {
+	optr c = NthCard(oself, i);
+
+	if (!c)
+	    break;
+	@call c::MSG_CARD_MOVE_RELATIVE(dx, dy);
+    }
+    old = @call oself::MSG_DECK_UPDATE_DRAG(xPos, yPos);
+    /* the asm hands the game the old top, not the deck attributes */
+    @call @visParent::MSG_GAME_CHECK_HILITES(oself,
+					     (word) (old >> 16));
+    pself = DeckInstOf(oself);
+    GrBitBlt(pself->DI_gState, (word) old, (word) (old >> 16), newLeft,
+	     newTop, pself->DI_dragWidth, pself->DI_dragHeight, BLTM_MOVE);
+}
+
+/* the deck's own bounds are what catches a drag */
+@extern method DeckClass, MSG_DECK_GET_CATCH_BOUNDS
+{
+    (void) pself;
+    VisGetBounds(oself, retValue);
+}
+
+@extern method DeckClass, MSG_DECK_GET_DRAG_BOUNDS
+{
+    DragRect(pself, retValue);
+}
+
+/* the attributes of the card the drop is made of: the last dragged one */
+@extern method DeckClass, MSG_DECK_GET_DROP_CARD_ATTRIBUTES
+{
+    CardAttrs attrs = 0;
+
+    NthCardAttrs(oself, pself->DI_nDragCards - 1, &attrs);
+    return attrs;
+}
+
+@extern method DeckClass, MSG_DECK_GET_NTH_CARD_ATTRIBUTES
+{
+    CardAttrs attrs = 0;
+
+    (void) pself;
+    NthCardAttrs(oself, card, &attrs);
+    return attrs;
+}
+
+/***********************************************************************
+ *		DeckImplodeExplode	MSG_DECK_IMPLODE_EXPLODE
+ ***********************************************************************
+ * A failed outline drag: the outline shrinks to nothing where it was
+ * dropped and grows again from where the cards are.
+ */
+@extern method DeckClass, MSG_DECK_IMPLODE_EXPLODE
+{
+    GStateHandle gs;
+    Rectangle cur, next;
+    word count = 0;
+    sword offX, offY;
+
+    pself->DI_dragOffsetX = offX = pself->DI_prevLeft - pself->DI_initLeft;
+    pself->DI_dragOffsetY = offY = pself->DI_prevTop - pself->DI_initTop;
+    ObjMarkDirty(oself);
+    gs = pself->DI_gState;
+    DragRect(pself, &cur);
+    GrDrawRect(gs, cur.R_left, cur.R_top, cur.R_right, cur.R_bottom);
+    for (;;) {
+	next.R_left = cur.R_left + 1;
+	next.R_top = cur.R_top + 1;
+	next.R_right = cur.R_right - 1;
+	next.R_bottom = cur.R_bottom - 1;
+	if (next.R_left >= next.R_right)
+	    break;
+	count++;
+	GrDrawRect(gs, next.R_left, next.R_top, next.R_right, next.R_bottom);
+	GrDrawRect(gs, cur.R_left, cur.R_top, cur.R_right, cur.R_bottom);
+	cur = next;
+    }
+    GrDrawRect(gs, cur.R_left, cur.R_top, cur.R_right, cur.R_bottom);
+    cur.R_left -= offX;
+    cur.R_top -= offY;
+    cur.R_right -= offX;
+    cur.R_bottom -= offY;
+    GrDrawRect(gs, cur.R_left, cur.R_top, cur.R_right, cur.R_bottom);
+    while (count) {
+	next.R_left = cur.R_left - 1;
+	next.R_top = cur.R_top - 1;
+	next.R_right = cur.R_right + 1;
+	next.R_bottom = cur.R_bottom + 1;
+	count--;
+	GrDrawRect(gs, next.R_left, next.R_top, next.R_right, next.R_bottom);
+	GrDrawRect(gs, cur.R_left, cur.R_top, cur.R_right, cur.R_bottom);
+	cur = next;
+    }
+    GrDrawRect(gs, cur.R_left, cur.R_top, cur.R_right, cur.R_bottom);
+}
+
+/***********************************************************************
+ *		DeckInvalidateInit	MSG_DECK_INVALIDATE_INIT
+ ***********************************************************************
+ * The deck after the drag: the area it no longer covers redrawn, the top
+ * card (or the marker) drawn.  The deck's gstate is gone afterwards.
+ */
+@extern method DeckClass, MSG_DECK_INVALIDATE_INIT
+{
+    GStateHandle gs = pself->DI_gState;
+    optr top;
+
+    if (!gs) {
+	gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+	pself = DeckInstOf(oself);
+	pself->DI_gState = gs;
+	ObjMarkDirty(oself);
+    }
+    @call oself::MSG_DECK_CLEAN_AFTER_SHRINK(gs);
+    pself = DeckInstOf(oself);
+    top = pself->DI_nCards ? NthCard(oself, 0) : 0;
+    if (top)
+	@call top::MSG_VIS_DRAW(0, gs);
+    else
+	@call oself::MSG_VIS_INVALIDATE();
+    pself = DeckInstOf(oself);
+    gs = pself->DI_gState;
+    pself->DI_gState = 0;
+    ObjMarkDirty(oself);
+    GrDestroyState(gs);
+}
+
+/*
+ * DeckCleanAfterShrink: where the deck was larger than it is (to the
+ * right, below), the area is invalidated.
+ */
+@extern method DeckClass, MSG_DECK_CLEAN_AFTER_SHRINK
+{
+    Rectangle b;
+
+    VisGetBounds(oself, &b);
+    pself = DeckInstOf(oself);
+    if (b.R_right < pself->DI_initRight) {
+	GrInvalRect(gstate, b.R_right, b.R_top, pself->DI_initRight,
+		    pself->DI_initBottom);
+    }
+    pself = DeckInstOf(oself);
+    if (b.R_bottom < pself->DI_initBottom) {
+	GrInvalRect(gstate, b.R_left, b.R_bottom - 2, pself->DI_initRight,
+		    pself->DI_initBottom);
+    }
+}
+
+/***********************************************************************
+ *		DeckMoveAndClip		MSG_DECK_MOVE_AND_CLIP
+ ***********************************************************************
+ * Room for one more card: the top card's position moves by the offset,
+ * the deck grows by it, the top card is clipped.
+ */
+@extern method DeckClass, MSG_DECK_MOVE_AND_CLIP
+{
+    dword o = @call oself::MSG_DECK_OFFSET_TOP_LEFT();
+    word cx = (word) (o >> 16), dx = (word) o;
+
+    (void) pself;
+    @call oself::MSG_DECK_STRETCH_BOUNDS(cx, dx);
+    @call oself::MSG_DECK_CLIP_NTH_CARD(0, cx, dx);
+}
+
+/*
+ * DeckOffsetTopLeft: the top card's position moves by the up or down
+ * offset of the card that is on top (none: no offset); returns them as
+ * x:y in cx:dx (the high word x).
+ */
+@extern method DeckClass, MSG_DECK_OFFSET_TOP_LEFT
+{
+    CardAttrs attrs = 0;
+    word offX = 0, offY = 0;
+
+    if (NthCardAttrs(oself, 0, &attrs) && attrs) {
+	pself = DeckInstOf(oself);
+	if (attrs & CA_FACE_UP) {
+	    offX = pself->DI_offsetFromUpCardX;
+	    offY = pself->DI_offsetFromUpCardY;
+	} else {
+	    offX = pself->DI_offsetFromDownCardX;
+	    offY = pself->DI_offsetFromDownCardY;
+	}
+	pself->DI_topCardLeft += offX;
+	pself->DI_topCardTop += offY;
+	ObjMarkDirty(oself);
+    }
+    return ((dword) offX << 16) | offY;
+}
+
+/*
+ * DeckOutlinePtr: an outline drag: the old outline erased, the drag data
+ * updated, the new outline drawn.
+ */
+@extern method DeckClass, MSG_DECK_OUTLINE_PTR
+{
+    dword old;
+
+    (void) pself;
+    @call oself::MSG_DECK_DRAW_DRAG_OUTLINE();
+    old = @call oself::MSG_DECK_UPDATE_DRAG(xPos, yPos);
+    @call oself::MSG_DECK_DRAW_DRAG_OUTLINE();
+    @call @visParent::MSG_GAME_CHECK_HILITES(oself, (word) (old >> 16));
+}
+
+/***********************************************************************
+ *		pop / push / transfer
+ ***********************************************************************/
+@extern method DeckClass, MSG_DECK_POP_ALL_CARDS
+{
+    @call oself::MSG_DECK_POP_N_CARDS(deck, pself->DI_nCards);
+}
+
+@extern method DeckClass, MSG_DECK_POP_CARD
+{
+    (void) pself;
+    return @call oself::MSG_DECK_REMOVE_NTH_CARD(0, 0);
+}
+
+/* each of the n top cards popped and pushed to deck */
+@extern method DeckClass, MSG_DECK_POP_N_CARDS
+{
+    (void) pself;
+    while (numToPop--) {
+	optr card = @call oself::MSG_DECK_POP_CARD();
+
+	@send deck::MSG_DECK_PUSH_CARD(card);
+    }
+}
+
+/*
+ * DeckPushCard (also _NO_EFFECTS): room made, the card first in the
+ * deck, the score changed, the card drawable and drawn.
+ */
+static void
+DeckPush(optr oself, optr card)
+{
+    DeckInstance *pself;
+
+    @call oself::MSG_DECK_MOVE_AND_CLIP();
+    @call oself::MSG_DECK_ADD_CARD_FIRST(card);
+    pself = DeckInstOf(oself);
+    if (pself->DI_pushPoints)
+	@call @visParent::MSG_GAME_UPDATE_SCORE(0, pself->DI_pushPoints);
+    @send card::MSG_CARD_SET_DRAWABLE();
+    @send card::MSG_CARD_NORMAL_REDRAW();
+}
+
+@extern method DeckClass, MSG_DECK_PUSH_CARD
+{
+    (void) pself;
+    DeckPush(oself, card);
+}
+
+@extern method DeckClass, MSG_DECK_PUSH_CARD_NO_EFFECTS
+{
+    (void) pself;
+    DeckPush(oself, card);
+}
+
+@extern method DeckClass, MSG_DECK_REDRAW
+{
+    GStateHandle gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+
+    (void) pself;
+    if (gs) {
+	@call oself::MSG_VIS_DRAW(0, gs);
+	GrDestroyState(gs);
+    }
+}
+
+/*
+ * DeckRemoveNthCard: card n (0 the top) off the deck, the score changed,
+ * the top left updated; the card, 0 if there is none.
+ */
+@extern method DeckClass, MSG_DECK_REMOVE_NTH_CARD
+{
+    optr card = NthCard(oself, cardNum);
+
+    (void) zero;
+    if (!card)
+	return 0;
+    @call oself::MSG_VIS_REMOVE_CHILD(card, CCF_MARK_DIRTY);
+    pself = DeckInstOf(oself);
+    if (pself->DI_popPoints)
+	@call @visParent::MSG_GAME_UPDATE_SCORE(0, pself->DI_popPoints);
+    @call oself::MSG_DECK_UPDATE_TOPLEFT();
+    return card;
+}
+
+/* the children are counted */
+@extern method DeckClass, MSG_VIS_REMOVE_CHILD
+{
+    pself->DI_nCards--;
+    ObjMarkDirty(oself);
+    @callsuper();
+}
+
+@extern method DeckClass, MSG_VIS_ADD_CHILD
+{
+    pself->DI_nCards++;
+    ObjMarkDirty(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		DeckRepairFailedTransfer
+ ***********************************************************************
+ * The drop found no taker.  The card under the dragged ones is clipped
+ * to its offset again; if the cards moved, the game is told, and an
+ * outline drag implodes and explodes, a full drag moves the cards back
+ * (they are not drawable meanwhile, then faded in).
+ */
+static void
+CallDrags(optr oself, Message msg)
+{
+    word n = DeckInstOf(oself)->DI_nDragCards, i;
+
+    for (i = 0; i < n; i++) {
+	optr c = NthCard(oself, i);
+
+	if (!c)
+	    break;
+	switch (msg) {
+	case MSG_CARD_SET_NOT_DRAWABLE:
+	    (void) @call c::MSG_CARD_SET_NOT_DRAWABLE();
+	    break;
+	case MSG_CARD_SET_DRAWABLE:
+	    @send,forceQueue c::MSG_CARD_SET_DRAWABLE();
+	    break;
+	case MSG_CARD_FADE_REDRAW:
+	    @send,forceQueue c::MSG_CARD_FADE_REDRAW();
+	    break;
+	}
+    }
+}
+
+@extern method DeckClass, MSG_DECK_REPAIR_FAILED_TRANSFER
+{
+    CardAttrs attrs = 0;
+    word offX, offY;
+    sword moveX, moveY;
+
+    NthCardAttrs(oself, pself->DI_nDragCards, &attrs);
+    pself = DeckInstOf(oself);
+    if (attrs & CA_FACE_UP) {
+	offX = pself->DI_offsetFromUpCardX;
+	offY = pself->DI_offsetFromUpCardY;
+    } else {
+	offX = pself->DI_offsetFromDownCardX;
+	offY = pself->DI_offsetFromDownCardY;
+    }
+    @call oself::MSG_DECK_CLIP_NTH_CARD(pself->DI_nDragCards, offX, offY);
+    pself = DeckInstOf(oself);
+    moveX = pself->DI_initLeft - pself->DI_prevLeft;
+    moveY = pself->DI_initTop - pself->DI_prevTop;
+    if (moveX || moveY) {
+	DragType dt;
+
+	@call @visParent::MSG_GAME_TRANSFER_FAILED(oself);
+	dt = @call @visParent::MSG_GAME_GET_DRAG_TYPE();
+	if (dt == DRAG_OUTLINE) {
+	    if (moveX < 0)
+		moveX = -moveX;
+	    if (moveX > MINIMUM_HORIZONTAL_DISPLACEMENT ||
+		(moveY < 0 ? -moveY : moveY) >
+		MINIMUM_VERTICAL_DISPLACEMENT)
+		@call oself::MSG_DECK_IMPLODE_EXPLODE();
+	} else {
+	    word n = DeckInstOf(oself)->DI_nDragCards, i;
+
+	    /* the cards back to where they came from */
+	    for (i = 0; i < n; i++) {
+		optr c = NthCard(oself, i);
+
+		if (!c)
+		    break;
+		@call c::MSG_CARD_MOVE_RELATIVE(moveX, moveY);
+	    }
+	    CallDrags(oself, MSG_CARD_SET_NOT_DRAWABLE);
+	    CallDrags(oself, MSG_CARD_SET_DRAWABLE);
+	    CallDrags(oself, MSG_CARD_FADE_REDRAW);
+	}
+    }
+    @call @visParent::MSG_GAME_REGISTER_DRAG(0);
+}
+
+@extern method DeckClass, MSG_DECK_REPAIR_SUCCESSFUL_TRANSFER
+{
+    optr top = NthCard(oself, 0);
+
+    (void) pself;
+    if (top)
+	@call top::MSG_CARD_MAXIMIZE();
+    @call @visParent::MSG_GAME_REGISTER_DRAG(0);
+    @call oself::MSG_DECK_INVALIDATE_INIT();
+}
+
+/* the game draws the blank card, the frame and the fake blank card */
+@extern method DeckClass, MSG_DECK_REQUEST_BLANK_CARD
+{
+    (void) pself;
+    @call @visParent::MSG_GAME_DRAW_BLANK_CARD(left, top, gstate);
+}
+
+@extern method DeckClass, MSG_DECK_REQUEST_FRAME
+{
+    (void) pself;
+    @call @visParent::MSG_GAME_DRAW_FRAME(left, top, gstate);
+}
+
+@extern method DeckClass, MSG_DECK_REQUEST_FAKE_BLANK_CARD
+{
+    (void) pself;
+    @call @visParent::MSG_GAME_FAKE_BLANK_CARD(left, top, gstate);
+}
+
+@extern method DeckClass, MSG_DECK_STRETCH_BOUNDS
+{
+    dword size = @call oself::MSG_VIS_GET_SIZE();
+
+    (void) pself;
+    @call oself::MSG_VIS_SET_SIZE((word) size + incWidth,
+				  (word) (size >> 16) + incHeight);
+}
+
+/***********************************************************************
+ *		taking cards
+ ***********************************************************************/
+@extern method DeckClass, MSG_DECK_TAKE_CARDS_IF_OK
+{
+    (void) cardAttrs; (void) pself;
+    if (!@call oself::MSG_DECK_TEST_ACCEPT_CARDS(deck))
+	return FALSE;
+    @call deck::MSG_DECK_TRANSFER_DRAGGED_CARDS(oself);
+    return TRUE;
+}
+
+/* the kit of the deck, for the test, in Test4RightCard */
+static Boolean TestSuit(word kit, word dropAttrs);
+static Boolean TestRank(word kit, word dropAttrs);
+
+static Boolean
+Test4RightCard(optr oself, optr dragger, word kit)
+{
+    word dropAttrs;
+
+    if (kit & (CAC_SINGLE_CARD_ONLY << CK_CAC_OFFSET)) {
+	word n;
+
+	ObjLockObjBlock(OptrToHandle(dragger));
+	n = ((DeckInstance *) ObjDeref2(dragger))->DI_nDragCards;
+	MemUnlock(OptrToHandle(dragger));
+	if (n != 1)
+	    return FALSE;
+    }
+    dropAttrs = @call dragger::MSG_DECK_GET_DROP_CARD_ATTRIBUTES();
+    (void) oself;
+    if (!TestSuit(kit, dropAttrs))
+	return FALSE;
+    return TestRank(kit, dropAttrs);
+}
+
+@extern method DeckClass, MSG_DECK_TAKE_DOUBLE_CLICK_IF_OK
+{
+    word kit;
+
+    if (pself->DI_deckAttrs & DA_IGNORE_EXPRESS_DRAG)
+	return FALSE;
+    kit = @call oself::MSG_DECK_GET_COMPARISON_KIT();
+    if (!Test4RightCard(oself, deck, kit))
+	return FALSE;
+    @call deck::MSG_DECK_TRANSFER_DRAGGED_CARDS(oself);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		inversion
+ ***********************************************************************/
+@extern method DeckClass, MSG_DECK_INVERT
+{
+    optr top;
+
+    pself->DI_deckAttrs ^= DA_INVERTED;
+    ObjMarkDirty(oself);
+    top = pself->DI_nCards ? NthCard(oself, 0) : 0;
+    if (top)
+	@call top::MSG_CARD_INVERT();
+}
+
+@extern method DeckClass, MSG_DECK_CLEAR_INVERTED
+{
+    if (!(pself->DI_deckAttrs & DA_INVERTED))
+	return;
+    pself->DI_deckAttrs &= ~DA_INVERTED;
+    ObjMarkDirty(oself);
+    if (pself->DI_nCards) {
+	word i, n = pself->DI_nCards;
+
+	for (i = 0; i < n; i++) {
+	    optr c = NthCard(oself, i);
+
+	    if (c)
+		@send c::MSG_CARD_CLEAR_INVERTED();
+	}
+    }
+}
+
+@extern method DeckClass, MSG_DECK_INVERT_IF_ACCEPT
+{
+    if (pself->DI_deckAttrs & DA_WANTS_DRAG)
+	@call oself::MSG_DECK_INVERT();
+}
+
+@extern method DeckClass, MSG_DECK_MARK_IF_ACCEPT
+{
+    if (@call oself::MSG_DECK_TEST_RIGHT_CARD(deck))
+	pself->DI_deckAttrs |= DA_WANTS_DRAG;
+    else
+	pself->DI_deckAttrs &= ~DA_WANTS_DRAG;
+    ObjMarkDirty(oself);
+}
+
+/* would the deck take the drag, here and now, and (hilite) it */
+@extern method DeckClass, MSG_DECK_CHECK_POTENTIAL_DROP
+{
+    (void) pself;
+    if (!@call oself::MSG_DECK_TEST_ACCEPT_CARDS(deck))
+	return FALSE;
+    @call @visParent::MSG_GAME_REGISTER_HILITED(oself);
+    return TRUE;
+}
+
+@extern method DeckClass, MSG_DECK_TEST_ACCEPT_CARDS
+{
+    if (!(pself->DI_deckAttrs & DA_WANTS_DRAG))
+	return FALSE;
+    return @call oself::MSG_DECK_CHECK_DRAG_CAUGHT(deck);
+}
+
+/***********************************************************************
+ *		DeckTestRightCard	MSG_DECK_TEST_RIGHT_CARD
+ ***********************************************************************
+ * Would the card dragged by deck go on this one?  The kit (the top card
+ * and what the deck accepts) says: the suit (any, the same, the same
+ * colour, the opposite colour) and the rank (one less, one greater, the
+ * same, an absolute rank or a wild one).
+ */
+@extern method DeckClass, MSG_DECK_TEST_RIGHT_CARD
+{
+    word kit = @call oself::MSG_DECK_GET_COMPARISON_KIT();
+
+    (void) pself;
+    return Test4RightCard(oself, deck, kit);
+}
+
+static Boolean
+TestSuit(word kit, word dropAttrs)
+{
+    word sac = (kit & CAC_SAC) >> CAC_SAC_OFFSET;
+    word dropSuit = dropAttrs & CA_SUIT;
+    word topSuit = (kit >> CK_TOP_CARD_OFFSET) & CA_SUIT;
+
+    if (sac == SAC_ANY_SUIT)
+	return TRUE;
+    if (sac == SAC_SAME_SUIT)
+	return topSuit == dropSuit;
+    /* the colour: the black bit of the suit */
+    dropSuit &= CS_CLUBS << CA_SUIT_OFFSET;
+    topSuit &= CS_CLUBS << CA_SUIT_OFFSET;
+    if (sac == SAC_OPPOSITE_COLOR)
+	return topSuit != dropSuit;
+    return topSuit == dropSuit;
+}
+
+static Boolean
+TestRank(word kit, word dropAttrs)
+{
+    word rac = kit & CAC_RAC;
+    sword dropRank = (dropAttrs & CA_RANK) >> CA_RANK_OFFSET;
+    sword rank;
+
+    if (rac == (RAC_ABSOLUTE_RANK << CAC_RAC_OFFSET)) {
+	rank = (kit & CAC_RANK) >> CAC_RANK_OFFSET;
+	if (rank == CR_WILD)
+	    return TRUE;
+    } else {
+	rank = ((kit & (CA_RANK << CK_TOP_CARD_OFFSET)) >>
+		(CA_RANK_OFFSET + CK_TOP_CARD_OFFSET)) - 1;
+	if (rac != (RAC_ONE_LESS_RANK << CAC_RAC_OFFSET)) {
+	    rank++;
+	    if (rac != (RAC_EQUAL_RANK << CAC_RAC_OFFSET))
+		rank++;
+	}
+    }
+    return rank == dropRank;
+}
+
+/***********************************************************************
+ *		get rid of cards, transfer
+ ***********************************************************************/
+@extern method DeckClass, MSG_DECK_GET_RID_OF_CARDS
+{
+    word points = pself->DI_popPoints;
+
+    pself->DI_popPoints = 0;
+    ObjMarkDirty(oself);
+    @call oself::MSG_DECK_POP_ALL_CARDS(deck);
+    pself = DeckInstOf(oself);
+    pself->DI_popPoints = points;
+    ObjMarkDirty(oself);
+}
+
+@extern method DeckClass, MSG_DECK_TRANSFER_ALL_CARDS
+{
+    @call oself::MSG_DECK_TRANSFER_N_CARDS(deck, pself->DI_nCards);
+}
+
+@extern method DeckClass, MSG_DECK_TRANSFER_DRAGGED_CARDS
+{
+    word n = pself->DI_nDragCards;
+
+    @call @visParent::MSG_GAME_TRANSFERRING_CARDS();
+    @call oself::MSG_DECK_TRANSFER_N_CARDS(deck, n);
+}
+
+/*
+ * DeckTransferNCards: the n top cards to deck, the deepest first so the
+ * order stays; the game learns the donor (for the undo).
+ */
+@extern method DeckClass, MSG_DECK_TRANSFER_N_CARDS
+{
+    pself->DI_lastRecipient = deck;
+    pself->DI_lastGift = numCards;
+    ObjMarkDirty(oself);
+    @call @visParent::MSG_GAME_SET_DONOR(oself);
+    while (numCards--) {
+	optr card = @call oself::MSG_DECK_REMOVE_NTH_CARD(0, numCards);
+
+	@send deck::MSG_DECK_PUSH_CARD(card);
+    }
+}
+
+/*
+ * DeckUpdateDrag: the drag area's new left and top from the mouse; the
+ * old ones are returned (bp.ax: top.left).
+ */
+@extern method DeckClass, MSG_DECK_UPDATE_DRAG
+{
+    word oldLeft = pself->DI_prevLeft, oldTop = pself->DI_prevTop;
+
+    pself->DI_prevLeft = xPos - pself->DI_dragOffsetX;
+    pself->DI_prevTop = yPos - pself->DI_dragOffsetY;
+    ObjMarkDirty(oself);
+    return ((dword) oldTop << 16) | oldLeft;
+}
+
+/*
+ * DeckUpdateTopLeft: the top card's position is the top card's bounds,
+ * the deck's right and bottom the card's; without cards, the deck's own
+ * position and the size of a card.
+ */
+@extern method DeckClass, MSG_DECK_UPDATE_TOPLEFT
+{
+    optr top = NthCard(oself, 0);
+    Rectangle r;
+
+    if (top) {
+	VisInstance *vi;
+
+	VisGetBounds(top, &r);
+	pself = DeckInstOf(oself);
+	pself->DI_topCardLeft = r.R_left;
+	pself->DI_topCardTop = r.R_top;
+	vi = VisInstOf(oself);
+	vi->VI_bounds.R_right = r.R_right;
+	vi->VI_bounds.R_bottom = r.R_bottom;
+	ObjMarkDirty(oself);
+    } else {
+	GenReturnParams q;
+	word w = 0, h = 0;
+
+	if (CardsQueryParent(oself, VUQ_CARD_DIMENSIONS, 0, &q)) {
+	    w = q.GRP_cx;
+	    h = q.GRP_dx;
+	}
+	VisGetBounds(oself, &r);
+	pself = DeckInstOf(oself);
+	pself->DI_topCardLeft = r.R_left;
+	pself->DI_topCardTop = r.R_top;
+	ObjMarkDirty(oself);
+	@call oself::MSG_VIS_SET_SIZE(w, h);
+    }
+}
+
+/* the cards of a donor back: the deck gets numToGive from deck */
+@extern method DeckClass, MSG_DECK_RETURN_CARDS
+{
+    optr top;
+
+    (void) pself;
+    @call oself::MSG_VIS_INVALIDATE();
+    @call oself::MSG_DECK_TRANSFER_N_CARDS(deck, numToGive);
+    top = NthCard(oself, 0);
+    if (top)
+	@call top::MSG_CARD_MAXIMIZE();
+}
+
+/* the undo: the last recipient gives the cards back */
+@extern method DeckClass, MSG_DECK_RETRIEVE_CARDS
+{
+    optr recipient = pself->DI_lastRecipient;
+
+    @send recipient::MSG_DECK_RETURN_CARDS(oself, pself->DI_lastGift);
+}
+
+/***********************************************************************
+ *		DeckDownCardSelected	MSG_DECK_DOWN_CARD_SELECTED
+ ***********************************************************************
+ * A face down top card turns over; the score changes, no undo.
+ */
+@extern method DeckClass, MSG_DECK_DOWN_CARD_SELECTED
+{
+    (void) pself;
+    if (card)
+	return;
+    @call oself::MSG_CARD_FLIP_CARD();
+    @call oself::MSG_DECK_UPDATE_TOPLEFT();
+    pself = DeckInstOf(oself);
+    if (pself->DI_flipPoints)
+	@call @visParent::MSG_GAME_UPDATE_SCORE(0, pself->DI_flipPoints);
+    @call @visParent::MSG_GAME_DISABLE_UNDO();
+}
+
+/* the card dealt to the deck: face up cards fade in */
+@extern method DeckClass, MSG_DECK_GET_DEALT
+{
+    CardAttrs attrs;
+
+    (void) pself;
+    @call oself::MSG_DECK_MOVE_AND_CLIP();
+    @call oself::MSG_DECK_ADD_CARD_FIRST(card);
+    @send card::MSG_CARD_SET_DRAWABLE();
+    attrs = @call card::MSG_CARD_GET_ATTRIBUTES();
+    if (attrs & CA_FACE_UP)
+	@send card::MSG_CARD_FADE_REDRAW();
+    else
+	@send card::MSG_CARD_NORMAL_REDRAW();
+}
+
+/***********************************************************************
+ *		DeckSetupDrag		MSG_DECK_SETUP_DRAG
+ ***********************************************************************
+ * The drag area of numCards: the card size and the spreads, from the top
+ * card's position back; the mouse's offset from its corner.
+ */
+@extern method DeckClass, MSG_DECK_SETUP_DRAG
+{
+    Rectangle b;
+    GenReturnParams q;
+    word w = 0, h = 0, extra = numCards - 1;
+    sword left, top;
+
+    VisGetBounds(oself, &b);
+    pself = DeckInstOf(oself);
+    pself->DI_initRight = b.R_right;
+    pself->DI_initBottom = b.R_bottom;
+    if (CardsQueryParent(oself, VUQ_CARD_DIMENSIONS, 0, &q)) {
+	w = q.GRP_cx;
+	h = q.GRP_dx;
+    }
+    pself->DI_nDragCards = numCards;
+    pself->DI_dragWidth = w + pself->DI_offsetFromUpCardX * extra;
+    left = pself->DI_topCardLeft - pself->DI_offsetFromUpCardX * extra;
+    pself->DI_prevLeft = pself->DI_initLeft = left;
+    pself->DI_dragHeight = h + pself->DI_offsetFromUpCardY * extra;
+    top = pself->DI_topCardTop - pself->DI_offsetFromUpCardY * extra;
+    pself->DI_prevTop = pself->DI_initTop = top;
+    pself->DI_dragOffsetX = xPos - left;
+    pself->DI_dragOffsetY = yPos - top;
+    ObjMarkDirty(oself);
+}
+
+/***********************************************************************
+ *		DeckUpCardSelected	MSG_DECK_UP_CARD_SELECTED
+ ***********************************************************************
+ * A face up card was selected: the game decides, card for card from the
+ * top, how many of them are dragged.
+ */
+@extern method DeckClass, MSG_DECK_UP_CARD_SELECTED
+{
+    CardAttrs selAttrs = 0, attrs;
+    word selected, i = 0;
+
+    NthCardAttrs(oself, card, &selAttrs);
+    selected = ((card & 0xff) << 8) | (selAttrs & 0xff);
+    for (;;) {
+	if (!NthCardAttrs(oself, i, &attrs))
+	    break;
+	pself = DeckInstOf(oself);
+	if (!@call @visParent::MSG_GAME_QUERY_DRAG_CARD(
+		selected, ((i & 0xff) << 8) | (attrs & 0xff),
+		pself->DI_deckAttrs))
+	    break;
+	i++;
+    }
+    if (i)
+	@call oself::MSG_DECK_DRAGGABLE_CARD_SELECTED(i, mouseX, mouseY);
+}
+
+/***********************************************************************
+ *		DeckGetComparisonKit	MSG_DECK_GET_COMPARISON_KIT
+ ***********************************************************************
+ * The top card's attributes (the low seven bits) over the acceptance
+ * conditions of the deck for its state: face up, face down, no card.
+ */
+@extern method DeckClass, MSG_DECK_GET_COMPARISON_KIT
+{
+    CardAttrs attrs = 0;
+    word cac, top = 0;
+
+    if (NthCardAttrs(oself, 0, &attrs) && attrs) {
+	pself = DeckInstOf(oself);
+	top = attrs << CK_TOP_CARD_OFFSET;
+	cac = (attrs & CA_FACE_UP) ? pself->DI_upCardAC :
+				     pself->DI_downCardAC;
+    } else {
+	cac = pself->DI_noCardAC;
+    }
+    return (cac << CK_CAC_OFFSET) | top;
+}
+
+@extern method DeckClass, MSG_DECK_SET_POINTS
+{
+    pself->DI_pushPoints = pointsPushed;
+    pself->DI_popPoints = pointsPopped;
+    pself->DI_flipPoints = pointsFlipped;
+    ObjMarkDirty(oself);
+}
+
+@extern method DeckClass, MSG_DECK_SET_UP_SPREADS
+{
+    pself->DI_offsetFromUpCardX = xSpread;
+    pself->DI_offsetFromUpCardY = ySpread;
+    ObjMarkDirty(oself);
+}
+
+@extern method DeckClass, MSG_DECK_SET_DOWN_SPREADS
+{
+    pself->DI_offsetFromDownCardX = xSpread;
+    pself->DI_offsetFromDownCardY = ySpread;
+    ObjMarkDirty(oself);
+}
+
+@extern method DeckClass, MSG_DECK_SET_ATTRS
+{
+    pself->DI_deckAttrs = deckAttrs;
+    ObjMarkDirty(oself);
+}
+
+/* a deck moved: its top card's position too */
+@extern method DeckClass, MSG_VIS_SET_POSITION
+{
+    VisSetPosition(oself, xOrigin, yOrigin);
+    pself = DeckInstOf(oself);
+    pself->DI_topCardLeft = xOrigin;
+    pself->DI_topCardTop = yOrigin;
+    ObjMarkDirty(oself);
+}
+
+/* a new card back: the face down cards redraw their bitmaps */
+@extern method DeckClass, MSG_DECK_CHANGE_KIDS_BACKS
+{
+    word i, n = pself->DI_nCards;
+
+    for (i = 0; i < n; i++) {
+	optr c = NthCard(oself, i);
+
+	if (c)
+	    @send c::MSG_CARD_MARK_DIRTY_IF_FACE_DOWN();
+    }
+}
+
+/*
+ * DeckSprayCards: each card, the last one first, queued to draw itself
+ * into the gstate (the win animation), rotated by degrees more than the
+ * one before.
+ */
+@extern method DeckClass, MSG_DECK_SPRAY_CARDS
+{
+    word n = pself->DI_nCards;
+
+    while (n--) {
+	optr c = NthCard(oself, n);
+
+	if (!c)
+	    break;
+	@send,forceQueue c::MSG_CARD_SPRAY_DRAW(gstate, -length, degrees);
+    }
+}
+
+@extern method DeckClass, MSG_DECK_GET_N_CARDS
+{
+    return pself->DI_nCards;
+}
+
+/* the pointer: a drag in progress follows it */
+@extern method DeckClass, MSG_META_PTR
+{
+    if (pself->DI_gState) {
+	DragType dt = @call @visParent::MSG_GAME_GET_DRAG_TYPE();
+
+	if (dt == DRAG_OUTLINE)
+	    @call oself::MSG_DECK_OUTLINE_PTR(xPosition, yPosition);
+	else
+	    @call oself::MSG_DECK_FULL_PTR(xPosition, yPosition);
+    }
+    (void) inputState;
+    retVal->flags = MRF_PROCESSED;
+}

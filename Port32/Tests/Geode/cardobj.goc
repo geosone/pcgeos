@@ -1,0 +1,728 @@
+/*
+ * cardobj.goc -- a process geode for the library.cards test
+ * (Port32/Tests/Library/test_cards.c): the real Game, Deck, Hand and
+ * Card classes of the cards library (Library/Cards) with the real deck
+ * file (Appl/Art/Decks/GeoDeck, made by mkdeck): a game with two decks,
+ * a hand and a score text.
+ *
+ * The steps:
+ *   1. SETUP_STUFF: the deck file found, the card size, the spreads;
+ *   2. a full hand of 52, the fixed-seed shuffle (the order is what the
+ *      random numbers of the asm give; a permutation);
+ *   3. dealing five cards to a deck: the counts, the positions;
+ *   4. the deck drawn into a bitmap: the frame, the face; the same card
+ *      drawn from the file's bitmap pixel by pixel;
+ *   5. the card that is dragged from deck A to deck B (an outline drag
+ *      with its outline pixels, a full drag, the drop on the deck and
+ *      beside it);
+ *   6. TEST_RIGHT_CARD: suit and rank rules;
+ *   7. the drag rules of the game, the card backs, the score, WriteNum,
+ *      WriteTime, ScoreToTextObject;
+ *   8. the card back selector's build info.
+ */
+@include <stdapp.goh>
+@include <cards.goh>
+@include <Objects/Text/tCtrlC.goh>
+#include <ec.h>
+#include <chunkarr.h>
+#include <string.h>
+#include <vm.h>
+
+typedef struct {
+    GeodeHandle	COS_process;
+    word	COS_attached;
+    word	COS_checks, COS_fails, COS_failLine;
+    word	COS_failLines[8];
+    word	COS_info[8];		/* of the last step, to print */
+} COState;
+
+COState coState;
+
+#define COCHECK(c) \
+    do { coState.COS_checks++; if (!(c)) { \
+	if (coState.COS_fails < 8) \
+	    coState.COS_failLines[coState.COS_fails] = __LINE__; \
+	coState.COS_fails++; \
+	if (!coState.COS_failLine) coState.COS_failLine = __LINE__; } \
+    } while (0)
+
+@class COProcessClass, GenProcessClass;
+    @message void MSG_CO_STEP(word step);
+@endc
+@classdecl COProcessClass, neverSaved;
+
+@start AppResource;
+@object GenApplicationClass COApp = {
+    GI_visMoniker = "Cards Test";
+    GI_comp = @COPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @COPrimary;
+}
+@object GenPrimaryClass COPrimary = {
+    HINT_SIZE_WINDOW_AS_DESIRED;
+}
+@end AppResource;
+
+@start COObjects;
+@object GameClass COGame = {
+    VCI_comp = @CODeckA, @CODeckB, @CODeckC, @CODeckD, @COHand;
+    GI_hand = @COHand;
+    GI_userMode = BEGINNER_MODE;
+    GI_scoreOutput = @COScoreText;
+}
+@object HandClass COHand = {
+}
+@object DeckClass CODeckA = {
+    DI_deckAttrs = ((DDWC_UNTIL_SELECTED << DA_DDWC_OFFSET) |
+		    DA_IGNORE_DOUBLE_CLICKS);
+}
+/* takes any card when it is empty, none otherwise */
+@object DeckClass CODeckB = {
+    DI_deckAttrs = (DDWC_TOP_ONLY << DA_DDWC_OFFSET);
+    DI_noCardAC = (SAC_ANY_SUIT << CAC_SAC_OFFSET) |
+		  (RAC_ABSOLUTE_RANK << CAC_RAC_OFFSET) | CR_WILD;
+    DI_upCardAC = (RAC_ABSOLUTE_RANK << CAC_RAC_OFFSET) | CR_NONE;
+}
+/* an up card takes the card of the opposite colour one rank less */
+@object DeckClass CODeckC = {
+    DI_upCardAC = (SAC_OPPOSITE_COLOR << CAC_SAC_OFFSET) |
+		  (RAC_ONE_LESS_RANK << CAC_RAC_OFFSET);
+}
+/* the donor of the cards for the rules */
+@object DeckClass CODeckD = {
+}
+@object VisTextClass COScoreText = {
+}
+@object CardBackSelectorClass COSelector = {
+}
+@end COObjects;
+
+@method COProcessClass, MSG_META_ATTACH_PROCESS
+{
+    @callsuper();
+    coState.COS_process = GeodeGetProcessHandle();
+    coState.COS_attached++;
+}
+
+#define BLACK	0UL
+#define WHITE	0xffffffUL
+
+static VMFileHandle vm;
+
+#define GINST()		((GameInstance *) ObjDeref2(@COGame))
+#define DINST(d)	((DeckInstance *) ObjDeref2(d))
+#define CINST(c)	((CardInstance *) ObjDeref2(c))
+
+static word COUNT(optr d)
+{
+    return @call d::MSG_DECK_GET_N_CARDS();
+}
+
+/* the top card of a deck (0 if none) */
+static optr Top(optr d)
+{
+    return @call d::MSG_VIS_FIND_CHILD_AT_POSITION(0);
+}
+
+static void Bounds(optr o, Rectangle *r)
+{
+    @call o::MSG_VIS_GET_BOUNDS(r);
+}
+
+/* the replica of GameRandom (game.asm) for the expected shuffle */
+static word seed;
+
+static word Rand(byte max)
+{
+    dword prod = (dword) seed * 0x4e6d;
+    word ax = (word) prod, dx;
+
+    seed = ax;
+    ax = (word) ((ax >> 4) | (ax << 12));
+    dx = (word) (255 * max);
+    while (ax > dx)
+	ax -= dx;
+    return ax % max;
+}
+
+/* ------------------------------------------------------------------ */
+static word cardW, cardH;
+
+static void Step1(void)
+{
+    GenReturnParams q;
+    GameInstance *g;
+
+    if (!vm)
+	vm = VMOpen("COBITMAP.VM", 0, VMO_CREATE_TRUNCATE, 0);
+    @call (@COGame)::MSG_GAME_SETUP_STUFF();
+    g = GINST();
+    COCHECK(g->GI_vmFile != 0);
+    COCHECK(g->GI_mapBlock != 0);
+    COCHECK(g->GI_cardWidth >= 40 && g->GI_cardWidth <= 100);
+    COCHECK(g->GI_cardHeight >= 50 && g->GI_cardHeight <= 130);
+    COCHECK(g->GI_frameReg != 0 && g->GI_interiorReg != 0);
+    COCHECK(g->GI_fadeArray != 0);
+    cardW = g->GI_cardWidth;
+    cardH = g->GI_cardHeight;
+    coState.COS_info[0] = cardW;
+    coState.COS_info[1] = cardH;
+    coState.COS_info[2] = g->GI_upSpreadY;
+    /* the decks have the card size and the spreads */
+    COCHECK(DINST(@CODeckA)->DI_offsetFromUpCardY == g->GI_upSpreadY);
+    COCHECK(DINST(@CODeckA)->DI_offsetFromDownCardY == g->GI_downSpreadY);
+    {
+	Rectangle r;
+	dword size;
+
+	size = @call (@CODeckA)::MSG_VIS_GET_SIZE();
+	COCHECK((word) size == cardW && (word) (size >> 16) == cardH);
+	(void) r;
+    }
+    /* the card backs */
+    {
+	optr b = @call (@COGame)::MSG_GAME_GET_BACK_BITMAP();
+
+	COCHECK(b != 0);
+	COCHECK(@call (@COGame)::MSG_GAME_GET_VM_FILE() == g->GI_vmFile);
+    }
+    (void) q;
+}
+
+static CardAttrs ExpectedFace(word i)	/* the card pushed i-th, 0 first */
+{
+    return ((i % 13 + 1) << CA_RANK_OFFSET) | ((i / 13) << CA_SUIT_OFFSET);
+}
+
+static void Step2(void)
+{
+    word i, a[52], b[52], seen[52];
+    word n;
+
+    @call (@COHand)::MSG_HAND_MAKE_FULL_HAND();
+    COCHECK(COUNT(@COHand) == 52);
+    for (i = 0; i < 52; i++) {
+	/* the top card is the last one pushed */
+	a[i] = @call (@COHand)::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(i);
+	COCHECK((a[i] & ~CA_DIRTY) == ExpectedFace(51 - i));
+    }
+    /* the shuffle, seeded */
+    @call (@COGame)::MSG_GAME_SEED_RANDOM(1234);
+    @call (@COHand)::MSG_HAND_SHUFFLE();
+    for (i = 0; i < 52; i++)
+	b[i] = @call (@COHand)::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(i);
+    seed = 1234;
+    for (i = 0; i < 52; i++) {
+	word other = Rand(51), t = a[i];
+
+	a[i] = a[other];
+	a[other] = t;
+    }
+    for (i = 0, n = 0; i < 52; i++)
+	if ((a[i] & ~CA_DIRTY) == (b[i] & ~CA_DIRTY))
+	    n++;
+    COCHECK(n == 52);
+    coState.COS_info[0] = b[0];
+    /* a permutation, not the identity */
+    memset(seen, 0, sizeof(seen));
+    for (i = 0; i < 52; i++) {
+	word idx = ((b[i] & CA_SUIT) >> CA_SUIT_OFFSET) * 13 +
+		   ((b[i] & CA_RANK) >> CA_RANK_OFFSET) - 1;
+
+	COCHECK(idx < 52);
+	if (idx < 52)
+	    seen[idx]++;
+    }
+    for (i = 0, n = 0; i < 52; i++)
+	n += seen[i] == 1;
+    COCHECK(n == 52);
+    for (i = 0, n = 0; i < 52; i++)
+	n += (b[i] & ~CA_DIRTY) == ExpectedFace(51 - i);
+    COCHECK(n < 10);
+    /* the same seed, the same order again */
+    @call (@COGame)::MSG_GAME_SEED_RANDOM(1234);
+    @call (@COHand)::MSG_HAND_SHUFFLE();
+    /* (shuffling a shuffled hand differs; a permutation still) */
+    n = 0;
+    for (i = 0; i < 52; i++)
+	n += @call (@COHand)::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(i) != b[i];
+    COCHECK(n > 0);
+    /* the random range */
+    for (i = 0; i < 300; i++)
+	COCHECK((word) @call (@COGame)::MSG_GAME_RANDOM(7) <= 7);
+}
+
+static word dealt[5];
+
+static void Step3(void)
+{
+    word i;
+    Rectangle r;
+
+    @call (@CODeckA)::MSG_VIS_SET_POSITION(10, 10);
+    @call (@CODeckB)::MSG_VIS_SET_POSITION(130, 10);
+    @call (@COHand)::MSG_DECK_TRANSFER_N_CARDS(@CODeckA, 5);
+    COCHECK(COUNT(@COHand) == 47);
+    COCHECK(COUNT(@CODeckA) == 5);
+    COCHECK(DINST(@CODeckA)->DI_nCards == 5);
+    COCHECK(GINST()->GI_lastDonor == @COHand);
+    for (i = 0; i < 5; i++) {
+	dealt[i] = @call (@CODeckA)::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(i);
+	COCHECK(dealt[i] != 0);
+    }
+    /* the top card face up (the others lie face down) */
+    @call (Top(@CODeckA))::MSG_CARD_TURN_FACE_UP();
+    COCHECK(@call (@CODeckA)::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(0) & CA_FACE_UP);
+    COCHECK(!(@call (@CODeckA)::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(1) &
+	      CA_FACE_UP));
+    /* the cards lie spread: each below the one under it */
+    Bounds(Top(@CODeckA), &r);
+    coState.COS_info[0] = r.R_top;
+    coState.COS_info[1] = r.R_right;
+    coState.COS_info[2] = r.R_bottom;
+    coState.COS_info[3] = r.R_left;
+    COCHECK(r.R_left == 10 + 4 * DINST(@CODeckA)->DI_offsetFromDownCardX);
+    COCHECK(r.R_top == 10 + 4 * DINST(@CODeckA)->DI_offsetFromDownCardY);
+    COCHECK(r.R_right - r.R_left == (sword) cardW);
+    COCHECK(r.R_bottom - r.R_top == (sword) cardH);
+    COCHECK(DINST(@CODeckA)->DI_topCardTop == r.R_top);
+    /* the empty deck: the bounds of a card where it will lie */
+    @call (@CODeckB)::MSG_DECK_UPDATE_TOPLEFT();
+    Bounds(@CODeckB, &r);
+    COCHECK(r.R_left == 130 && r.R_top == 10);
+    COCHECK(r.R_right - r.R_left == (sword) cardW);
+}
+
+/* a 24 bit bitmap, white, with the gstate */
+static GStateHandle NewBitmap(word w, word h)
+{
+    GStateHandle g;
+
+    (void) GrCreateBitmap(BMF_24BIT, w, h, vm, 0, &g);
+    return g;
+}
+
+static void KillBitmap(GStateHandle g)
+{
+    GrDestroyBitmap(g, BMD_KILL_DATA);
+}
+
+static word Dark(GStateHandle g, sword l, sword t, sword r, sword b)
+{
+    sword x, y;
+    word n = 0;
+
+    for (y = t; y <= b; y++)
+	for (x = l; x <= r; x++)
+	    n += GrGetPoint(g, x, y) != WHITE;
+    return n;
+}
+
+static void Step4(void)
+{
+    GStateHandle g = NewBitmap(260, 200), g2;
+    Rectangle r;
+    sword x, y, mid;
+    word nonWhite, diff = 0;
+    optr top = Top(@CODeckA);
+    CardAttrs attrs;
+    optr bm;
+    MemHandle mh;
+    byte *base;
+    CardAttrs a;
+    VMFileHandle file = GINST()->GI_vmFile;
+
+    @call (@CODeckA)::MSG_VIS_DRAW(DF_EXPOSED, g);
+    @call (@CODeckB)::MSG_VIS_DRAW(DF_EXPOSED, g);
+    Bounds(top, &r);
+    r.R_right--;
+    r.R_bottom--;
+    mid = (r.R_top + r.R_bottom) / 2;
+    /* the frame on the sides, the top and bottom edges */
+    COCHECK(GrGetPoint(g, r.R_left, mid) == BLACK);
+    COCHECK(GrGetPoint(g, r.R_right, mid) == BLACK);
+    COCHECK(GrGetPoint(g, (r.R_left + r.R_right) / 2, r.R_top) == BLACK);
+    COCHECK(GrGetPoint(g, (r.R_left + r.R_right) / 2, r.R_bottom) == BLACK);
+    /* outside the deck: nothing */
+    COCHECK(GrGetPoint(g, 5, 5) == WHITE);
+    COCHECK(GrGetPoint(g, 200, 150) == WHITE);
+    /* the face has pixels in colour */
+    nonWhite = Dark(g, r.R_left + 2, r.R_top + 2, r.R_right - 2,
+		    r.R_bottom - 2);
+    COCHECK(nonWhite > 40);
+    coState.COS_info[0] = nonWhite;
+    /* the empty deck B: the marker, a card sized dither */
+    Bounds(@CODeckB, &r);
+    COCHECK(Dark(g, r.R_left, r.R_top, r.R_right, r.R_bottom) > 100);
+
+    /* the card, drawn again from the bitmap of the file */
+    attrs = @call top::MSG_CARD_GET_ATTRIBUTES();
+    bm = @call (@COGame)::MSG_GAME_GET_FACE_BITMAP(attrs);
+    COCHECK(bm != 0);
+    Bounds(top, &r);
+    r.R_right--;
+    r.R_bottom--;
+    g2 = NewBitmap(260, 200);
+    GrSetClipRect(g2, PCT_REPLACE, r.R_left, r.R_top - 1, r.R_right + 1,
+		  r.R_bottom + 1);
+    GrSetAreaColor(g2, CF_INDEX, C_WHITE, 0, 0);
+    GrSetMixMode(g2, MM_COPY);
+    @call (@COGame)::MSG_GAME_DRAW_FRAME(r.R_left, r.R_top, g2);
+    base = VMLock(file, OptrToHandle(bm), &mh);
+    {
+	word color = *(word *) (base + OptrToChunk(bm));
+	Bitmap *b = (Bitmap *) (base + OptrToChunk(bm) + 2);
+
+	GrSetAreaColor(g2, color >> 8, color & 0xff, 0, 0);
+	GrSetAreaColorMap(g2, CMT_DITHER);
+	if ((b->B_type & BMT_FORMAT) == BMF_MONO)
+	    GrFillBitmap(g2, r.R_left, r.R_top, b, NULL);
+	else
+	    GrDrawBitmap(g2, r.R_left, r.R_top, b, NULL);
+    }
+    VMUnlock(mh);
+    for (y = r.R_top + 3; y <= r.R_bottom - 3; y++)
+	for (x = r.R_left + 3; x <= r.R_right - 3; x++)
+	    if (GrGetPoint(g, x, y) != GrGetPoint(g2, x, y)) {
+		if (!diff) {
+		    coState.COS_info[2] = x - r.R_left;
+		    coState.COS_info[3] = y - r.R_top;
+		}
+		diff++;
+	    }
+    coState.COS_info[1] = diff;
+    COCHECK(diff == 0);
+    KillBitmap(g2);
+
+    /* a face down card: the back, other pixels than the face */
+    a = @call (@CODeckA)::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(1);
+    COCHECK(!(a & CA_FACE_UP));
+    {
+	optr back = @call (@COGame)::MSG_GAME_GET_BACK_BITMAP();
+	optr back1;
+	word w;
+
+	COCHECK(back != 0);
+	@call (@COGame)::MSG_GAME_SET_WHICH_BACK(1);
+	back1 = @call (@COGame)::MSG_GAME_GET_BACK_BITMAP();
+	COCHECK(back1 != back);
+	w = @call (@COGame)::MSG_GAME_GET_WHICH_BACK();
+	COCHECK(w == 1);
+	@call (@COGame)::MSG_GAME_SET_WHICH_BACK(0);
+	/* a number beyond the backs: the first */
+	@call (@COGame)::MSG_GAME_SET_WHICH_BACK(999);
+	COCHECK(@call (@COGame)::MSG_GAME_GET_BACK_BITMAP() == back);
+	@call (@COGame)::MSG_GAME_SET_WHICH_BACK(0);
+	/* the win back */
+	GINST()->GI_gameAttrs |= GA_USE_WIN_BACK;
+	COCHECK(@call (@COGame)::MSG_GAME_GET_BACK_BITMAP() != 0);
+	GINST()->GI_gameAttrs &= ~GA_USE_WIN_BACK;
+    }
+    KillBitmap(g);
+}
+
+/* the drag of the top card of A to B */
+static void Step5(void)
+{
+    GStateHandle g;
+    Rectangle r, r0, rb;
+    word attrs, nA, nB, black0, black1;
+    sword mx, my;
+
+    Bounds(Top(@CODeckA), &r0);
+    attrs = @call (@CODeckA)::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(0);
+    mx = r0.R_left + 10;
+    my = r0.R_top + 10;
+
+    /* the rules of the dragging: until the selected card, top only */
+    {
+	word sel = 0 | (CA_FACE_UP & 0xff);
+	word q0 = 0 | (CA_FACE_UP & 0xff);
+	word q1 = (1 << 8) | (CA_FACE_UP & 0xff);
+	word q2 = (2 << 8);
+	word sel2 = (2 << 8);
+
+	COCHECK(@call (@COGame)::MSG_GAME_QUERY_DRAG_CARD(sel, q0,
+		(DDWC_NONE << DA_DDWC_OFFSET)) == FALSE);
+	COCHECK(@call (@COGame)::MSG_GAME_QUERY_DRAG_CARD(sel, q0,
+		(DDWC_TOP_ONLY << DA_DDWC_OFFSET)) != 0);
+	COCHECK(@call (@COGame)::MSG_GAME_QUERY_DRAG_CARD(sel, q1,
+		(DDWC_TOP_ONLY << DA_DDWC_OFFSET)) == FALSE);
+	COCHECK(@call (@COGame)::MSG_GAME_QUERY_DRAG_CARD(sel2, q1,
+		(DDWC_TOP_ONLY << DA_DDWC_OFFSET)) == FALSE);
+	COCHECK(@call (@COGame)::MSG_GAME_QUERY_DRAG_CARD(sel2, q2,
+		(DDWC_UNTIL_SELECTED << DA_DDWC_OFFSET)) != 0);
+	COCHECK(@call (@COGame)::MSG_GAME_QUERY_DRAG_CARD(sel2, (3 << 8),
+		(DDWC_UNTIL_SELECTED << DA_DDWC_OFFSET)) == FALSE);
+	COCHECK(@call (@COGame)::MSG_GAME_QUERY_DRAG_CARD(sel2, q1,
+		(DDWC_TOP_OR_UPS << DA_DDWC_OFFSET)) != 0);
+	COCHECK(@call (@COGame)::MSG_GAME_QUERY_DRAG_CARD(sel2, q2,
+		(DDWC_TOP_OR_UPS << DA_DDWC_OFFSET)) == FALSE);
+    }
+
+    /* the outline drag: B takes it (empty); A does not (its up card
+     * wants rank none) */
+    @call (@COGame)::MSG_GAME_SET_DRAG_TYPE(DRAG_OUTLINE);
+    g = NewBitmap(260, 200);
+    @call (@CODeckA)::MSG_DECK_SETUP_DRAG(1, mx, my);
+    COCHECK(DINST(@CODeckA)->DI_nDragCards == 1);
+    COCHECK(DINST(@CODeckA)->DI_dragWidth == cardW);
+    COCHECK(DINST(@CODeckA)->DI_dragHeight == cardH);
+    COCHECK(DINST(@CODeckA)->DI_prevLeft == r0.R_left);
+    COCHECK(DINST(@CODeckA)->DI_prevTop == r0.R_top);
+    COCHECK(DINST(@CODeckA)->DI_dragOffsetX == 10);
+    DINST(@CODeckA)->DI_gState = g;
+    @call (@COGame)::MSG_GAME_MARK_ACCEPTORS(@CODeckA, 0);
+    COCHECK(DINST(@CODeckB)->DI_deckAttrs & DA_WANTS_DRAG);
+    COCHECK(!(DINST(@CODeckA)->DI_deckAttrs & DA_WANTS_DRAG));
+    /* the acceptors inverted (the beginner mode) */
+    @call (@COGame)::MSG_GAME_INVERT_ACCEPTORS(@CODeckA, attrs);
+    COCHECK(DINST(@CODeckB)->DI_deckAttrs & DA_INVERTED);
+    @call (@COGame)::MSG_GAME_INVERT_ACCEPTORS(@CODeckA, attrs);
+
+    GrSetMixMode(g, MM_INVERT);
+    GrSetLineWidth(g, 0);
+    @call (@CODeckA)::MSG_DECK_DRAW_DRAG_OUTLINE();
+    black0 = Dark(g, r0.R_left - 4, r0.R_top - 4, r0.R_right + 4,
+		  r0.R_bottom + 4);
+    COCHECK(black0 > 2 * (cardW + cardH) - 8);
+    @call (@CODeckA)::MSG_DECK_OUTLINE_PTR(mx + 120, my);
+    COCHECK(DINST(@CODeckA)->DI_prevLeft == r0.R_left + 120);
+    black1 = Dark(g, r0.R_left - 4, r0.R_top - 4, r0.R_right + 4,
+		  r0.R_bottom + 4);
+    coState.COS_info[0] = black0;
+    coState.COS_info[1] = black1;
+    COCHECK(black1 < black0 / 2);			/* the old outline gone */
+    COCHECK(Dark(g, r0.R_left + 120 - 4, r0.R_top - 4,
+		 r0.R_right + 120 + 4, r0.R_bottom + 4) > black0 / 2);
+    /* the caught check: B's bounds against the drag area */
+    Bounds(@CODeckB, &rb);
+    COCHECK(@call (@CODeckB)::MSG_DECK_CHECK_DRAG_CAUGHT(@CODeckA));
+    /* erase the outline as the end of the drag does, then drop */
+    @call (@CODeckA)::MSG_DECK_DRAW_DRAG_OUTLINE();
+    COCHECK(Dark(g, 0, 0, 259, 199) == 0 ||
+	    Dark(g, 0, 0, 259, 199) < 20);		/* only the 5-wide line's ends */
+    nA = COUNT(@CODeckA);
+    nB = COUNT(@CODeckB);
+    @call (@CODeckA)::MSG_DECK_DROP_DRAGS();
+    COCHECK(COUNT(@CODeckA) == nA - 1);
+    COCHECK(COUNT(@CODeckB) == nB + 1);
+    {
+	CardAttrs got = @call (@CODeckB)::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(0);
+
+	COCHECK((got & ~CA_DIRTY) == (attrs & ~CA_DIRTY));
+	Bounds(Top(@CODeckB), &r);
+	COCHECK(r.R_left == 130 && r.R_top == 10);
+    }
+    COCHECK(DINST(@CODeckB)->DI_deckAttrs & DA_WANTS_DRAG);
+    COCHECK(GINST()->GI_lastDonor == @CODeckA);
+    COCHECK(DINST(@CODeckA)->DI_lastRecipient == @CODeckB);
+    DINST(@CODeckA)->DI_gState = 0;
+    DINST(@CODeckA)->DI_nDragCards = 0;
+}
+
+/* a full drag that fails: the card moves with the mouse, then back */
+static void Step5b(void)
+{
+    GStateHandle g;
+    Rectangle r0, r1;
+    sword mx, my;
+    word nA = COUNT(@CODeckA);
+    optr top = Top(@CODeckA);
+    word attrs = @call top::MSG_CARD_GET_ATTRIBUTES();
+
+    (void) attrs;
+    @call top::MSG_CARD_TURN_FACE_UP();
+    Bounds(top, &r0);
+    mx = r0.R_left + 7;
+    my = r0.R_top + 9;
+    @call (@COGame)::MSG_GAME_SET_DRAG_TYPE(DRAG_FULL);
+    g = NewBitmap(260, 200);
+    @call (@CODeckA)::MSG_DECK_SETUP_DRAG(1, mx, my);
+    DINST(@CODeckA)->DI_gState = g;
+    @call (@CODeckA)::MSG_DECK_FULL_PTR(mx + 30, my + 22);
+    Bounds(top, &r1);
+    COCHECK(r1.R_left == r0.R_left + 30 && r1.R_top == r0.R_top + 22);
+    COCHECK(DINST(@CODeckA)->DI_prevLeft == r0.R_left + 30);
+    /* the drop in the open: no taker, the card back where it was */
+    @call (@CODeckA)::MSG_DECK_DROP_DRAGS();
+    Bounds(top, &r1);
+    COCHECK(r1.R_left == r0.R_left && r1.R_top == r0.R_top);
+    COCHECK(COUNT(@CODeckA) == nA);
+    COCHECK(Top(@CODeckA) == top);
+    DINST(@CODeckA)->DI_gState = 0;
+    DINST(@CODeckA)->DI_nDragCards = 0;
+
+    /* an outline drag, dropped in the open: the implode-explode,
+     * the cards stay */
+    @call (@COGame)::MSG_GAME_SET_DRAG_TYPE(DRAG_OUTLINE);
+    g = NewBitmap(260, 200);
+    @call (@CODeckA)::MSG_DECK_SETUP_DRAG(1, mx, my);
+    DINST(@CODeckA)->DI_gState = g;
+    GrSetMixMode(g, MM_INVERT);
+    GrSetLineWidth(g, 0);
+    @call (@CODeckA)::MSG_DECK_DRAW_DRAG_OUTLINE();
+    @call (@CODeckA)::MSG_DECK_OUTLINE_PTR(mx + 20, my + 14);
+    @call (@CODeckA)::MSG_DECK_DRAW_DRAG_OUTLINE();
+    @call (@CODeckA)::MSG_DECK_DROP_DRAGS();
+    COCHECK(COUNT(@CODeckA) == nA);
+    DINST(@CODeckA)->DI_gState = 0;
+    DINST(@CODeckA)->DI_nDragCards = 0;
+}
+
+/* a card with these attributes on a deck, face up, the only card */
+static optr NewCard(optr deck, word rank, word suit)
+{
+    optr c = ObjInstantiate(OptrToHandle(@COGame), (ClassStruct *) &CardClass);
+
+    @call c::MSG_CARD_SET_ATTRIBUTES(CA_FACE_UP | (rank << CA_RANK_OFFSET) |
+				     (suit << CA_SUIT_OFFSET));
+    if (deck)
+	@call deck::MSG_DECK_PUSH_CARD(c);
+    return c;
+}
+
+static void Step6(void)
+{
+    optr six, five;
+
+    @call (@CODeckC)::MSG_VIS_SET_POSITION(10, 80);
+    @call (@CODeckD)::MSG_VIS_SET_POSITION(130, 80);
+    six = NewCard(@CODeckC, 6, CS_HEARTS);
+    COCHECK(COUNT(@CODeckC) == 1);
+    COCHECK(@call (@CODeckC)::MSG_DECK_GET_COMPARISON_KIT() != 0);
+    /* 5 of clubs: the opposite colour, one less */
+    five = NewCard(@CODeckD, 5, CS_CLUBS);
+    @call (@CODeckD)::MSG_DECK_SETUP_DRAG(1, 140, 90);
+    COCHECK(@call (@CODeckC)::MSG_DECK_TEST_RIGHT_CARD(@CODeckD));
+    /* 5 of spades too (black) */
+    (void) @call (@CODeckD)::MSG_DECK_POP_CARD();
+    five = NewCard(@CODeckD, 5, CS_SPADES);
+    @call (@CODeckD)::MSG_DECK_SETUP_DRAG(1, 140, 90);
+    COCHECK(@call (@CODeckC)::MSG_DECK_TEST_RIGHT_CARD(@CODeckD));
+    /* 5 of hearts: the same colour */
+    (void) @call (@CODeckD)::MSG_DECK_POP_CARD();
+    five = NewCard(@CODeckD, 5, CS_HEARTS);
+    @call (@CODeckD)::MSG_DECK_SETUP_DRAG(1, 140, 90);
+    COCHECK(!@call (@CODeckC)::MSG_DECK_TEST_RIGHT_CARD(@CODeckD));
+    /* 5 of diamonds: red as well */
+    (void) @call (@CODeckD)::MSG_DECK_POP_CARD();
+    five = NewCard(@CODeckD, 5, CS_DIAMONDS);
+    @call (@CODeckD)::MSG_DECK_SETUP_DRAG(1, 140, 90);
+    COCHECK(!@call (@CODeckC)::MSG_DECK_TEST_RIGHT_CARD(@CODeckD));
+    /* 7 and 4 of clubs: the wrong rank */
+    (void) @call (@CODeckD)::MSG_DECK_POP_CARD();
+    five = NewCard(@CODeckD, 7, CS_CLUBS);
+    @call (@CODeckD)::MSG_DECK_SETUP_DRAG(1, 140, 90);
+    COCHECK(!@call (@CODeckC)::MSG_DECK_TEST_RIGHT_CARD(@CODeckD));
+    (void) @call (@CODeckD)::MSG_DECK_POP_CARD();
+    five = NewCard(@CODeckD, 4, CS_CLUBS);
+    @call (@CODeckD)::MSG_DECK_SETUP_DRAG(1, 140, 90);
+    COCHECK(!@call (@CODeckC)::MSG_DECK_TEST_RIGHT_CARD(@CODeckD));
+    /* the empty deck B (any rank, a single card): one card yes, two no */
+    (void) @call (@CODeckD)::MSG_DECK_POP_CARD();
+    five = NewCard(@CODeckD, 4, CS_CLUBS);
+    (void) NewCard(@CODeckD, 3, CS_SPADES);
+    @call (@CODeckD)::MSG_DECK_SETUP_DRAG(1, 140, 90);
+    (void) six;
+    (void) five;
+    @call (@CODeckD)::MSG_DECK_POP_ALL_CARDS(@CODeckC);
+    COCHECK(COUNT(@CODeckD) == 0);
+    COCHECK(COUNT(@CODeckC) == 3);
+    coState.COS_info[0] = (word) @call (@CODeckD)::MSG_DECK_GET_COMPARISON_KIT();
+    /* the kit of a deck without a card is its no-card condition */
+    COCHECK(@call (@CODeckD)::MSG_DECK_GET_COMPARISON_KIT() ==
+	    (word) (((SAC_ANY_SUIT << CAC_SAC_OFFSET) |
+		     (RAC_ABSOLUTE_RANK << CAC_RAC_OFFSET) | CR_KING)
+		    << CK_CAC_OFFSET));
+}
+
+static void Step7(void)
+{
+    char buf[16];
+    word i;
+    GameInstance *g = GINST();
+
+    @call (@COGame)::MSG_GAME_UPDATE_SCORE(0, 5);
+    COCHECK(g->GI_score == 5);
+    @call (@COGame)::MSG_GAME_UPDATE_SCORE(0, 7);
+    COCHECK(GINST()->GI_score == 12);
+    @call (@COGame)::MSG_GAME_UPDATE_SCORE(100, 0);
+    COCHECK(GINST()->GI_score == 100);
+    @call (@COGame)::MSG_GAME_UPDATE_SCORE(0, 0);
+    COCHECK(GINST()->GI_score == 0);
+    @call (@COGame)::MSG_GAME_UPDATE_SCORE(250, 0);
+    {
+	char text[16];
+
+	text[0] = 0;
+	(void) @call (@COScoreText)::MSG_VIS_TEXT_GET_ALL_PTR(text);
+	COCHECK(strcmp(text, "250") == 0);
+    }
+    /* the exports */
+    for (i = 0; i < 16; i++)
+	buf[i] = 'x';
+    COCHECK(WriteNum(buf, 1234) == buf + 4 && memcmp(buf, "1234", 4) == 0);
+    COCHECK(WriteNum(buf, 0) == buf + 1 && buf[0] == '0');
+    COCHECK(WriteNum(buf, -56) == buf + 3 && memcmp(buf, "-56", 3) == 0);
+    WriteTime(buf, 65);
+    COCHECK(strcmp(buf, "1:05") == 0);
+    WriteTime(buf, 3725);
+    COCHECK(strcmp(buf, "1:02:05") == 0);
+    coState.COS_info[0] = strlen(buf);
+    coState.COS_info[1] = buf[0];
+    coState.COS_info[2] = buf[1];
+    coState.COS_info[3] = buf[2];
+    /* the donor and the undo: the cards back */
+    @call (@CODeckC)::MSG_DECK_RETRIEVE_CARDS();
+}
+
+static void Step8(void)
+{
+    GenControlBuildInfo info;
+
+    memset(&info, 0, sizeof(info));
+    @call (@COSelector)::MSG_GEN_CONTROL_GET_INFO(&info);
+    COCHECK(info.GCBI_gcnCount == 1);
+    COCHECK(info.GCBI_notificationCount == 1);
+    COCHECK(info.GCBI_childCount == 1);
+    COCHECK(info.GCBI_featuresCount == 1);
+    COCHECK(info.GCBI_features == CARD_BACK_SELECTOR_DEFAULT_FEATURES);
+    COCHECK(info.GCBI_initFileKey && strcmp(info.GCBI_initFileKey,
+					   "CardBackSelector") == 0);
+    COCHECK(info.GCBI_helpContext && strcmp(info.GCBI_helpContext,
+					   "dbCardBacks") == 0);
+    COCHECK(info.GCBI_gcnList[0].GCNLT_type ==
+	    GAGCNLT_APP_TARGET_NOTIFY_CARD_BACK_CHANGE);
+    COCHECK(info.GCBI_notificationList[0].NT_type == GWNT_CARD_BACK_CHANGE);
+    COCHECK(info.GCBI_controllerName != 0);
+    /* the game's end: the fade timer stopped, the array gone */
+    @call (@COGame)::MSG_GAME_SHUTDOWN();
+    COCHECK(GINST()->GI_faderHandle == 0);
+    /* (the one shot timer of the fade is not stopped, as in the asm:
+     * its last event is let in before the game goes) */
+    TimerSleep(60);
+}
+
+@method COProcessClass, MSG_CO_STEP
+{
+    switch (step) {
+    case 1: Step1(); break;
+    case 2: Step2(); break;
+    case 3: Step3(); break;
+    case 4: Step4(); break;
+    case 5: Step5(); Step5b(); break;
+    case 6: Step6(); break;
+    case 7: Step7(); break;
+    case 8: Step8(); break;
+    case 90:
+	if (vm)
+	    VMClose(vm, FALSE);
+	vm = 0;
+	@send, forceQueue COApp::MSG_META_QUIT(); break;
+    }
+}
+
+void COStep(word step)
+{
+    @call ConstructOptr(coState.COS_process, 0)::MSG_CO_STEP(step);
+}

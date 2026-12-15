@@ -1,0 +1,33 @@
+##############################################################################
+#
+# gif32.gp -- the Gif translation library (gif.lib) in C (Port32/ABI.md):
+# the parameters of gif.gp for gpgeode.  The 16-bit build keeps gif.gp.
+# The entries are the TransRoutine numbers (TR_*, xlatLib.h); the variable
+# TransLibraryHeader (Lib/libFormat.goc) follows, which impex finds by
+# name.  ExportUI is the options UI.
+#
+##############################################################################
+name gif.lib
+longname "Gif Translator"
+tokenchars "TLGR"
+tokenid 0
+type	library, single
+entry	TransLibraryEntry
+library	geos
+library	ui
+library	ansic
+library	math
+library	impex
+library	dib
+resource ExportUI	ui-object read-only
+resource FormatStrings	lmem shared read-only
+export	TransGetImportUI
+export	TransGetExportUI
+export	TransInitImportUI
+export	TransInitExportUI
+export	TransGetImportOptions
+export	TransGetExportOptions
+export	TransImport
+export	TransExport
+export	TransGetFormat
+export	TransLibraryHeader

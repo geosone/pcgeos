@@ -16,5 +16,7 @@ add_subdirectory(Perf)
 add_subdirectory(Preferences)
 add_subdirectory(LOL)
 add_subdirectory(Saver)
+# the default card deck (the cards library's bitmaps)
+add_subdirectory(Art/Decks/GeoDeck)
 # GeoComm
 add_subdirectory(Term)

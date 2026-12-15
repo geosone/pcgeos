@@ -274,6 +274,32 @@ geos_test_program(test_sound EMBED sound stream tsnddrv
   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal ${GEOS_TESTS_SRC}/Geode)
 geos_add_test(library.sound test_sound)
 
+# the wav library (Library/Wav) on it: RIFF/WAVE files of PCM, IMA and
+# Microsoft ADPCM played into the logging DAC, WavPlayFile, WavPlayInitSound
+geos_test_program(test_wav EMBED wav sound stream tsnddrv
+  INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal ${GEOS_TESTS_SRC}/Geode)
+geos_add_test(library.wav test_wav)
+
+# the game library (Library/Game): GameContent status and ticks, HighScore
+# files, the random numbers
+geos_test_program(test_game
+                  EMBED ui motif hostvid vidmem styles text ruler color
+                        ansic math game wav sound stream gamobj berkeley
+                  INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
+                           ${GEOS_TESTS_SRC}/Geode)
+geos_add_test(library.game test_game DISPLAY)
+
+# the cards library (Library/Cards): the real Game, Deck, Hand and Card
+# with the deck file mkdeck made, shuffled, dealt, drawn, dragged
+if(TARGET embed_deck)
+  geos_test_program(test_cards
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          ansic math cards cardobj berkeley deck
+                    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
+                             ${GEOS_TESTS_SRC}/Geode)
+  geos_add_test(library.cards test_cards DISPLAY)
+endif()
+
 # the compression library (Library/Compress): buffers and files
 # compressed and decompressed, PKWARE data of another implementation,
 # two threads at once
@@ -422,3 +448,40 @@ if(_savers_embed)
                   ${_still} ${_ini})
   endforeach()
 endif()
+
+# the bitmap metafile library (Library/Trans/Graphics/Bitmap/Dib) through
+# the routines impex calls: DIB files into huge bitmaps and a huge bitmap
+# and graphics strings into DIB files, on the memory video driver
+geos_test_program(test_dib EMBED dib ui impex ansic math vidmem)
+geos_add_test(library.dib test_dib)
+
+# the Bmp translation library (Library/Trans/Graphics/Bitmap/Bmp) on the
+# Dib library and impex: BMP files into huge bitmaps and a bitmap into
+# BMP files of the formats of its export options
+geos_test_program(test_bmp EMBED bmp dib ui impex ansic math vidmem)
+geos_add_test(library.bmp test_bmp)
+
+# the Pcx translation library: PCX files into huge bitmaps, a bitmap into a
+# PCX file
+geos_test_program(test_pcx EMBED pcx dib ui impex ansic math vidmem)
+geos_add_test(library.pcx test_pcx)
+
+# the Ico translation library: icon files into huge bitmaps, a bitmap into
+# an icon file
+geos_test_program(test_ico EMBED ico dib ui impex ansic math vidmem)
+geos_add_test(library.ico test_ico)
+
+# the Clp translation library: Windows clipboard files into huge bitmaps, a
+# bitmap into a clipboard file
+geos_test_program(test_clp EMBED clp dib ui impex ansic math vidmem)
+geos_add_test(library.clp test_clp)
+
+# the Gif translation library: GIF files into huge bitmaps, a bitmap into a
+# GIF file
+geos_test_program(test_gif EMBED gif dib ui impex ansic math vidmem)
+geos_add_test(library.gif test_gif)
+
+# the Tif translation library: TIFF files into huge bitmaps, a bitmap into a
+# TIFF file
+geos_test_program(test_tif EMBED tif dib ui impex ansic math vidmem)
+geos_add_test(library.tif test_tif)

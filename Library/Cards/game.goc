@@ -1,0 +1,946 @@
+/***********************************************************************
+ * game.goc -- GameClass (game.asm): the table the decks lie on.  It
+ * owns the deck's data file, the card size, the regions of the blank
+ * card, the fade of the cards that turn up, the score, the random
+ * numbers, and it connects the decks (who takes the dragged cards).
+ * The exports VisSendToChildrenWithTest, WriteNum, WriteTime and
+ * ScoreToTextObject are here.
+ ***********************************************************************/
+@include "cardsInt.goh"
+
+/* the ticks between two steps of the fade */
+#define CARD_FADE_PERIOD	2
+
+/* the children of the game (the decks); 0 at the end */
+static optr
+GameChild(optr oself, word n)
+{
+    return @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(n);
+}
+
+/* an fptr of the deck's file (the VM block high, the offset low) */
+static optr
+FptrToOptr(dword fptr)
+{
+    return ConstructOptr((word) (fptr >> 16), (word) fptr);
+}
+
+/***********************************************************************
+ *		save, restore
+ ***********************************************************************/
+@extern method GameClass, MSG_GAME_SAVE_STATE
+{
+    word i;
+
+    (void) pself;
+    ObjMarkDirty(oself);
+    for (i = 0;; i++) {
+	optr c = GameChild(oself, i);
+
+	if (!c)
+	    break;
+	@send c::MSG_DECK_SAVE_STATE();
+    }
+    return 0;
+}
+
+@extern method GameClass, MSG_GAME_RESTORE_STATE
+{
+    word seed = TimerGetCount();
+
+    (void) pself; (void) memBlock;
+    @call oself::MSG_GAME_SEED_RANDOM(seed);
+    return seed;
+}
+
+/* the deck file and the map block of the display */
+@extern method GameClass, MSG_GAME_GET_VM_FILE
+{
+    return pself->GI_vmFile;
+}
+
+/***********************************************************************
+ *		the deck's regions
+ ***********************************************************************/
+
+/*
+ * CopyRegionToChunk: the region at reg (no bounds) as a chunk of the
+ * game's block, with its bounds before it (what GrDrawRegion takes), not
+ * saved to the state.  The chunk, and its width and height.
+ */
+static ChunkHandle
+CopyRegionToChunk(optr oself, const Region *reg, word *width, word *height)
+{
+    Rectangle b;
+    word size = GrGetPtrRegBounds(reg, &b);
+    ChunkHandle ch = LMemAlloc(OptrToHandle(oself), size + sizeof(Rectangle));
+    word *dest;
+
+    ObjSetFlags(ConstructOptr(OptrToHandle(oself), ch), OCF_IGNORE_DIRTY, 0);
+    dest = LMemDeref(ConstructOptr(OptrToHandle(oself), ch));
+    memcpy(dest, &b, sizeof(Rectangle));
+    memcpy((byte *) dest + sizeof(Rectangle), reg, size);
+    *width = b.R_right - b.R_left + 1;
+    *height = b.R_bottom - b.R_top + 1;
+    return ch;
+}
+
+/*
+ * GameFindDisplay: the resolution of the deck for the display: the entry
+ * of the directory (the map block of the file) with the display type, the
+ * last one if there is none.  *res gets it, the lock is the caller's to
+ * release (the directory's block handle in *mh).
+ */
+static const DeckResStruct *
+GameFindDisplay(optr oself, VMFileHandle file, byte displayType, MemHandle *mh)
+{
+    const DeckDirectoryStruct *dir =
+	VMLock(file, VMGetMapBlock(file), mh);
+    const DeckResStruct *res = dir->DDS_DRS;
+    word i;
+
+    (void) oself;
+    for (i = 0; i + 1 < dir->DDS_arrayLength; i++, res++) {
+	if (res->DRS_displayType == displayType)
+	    break;
+    }
+    return res;
+}
+
+/*
+ * GameGetDisplayAndFile: the display type of the application, the file
+ * of the deck and (GI_mapBlock) the map block that belongs to it.  The
+ * DeckResStruct is copied to *out.
+ */
+static void
+GameGetDisplayAndFile(optr oself, DeckResStruct *out)
+{
+    DisplayScheme scheme;
+    GameInstance *pself;
+    optr app = GeodeGetAppObject(GeodeGetProcessHandle());
+    MemHandle mh;
+    const DeckResStruct *res;
+    VMFileHandle file;
+
+    @call app::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&scheme);
+    file = CardsGetDeckFile();
+    pself = GameInstOf(oself);
+    pself->GI_displayScheme = scheme.DS_displayType;
+    pself->GI_vmFile = file;
+    res = GameFindDisplay(oself, file, scheme.DS_displayType, &mh);
+    *out = *res;
+    pself->GI_mapBlock = res->DRS_mapBlock;
+    ObjMarkDirty(oself);
+    VMUnlock(mh);
+}
+
+/*
+ * GameCopyRegions: the interior and frame regions of the map block to
+ * the game's chunks, a fresh fade array; the frame's size in *w, *h.
+ */
+static void
+GameCopyRegions(optr oself, word *w, word *h)
+{
+    GameInstance *pself = GameInstOf(oself);
+    MemHandle mh;
+    const byte *map = VMLock(pself->GI_vmFile, pself->GI_mapBlock, &mh);
+    word interior = ((const DeckMapStruct *) map)->DMS_interior;
+    word frame = ((const DeckMapStruct *) map)->DMS_frame;
+    ChunkHandle ci, cf, arr;
+    word dummyW, dummyH;
+
+    ci = CopyRegionToChunk(oself, (const Region *) (map + interior),
+			   &dummyW, &dummyH);
+    pself = GameInstOf(oself);
+    pself->GI_interiorReg = ci;
+    ObjMarkDirty(oself);
+    cf = CopyRegionToChunk(oself, (const Region *) (map + frame), w, h);
+    pself = GameInstOf(oself);
+    pself->GI_frameReg = cf;
+    ObjMarkDirty(oself);
+    VMUnlock(mh);
+    arr = ChunkArrayCreate(OptrToHandle(oself), sizeof(optr), 0,
+			   OCF_IGNORE_DIRTY);
+    pself = GameInstOf(oself);
+    pself->GI_fadeArray = arr;
+}
+
+/*
+ * GameRestoreBitmaps: the file and the regions again (a game restored
+ * from a state).
+ */
+@extern method GameClass, MSG_GAME_RESTORE_BITMAPS
+{
+    DeckResStruct res;
+    word w, h;
+
+    (void) pself;
+    GameGetDisplayAndFile(oself, &res);
+    GameCopyRegions(oself, &w, &h);
+    @call oself::MSG_GAME_SEND_CARD_BACK_NOTIFICATION();
+}
+
+/*
+ * GameSetupStuff: the random numbers seeded, the deck for this display
+ * chosen, the spreads, the font size and the card size set up; the
+ * subclass's SETUP_GEOMETRY follows with the spreads of the decks.
+ */
+@extern method GameClass, MSG_GAME_SETUP_STUFF
+{
+    DeckResStruct res;
+    word w, h;
+
+    (void) pself;
+    @call oself::MSG_GAME_SEED_RANDOM(TimerGetCount());
+    GameGetDisplayAndFile(oself, &res);
+    @call oself::MSG_GAME_SET_UP_SPREADS(res.DRS_upSpreadX, res.DRS_upSpreadY);
+    @call oself::MSG_GAME_SET_DOWN_SPREADS(res.DRS_downSpreadX,
+					   res.DRS_downSpreadY);
+    @call oself::MSG_GAME_SET_FONT_SIZE(res.DRS_fontSize);
+    GameCopyRegions(oself, &w, &h);
+    @call oself::MSG_GAME_SET_CARD_DIMENSIONS(w, h);
+    @call oself::MSG_GAME_SETUP_GEOMETRY(res.DRS_deckSpreadX,
+					 res.DRS_deckSpreadY);
+    @call oself::MSG_GAME_SEND_CARD_BACK_NOTIFICATION();
+}
+
+/* the card size, and the decks' sizes with it */
+@extern method GameClass, MSG_GAME_SET_CARD_DIMENSIONS
+{
+    word i;
+
+    pself->GI_cardWidth = cardWidth;
+    pself->GI_cardHeight = cardHeight;
+    ObjMarkDirty(oself);
+    for (i = 0;; i++) {
+	optr c = GameChild(oself, i);
+
+	if (!c)
+	    break;
+	@send c::MSG_VIS_SET_SIZE(cardWidth, cardHeight);
+    }
+}
+
+@extern method GameClass, MSG_GAME_SET_UP_SPREADS
+{
+    word i;
+
+    pself->GI_upSpreadX = xSpread;
+    pself->GI_upSpreadY = ySpread;
+    ObjMarkDirty(oself);
+    for (i = 0;; i++) {
+	optr c = GameChild(oself, i);
+
+	if (!c)
+	    break;
+	@send c::MSG_DECK_SET_UP_SPREADS(xSpread, ySpread);
+    }
+}
+
+@extern method GameClass, MSG_GAME_SET_DOWN_SPREADS
+{
+    word i;
+
+    pself->GI_downSpreadX = xSpread;
+    pself->GI_downSpreadY = ySpread;
+    ObjMarkDirty(oself);
+    for (i = 0;; i++) {
+	optr c = GameChild(oself, i);
+
+	if (!c)
+	    break;
+	@send c::MSG_DECK_SET_DOWN_SPREADS(xSpread, ySpread);
+    }
+}
+
+/***********************************************************************
+ *		the card back notification
+ ***********************************************************************/
+
+/* a sharable block, zeroed, one reference (0: no memory) */
+static MemHandle
+AllocNotifyBlock(word size)
+{
+    MemHandle h = MemAlloc(size, HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT);
+
+    if (h)
+	MemInitRefCount(h, 1);
+    return h;
+}
+
+/*
+ * UpdateController: the notification with the block (none: the status
+ * cleared) to the application's GCN list, by the process that owns the
+ * game's block (GameUpdateControllerLow).
+ */
+static void
+UpdateController(optr o, MemHandle block, word list, word type)
+{
+    EventHandle ev;
+    GCNListSendFlags flags = GCNLSF_SET_STATUS;
+    optr owner = ConstructOptr(MemOwner(OptrToHandle(o)), 0);
+
+    if (block)
+	MemIncRefCount(block);
+    else
+	flags |= GCNLSF_IGNORE_IF_STATUS_TRANSITIONING;
+    ev = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+				MANUFACTURER_ID_GEOWORKS, type, block);
+    @send owner::MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST(flags, ev, block,
+				list, MANUFACTURER_ID_GEOWORKS);
+    if (block)
+	MemDecRefCount(block);
+}
+
+@extern method GameClass, MSG_GAME_SEND_CARD_BACK_NOTIFICATION
+{
+    MemHandle h = AllocNotifyBlock(sizeof(NotifyCardBackChange));
+    NotifyCardBackChange *n;
+
+    if (!h)
+	return;
+    n = MemLock(h);
+    n->NCBC_vmFile = pself->GI_vmFile;
+    n->NCBC_mapBlock = pself->GI_mapBlock;
+    n->NCBC_cardWidth = pself->GI_cardWidth;
+    n->NCBC_cardHeight = pself->GI_cardHeight;
+    MemUnlock(h);
+    UpdateController(oself, h, GAGCNLT_APP_TARGET_NOTIFY_CARD_BACK_CHANGE,
+		     GWNT_CARD_BACK_CHANGE);
+}
+
+/***********************************************************************
+ *		the fade of the cards
+ ***********************************************************************
+ * The cards that fade in (the card is on the list from the call of
+ * FADE_REDRAW until it is at 100%) are drawn one step more every
+ * CARD_FADE_PERIOD ticks, by a one shot timer that starts again while
+ * the list is not empty.  The gstate lives as long as the list is not
+ * empty.
+ */
+@extern method GameClass, MSG_GAME_UPDATE_FADE_ARRAY
+{
+    optr arr = ConstructOptr(OptrToHandle(oself), pself->GI_fadeArray);
+    word count = ChunkArrayGetCount(arr), i, found = 0xffff;
+
+    for (i = 0; i < count; i++) {
+	optr *e = ChunkArrayElementToPtr(arr, i, NULL);
+
+	if (*e == card) {
+	    found = i;
+	    break;
+	}
+    }
+    if (found != 0xffff) {
+	if (addOrRemove == PLEASE_ADD_ME_TO_THE_ARRAY)
+	    return;
+	ChunkArrayDelete(arr, ChunkArrayElementToPtr(arr, found, NULL));
+	addOrRemove = REMOVED_FROM_THE_ARRAY;
+	@call card::MSG_CARD_CLEAR_FADING();
+    } else {
+	optr *e;
+
+	if (addOrRemove == PLEASE_REMOVE_ME_FROM_THE_ARRAY)
+	    return;
+	e = ChunkArrayAppend(arr, sizeof(optr));
+	*e = card;
+	addOrRemove = ADDED_TO_THE_ARRAY;
+    }
+    if (count > 1)
+	return;
+    if (count == 1) {
+	/* the last card left the list: no gstate any more */
+	if (addOrRemove == REMOVED_FROM_THE_ARRAY) {
+	    GStateHandle gs;
+
+	    pself = GameInstOf(oself);
+	    gs = pself->GI_gState;
+	    pself->GI_gState = 0;
+	    ObjMarkDirty(oself);
+	    if (gs)
+		GrDestroyState(gs);
+	}
+	return;
+    }
+    if (addOrRemove == ADDED_TO_THE_ARRAY) {
+	/* the first card: a gstate and the timer */
+	GStateHandle gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+	word id;
+
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, CARD_FADE_PERIOD,
+		   MSG_GAME_DISTRIBUTE_FADE, 0, &id);
+	pself = GameInstOf(oself);
+	pself->GI_gState = gs;
+	ObjMarkDirty(oself);
+    }
+}
+
+@extern method GameClass, MSG_GAME_DISTRIBUTE_FADE
+{
+    optr arr = ConstructOptr(OptrToHandle(oself), pself->GI_fadeArray);
+    GStateHandle gs = pself->GI_gState;
+    byte mask = pself->GI_incrementalFadeMask;
+    word i, n = ChunkArrayGetCount(arr);
+
+    for (i = 0; i < n; i++) {
+	optr *e = ChunkArrayElementToPtr(arr, i, NULL);
+	optr card = *e;
+
+	@send card::MSG_CARD_FADE_DRAW(gs, mask);
+    }
+    if (ChunkArrayGetCount(arr)) {
+	word id;
+
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, CARD_FADE_PERIOD,
+		   MSG_GAME_DISTRIBUTE_FADE, 0, &id);
+    }
+}
+
+@extern method GameClass, MSG_GAME_ZERO_FADE_ARRAY
+{
+    optr arr = ConstructOptr(OptrToHandle(oself), pself->GI_fadeArray);
+    word i, n = pself->GI_fadeArray ? ChunkArrayGetCount(arr) : 0;
+
+    if (n) {
+	GStateHandle gs = pself->GI_gState;
+
+	pself->GI_gState = 0;
+	if (gs)
+	    GrDestroyState(gs);
+	for (i = 0; i < n; i++) {
+	    optr *e = ChunkArrayElementToPtr(arr, i, NULL);
+	    optr card = *e;
+
+	    @send card::MSG_CARD_CLEAR_FADING();
+	}
+	ChunkArrayZero(arr);
+    }
+    pself = GameInstOf(oself);
+    (void) pself;
+    ObjMarkDirty(oself);
+}
+
+@extern method GameClass, MSG_GAME_SHUTDOWN
+{
+    (void) pself;
+    @call oself::MSG_GAME_ZERO_FADE_ARRAY();
+}
+
+/***********************************************************************
+ *		random numbers
+ ***********************************************************************/
+@extern method GameClass, MSG_GAME_SEED_RANDOM
+{
+    pself->GI_randomSeed = seed;
+    ObjMarkDirty(oself);
+}
+
+/*
+ * GameRandom: a number from 0 to randomMax (the seed times 0x4e6d, the
+ * low word rotated right by four, taken down by multiples of 255 *
+ * randomMax while it is above that, modulo randomMax).
+ */
+@extern method GameClass, MSG_GAME_RANDOM
+{
+    dword prod = (dword) pself->GI_randomSeed * 0x4e6d;
+    word ax = (word) prod, dx;
+
+    pself->GI_randomSeed = ax;
+    ObjMarkDirty(oself);
+    ax = (word) ((ax >> 4) | (ax << 12));
+    if (!randomMax)
+	return 0;
+    dx = (word) (255 * randomMax);
+    while (ax > dx)
+	ax -= dx;
+    return ax % randomMax;
+}
+
+/***********************************************************************
+ *		blank card, frame
+ ***********************************************************************/
+@extern method GameClass, MSG_GAME_DRAW_BLANK_CARD
+{
+    const Region *interior = LMemDeref(ConstructOptr(OptrToHandle(oself),
+						     pself->GI_interiorReg));
+    ChunkHandle frame = pself->GI_frameReg;
+
+    GrDrawRegion(gstate, left, top, interior, left, top);
+    GrSetAreaColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+    GrDrawRegion(gstate, left, top,
+		 LMemDeref(ConstructOptr(OptrToHandle(oself), frame)), left, top);
+}
+
+@extern method GameClass, MSG_GAME_DRAW_FRAME
+{
+    GrSetAreaColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+    GrDrawRegion(gstate, left, top,
+		 LMemDeref(ConstructOptr(OptrToHandle(oself),
+					 pself->GI_frameReg)), left, top);
+}
+
+/* a rectangle of the card's size, the area colour, with a border */
+@extern method GameClass, MSG_GAME_FAKE_BLANK_CARD
+{
+    sword right = left + pself->GI_cardWidth - 1;
+    sword bottom = top + pself->GI_cardHeight - 1;
+
+    GrFillRect(gstate, left, top, right, bottom);
+    GrSetAreaColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+    GrDrawRect(gstate, left, top, right, bottom);
+}
+
+/***********************************************************************
+ *		queries from the cards and decks
+ ***********************************************************************/
+@extern method GameClass, MSG_VIS_P32_VUP_QUERY
+{
+    (void) data1;
+    switch (queryType) {
+    case VUQ_GAME_OD:
+	retValue->GRP_cx = OptrToHandle(oself);
+	retValue->GRP_dx = OptrToChunk(oself);
+	return TRUE;
+    case VUQ_GAME_ATTRIBUTES:
+	retValue->GRP_cx = pself->GI_gameAttrs;
+	return TRUE;
+    case VUQ_INITIAL_FADE_MASK:
+	retValue->GRP_cx = pself->GI_initialFadeMask;
+	return TRUE;
+    case VUQ_CARD_BITMAP: {
+	optr bm;
+
+	if (data2 & CA_FACE_UP)
+	    bm = @call oself::MSG_GAME_GET_FACE_BITMAP((word) data2);
+	else
+	    bm = @call oself::MSG_GAME_GET_BACK_BITMAP();
+	retValue->GRP_cx = OptrToHandle(bm);
+	retValue->GRP_dx = OptrToChunk(bm);
+	return TRUE;
+    }
+    case VUQ_CARD_DIMENSIONS:
+	retValue->GRP_cx = pself->GI_cardWidth;
+	retValue->GRP_dx = pself->GI_cardHeight;
+	return TRUE;
+    }
+    return FALSE;
+}
+
+@extern method GameClass, MSG_VIS_OPEN
+{
+    pself->GI_gameAttrs &= ~GA_ICONIFIED;
+    ObjMarkDirty(oself);
+    @callsuper();
+}
+
+@extern method GameClass, MSG_VIS_CLOSE
+{
+    pself->GI_gameAttrs |= GA_ICONIFIED;
+    ObjMarkDirty(oself);
+    @call oself::MSG_GAME_ZERO_FADE_ARRAY();
+    @callsuper();
+}
+
+/* what belongs to the running program is gone in a state or document */
+@extern method GameClass, _reloc
+{
+    (void) vmRelocType;
+    if (message == MSG_META_RELOCATE) {
+	pself->GI_faderHandle = 0;
+	pself->GI_gState = 0;
+	pself->GI_vmFile = 0;
+    }
+    return @callsuper();
+}
+
+/***********************************************************************
+ *		the card back
+ ***********************************************************************/
+@extern method GameClass, MSG_GAME_CHOOSE_BACK
+{
+    word i;
+
+    pself->GI_gameAttrs &= ~GA_USE_WIN_BACK;
+    pself->GI_whichBack = whichBack;
+    ObjMarkDirty(oself);
+    for (i = 0;; i++) {
+	optr c = GameChild(oself, i);
+
+	if (!c)
+	    break;
+	@send c::MSG_DECK_CHANGE_KIDS_BACKS();
+    }
+    for (i = 0;; i++) {
+	optr c = GameChild(oself, i);
+
+	if (!c)
+	    break;
+	@send c::MSG_DECK_REDRAW();
+    }
+}
+
+@extern method GameClass, MSG_GAME_GET_WHICH_BACK
+{
+    return pself->GI_whichBack;
+}
+
+@extern method GameClass, MSG_GAME_SET_WHICH_BACK
+{
+    pself->GI_whichBack = back;
+    ObjMarkDirty(oself);
+}
+
+/* the bitmap of the back: the win back or the chosen one (0 if too large) */
+@extern method GameClass, MSG_GAME_GET_BACK_BITMAP
+{
+    MemHandle mh;
+    const DeckMapStruct *map = VMLock(pself->GI_vmFile, pself->GI_mapBlock,
+				      &mh);
+    dword fptr;
+
+    if (pself->GI_gameAttrs & GA_USE_WIN_BACK) {
+	fptr = map->DMS_winBack;
+    } else {
+	word which = pself->GI_whichBack;
+
+	if (which >= map->DMS_numBacks)
+	    which = 0;
+	fptr = map->DMS_backs[which];
+    }
+    VMUnlock(mh);
+    return FptrToOptr(fptr);
+}
+
+/* the bitmap of the face: suit * 13 + rank - 1 */
+@extern method GameClass, MSG_GAME_GET_FACE_BITMAP
+{
+    word suit = (attrs & CA_SUIT) >> CA_SUIT_OFFSET;
+    word rank = (attrs & CA_RANK) >> CA_RANK_OFFSET;
+    MemHandle mh;
+    const DeckMapStruct *map = VMLock(pself->GI_vmFile, pself->GI_mapBlock,
+				      &mh);
+    dword fptr = map->DMS_cards[suit * 13 + rank - 1];
+
+    VMUnlock(mh);
+    return FptrToOptr(fptr);
+}
+
+/***********************************************************************
+ *		fade parameters, drag type, user mode, hand
+ ***********************************************************************/
+@extern method GameClass, MSG_GAME_SET_FADE_PARAMETERS
+{
+    pself->GI_incrementalFadeMask = incMask;
+    pself->GI_initialFadeMask = initMask;
+    ObjMarkDirty(oself);
+}
+
+@extern method GameClass, MSG_GAME_GET_DRAG_TYPE
+{
+    return pself->GI_dragType;
+}
+
+@extern method GameClass, MSG_GAME_SET_DRAG_TYPE
+{
+    pself->GI_dragType = dragType;
+    ObjMarkDirty(oself);
+}
+
+@extern method GameClass, MSG_GAME_GET_USER_MODE
+{
+    return pself->GI_userMode;
+}
+
+@extern method GameClass, MSG_GAME_SET_USER_MODE
+{
+    pself->GI_userMode = userMode;
+    ObjMarkDirty(oself);
+}
+
+@extern method GameClass, MSG_GAME_HAND_SELECTED
+{
+    @call oself::MSG_GAME_DECK_SELECTED(pself->GI_hand, 0);
+}
+
+/* the transfer of the cards: the games know it if they care */
+@extern method GameClass, MSG_GAME_TRANSFERRING_CARDS
+{
+    (void) pself;
+}
+
+@extern method GameClass, MSG_GAME_TRANSFER_FAILED
+{
+    (void) pself; (void) deck;
+}
+
+/* the score is its own (a game that has a minimum score overrides) */
+@extern method GameClass, MSG_GAME_CHECK_MINIMUM_SCORE
+{
+    (void) pself;
+    return score;
+}
+
+/***********************************************************************
+ *		drawing
+ ***********************************************************************/
+@extern method GameClass, MSG_VIS_DRAW
+{
+    @callsuper();
+    pself = GameInstOf(oself);
+    if (pself->GI_dragger && (drawFlags & DF_EXPOSED))
+	@call (pself->GI_dragger)::MSG_DECK_DRAW_DRAGS(gstate);
+}
+
+/***********************************************************************
+ *		the decks
+ ***********************************************************************/
+@extern method GameClass, MSG_GAME_REGISTER_DRAG
+{
+    pself->GI_dragger = deck;
+    ObjMarkDirty(oself);
+}
+
+@extern method GameClass, MSG_GAME_DECK_SELECTED
+{
+    (void) pself;
+    @send deck::MSG_DECK_DRAG_OR_FLIP(cardNumber);
+}
+
+/* the score: set (score != 0, or a change of 0) or changed by change */
+@extern method GameClass, MSG_GAME_UPDATE_SCORE
+{
+    word newScore = score;
+    optr out;
+
+    if (!score && change)
+	newScore = pself->GI_score + change;
+    newScore = @call oself::MSG_GAME_CHECK_MINIMUM_SCORE(newScore);
+    pself = GameInstOf(oself);
+    pself->GI_score = newScore;
+    ObjMarkDirty(oself);
+    out = pself->GI_scoreOutput;
+    if (out)
+	ScoreToTextObject(out, (sword) newScore);
+}
+
+/* the first deck that says yes */
+@extern method GameClass, MSG_GAME_DROPPING_DRAG_CARDS
+{
+    word i;
+
+    (void) pself;
+    for (i = 0;; i++) {
+	optr c = GameChild(oself, i);
+
+	if (!c)
+	    break;
+	if (@call c::MSG_DECK_TAKE_CARDS_IF_OK(deck, attrs))
+	    return TRUE;
+    }
+    return FALSE;
+}
+
+@extern method GameClass, MSG_GAME_BROADCAST_DOUBLE_CLICK
+{
+    word i;
+
+    (void) pself; (void) attrs;
+    for (i = 0;; i++) {
+	optr c = GameChild(oself, i);
+
+	if (!c)
+	    break;
+	if (@call c::MSG_DECK_TAKE_DOUBLE_CLICK_IF_OK(deck))
+	    return TRUE;
+    }
+    return FALSE;
+}
+
+/* some deck would take the drag here: it is hilited, else none is */
+@extern method GameClass, MSG_GAME_CHECK_HILITES
+{
+    word i;
+
+    (void) pself; (void) attrs;
+    for (i = 0;; i++) {
+	optr c = GameChild(oself, i);
+
+	if (!c)
+	    break;
+	if (@call c::MSG_DECK_CHECK_POTENTIAL_DROP(deck))
+	    return;
+    }
+    @call oself::MSG_GAME_REGISTER_HILITED(0);
+}
+
+@extern method GameClass, MSG_GAME_INVERT_ACCEPTORS
+{
+    word i;
+
+    (void) deck; (void) attrs;
+    if (pself->GI_userMode != BEGINNER_MODE)
+	return;
+    for (i = 0;; i++) {
+	optr c = GameChild(oself, i);
+
+	if (!c)
+	    break;
+	@send c::MSG_DECK_INVERT_IF_ACCEPT();
+    }
+}
+
+@extern method GameClass, MSG_GAME_MARK_ACCEPTORS
+{
+    word i;
+
+    (void) pself; (void) attrs;
+    for (i = 0;; i++) {
+	optr c = GameChild(oself, i);
+
+	if (!c)
+	    break;
+	@send c::MSG_DECK_MARK_IF_ACCEPT(deck);
+    }
+    @call oself::MSG_GAME_UNMARK_ACCEPTORS();
+}
+
+@extern method GameClass, MSG_GAME_REGISTER_HILITED
+{
+    optr old = pself->GI_hilited;
+
+    if (OptrToChunk(old) == OptrToChunk(deck))
+	return;
+    if (deck)
+	@send deck::MSG_DECK_INVERT();
+    pself = GameInstOf(oself);
+    pself->GI_hilited = deck;
+    ObjMarkDirty(oself);
+    if (old)
+	@send,forceQueue old::MSG_DECK_CLEAR_INVERTED();
+}
+
+@extern method GameClass, MSG_GAME_COLLECT_ALL_CARDS
+{
+    optr hand = pself->GI_hand;
+    word i;
+
+    for (i = 0;; i++) {
+	optr c = GameChild(oself, i);
+
+	if (!c)
+	    break;
+	@send c::MSG_DECK_GET_RID_OF_CARDS(hand);
+    }
+    @call oself::MSG_VIS_INVALIDATE();
+}
+
+/* the donor, for the undo, and the score it had */
+@extern method GameClass, MSG_GAME_SET_DONOR
+{
+    pself->GI_lastDonor = deck;
+    pself->GI_lastScore = pself->GI_score;
+    ObjMarkDirty(oself);
+    @call oself::MSG_GAME_ENABLE_UNDO();
+}
+
+@extern method GameClass, MSG_GAME_ENABLE_UNDO
+{
+    optr t = pself->GI_undoTrigger;
+
+    if (t)
+	@send t::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+@extern method GameClass, MSG_GAME_DISABLE_UNDO
+{
+    optr t = pself->GI_undoTrigger;
+
+    if (t)
+	@send t::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/*
+ * GameQueryDragCard: does the card queryCard (attributes low, its number
+ * high) belong to the drag that starts at the selected card (the same)?
+ * By the deck's rule: none, only the top card, all down to the selected
+ * one, or the top card and all face up cards.
+ */
+@extern method GameClass, MSG_GAME_QUERY_DRAG_CARD
+{
+    byte selectedNum = selected >> 8;
+    byte queryNum = queryCard >> 8;
+    byte queryAttrs = (byte) queryCard;
+
+    (void) pself;
+    switch ((deckAttrs & DA_DDWC) >> DA_DDWC_OFFSET) {
+    case DDWC_NONE:
+	return FALSE;
+    case DDWC_TOP_ONLY:
+	return selectedNum == 0 && queryNum == 0;
+    case DDWC_UNTIL_SELECTED:
+	return queryNum <= selectedNum;
+    default:				/* DDWC_TOP_OR_UPS */
+	if (selectedNum)
+	    return (queryAttrs & CA_FACE_UP) != 0;
+	return queryNum == 0;
+    }
+}
+
+/***********************************************************************
+ *		the exports
+ ***********************************************************************/
+Boolean _pascal
+VisSendToChildrenWithTest(optr obj, Message msg, const void *params,
+			  word paramSize)
+{
+    return VisIfFlagSetCallVisChildren(obj, msg, params, paramSize,
+				       VIS_CALL_UNTIL_TRUE);
+}
+
+/* WriteNum: the number at dest ('-' first if negative), no terminator;
+ * the end */
+char * _pascal
+WriteNum(char *dest, sword value)
+{
+    char digits[8];
+    word n = 0, v;
+
+    if (value < 0) {
+	*dest++ = '-';
+	v = (word) -value;
+    } else {
+	v = value;
+    }
+    do {
+	digits[n++] = '0' + v % 10;
+	v /= 10;
+    } while (v);
+    while (n)
+	*dest++ = digits[--n];
+    return dest;
+}
+
+/* WriteTime: seconds as h:mm:ss, below an hour m:ss, in the local format */
+void _pascal
+WriteTime(char *dest, word seconds)
+{
+    TimerDateAndTime t;
+
+    memset(&t, 0, sizeof(t));
+    t.TDAT_hours = seconds / 3600;
+    seconds %= 3600;
+    t.TDAT_minutes = seconds / 60;
+    t.TDAT_seconds = seconds % 60;
+    LocalFormatDateTime(dest, t.TDAT_hours ? DTF_HMS_24HOUR : DTF_MS, &t);
+}
+
+/* ScoreToTextObject: the text of the object is the number */
+void _pascal
+ScoreToTextObject(optr textObject, sword score)
+{
+    char buf[16];
+    char *end = WriteNum(buf, score);
+
+    *end = 0;
+    @call textObject::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+}

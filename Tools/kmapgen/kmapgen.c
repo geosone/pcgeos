@@ -13,6 +13,8 @@
  *
  *	byte a, b, c	    values of the tables, in order
  *	x or y, mask EVB_Z  x | y, EV_Z
+ *	mask SS_X	    SS_X (the macro is the mask)
+ *	<1> (flags)	    1 (a record of one flag)
  *	<C_BSW x> <>	    x, 0
  *	'c' '''' '\\'	    the character's code
  *	ExtendedDef <...>   one ExtendedDef; AccentDef <<...>> one AccentDef
@@ -439,6 +441,12 @@ Value(const char *in)
 		}
 		continue;
 	    }
+	    if (k > i && strncmp(v + k, "SS_", 3) == 0) {
+		/* mask SS_X: the bit of the ShiftState record's field; the
+		 * C macro SS_X (input.h) already is that mask */
+		i = k;
+		continue;
+	    }
 	    Fail("value", v);
 	}
 	if (len > 1 && (t[len - 1] == 'h' || t[len - 1] == 'H') &&
@@ -764,7 +772,14 @@ main(int argc, char **argv)
     while (hv.count < 4) {
 	ListAdd(&hv, "0");
     }
-    if (hv.item[3][0] == '\0' || strcmp(hv.item[3], "0") == 0) {
+    if (hv.item[3][0] == '<') {
+	/* <1>: the KbdConvFlags record with its one flag set (the header's
+	 * own '>' was taken for the end of the header: "<1" or "<1>") */
+	char *in = Dup(hv.item[3] + 1, strcspn(hv.item[3] + 1, ">"));
+
+	flags = Value(in);
+	free(in);
+    } else if (hv.item[3][0] == '\0' || strcmp(hv.item[3], "0") == 0) {
 	flags = Dup("0", 1);
     } else {
 	flags = Value(hv.item[3]);

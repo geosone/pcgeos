@@ -30,6 +30,10 @@
 # is copied back over <dir> (what the program wrote).  The disk is made
 # big enough.  DOSRUN_MEM: the megabytes of the machine (default 32).
 #
+# DOSRUN_FLOPPY=<img> [DOSRUN_FLOPPY_B=<img>] (qemu-hd): raw floppy images
+# as drives A: (and B:), written by the program; check them afterwards on
+# the host (fsck.fat, mdir).
+#
 # GEOS_AUDIO goes to DOS as it is (ctest sets "null").  DOSRUN_SB16=1 (qemu
 # engines): a Sound Blaster 16 at 220h, line 5, DMA 1 and 5, and an
 # OPL2 (adlib) for its FM, with BLASTER set; their audio backend is
@@ -63,6 +67,13 @@ if [ -n "${DOSRUN_SB16:-}" ]; then
     # its FM chip: an OPL2 at 220h (base + 8, 9 as the card's) and 388h
     sb16="$sb16 -device adlib,audiodev=dosrunsnd"
 fi
+
+# floppy images as the DOS drives A: and B: (DOSRUN_FLOPPY, DOSRUN_FLOPPY_B;
+# qemu-hd): raw images the test may format and write, for DiskFormat and
+# DiskCopy.  They are the caller's files, no snapshot.
+floppy=""
+[ -z "${DOSRUN_FLOPPY:-}" ] || floppy="-drive file=$DOSRUN_FLOPPY,if=floppy,index=0,format=raw"
+[ -z "${DOSRUN_FLOPPY_B:-}" ] || floppy="$floppy -drive file=$DOSRUN_FLOPPY_B,if=floppy,index=1,format=raw"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/dosrun.XXXXXX")
 trap 'rm -rf "$work"' EXIT
@@ -174,7 +185,7 @@ qemu-hd)
     fi
     timeout "${DOSRUN_TIMEOUT:-120}" qemu-system-i386 -accel "$accel" \
         -m "${DOSRUN_MEM:-32}" -display none -monitor none -serial none \
-        -parallel none $sb16 \
+        -parallel none $sb16 $floppy \
         -drive "file=$base,if=ide,index=0,format=raw,snapshot=on" \
         -drive "file=$x,if=ide,index=1,format=raw" -boot c -no-reboot \
         -device isa-debug-exit,iobase=0xf4,iosize=0x01 \

@@ -5,9 +5,7 @@
  * (IMPORT_OPTIONS_EXIST and EXPORT_OPTIONS_EXIST FALSE): no UI, no
  * options.
  *
- * Not ported yet: GetSpecificUI and GetImportSpecificUI (the options
- * UI of a format from the library's FormatStrings, MAP_CONTROL_EXIST),
- * which a library with options needs.
+ * A library with options UI supplies those routines of its own.
  */
 #include "transCommonGlobal.h"
 
@@ -15,9 +13,13 @@
 #error "Set IMPORT_OPTIONS_EXIST and EXPORT_OPTIONS_EXIST to 1 or 0."
 #endif
 #if IMPORT_OPTIONS_EXIST || EXPORT_OPTIONS_EXIST
-#error "GetSpecificUI (options UI) has no C port yet."
+/* A library with options UI has its own TransGetImportUI and
+ * TransGetExportUI (they return the optr of its UI resource, which
+ * the asm took from the format table) and its own TransGet...Options,
+ * which read the choices of the duplicated UI. */
 #endif
 
+#if !IMPORT_OPTIONS_EXIST
 /***********************************************************************
  *		TransGetImportUI
  ***********************************************************************
@@ -50,6 +52,9 @@ TransGetImportOptions(word formatNumber, MemHandle ui)
     return 0;
 }
 
+#endif /* !IMPORT_OPTIONS_EXIST */
+
+#if !EXPORT_OPTIONS_EXIST
 /***********************************************************************
  *		TransGetExportUI
  ***********************************************************************
@@ -79,6 +84,8 @@ TransGetExportOptions(word formatNumber, MemHandle ui)
     (void) ui;
     return 0;
 }
+
+#endif /* !EXPORT_OPTIONS_EXIST */
 
 /***********************************************************************
  *		TransInitImportUI, TransInitExportUI

@@ -71,7 +71,7 @@ HISTORY
 HSI_ERROR_CODE EXPORT  HSISaveGIF      ( LPSTR, LPSTR,LPCNVOPTION );
 **/
 short          Write_Byte(BYTE);
-short       Write_Color_Map            ( int );
+static short Write_Color_Map            ( int );
 
 // global variables
 

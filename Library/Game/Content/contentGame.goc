@@ -1,0 +1,253 @@
+/*
+ * contentGame.goc -- after contentGame.asm: GameContentClass, the
+ * content of a game's view.  It keeps a gstate on the view's window
+ * (scaled to the view's size, if the game has a base size), runs the
+ * game's timer (one tick message at a time: a handler of
+ * MSG_GAME_CONTENT_TIMER_TICK calls its superclass to start the next),
+ * keeps the game's status, tells the game status controller of it
+ * (a notification block to the application's GCN list) and draws "Game
+ * Paused" or "Game Over" in the middle of the field.
+ */
+@include "gameInt.goh"
+@include "gameUI.goh"
+
+/* the text of a status: none for the states of a running game */
+static optr ID(optr o) { return o; }
+
+static optr StatusText(GameStatus status)
+{
+    switch (status) {
+    case GS_PAUSED:
+	return ID(@GamePausedText);
+    case GS_GAME_OVER:
+    case GS_STOPPED:
+	return ID(@GameOverText);
+    }
+    return NullOptr;
+}
+
+/*
+ * DisplayTextCentered: the text (a chunk of StringsUI) in the middle of
+ * the content's window: in a rounded rectangle, white with a black line.
+ */
+static void DisplayTextCentered(optr oself, GStateHandle gs, optr text)
+{
+    VisContentInstance *vc = (VisContentInstance *) ObjDerefVis(oself);
+    word w = vc->VCNI_viewWidth, h = vc->VCNI_viewHeight;
+    const char *str;
+    sword left, right, top, bottom, half;
+
+    GrSetAreaColor(gs, CF_INDEX, C_WHITE, 0, 0);
+    GrSetLineColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    GrSetLineWidth(gs, MakeWWFixed(1));
+    GrSetTextColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    MemLock(OptrToHandle(text));
+    str = LMemDeref(text);
+    half = (sword) (GrTextWidth(gs, str, 0) / 2 + HORIZ_TEXT_MARGIN);
+    left = (sword) (w / 2 - half);
+    right = (sword) (w / 2 + half);
+    top = (sword) (h / 2 - (TEXT_HEIGHT + VERT_TEXT_MARGIN));
+    bottom = (sword) (h / 2 + VERT_TEXT_MARGIN);
+    GrFillRoundRect(gs, left, top, right, bottom, 5);
+    GrDrawRoundRect(gs, left, top, right, bottom, 5);
+    GrDrawText(gs, (sword) (left + HORIZ_TEXT_MARGIN),
+	       (sword) (top + VERT_TEXT_MARGIN), str, 0);
+    MemUnlock(OptrToHandle(text));
+}
+
+static void DisplayText(optr oself, GameStatus status, GStateHandle gs)
+{
+    optr text = StatusText(status);
+
+    if (text)
+	DisplayTextCentered(oself, gs, text);
+}
+
+/*
+ * GameContentUpdateUI: tell the UI (and any other objects on the
+ * notification list) the status.
+ */
+static void GameContentUpdateUI(optr oself, GameStatus status)
+{
+    MemHandle h = GameAllocNotifyBlock(sizeof(GameStatusNotificationBlock));
+
+    if (!h)
+	return;
+    ((GameStatusNotificationBlock *) MemLock(h))->GSNB_status = status;
+    MemUnlock(h);
+    GameSendNotification(oself, h, GAGCNLT_GAME_STATUS_CHANGE,
+			 GWNT_GAME_STATUS_CHANGE);
+}
+
+/* the timer: one tick message after GCI_timerInterval */
+static void GameContentTimerStart(optr oself, GameContentInstance *pself)
+{
+    word id;
+
+    pself->GCI_timerHandle = TimerStart(TIMER_EVENT_ONE_SHOT, oself,
+					pself->GCI_timerInterval,
+					MSG_GAME_CONTENT_TIMER_TICK, 0, &id);
+    pself->GCI_timerID = id;
+}
+
+static void GameContentTimerStop(GameContentInstance *pself)
+{
+    TimerHandle t = pself->GCI_timerHandle;
+
+    pself->GCI_timerHandle = 0;
+    if (t)
+	TimerStop(t, pself->GCI_timerID);
+}
+
+/*
+ * GameContentUpdateStatus: the status has changed: the UI is told and
+ * the text drawn.
+ */
+static void GameContentUpdateStatus(optr oself)
+{
+    GameContentInstance *pself = (GameContentInstance *) ObjDerefVis(oself);
+    GameStatus status = pself->GCI_status;
+    GStateHandle gs = pself->GCI_gstate;
+
+    GameContentUpdateUI(oself, status);
+    if (gs)
+	DisplayText(oself, status, gs);
+}
+
+/*
+ * MSG_META_CONTENT_VIEW_WIN_OPENED: a gstate for the game while the view
+ * is open.
+ */
+@extern method GameContentClass, MSG_META_CONTENT_VIEW_WIN_OPENED
+{
+    Boolean minimized;
+
+    pself->GCI_gstate = GrCreateState(viewWindow);
+    minimized = pself->GCI_status == GS_MINIMIZED;
+    @callsuper();
+    /* If the game was minimized, continue it. */
+    if (minimized)
+	@call oself::MSG_GAME_CONTENT_CONTINUE_GAME();
+}
+
+/*
+ * MSG_META_CONTENT_VIEW_WIN_CLOSED: the gstate goes.  A running game is
+ * set to be in the special minimized state (paused), so it will
+ * automatically return to the running state when it is un-minimized.
+ */
+@extern method GameContentClass, MSG_META_CONTENT_VIEW_WIN_CLOSED
+{
+    GStateHandle gs;
+
+    if (pself->GCI_status == GS_RUNNING)
+	pself->GCI_status = GS_MINIMIZED;
+    gs = pself->GCI_gstate;
+    pself->GCI_gstate = 0;
+    GrDestroyState(gs);
+    @callsuper();
+}
+
+/*
+ * MSG_META_CONTENT_VIEW_SIZE_CHANGED: scale the game's gstate to the
+ * view's size, if the game has a base size.
+ */
+@extern method GameContentClass, MSG_META_CONTENT_VIEW_SIZE_CHANGED
+{
+    if (pself->GCI_baseHeight) {
+	GStateHandle gs = pself->GCI_gstate;
+	WWFixedAsDWord xs, ys;
+
+	/* clear the transformation matrix, scale by the size over the
+	 * base size */
+	GrSetDefaultTransform(gs);
+	ys = (WWFixedAsDWord) (((dword) viewHeight << 16) /
+			       pself->GCI_baseHeight);
+	xs = (WWFixedAsDWord) (((dword) viewWidth << 16) /
+			       pself->GCI_baseWidth);
+	GrApplyScale(gs, xs, ys);
+    }
+    @callsuper();
+}
+
+/*
+ * MSG_VIS_DRAW: the text, if any, then the content.
+ */
+@extern method GameContentClass, MSG_VIS_DRAW
+{
+    DisplayText(oself, pself->GCI_status, gstate);
+    @callsuper();
+}
+
+/*
+ * StartContinueCommon: start or continue a game: running, the UI told,
+ * the field redrawn, and the first timer tick queued after the redraw.
+ */
+static void StartContinueCommon(optr oself, GameContentInstance *pself)
+{
+    pself->GCI_status = GS_RUNNING;
+    GameContentUpdateUI(oself, GS_RUNNING);
+    @call oself::MSG_VIS_INVALIDATE();
+    @send, forceQueue oself::MSG_GAME_CONTENT_TIMER_TICK();
+}
+
+/*
+ * MSG_GAME_CONTENT_START_GAME: a new game.
+ */
+@extern method GameContentClass, MSG_GAME_CONTENT_START_GAME
+{
+    GameContentTimerStop(pself);
+    StartContinueCommon(oself, pself);
+}
+
+@extern method GameContentClass, MSG_GAME_CONTENT_PAUSE_GAME
+{
+    pself->GCI_status = GS_PAUSED;
+    GameContentTimerStop(pself);
+    GameContentUpdateStatus(oself);
+}
+
+@extern method GameContentClass, MSG_GAME_CONTENT_ABORT_GAME
+{
+    pself->GCI_status = GS_STOPPED;
+    GameContentTimerStop(pself);
+    GameContentUpdateStatus(oself);
+}
+
+/*
+ * MSG_GAME_CONTENT_CONTINUE_GAME: continue a paused (or minimized) game;
+ * nothing for another.
+ */
+@extern method GameContentClass, MSG_GAME_CONTENT_CONTINUE_GAME
+{
+    if (pself->GCI_status != GS_MINIMIZED && pself->GCI_status != GS_PAUSED)
+	return;
+    pself->GCI_status = GS_RUNNING;
+    GameContentTimerStart(oself, pself);
+    GameContentUpdateStatus(oself);
+    pself = (GameContentInstance *) ObjDerefVis(oself);
+    StartContinueCommon(oself, pself);
+}
+
+@extern method GameContentClass, MSG_GAME_CONTENT_GAME_OVER
+{
+    pself->GCI_status = GS_GAME_OVER;
+    GameContentTimerStop(pself);
+    GameContentUpdateStatus(oself);
+}
+
+@extern method GameContentClass, MSG_VIS_OPEN
+{
+    GameContentUpdateUI(oself, pself->GCI_status);
+    @callsuper();
+}
+
+/*
+ * MSG_GAME_CONTENT_TIMER_TICK: each time the timer ticks: while the game
+ * runs, another timer is set up (a subclass moves the game and calls its
+ * superclass).
+ */
+@extern method GameContentClass, MSG_GAME_CONTENT_TIMER_TICK
+{
+    if (pself->GCI_status == GS_RUNNING)
+	GameContentTimerStart(oself, pself);
+}

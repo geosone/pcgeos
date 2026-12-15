@@ -13,6 +13,7 @@
 #   GEOS_PAPERGEN, GEOS_ASMCHARS2C, GEOS_EPSFONTS2C, GEOS_KMAPGEN,
 #   GEOS_LOCALGEN, GEOS_PSDEVINFO2C, GEOS_DMDEVINFO2C, GEOS_SBIGEN
 #                   the generators (Tools/<name>), the same
+#   GEOS_MKDECK     mkdeck (Tools/mkdeck): the card deck file
 #   GEOS_CVTPCX     cvtpcx (Tools/misc/cvtpcx), the same: PCX pictures
 #                   to monikers (GeosCvtpcx.cmake)
 #
@@ -36,7 +37,7 @@ set(GEOS_UICPP ${_tools_dir}/uicpp/uicpp CACHE INTERNAL
 set(_tool_files ${GEOS_GOC} ${GEOS_UIC} ${GEOS_UICPP})
 foreach(_tool gpres gpgeode kexports symtabgen papergen asmchars2c
               epsfonts2c kmapgen localgen psdevinfo2c dmdevinfo2c sbigen
-              cvtpcx)
+              cvtpcx mkdeck)
   string(TOUPPER ${_tool} _var)
   set(_dir ${_tool})
   if(_tool STREQUAL "gpgeode")

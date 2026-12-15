@@ -1,0 +1,523 @@
+/*
+ * card.goc -- after card.asm: the handlers of CardClass, one playing
+ * card: its attributes (rank, suit, face up, fading, inverted), the
+ * drawing from the deck's bitmaps in the deck's VM file, the fade and
+ * the mouse.  It asks its deck (its parent) for the frame and the VM
+ * file, and the game (up the visual tree) for the bitmap of its
+ * attributes.
+ */
+@include "cardsInt.goh"
+
+Boolean
+CardsQueryParent(optr oself, word query, dword data2, GenReturnParams *ret)
+{
+    return @call @visParent::MSG_VIS_P32_VUP_QUERY(ret, query, 0, data2);
+}
+
+/***********************************************************************
+ *		CardGetVMFile	MSG_CARD_GET_VM_FILE
+ ***********************************************************************
+ * The deck knows the file.
+ */
+@extern method CardClass, MSG_CARD_GET_VM_FILE
+{
+    (void) pself;
+    return @call @visParent::MSG_DECK_GET_VM_FILE();
+}
+
+/***********************************************************************
+ *		CardClearFading		MSG_CARD_CLEAR_FADING
+ ***********************************************************************/
+@extern method CardClass, MSG_CARD_CLEAR_FADING
+{
+    pself->CI_cardAttrs &= ~CA_FADING;
+    ObjMarkDirty(oself);
+}
+
+/***********************************************************************
+ *		CardClearInverted	MSG_CARD_CLEAR_INVERTED
+ ***********************************************************************/
+@extern method CardClass, MSG_CARD_CLEAR_INVERTED
+{
+    if (pself->CI_cardAttrs & CA_INVERTED) {
+	@call oself::MSG_CARD_INVERT();
+    }
+}
+
+/***********************************************************************
+ *		CardClipBounds		MSG_CARD_CLIP_BOUNDS
+ ***********************************************************************
+ * Make the card x wide and y high, but only in the direction in which
+ * the other one is 0: a card that is covered by a following card to its
+ * right shows only its left part, one below shows only its top.
+ */
+@extern method CardClass, MSG_CARD_CLIP_BOUNDS
+{
+    SizeAsDWord size = @call oself::MSG_VIS_GET_SIZE();
+    word w = DWORD_WIDTH(size), h = DWORD_HEIGHT(size);
+
+    (void) pself;
+    if (x == 0) {
+	h = y;
+    }
+    if (y == 0) {
+	w = x;
+    }
+    @call oself::MSG_VIS_SET_SIZE(w, h);
+}
+
+/*
+ * DrawCardBitmap: the bitmap (a VM block of the deck's file, the offset
+ * in it) at left, top: its color first, filled if mono, else drawn.
+ */
+static void
+DrawCardBitmap(VMFileHandle file, optr bitmap, GStateHandle gs, sword left,
+	       sword top)
+{
+    MemHandle mh;
+    byte *base = VMLock(file, OptrToHandle(bitmap), &mh);
+    CardBitmapBlock *b = (CardBitmapBlock *) (base + OptrToChunk(bitmap));
+
+    GrSetAreaColor(gs, b->CBB_color >> 8, b->CBB_color & 0xff, 0, 0);
+    GrSetAreaColorMap(gs, CMT_DITHER);
+    if ((b->CBB_bitmap.B_type & BMT_FORMAT) == BMF_MONO) {
+	GrFillBitmap(gs, left, top, &b->CBB_bitmap, NULL);
+    } else {
+	GrDrawBitmap(gs, left, top, &b->CBB_bitmap, NULL);
+    }
+    VMUnlock(mh);
+}
+
+/***********************************************************************
+ *		CardDraw		MSG_VIS_DRAW
+ ***********************************************************************
+ * The frame (or the blank card, for a mono bitmap) from the deck, then
+ * the bitmap; inverted if the card is.  The clip is the card's bounds.
+ */
+@extern method CardClass, MSG_VIS_DRAW
+{
+    (void) drawFlags;
+    VisInstance *vi;
+    sword left, top, right, bottom;
+    VMFileHandle file;
+
+    if (pself->CI_cardAttrs & CA_DIRTY) {
+	@call oself::MSG_CARD_SET_BITMAP();
+    }
+    vi = VisInstOf(oself);
+    left = vi->VI_bounds.R_left;
+    top = vi->VI_bounds.R_top;
+    right = vi->VI_bounds.R_right;
+    bottom = vi->VI_bounds.R_bottom;
+
+    /* the top bound one up: "I don't understand the path code, and it
+     * seems to work" */
+    GrSetClipRect(gstate, PCT_REPLACE, left, top - 1, right, bottom);
+    GrSetAreaColor(gstate, CF_INDEX, C_WHITE, 0, 0);
+    GrSetMixMode(gstate, MM_COPY);
+
+    pself = CardInstOf(oself);
+    if (pself->CI_cardAttrs & CA_MONO_BITMAP) {
+	@call @visParent::MSG_DECK_REQUEST_BLANK_CARD(left, top, gstate);
+    } else {
+	@call @visParent::MSG_DECK_REQUEST_FRAME(left, top, gstate);
+    }
+    file = @call oself::MSG_CARD_GET_VM_FILE();
+    pself = CardInstOf(oself);
+    DrawCardBitmap(file, pself->CI_bitmap, gstate, left, top);
+
+    if (CardInstOf(oself)->CI_cardAttrs & CA_INVERTED) {
+	Rectangle r;
+
+	GrSetMixMode(gstate, MM_INVERT);
+	@call oself::MSG_VIS_GET_BOUNDS(&r);
+	GrFillRect(gstate, r.R_left, r.R_top, r.R_right, r.R_bottom);
+    }
+    GrSetClipPath(gstate, PCT_NULL, SO_ODD_EVEN);
+}
+
+/*
+ * CardUpdateFadeArray: tell the game (up the tree) that this card wants
+ * to be on (add == PLEASE_ADD_ME_TO_THE_ARRAY) or off the list of the
+ * fading cards; the flags are those of the message to the game.
+ */
+static void
+CardUpdateFadeArray(optr oself, word add, MessageFlags flags)
+{
+    GenReturnParams r;
+
+    if (CardsQueryParent(oself, VUQ_GAME_OD, 0, &r)) {
+	optr game = ConstructOptr(r.GRP_cx, r.GRP_dx);
+
+	if (flags & MF_FORCE_QUEUE) {
+	    @send,forceQueue,insertAtFront game::MSG_GAME_UPDATE_FADE_ARRAY(
+		oself, add);
+	} else {
+	    @call game::MSG_GAME_UPDATE_FADE_ARRAY(oself, add);
+	}
+    }
+}
+
+/***********************************************************************
+ *		CardFadeDraw		MSG_CARD_FADE_DRAW
+ ***********************************************************************
+ * One step of the fade: the area mask up by mask (to 100%), the card
+ * drawn.  At 100% the card asks to be taken off the game's list (queued
+ * at the front).
+ */
+@extern method CardClass, MSG_CARD_FADE_DRAW
+{
+    sword next = (sword) pself->CI_areaMask + (sbyte) mask;
+
+    /* the asm: jge: from 100 on, an even 100 */
+    pself->CI_areaMask = (next >= SDM_100) ? SDM_100 : (SystemDrawMask) next;
+    ObjMarkDirty(oself);
+    GrSetAreaMaskSys(gstate, pself->CI_areaMask);
+    @call oself::MSG_VIS_DRAW(0, gstate);
+    if (CardInstOf(oself)->CI_areaMask == SDM_100) {
+	CardUpdateFadeArray(oself, PLEASE_REMOVE_ME_FROM_THE_ARRAY,
+			    MF_FORCE_QUEUE);
+    }
+}
+
+/***********************************************************************
+ *		CardFadeRedraw		MSG_CARD_FADE_REDRAW
+ ***********************************************************************
+ * Draw the card, fading in if the game asks for it (VUQ_INITIAL_FADE_MASK
+ * not 100%): the card marks itself as fading and asks to go on the list.
+ */
+@extern method CardClass, MSG_CARD_FADE_REDRAW
+{
+    GenReturnParams r;
+    byte initial = SDM_100;
+
+    (void) pself;
+    if (CardsQueryParent(oself, VUQ_INITIAL_FADE_MASK, 0, &r)) {
+	initial = (byte) r.GRP_cx;
+    }
+    if (initial == SDM_100) {
+	@call oself::MSG_CARD_NORMAL_REDRAW();
+	return;
+    }
+    pself = CardInstOf(oself);
+    pself->CI_areaMask = initial;
+    ObjMarkDirty(oself);
+
+    /* no test for CA_FADING first: a card marked but not on the list
+     * could never finish; the game checks for duplicates */
+    pself->CI_cardAttrs |= CA_FADING;
+    ObjMarkDirty(oself);
+    if (pself->CI_cardAttrs & CA_DIRTY) {
+	@call oself::MSG_CARD_SET_BITMAP();
+    }
+    CardUpdateFadeArray(oself, PLEASE_ADD_ME_TO_THE_ARRAY, 0);
+}
+
+/***********************************************************************
+ *		CardGetAttributes	MSG_CARD_GET_ATTRIBUTES
+ ***********************************************************************/
+@extern method CardClass, MSG_CARD_GET_ATTRIBUTES
+{
+    return pself->CI_cardAttrs;
+}
+
+/***********************************************************************
+ *		CardInitialize		MSG_META_INITIALIZE
+ ***********************************************************************
+ * The instance built out, then the flags the card needs ("discovered by
+ * trial and error"): no optimization flags but the invalid ones, fully
+ * enabled, not attached, at 0, 0.
+ */
+@extern method CardClass, MSG_META_INITIALIZE
+{
+    VisInstance *vi;
+
+    (void) pself;
+    @callsuper();
+    /* (the Vis part of a master class' object is built on demand) */
+    ObjInitializePart(oself, word_offsetof(VisBase, Vis_offset));
+    vi = VisInstOf(oself);
+    vi->VI_optFlags &= (VOF_GEOMETRY_INVALID | VOF_GEO_UPDATE_PATH |
+			VOF_IMAGE_INVALID | VOF_IMAGE_UPDATE_PATH);
+    vi->VI_attrs |= VA_FULLY_ENABLED;
+    vi->VI_specAttrs &= ~SA_ATTACHED;
+    vi->VI_bounds.R_left = 0;
+    vi->VI_bounds.R_top = 0;
+}
+
+/***********************************************************************
+ *		CardInvert		MSG_CARD_INVERT
+ ***********************************************************************
+ * Toggle the inversion: drawn right away in MM_INVERT mode.  A card that
+ * is fading waits: the message is queued again.
+ */
+@extern method CardClass, MSG_CARD_INVERT
+{
+    GStateHandle gs;
+    Rectangle r;
+
+    if (pself->CI_cardAttrs & CA_FADING) {
+	@send,forceQueue oself::MSG_CARD_INVERT();
+	return;
+    }
+    pself->CI_cardAttrs ^= CA_INVERTED;
+    ObjMarkDirty(oself);
+    gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    if (!gs) {
+	return;
+    }
+    GrSetMixMode(gs, MM_INVERT);
+    @call oself::MSG_VIS_GET_BOUNDS(&r);
+    GrFillRect(gs, r.R_left, r.R_top, r.R_right, r.R_bottom);
+    GrDestroyState(gs);
+}
+
+/***********************************************************************
+ *		CardMaximize		MSG_CARD_MAXIMIZE
+ ***********************************************************************
+ * The card the size of a full card (the game's answer), and the deck
+ * knows its new top left.
+ */
+@extern method CardClass, MSG_CARD_MAXIMIZE
+{
+    GenReturnParams r;
+
+    (void) pself;
+    if (CardsQueryParent(oself, VUQ_CARD_DIMENSIONS, 0, &r)) {
+	@call oself::MSG_VIS_SET_SIZE(r.GRP_cx, r.GRP_dx);
+    }
+    @call @visParent::MSG_DECK_UPDATE_TOPLEFT();
+}
+
+/***********************************************************************
+ *		CardMoveRelative	MSG_CARD_MOVE_RELATIVE
+ ***********************************************************************
+ * VisSetPositionRelative: all four bounds by deltaX, deltaY.
+ */
+@extern method CardClass, MSG_CARD_MOVE_RELATIVE
+{
+    VisInstance *vi = VisInstOf(oself);
+
+    (void) pself;
+    vi->VI_bounds.R_left += deltaX;
+    vi->VI_bounds.R_top += deltaY;
+    vi->VI_bounds.R_right += deltaX;
+    vi->VI_bounds.R_bottom += deltaY;
+}
+
+/***********************************************************************
+ *		CardNormalRedraw	MSG_CARD_NORMAL_REDRAW
+ ***********************************************************************/
+@extern method CardClass, MSG_CARD_NORMAL_REDRAW
+{
+    GStateHandle gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+
+    (void) pself;
+    if (gs) {
+	@call oself::MSG_VIS_DRAW(0, gs);
+	GrDestroyState(gs);
+    }
+}
+
+/***********************************************************************
+ *		CardQueryDrawable	MSG_CARD_QUERY_DRAWABLE
+ ***********************************************************************/
+@extern method CardClass, MSG_CARD_QUERY_DRAWABLE
+{
+    (void) pself;
+    return (VisInstOf(oself)->VI_attrs & VA_DRAWABLE) != 0;
+}
+
+/***********************************************************************
+ *		CardSetAttributes	MSG_CARD_SET_ATTRIBUTES
+ ***********************************************************************
+ * The attributes, the bitmap to be looked up when it is drawn.
+ */
+@extern method CardClass, MSG_CARD_SET_ATTRIBUTES
+{
+    pself->CI_cardAttrs = attrs | CA_DIRTY;
+    ObjMarkDirty(oself);
+}
+
+/***********************************************************************
+ *		CardSetDrawable		MSG_CARD_SET_DRAWABLE
+ ***********************************************************************/
+@extern method CardClass, MSG_CARD_SET_DRAWABLE
+{
+    (void) pself;
+    VisInstOf(oself)->VI_attrs |= VA_DRAWABLE;
+}
+
+/***********************************************************************
+ *		CardSetNotDrawable	MSG_CARD_SET_NOT_DRAWABLE
+ ***********************************************************************
+ * TRUE (the asm's carry set) if it was not drawable already.
+ */
+@extern method CardClass, MSG_CARD_SET_NOT_DRAWABLE
+{
+    VisInstance *vi = VisInstOf(oself);
+
+    (void) pself;
+    if (!(vi->VI_attrs & VA_DRAWABLE)) {
+	return TRUE;
+    }
+    vi->VI_attrs &= ~VA_DRAWABLE;
+    return FALSE;
+}
+
+/*
+ * CardSelect: MSG_META_START_SELECT and _MOVE_COPY: the deck is told of
+ * the card (which one of its children) and of a double click.  A fading
+ * card does not react.
+ */
+static void
+CardSelect(optr oself, CardInstance *pself, word xPosition, word yPosition,
+	   word inputState, MouseReturnParams *retVal)
+{
+    if (!(pself->CI_cardAttrs & CA_FADING)) {
+	word index = @call @visParent::MSG_VIS_FIND_CHILD(oself);
+
+	if (GET_BUTTON_INFO(inputState) & BI_DOUBLE_PRESS) {
+	    @call @visParent::MSG_DECK_CARD_DOUBLE_CLICKED(xPosition, yPosition,
+							   index);
+	} else {
+	    @call @visParent::MSG_DECK_CARD_SELECTED(xPosition, yPosition,
+						     index);
+	}
+    }
+    retVal->flags = MRF_PROCESSED;
+}
+
+@extern method CardClass, MSG_META_START_SELECT
+{
+    CardSelect(oself, pself, xPosition, yPosition, inputState, retVal);
+}
+
+@extern method CardClass, MSG_META_START_MOVE_COPY
+{
+    CardSelect(oself, pself, xPosition, yPosition, inputState, retVal);
+}
+
+/*
+ * CardTurnCommon: the card marked dirty, its bitmap to be set (queued, so
+ * the deck can finish what it is doing first).
+ */
+static void
+CardTurnCommon(optr oself, CardInstance *pself)
+{
+    pself->CI_cardAttrs |= CA_DIRTY;
+    ObjMarkDirty(oself);
+    @send,forceQueue oself::MSG_CARD_SET_BITMAP();
+}
+
+@extern method CardClass, MSG_CARD_FLIP
+{
+    pself->CI_cardAttrs ^= CA_FACE_UP;
+    ObjMarkDirty(oself);
+    CardTurnCommon(oself, pself);
+}
+
+@extern method CardClass, MSG_CARD_TURN_FACE_DOWN
+{
+    pself->CI_cardAttrs &= ~CA_FACE_UP;
+    ObjMarkDirty(oself);
+    CardTurnCommon(oself, pself);
+}
+
+@extern method CardClass, MSG_CARD_TURN_FACE_UP
+{
+    pself->CI_cardAttrs |= CA_FACE_UP;
+    ObjMarkDirty(oself);
+    CardTurnCommon(oself, pself);
+}
+
+/***********************************************************************
+ *		CardSetBitmap		MSG_CARD_SET_BITMAP
+ ***********************************************************************
+ * Ask the game (up the tree) which bitmap the card's attributes have, and
+ * keep it; the card is mono (CA_MONO_BITMAP) if that is a mono bitmap.
+ */
+@extern method CardClass, MSG_CARD_SET_BITMAP
+{
+    GenReturnParams r;
+    VMFileHandle file;
+    MemHandle mh;
+    CardBitmapBlock *b;
+
+    if (!(pself->CI_cardAttrs & CA_DIRTY)) {
+	return;
+    }
+    if (!CardsQueryParent(oself, VUQ_CARD_BITMAP, pself->CI_cardAttrs, &r)) {
+	return;
+    }
+    file = @call oself::MSG_CARD_GET_VM_FILE();
+    pself = CardInstOf(oself);
+    pself->CI_bitmap = ConstructOptr(r.GRP_cx, r.GRP_dx);
+    pself->CI_cardAttrs &= ~CA_DIRTY;
+    pself->CI_cardAttrs |= CA_MONO_BITMAP;
+    ObjMarkDirty(oself);
+
+    b = (CardBitmapBlock *) ((byte *) VMLock(file, r.GRP_cx, &mh) + r.GRP_dx);
+    if ((b->CBB_bitmap.B_type & BMT_FORMAT) != BMF_MONO) {
+	VMUnlock(mh);
+	pself = CardInstOf(oself);
+	pself->CI_cardAttrs &= ~CA_MONO_BITMAP;
+	ObjMarkDirty(oself);
+    } else {
+	VMUnlock(mh);
+    }
+}
+
+/***********************************************************************
+ *		CardMarkDirtyIfFaceDown	MSG_CARD_MARK_DIRTY_IF_FACE_DOWN
+ ***********************************************************************
+ * A face down card shows the back that the game may have changed.
+ */
+@extern method CardClass, MSG_CARD_MARK_DIRTY_IF_FACE_DOWN
+{
+    if (!(pself->CI_cardAttrs & CA_FACE_UP)) {
+	pself->CI_cardAttrs |= CA_DIRTY;
+	ObjMarkDirty(oself);
+    }
+}
+
+/***********************************************************************
+ *		CardRelocate		MSG_META_RELOCATE
+ ***********************************************************************
+ * A card read from a state file or a document has a bitmap handle of the
+ * old VM file: dirty, to look it up again.
+ */
+@extern method CardClass, _reloc
+{
+    (void) vmRelocType;
+    /* (not dirtied: the block is not an object block yet) */
+    if (message == MSG_META_RELOCATE)
+	pself->CI_cardAttrs |= CA_DIRTY;
+    return @callsuper();
+}
+
+/***********************************************************************
+ *		CardSprayDraw		MSG_CARD_SPRAY_DRAW
+ ***********************************************************************
+ * A card of the win animation: rotated by angle, the blank card of the
+ * deck at yPos, the bitmap on it.  Not while the game is iconified or a
+ * redeal is requested.
+ */
+@extern method CardClass, MSG_CARD_SPRAY_DRAW
+{
+    GenReturnParams r;
+    VMFileHandle file;
+
+    if (CardsQueryParent(oself, VUQ_GAME_ATTRIBUTES, 0, &r) &&
+	((byte) r.GRP_cx & (GA_REDEAL_REQUESTED | GA_ICONIFIED))) {
+	return gstate;
+    }
+    GrApplyRotation(gstate, (dword) angle << 16);
+    GrSetAreaColor(gstate, CF_INDEX, C_WHITE, 0, 0);
+    GrSetMixMode(gstate, MM_COPY);
+    @call @visParent::MSG_DECK_REQUEST_FAKE_BLANK_CARD(0, yPos, gstate);
+    file = @call oself::MSG_CARD_GET_VM_FILE();
+    pself = CardInstOf(oself);
+    DrawCardBitmap(file, pself->CI_bitmap, gstate, 0, yPos);
+    return gstate;
+}

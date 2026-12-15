@@ -125,6 +125,8 @@ ExportIco(FILE *dibfile, FILE *icofile, short formatOption)
 /*   err = HSISavePCX((FILE *)src,             // input DIB file name
                     (FILE *)dst,             // output PCX file name
                     (VOID FAR *)&opt );     // pointer to option */
+
+   return err;     /* (there was no return: the value was left over) */
    }
 
 

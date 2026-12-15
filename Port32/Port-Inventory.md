@@ -104,7 +104,7 @@ are obsolete for Port32 by design (marked *obsolete*).
 
 | Geode | Source | Size | Host / note |
 |---|---|---|---|
-| IFS/DOS: ms4, mslf, msnet, dri, os2, ntfat, cdrom | Driver/IFS/DOS/* (Common 57130) | 99541 total | dos32. Port32 uses HostFS on `ghal_fs` today. GHAL-Concept §5 names IFS/DOS (+MS7/LFN) for dos32: decision needed (CD-ROM, network drives, DOS file sharing) |
+| IFS/DOS: ms4, mslf, msnet, dri, os2, ntfat, cdrom | Driver/IFS/DOS/* (Common 57130) | 99541 total | dos32. **Decided 2026-12-15: keep HostFS on `ghal_fs` on dos32, do not port IFS/DOS now.** DOS already gives HostFS what IFS/DOS served (8.3 and LFN names, drives, the DOS file functions through DJGPP); floppies and their formatting have their own path (`[hostfs] drives = A=A:\`, DOS IOCTL). Reasons to port it later, one by one and each a driver of its own on DOS primitives: a CD-ROM drive as a GEOS drive with its media (cdrom), DOS network drives and file sharing (msnet), direct sector access to fixed disks (partition formatting). Until one of these is wanted, 100k asm lines buy nothing |
 | logibus, msbus | Driver/Mouse/* | 1141 | dos32 bus mice |
 | absgen, kbmouse, gdipoint | Driver/Mouse/* | 3714 | absgen: digitizers; kbmouse: keyboard mouse; gdipoint: GDI pointer (check) |
 | t1000 | Driver/Keyboard/Tandy1000 | 1130 | dos32, Tandy 1000 keyboard |
@@ -154,9 +154,9 @@ are obsolete for Port32 by design (marked *obsolete*).
 
 | Place | Missing piece |
 |---|---|
-| Library/Kernel/Format/format.c | `DiskFormat` (floppies, partitions); dos32 |
-| Library/Kernel/Diskcopy/diskcopyHigh.c | `DiskCopy`; dos32 |
-| Library/Kernel/Dosappl/dosapplMain.c | `DosExec` (run a DOS program, restart GEOS); dos32; linux later: host programs (PLAN P8a) |
+| Library/Kernel/Format/format.c | `DiskFormat`: done for dos32 floppy drives (DOS IOCTL, ctest `kernel.format`); missing: fixed disks and partitions, the BIOS-only paths for DOS before 3.2 (not needed), floppies on GonWare |
+| Library/Kernel/Diskcopy/diskcopyHigh.c | `DiskCopy`: done for dos32 floppy drives (whole disk in memory; ctest `kernel.diskcopy.*`, two drives; the one-drive swap is written but has no test) |
+| Library/Kernel/Dosappl/dosapplMain.c | `DosExec` (run a DOS program, restart GEOS); dos32; decided not to port now: the asm shut GEOS down and had the 16-bit loader restart it after the program, which Loader32 does not do (it needs the video mode, keyboard, timer and mouse given back and taken again, ghal_cleanup in reverse, and the DJGPP image kept in memory); linux later: host programs (PLAN P8a) |
 | Appl/FileMgrs2/CommonDesktop/CMain/cmainLauncher.goc | DOS launchers (needs `launcher`) |
 | Appl/FileMgrs2/CommonDesktop/CMain/cmainZoomer.goc | RFSD (remote file system, Zoomer link) |
 | Library/Bitmap/tool.goc | `ToolCallBitmap` |
@@ -194,7 +194,7 @@ gaps among them.
    - Solitaire, Pyramid, Hearts, BJack, GWPoker, Mine, Sokoban,
      Amateur, Uki, CWord (≈ 115k asm with CWord);
    - the C games (GeoLadder, Breadbox arcade and FunPak, Maze).
-2. **The last savers (Swarm, Worms) and the keyboard layouts:** about
+2. **(done: Swarm, Worms, 29 layouts)** about
    3k asm for the savers. The 26 layouts only need their build entries,
    since `kmapgen` already makes the maps.
 3. **Impex translators:**
@@ -206,10 +206,10 @@ gaps among them.
 4. **`conview` and Reader** (22k asm). After that, GeoFile with `ffile`
    (C).
 5. **dos32 system gaps:**
-   - `DiskFormat`, `DiskCopy`, `DosExec` and `launcher`;
+   - `DosExec` and `launcher` (`DiskFormat` and `DiskCopy` are done for floppies);
    - bus mice and `t1000`;
-   - the IFS/DOS decision (HostFS on `ghal_fs`, or the DOS IFS drivers
-     for CD-ROM and network drives).
+   - the IFS/DOS decision is made (HostFS stays, see the Drivers table;
+     DOS drivers for CD-ROM and network drives come when wanted).
 6. **Networking:**
    - `socket` and `streamc`;
    - `tcpip` over `etherpkt` on dos32, the host sockets on linux (on the
@@ -230,6 +230,159 @@ gaps among them.
     - obsolete: swap, task switchers, coprocessor libraries;
     - the compiler runtime libraries;
     - `isui` and ISDesk, `hostif`, `gdipoint`, RFSD.
+
+## Sources outside the 16-bit build
+
+The first sections compare against the shipped geodes. This one compares
+all 796 source directories that hold a `.gp` file with two things: the
+checked-in `Installed/` makefiles (the 16-bit build) and the Port32 CMake
+trees. Counts are directories, not geodes.
+
+| In 16-bit `Installed/` | Shipped in the reference | Built by Port32 | Directories |
+|---|---|---|---|
+| yes | yes | yes | 177 |
+| yes | yes | no | 138 |
+| yes | no | yes | 35 (Pref/saver `*Pref` pieces, Calendar, HostFS, ...) |
+| yes | no | no | 201 |
+| no | no | no | 228 (SDK samples 141, printer variants 33, rest 54) |
+| no | no | yes | 8 (Port32-only helpers) |
+| no | yes | any | 9 (renamed directories) |
+
+So 228 directories exist in the tree but never were in the 16-bit build.
+Ratings for them:
+
+- **A, port now (small, no new dependency):**
+  - `Appl/Breadbox/NView` + `Library/Breadbox/NViewLib` (2k C; the `.goh`
+    include is missing, so it was never finished: rate C if not repaired);
+  - `Appl/Calc` (4.8k asm, 1.6k UI; an older Calculator beside BigCalc);
+  - `Appl/Calendar/CDPlayer` (needs `cdaudio`, which is built);
+  - `Appl/Test/KernelErrorTest`, `TestTextDir` (tests of the kernel);
+  - Pref modules with a C or small asm body: `Prefsndn` (1.1k C; the
+    `.goh` is missing), `Prefbrow`, `Prefpag`, `Prefint`;
+  - the `Appl/Saver` leftovers `Album` and `Template` (about 1.7k asm
+    each; `Template` is a sample, `Album` needs the PicAlbum format).
+- **B, needs a dependency first:**
+  - `Appl/GClient`, `Appl/GServer`, `Library/Gopher` (7k C): need the
+    socket stack;
+  - `Library/Navigate` (3.7k asm) and `Appl/Startup/{IStartup,JStartup,
+    RStartup}`: need the ISDesk/Startup design decision;
+  - `Library/CDRom` (1.9k asm): needs MSCDEX through `ghal_dos_int` on
+    dos32 and has no meaning on linux;
+  - `Driver/Stream/{IrCOMM,IRPort,Netstr}`, `Driver/Socket/EtherLink`
+    (packet driver on dos32), `Driver/Net/Standalone`;
+  - `Driver/IFS/GEOS/{CVGFS,PGFS}` (3k asm): need a real second GEOS file
+    system, otherwise untestable; `RFSD` is rated D;
+  - `Driver/Font/Bitstream` (38k C, 9k asm): needs the Bitstream
+    rasteriser source in the tree to be complete (it is, but it has never
+    been compiled for 32 bits; large).
+- **C, needs a missing tool or an outside library:**
+  - `Library/Breadbox/Impex/Xjpeg` (870 C lines): the JPEG decoder needs
+    libjpeg or the Breadbox copy; minizip and svglib are not in the
+    tree either (decision for the user);
+  - `Library/Pref/Preffax*`, `Driver/Printer/Fax/*` (13k asm): need fax
+    class 1/2 software and `ComPort` hardware; no emulator checks them;
+  - `Driver/Printer/HP/PSB`, `Red64`, `Nike56`: need the matching
+    printer; only the driver tables can be tested.
+- **D, obsolete or hardware that nobody can test:**
+  - the Zoomer, JEDI and Pizza printer variants (33 directories, about
+    200 lines each; they are `.gp` copies of the desktop drivers for
+    pen devices that never shipped in Ensemble);
+  - the pen mice `AlpsPen`, `CandTPen`, `CasioPen`, `Gazelle`, `GridPen`,
+    `Pqpen`, `Scripen` (7.4k asm in total);
+  - `Driver/Video/VGAlike/Cyber16` (IGS chip, no emulator),
+    `Driver/Swap/EMS/HWEMS`, `Driver/Sound/Tandy`, `Driver/Mouse/Gazelle`;
+  - `Driver/IFS/RFSD` (10k asm, the remote file system of the swat
+    stub), `Driver/IFS/DOS/MS3` and `MS7` (IFS/DOS is not ported);
+  - `Appl/Startup/{Welcome,WinDemo}` (no source), `Appl/Saver/Hop.bak`,
+    `Appl/EduApps/Oliner-OLD`, `Appl/Installers/hainstorig` (backup
+    copies), `Library/Trans/Text/TextSetUp/Template`.
+- **E, samples:** `Appl/SDK_C` (97 not built), `Appl/SDK_Asm` (44, asm
+  samples with no C counterpart) and `Library/SDK_C`. 41 SDK_C samples
+  are built already (`Port32/Tests/Geode/goc_sdk.txt`). `goc -cg`
+  translates 102 of the 137 other `.goc` files in the directories above;
+  the rest fail only on a missing header (`small.goh`, `oliner.goh`,
+  `clientir.goh`, `ttpc.goh`, ...), so they were never compilable.
+  The translated ones are worth adding to `goc_sdk.txt` in groups
+  (`UICtrl`, `View/*`, `Vis/*`, `Tutorial/*`, `MultThrd/*`,
+  `Mailbox/SongList`, `IACP`, `PCCom`). The asm samples are teaching
+  material for the 16-bit assembler; they only matter as test input for
+  `esp`-free conversion, and are not ported.
+
+### In the 16-bit build, not shipped, not ported (201 directories)
+
+These are the "old programs and libraries that are not in the Port32
+build". Per group (asm and C lines, from the table above):
+
+| Group | Dirs | Size | Rating and remark |
+|---|---|---|---|
+| `Appl/Breadbox` | 44 | 52k asm, 189k C | Mostly C: build + 32-bit fixes. `ArabicWP` (52k asm) last. Games and tools first (`Arcade/noid, paddle`, `FunPak/{Follow,Mine,Treas}`, `EntPak/*`, `Cards/spider`, `frotz`, `DirList`, `radio`, `GeoCon3`, `Dose`, `Webbox`). Banking apps `GPCBase`, `GPCBnkr`, `BBGrmt`, `BIM` and `babase` are data apps with C only. Needs `cards` for `Cards/*`. |
+| `Appl/EduApps` | 13 | 70k C | All C; `Flash`, `mflash`, `hangman`, `numbers`, `Thinker`, `wsm`, `WSPlay`, `XWPlay`, `pvault` first (small); `TAide` (20k) later |
+| `Appl/Installers` | 26 | 325k C | They are installers of the Breadbox products (`fntinst` 56k, `gpinst` 44k, `gpoldm` 47k, `ttoolins` 38k). Only useful with their product; port each when the product is ported. |
+| `Appl/Saver` | 13 | 11k asm | mostly the `*Pref` directories (counted as ported by name elsewhere) and `Album`, `Letter` |
+| `Library/Pref` | 10 | 13k asm | `Prefbrow`, `Prefpag`, `Prefint`, `PrefPM`, `HPrefCN`, fax; need their libraries first |
+| `Library/Breadbox` | 9 | 2k asm, 7k C | `Impex/Xjpeg`, `NViewLib`, `X10DRVR`, HTML/JPEG pieces |
+| `Driver/Keyboard` | 6 | 9.6k asm | `kmapgen` layouts: the 5 Toshiba DBCS maps and 1 more |
+| `Appl/Tools` | 5 | 55k asm | not yet looked at one by one |
+| `Driver/Video` | 4 | 7.7k asm | `Cyber16` (D), `Simp2Bit`, `Simp4Bit`, `Simp2or4` (small, but no device uses them) |
+| `Driver/IFS` | 4 | 35k asm | IFS/DOS family: decided not to port |
+| `Appl/Test` | 4 | 3k | small test apps, port with `Port32/Tests` in mind |
+| `Appl/Games` | 4 | 14k asm, 10k C | Solitaire, Mine, Taipei, GeoLadder (needs `game`, `cards` which are built now) |
+| `Driver/Sound` | 3 | 18k asm | not yet looked at one by one (Tandy is D) |
+| `Driver/Socket` | 3 | 36k asm | `socket`, `tcpip`, `ppp`: see networking below |
+| `Driver/Printer` | 3 | 14k asm | not yet looked at one by one |
+| `Driver/Mailbox` | 3 | 8k asm | `outbox`, `inbox`, transmit: need `Library/Mailbox` |
+| `Library/SpecUI` | 2 | 10k asm | `isui` and ISDesk: obsolete (D) |
+| `Library/*` single libs | about 20 | see below | |
+
+Single libraries and apps among the 201, by size:
+
+- `Library/Mailbox` (83k asm), `Appl/Calendar` (79k asm; Calendar itself
+  is ported as `geoplann`), `Appl/ArabicWP` (52k asm), `Appl/Bindery`
+  (48k asm), `Appl/IconEd` (48k C), `Appl/GPCMail` (36k C).
+- `Library/Irlmp` (24k asm), `Library/PCCom` (22k asm), `Appl/CDex`
+  (24k C), `Appl/PicAlbum` (13k C), `Appl/NTaker` (14k asm), `Appl/WClock`
+  (13k asm), `Library/Gadgets` (15k asm), `Appl/NinFnt` (9.6k asm).
+- under 10k: `Appl/Safari2`, `SafBuild`, `Library/Safari`, `Library/HotSpot`,
+  `PhotoPC`, `CGadget`, `BckRst`, `BkRt`, `CWrite`, `CTEdit`, `FFinder`,
+  `FirstRun`, `WavPlay`, `TicTac`, `Bounce`, `Slides`, `coop`, `Hyperlink`,
+  `Hash`, `GDI`, `Inkfix`, `ProfPnt`, `Task`.
+
+### Best candidates to port next
+
+1. `Appl/Games`: Solitaire, Mine, Taipei, GeoLadder: `game` and `cards`
+   exist, so they are the next test of that stack (about 24k lines).
+2. `Appl/EduApps` small apps (about 40k C): no asm and no dependency
+   outside the UI.
+3. `Appl/Breadbox` games (`Arcade/*`, `FunPak/*`, `EntPak/*`, `Cards/spider`):
+   about 80k C; all in C and run through `goc -cg`.
+4. Small C tools of Appl: `WavPlay` (needs `wav`, built), `TicTac`,
+   `FFinder`, `CTEdit`, `CWrite`, `FirstRun`, `Bounce`, `BkRt` (about
+   25k lines together).
+5. `Appl/IconEd` (48k C) and `Appl/CDex` (24k C), `Appl/PicAlbum` (13k C):
+   larger C apps that use the Impex and the now ported `dib` translators.
+6. `Library/CGadget`, `HotSpot`, `BckRst`, `PhotoPC` (C libs, 14k lines).
+7. `Appl/Calc` and the Calendar `CDPlayer` (small asm, `cdaudio` built).
+8. The goc-clean SDK samples: add the 102 translated files to `goc_sdk.txt`
+   in groups; they are a regression test of `goc` and `uic`.
+9. `Library/Pref/Prefsndn`, `Prefbrow`, `Prefpag`, `Prefint` (small).
+10. `Appl/Saver` remainder and the 6 keyboard layouts.
+
+The large asm items (`Library/Mailbox`, `Bindery`, `Calendar`'s other
+modules, `ArabicWP`, `Irlmp`, `PCCom`) stay behind the networking and
+internet steps of the order below.
+
+### Decisions for the user
+
+- External code: the JPEG decoder, `minizip` (GeoZip) and `svglib`
+  (PDF/SVG viewers) are not in the tree. Take them from upstream or
+  leave those apps out?
+- Third-party Breadbox code (`GPCBase`, `GPCBnkr`, `BBGrmt`, `Dose`,
+  `frotz`, `Webbox`, `ArabicWP`): the licence of each is not stated in the
+  sources. Port them into this repo, or only keep a list?
+- The 33 Zoomer/JEDI/Pizza printer variants and the pen mice: confirm
+  they stay out (rated D).
+- The 26 Installer directories: port with their products only, or not
+  at all (the Port32 build has its own installer)?
 
 ## How the lists were made
 

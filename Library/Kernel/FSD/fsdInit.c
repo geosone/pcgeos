@@ -24,12 +24,15 @@
  * or line ends (a host path cannot hold a blank).  [paths] may then
  * name directories on them.
  *
+ * On dos32 "A=A:\\" is a floppy drive (FSDAddFloppyDrive).
+ *
  * Not yet: the drivers of "[system] fs" and the secondary drivers
  * (network, CD-ROM).
  */
 #include "kernelC.h"
 #include "hostfs.h"
 
+#include "ghal.h"
 #include <initfile.h>
 #include <string.h>
 
@@ -74,6 +77,104 @@ static int LayoutOf(const char *name)
 
 #define TOP_DRIVE	2		/* C: (filePath.c) */
 
+
+/*
+ * Floppy drives (dos32): "[hostfs] drives = A=A:\" serves the DOS drive A:
+ * through HostFS, as a drive of removable media.  The BIOS says whether
+ * the unit is there and what it is (int 13h function 8); the drive gets
+ * that type and its highest-density medium.  DiskFormat and DiskCopy
+ * (Library/Kernel/Format, Diskcopy) reach the disk through DOS IOCTL on
+ * the letter in the root.  Elsewhere no host directory is a floppy.
+ */
+#ifdef GEOS_HOST_DOS32
+/* the DOS drive letter of a root "A:" or "B:" (the HostFS root has no
+ * separator at its end), or -1 */
+static int FloppyRootLetter(const char *root)
+{
+    char c = root[0];
+
+    if (c >= 'a' && c <= 'z')
+	c = (char) (c - 'a' + 'A');
+    if ((c != 'A' && c != 'B') || root[1] != ':' || root[2])
+	return -1;
+    return c - 'A';
+}
+
+/* int 13h function 8: the type of floppy unit (1 360K, 2 1.2M, 3 720K,
+ * 4 1.44M, 5 and 6 2.88M), 0 if no such unit */
+static int FloppyBiosType(int unit)
+{
+    ghal_dos_regs r;
+
+    memset(&r, 0, sizeof(r));
+    r.eax = 0x0800;
+    r.edx = (uint32_t) unit;
+    if (ghal_dos_int(0x13, &r) != GHAL_OK || (r.flags & 1) ||
+	(int) (r.edx & 0xff) <= unit)
+	return 0;
+    return (int) (r.ebx & 0xff);
+}
+#endif
+
+Boolean FSDAddFloppyDrive(word number, const char *root)
+{
+#ifdef GEOS_HOST_DOS32
+    static const struct {
+	byte	type, media;
+    } kinds[] = {
+	{ 0, 0 },
+	{ DRIVE_5_25, MEDIA_360K },
+	{ DRIVE_5_25, MEDIA_1M2 },
+	{ DRIVE_3_5, MEDIA_720K },
+	{ DRIVE_3_5, MEDIA_1M44 },
+	{ DRIVE_3_5, MEDIA_1M44 },	/* 2.88M: the 1.44M formats */
+	{ DRIVE_3_5, MEDIA_1M44 },
+    };
+    int letter = FloppyRootLetter(root), bios;
+    FSDDrive *old, *d;
+    void *priv;
+    char name[2];
+
+    if (letter < 0 || (bios = FloppyBiosType(letter)) <= 0 ||
+	bios >= (int) (sizeof(kinds) / sizeof(kinds[0])))
+	return FALSE;
+    priv = HostFSDriveData(root);
+    if (!priv)
+	return FALSE;
+    old = FSDDriveOf(number);
+    if (old && old->FDR_fsd == &hostFSDriver)
+	HostFSFreeDriveData(old->FDR_private);
+    name[0] = (char) ('A' + number);
+    name[1] = 0;
+    if (!FSDInitDrive(number, name,
+		      (byte) (DS_PRESENT | DS_MEDIA_REMOVABLE |
+			      kinds[bios].type),
+		      kinds[bios].media, &hostFSDriver, priv)) {
+	HostFSFreeDriveData(priv);
+	return FALSE;
+    }
+    d = FSDDriveOf(number);
+    if (d)
+	d->FDR_extStatus |= DES_FORMATTABLE;
+    return TRUE;
+#else
+    (void) number; (void) root;
+    return FALSE;
+#endif
+}
+
+int FSDFloppyLetter(const FSDDrive *drive)
+{
+#ifdef GEOS_HOST_DOS32
+    if (drive && drive->FDR_fsd == &hostFSDriver &&
+	(drive->FDR_status & DS_MEDIA_REMOVABLE))
+	return FloppyRootLetter(HostFSDriveRoot(drive));
+#else
+    (void) drive;
+#endif
+    return -1;
+}
+
 /* one "X=hostpath" of [hostfs] drives */
 static void HostDrive(const char *item, word len)
 {
@@ -93,6 +194,8 @@ static void HostDrive(const char *item, word len)
 	return;
     memcpy(path, item + 2, len - 2);
     path[len - 2] = 0;
+    if (FSDAddFloppyDrive(number, path))
+	return;
     priv = HostFSDriveData(path);
     if (!priv)
 	return;

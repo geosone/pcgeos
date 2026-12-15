@@ -49,6 +49,8 @@ geos_geode(uivis GP uivis.gp GOC uivis.goc)
 geos_geode(textobj GP textobj.gp GOC textobj.goc)
 # rulers drawn into bitmaps
 geos_geode(rulerobj GP rulerobj.gp GOC rulerobj.goc)
+geos_geode(gamobj GP gamobj.gp GOC gamobj.goc)
+geos_geode(cardobj GP cardobj.gp GOC cardobj.goc)
 # splines in a VM file, drawn into bitmaps
 geos_geode(splineobj GP splineobj.gp GOC splineobj.goc)
 # VisBitmaps in a VM file, edited with the tools, drawn into bitmaps

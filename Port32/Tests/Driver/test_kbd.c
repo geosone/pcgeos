@@ -27,12 +27,18 @@
 #include <input.h>
 #include <char.h>
 #include <timer.h>
+#include <lmem.h>
 
 #include <stdio.h>
 #include <string.h>
 
-extern const unsigned char kbd_geode[], kbde_gr_geode[];
-extern const unsigned long kbd_geode_size, kbde_gr_geode_size;
+typedef struct { byte scan; word un, sh; } LayoutRow;
+#include "kbd_layouts.h"
+
+#define LAYOUT(g, d) extern const unsigned char g##_geode[];\
+	extern const unsigned long g##_geode_size;
+LAYOUTS
+#undef LAYOUT
 
 static int fails;
 #define CHECK(c) \
@@ -162,7 +168,12 @@ static void Hid(word usage, int down)
 	{ 0x2e, 0, 0x0d }, { 0x39, 0, 0x3a }, { 0x4c, 1, 0x53 },
 	{ 0x52, 1, 0x48 }, { 0x53, 0, 0x45 }, { 0x60, 0, 0x48 },
 	{ 0xe0, 0, 0x1d }, { 0xe1, 0, 0x2a }, { 0xe2, 0, 0x38 },
-	{ 0xe6, 1, 0x38 }
+	{ 0xe6, 1, 0x38 },
+	/* the keys of the layout test (kbd_layouts.h) */
+	{ 0x2f, 0, 0x1a }, { 0x30, 0, 0x1b }, { 0x31, 0, 0x2b },
+	{ 0x33, 0, 0x27 }, { 0x34, 0, 0x28 }, { 0x35, 0, 0x29 },
+	{ 0x36, 0, 0x33 }, { 0x37, 0, 0x34 }, { 0x38, 0, 0x35 },
+	{ 0x64, 0, 0x56 }
     };
     unsigned i;
 
@@ -473,6 +484,91 @@ static void TestGerman(void)
     InitFileDeleteEntry("keyboard", "keyboardAltGr");
 }
 
+
+/* scan code -> HID usage of the keys in kbd_layouts.h */
+static word UsageOf(byte scan)
+{
+    static const struct { byte scan, usage; } t[] = {
+	{ 0x02, 0x1e }, { 0x10, 0x14 }, { 0x15, 0x1c }, { 0x1a, 0x2f },
+	{ 0x1b, 0x30 }, { 0x27, 0x33 }, { 0x28, 0x34 }, { 0x29, 0x35 },
+	{ 0x2b, 0x31 }, { 0x2c, 0x1d }, { 0x33, 0x36 }, { 0x34, 0x37 },
+	{ 0x35, 0x38 }, { 0x56, 0x64 }
+    };
+    unsigned i;
+
+    for (i = 0; i < sizeof(t) / sizeof(t[0]); i++)
+	if (t[i].scan == scan)
+	    return t[i].usage;
+    CHECK(!"a key of the table");
+    return 0;
+}
+
+/* one layout: its device name, and the characters of its keys against
+ * the table read from the asm map by Port32/tools/kmaprows.awk */
+static void TestLayout(const char *geode, const char *device,
+		       const LayoutRow *rows, unsigned n)
+{
+    char file[32];
+    GeodeHandle drv;
+    unsigned i;
+    int bad = 0;
+
+    sprintf(file, "%s.geo", geode);
+    drv = Load(file);
+    if (!drv)
+	return;
+    {
+	DriverExtendedInfoStruct *deis = (DriverExtendedInfoStruct *) dis;
+
+	CHECK((dis->DIS_driverAttributes & DA_HAS_EXTENDED_INFO) &&
+	      deis->DEIS_resource != 0);
+	if (deis->DEIS_resource) {
+	    DriverExtendedInfoTable *t = MemLock(deis->DEIS_resource);
+	    word *names = LMemDerefHandles(deis->DEIS_resource,
+					   t->DEIT_ChunkHandle);
+	    const char *nm = LMemDerefHandles(deis->DEIS_resource, names[0]);
+
+	    if (t->DEIT_numDevices != 1 || strcmp(nm, device)) {
+		printf("%s: device \"%s\" (%u), wanted \"%s\"\n", geode, nm,
+		       t->DEIT_numDevices, device);
+		bad++;
+	    }
+	    MemUnlock(deis->DEIS_resource);
+	}
+    }
+    for (i = 0; i < n; i++) {
+	word u = UsageOf(rows[i].scan);
+	Key k;
+
+	k = Tap(u);
+	if (k.scan != rows[i].scan || (k.ch & 0xff) != rows[i].un) {
+	    printf("%s: scan %02x unshifted %04x, wanted %02x\n", geode,
+		   rows[i].scan, k.ch, rows[i].un);
+	    bad++;
+	}
+	Hid(H_LSHIFT, 1);
+	Xlate();
+	k = Tap(u);
+	Hid(H_LSHIFT, 0);
+	Xlate();
+	if (k.scan != rows[i].scan || (k.ch & 0xff) != rows[i].sh) {
+	    printf("%s: scan %02x shifted %04x, wanted %02x\n", geode,
+		   rows[i].scan, k.ch, rows[i].sh);
+	    bad++;
+	}
+    }
+    CHECK(!bad);
+    GeodeFreeDriver(drv);
+}
+
+static void TestLayouts(void)
+{
+#define LAYOUT(g, d) TestLayout(#g, d, rows_##g, \
+				sizeof(rows_##g) / sizeof(rows_##g[0]));
+    LAYOUTS
+#undef LAYOUT
+}
+
 int main(int argc, char **argv)
 {
     char *slash;
@@ -494,8 +590,9 @@ int main(int argc, char **argv)
     ghal_fs_mkdir(top);
     Put("SYSTEM", NULL, 0);
     Put("SYSTEM/KBD", NULL, 0);
-    Put("SYSTEM/KBD/kbd.geo", kbd_geode, kbd_geode_size);
-    Put("SYSTEM/KBD/kbde_gr.geo", kbde_gr_geode, kbde_gr_geode_size);
+#define LAYOUT(g, d) Put("SYSTEM/KBD/" #g ".geo", g##_geode, g##_geode_size);
+    LAYOUTS
+#undef LAYOUT
     Put("geos.ini", ini, sizeof(ini) - 1);
     CHECK(KernelBoot(top, "", &e) == 0 && e == GLE_OK);
     CHECK(GeodeGetDefaultDriver(GDDT_KEYBOARD) != 0);
@@ -503,6 +600,7 @@ int main(int argc, char **argv)
     TestUS();
     TestGerman();
     TestIM();
+    TestLayouts();
     GeodeFreeQueue(q);
     printf("%s\n", fails ? "FAILED" : "ok");
     return fails != 0;

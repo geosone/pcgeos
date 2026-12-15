@@ -1,0 +1,451 @@
+/*
+ * exportDIB.goc -- after exportDIB.asm: a graphics string or a huge
+ * bitmap into a DIB file.
+ *
+ * A graphics string is played into a bitmap of a temporary VM file, a
+ * strip of about 50K of scan lines at a time (the window moved down the
+ * string between the strips), and each strip is written to the DIB: the
+ * last scan line of a strip first, as the DIB has its origin at the lower
+ * left.  A huge bitmap is written in one go.  The DIB has the default
+ * palette of GEOS for 4 and 8 bits, white and black for 1 bit (the bits
+ * inverted: GEOS has 1 for black) and BGR for 24 bits.
+ *
+ * What differs from the asm: a monochrome or 24-bit scan line is
+ * converted in a buffer (the asm changed the huge bitmap), the string
+ * and the temporary bitmap are destroyed on every path, and an image
+ * whose height is a multiple of the strip is not followed by an
+ * additional strip beyond its first line (the asm's number of strips
+ * was one too many then, writing a blank strip after the image).
+ */
+@include <stdapp.goh>
+@include <impex.goh>
+#include <string.h>
+#include "dibGeode.h"
+
+/* the asm's ExportBitmapInfo, the ExportDIBFrame and the locals */
+typedef struct {
+    word	EBI_scanlineSize;	/* bytes per scan line */
+    word	EBI_scanlineDiff;	/* to the long boundary */
+    word	EBI_stripSize;		/* scan lines per strip */
+    word	EBI_numStrips;
+    word	EBI_initStripSize;	/* scan lines of the first strip */
+    sword	EBI_yTrans;		/* the translation of the window */
+} ExportBitmapInfo;
+
+typedef struct {
+    VMFileHandle	EDF_VMFile;
+    VMBlockHandle	EDF_VMBlock;
+    FileHandle		EDF_DIBFile;
+    byte		EDF_exportOptions;	/* the bit count */
+} ExportDIBFrame;
+
+typedef struct {
+    ExportBitmapInfo	EBInfo;
+    ExportDIBFrame	ETDFrame;
+} ExportInfo;
+
+static void
+Wr16(byte *p, word v)
+{
+    p[0] = (byte) v;
+    p[1] = (byte) (v >> 8);
+}
+
+static void
+Wr32(byte *p, dword v)
+{
+    Wr16(p, (word) v);
+    Wr16(p + 2, (word) (v >> 16));
+}
+
+/***********************************************************************
+ *		DibPutHeaders
+ ***********************************************************************
+ * SYNOPSIS:	The bytes of a DIBFileHeader and DIBBitmapInfo (the
+ *		inverse of DibParseHeaders)
+ ***********************************************************************/
+void
+DibPutHeaders(byte *buf, const DIBBitmapHeader *hdr)
+{
+    const DIBFileHeader *fh = &hdr->DB_fileHeader;
+    const DIBBitmapInfo *bi = &hdr->DB_info;
+
+    Wr16(buf, fh->DBFH_type);
+    Wr32(buf + 2, fh->DBFH_size);
+    Wr32(buf + 6, fh->DBFH_reserved);
+    Wr32(buf + 10, fh->DBFH_offBit);
+    buf += DIB_FILE_HEADER_SIZE;
+    Wr32(buf, bi->DBI_size);
+    Wr32(buf + 4, bi->DBI_width);
+    Wr32(buf + 8, bi->DBI_height);
+    Wr16(buf + 12, bi->DBI_planes);
+    Wr16(buf + 14, bi->DBI_bitCnt);
+    Wr32(buf + 16, bi->DBI_compress);
+    Wr32(buf + 20, bi->DBI_iSize);
+    Wr32(buf + 24, bi->DBI_xRes);
+    Wr32(buf + 28, bi->DBI_yRes);
+    Wr32(buf + 32, bi->DBI_colorUsed);
+    Wr32(buf + 36, bi->DBI_colorImp);
+}
+
+/***********************************************************************
+ *		ETDGetScanlineSize
+ ***********************************************************************
+ * SYNOPSIS:	The bytes per scan line, and the difference to the scan
+ *		line aligned on a long boundary
+ ***********************************************************************/
+static void
+ETDGetScanlineSize(ExportInfo *ei, word width, word bitCount)
+{
+    dword bits = (dword) width * bitCount;
+
+    ei->EBInfo.EBI_scanlineSize = (word) ((bits + 7) / 8);
+    ei->EBInfo.EBI_scanlineDiff =
+	(word) (((bits + 31) / 32) * 4 - ei->EBInfo.EBI_scanlineSize);
+}
+
+/***********************************************************************
+ *		ETDCalculateStripSizeAndOffset
+ ***********************************************************************
+ * SYNOPSIS:	Calculate the scan lines of the temporary bitmap (of
+ *		DIB_EXPORT_BUFF_SIZE), the number of strips, and the
+ *		translation so that the remainder of the division is
+ *		handled first: the DIB has its origin at the lower left,
+ *		the bitmap at the upper left, so the last scan line of the
+ *		DIB is the first of the bitmap
+ ***********************************************************************/
+static void
+ETDCalculateStripSizeAndOffset(ExportInfo *ei, word width, word height,
+			       word bitCount)
+{
+    word perStrip;
+
+    ETDGetScanlineSize(ei, width, bitCount);
+    perStrip = DIB_EXPORT_BUFF_SIZE / ei->EBInfo.EBI_scanlineSize;
+    if (!perStrip)
+	perStrip = 1;
+    if (perStrip >= height) {
+	ei->EBInfo.EBI_stripSize = height;
+	ei->EBInfo.EBI_numStrips = 1;
+	ei->EBInfo.EBI_initStripSize = height;
+	ei->EBInfo.EBI_yTrans = 0;
+    } else {
+	word rem = height % perStrip;
+
+	ei->EBInfo.EBI_stripSize = perStrip;
+	ei->EBInfo.EBI_numStrips = (height + perStrip - 1) / perStrip;
+	ei->EBInfo.EBI_initStripSize = rem ? rem : perStrip;
+	ei->EBInfo.EBI_yTrans = -(sword) (height -
+					  ei->EBInfo.EBI_initStripSize);
+    }
+}
+
+/***********************************************************************
+ *		ETDWritePaletteToDIB
+ ***********************************************************************
+ * SYNOPSIS:	Write the color table to the DIB file: white and black
+ *		for 2 colors, else the first colors of the default palette
+ *		of GEOS, as RGBQuads (B, G, R, 0)
+ * RETURN:	the TransError
+ ***********************************************************************/
+static TransError
+ETDWritePaletteToDIB(FileHandle dib, word numEntries)
+{
+    byte table[256 * 4];
+    TransError err = TE_NO_ERROR;
+
+    memset(table, 0, sizeof(table));
+    if (numEntries == 2) {
+	/* entry 0 is black, entry 1 white (the bits are inverted) */
+	table[4] = table[5] = table[6] = 0xff;
+    } else {
+	MemHandle pal = GrGetPalette(0, GPT_DEFAULT);
+	const byte *p;
+	word i;
+
+	if (!pal)
+	    return TE_EXPORT_ERROR;
+	p = MemLock(pal);
+	if (!p) {
+	    MemFree(pal);
+	    return TE_EXPORT_ERROR;
+	}
+	p += 2;			/* the number of entries of the palette */
+	for (i = 0; i < numEntries; i++) {
+	    table[i * 4 + 0] = p[i * 3 + 2];
+	    table[i * 4 + 1] = p[i * 3 + 1];
+	    table[i * 4 + 2] = p[i * 3 + 0];
+	}
+	MemFree(pal);
+    }
+    if (FileWrite(dib, table, numEntries * 4, FALSE) != numEntries * 4)
+	err = TE_FILE_WRITE;
+    return err;
+}
+
+/***********************************************************************
+ *		ETDSetUpDIBHeader
+ ***********************************************************************
+ * SYNOPSIS:	Write the file header, the info header and the color
+ *		table of the DIB (bitCount 24: none)
+ * RETURN:	the TransError
+ ***********************************************************************/
+static TransError
+ETDSetUpDIBHeader(ExportInfo *ei, FileHandle dib, word width, word height,
+		  word bitCount)
+{
+    DIBBitmapHeader h;
+    byte raw[DIB_HEADERS_SIZE];
+    word entries = bitCount == DIB_24BIT ? 0 : 1 << bitCount;
+    dword offBit = DIB_HEADERS_SIZE + entries * 4;
+    dword image = (dword) (ei->EBInfo.EBI_scanlineSize +
+			   ei->EBInfo.EBI_scanlineDiff) * height;
+
+    memset(&h, 0, sizeof(h));
+    h.DB_fileHeader.DBFH_type = BITMAP_TYPE_DIB;
+    h.DB_fileHeader.DBFH_offBit = offBit;
+    h.DB_fileHeader.DBFH_size = offBit + image;
+    h.DB_info.DBI_size = DIB_BITMAP_INFO_SIZE;
+    h.DB_info.DBI_width = width;
+    h.DB_info.DBI_height = height;
+    h.DB_info.DBI_planes = 1;
+    h.DB_info.DBI_bitCnt = bitCount;
+    h.DB_info.DBI_iSize = image;
+    h.DB_info.DBI_colorUsed = entries;
+    h.DB_info.DBI_colorImp = entries;
+    DibPutHeaders(raw, &h);
+    if (FileWrite(dib, raw, DIB_HEADERS_SIZE, FALSE) != DIB_HEADERS_SIZE)
+	return TE_FILE_WRITE;
+    return entries ? ETDWritePaletteToDIB(dib, entries) : TE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		ETDSetBitmapType
+ ***********************************************************************
+ * SYNOPSIS:	The type of the temporary bitmap of the bit count: complex
+ *		with a palette, but for 24 bits
+ ***********************************************************************/
+static word
+ETDSetBitmapType(word bitCount)
+{
+    switch (bitCount) {
+    case 1:
+	return BMF_MONO | BMT_COMPLEX | BMT_PALETTE;
+    case 4:
+	return BMF_4BIT | BMT_COMPLEX | BMT_PALETTE;
+    case 8:
+	return BMF_8BIT | BMT_COMPLEX | BMT_PALETTE;
+    }
+    return BMF_24BIT | BMT_COMPLEX;
+}
+
+/***********************************************************************
+ *		ETDCBitmapToDIB
+ ***********************************************************************
+ * SYNOPSIS:	Write a slice of scan lines of a huge bitmap to the DIB
+ *		file, the last one first; inverted for 1 bit (GEOS has 1
+ *		for black, a DIB 0 here), BGR for 24 bits, and the extra
+ *		bytes to the long boundary of each scan line
+ * RETURN:	the TransError
+ ***********************************************************************/
+static TransError
+ETDCBitmapToDIB(ExportInfo *ei, VMFileHandle vm, VMBlockHandle block,
+		word numScans, FileHandle dib)
+{
+    static const byte pad[4] = { 0, 0, 0, 0 };
+    word size = ei->EBInfo.EBI_scanlineSize;
+    byte *conv = NULL;
+    MemHandle convH = 0;
+    TransError err = TE_NO_ERROR;
+    sword i;
+
+    if (ei->ETDFrame.EDF_exportOptions == 1 ||
+	ei->ETDFrame.EDF_exportOptions == DIB_24BIT) {
+	convH = MemAlloc(size, HF_DYNAMIC, HAF_STANDARD_LOCK);
+	if (!convH)
+	    return TE_OUT_OF_MEMORY;
+	conv = MemDeref(convH);
+    }
+    for (i = numScans - 1; i >= 0; i--) {
+	void *elem;
+	word elemSize;
+	const byte *line;
+
+	HugeArrayLock(vm, block, (dword) i, &elem, &elemSize);
+	line = elem;
+	if (ei->ETDFrame.EDF_exportOptions == 1) {
+	    word j;
+
+	    for (j = 0; j < size; j++)
+		conv[j] = line[j] ^ 0xff;
+	    line = conv;
+	} else if (ei->ETDFrame.EDF_exportOptions == DIB_24BIT) {
+	    word j;
+
+	    for (j = 0; j + 2 < size; j += 3) {
+		conv[j] = line[j + 2];
+		conv[j + 1] = line[j + 1];
+		conv[j + 2] = line[j];
+	    }
+	    line = conv;
+	}
+	if (FileWrite(dib, line, size, FALSE) != size ||
+	    (ei->EBInfo.EBI_scanlineDiff &&
+	     FileWrite(dib, pad, ei->EBInfo.EBI_scanlineDiff, FALSE) !=
+		 ei->EBInfo.EBI_scanlineDiff))
+	    err = TE_FILE_WRITE;
+	HugeArrayUnlock(elem);
+	if (err != TE_NO_ERROR)
+	    break;
+    }
+    if (convH)
+	MemFree(convH);
+    return err;
+}
+
+/***********************************************************************
+ *		ExportHugeBitmapToDIB
+ ***********************************************************************
+ * SYNOPSIS:	A huge bitmap into the DIB file, in one strip
+ ***********************************************************************/
+static TransError
+ExportHugeBitmapToDIB(VMFileHandle vm, VMBlockHandle block, FileHandle dib,
+		      word bitCount)
+{
+    ExportInfo ei;
+    EditableBitmap *dir;
+    word width, height;
+    TransError err;
+
+    memset(&ei, 0, sizeof(ei));
+    ei.ETDFrame.EDF_VMFile = vm;
+    ei.ETDFrame.EDF_VMBlock = block;
+    ei.ETDFrame.EDF_DIBFile = dib;
+    ei.ETDFrame.EDF_exportOptions = (byte) bitCount;
+    HugeArrayLockDir(vm, block, (void **) &dir);
+    width = dir->EB_bm.CB_simple.B_width;
+    height = dir->EB_bm.CB_simple.B_height;
+    HugeArrayUnlockDir(dir);
+    ETDGetScanlineSize(&ei, width, bitCount);
+    err = ETDSetUpDIBHeader(&ei, dib, width, height, bitCount);
+    if (err != TE_NO_ERROR)
+	return err;
+    return ETDCBitmapToDIB(&ei, vm, block, height, dib);
+}
+
+/***********************************************************************
+ *		ExportGStringToDIB
+ ***********************************************************************
+ * SYNOPSIS:	A graphics string into the DIB file: the string's bounds
+ *		make the bitmap, the string is played into the strips
+ ***********************************************************************/
+static TransError
+ExportGStringToDIB(VMFileHandle vm, VMBlockHandle block, FileHandle dib,
+		   word bitCount)
+{
+    ExportInfo ei;
+    char tempName[FILE_LONGNAME_BUFFER_SIZE];
+    FileHandle tempVM;
+    TransErrorInfo tei;
+    Rectangle bounds;
+    GStateHandle gstring, bmg;
+    VMBlockHandle bmBlock;
+    word width, height;
+    TransError err;
+
+    memset(&ei, 0, sizeof(ei));
+    ei.ETDFrame.EDF_VMFile = vm;
+    ei.ETDFrame.EDF_VMBlock = block;
+    ei.ETDFrame.EDF_DIBFile = dib;
+    ei.ETDFrame.EDF_exportOptions = (byte) bitCount;
+
+    /* the string's bounds are the bitmap's size */
+    gstring = GrLoadGString(vm, GST_VMEM, block);
+    GrGetGStringBounds(gstring, 0, 0, &bounds);
+    GrSetGStringPos(gstring, GSSPT_BEGINNING, 0);
+    width = bounds.R_right - bounds.R_left;
+    height = bounds.R_bottom - bounds.R_top;
+    err = TE_NOTHING_TO_EXPORT;
+    if (!width || !height)
+	goto destroyString;
+
+    ETDCalculateStripSizeAndOffset(&ei, width, height, bitCount);
+    err = ETDSetUpDIBHeader(&ei, dib, width, height, bitCount);
+    if (err != TE_NO_ERROR)
+	goto destroyString;
+
+    /* a temporary VM file, and the bitmap of a strip in it */
+    tei = ImpexCreateTempFile(tempName, IMPEX_TEMP_VM_FILE, &tempVM);
+    if (tei.transError != TE_NO_ERROR) {
+	err = tei.transError;
+	goto destroyString;
+    }
+    bmBlock = GrCreateBitmap(ETDSetBitmapType(bitCount), width,
+			     ei.EBInfo.EBI_stripSize,
+			     (VMFileHandle) tempVM, 0, &bmg);
+    err = TE_EXPORT_ERROR;
+    if (!bmBlock)
+	goto deleteTemp;
+    GrSetTextColorMap(bmg, CMT_DITHER);
+
+    for (;;) {
+	GSRetType ret;
+
+	/* the window over the next strip of the string */
+	GrApplyTranslation(bmg, 0,
+			   (WWFixedAsDWord) ((dword) (sdword)
+					     ei.EBInfo.EBI_yTrans << 16));
+	GrSaveState(bmg);
+	ret = GrDrawGString(bmg, gstring, 0, 0, 0, NULL);
+	GrSetGStringPos(gstring, GSSPT_BEGINNING, 0);
+	GrRestoreState(bmg);
+	if (ret == GSRT_FAULT) {
+	    err = TE_EXPORT_ERROR;
+	    break;
+	}
+	err = ETDCBitmapToDIB(&ei, (VMFileHandle) tempVM, bmBlock,
+			      ei.EBInfo.EBI_initStripSize, dib);
+	if (err != TE_NO_ERROR)
+	    break;
+	/* the next strips are all the size of a strip, the window
+	 * moves up by it */
+	ei.EBInfo.EBI_initStripSize = ei.EBInfo.EBI_stripSize;
+	ei.EBInfo.EBI_yTrans = ei.EBInfo.EBI_stripSize;
+	GrClearBitmap(bmg);
+	if (!--ei.EBInfo.EBI_numStrips)
+	    break;
+    }
+    GrDestroyBitmap(bmg, BMD_LEAVE_DATA);
+deleteTemp:
+    tei = ImpexDeleteTempFile(tempName, tempVM, IMPEX_TEMP_VM_FILE);
+    if (err == TE_NO_ERROR && tei.transError != TE_NO_ERROR)
+	err = TE_FILE_ERROR;
+destroyString:
+    GrDestroyGString(gstring, 0, GSKT_LEAVE_DATA);
+    return err;
+}
+
+/***********************************************************************
+ *		DibExport
+ ***********************************************************************
+ * SYNOPSIS:	Export a graphics string or a huge bitmap into a DIB
+ *		file: a manufacturer of GEOS, the bit count the caller
+ *		says
+ * RETURN:	the TransError
+ ***********************************************************************/
+TransError
+DibExport(FileHandle dib, VMFileHandle xferFile, VMChain xferChain,
+	  const ExportMetaInfo *info, MemHandle *customMsg)
+{
+    VMBlockHandle block = VMCHAIN_GET_VM_BLOCK(xferChain);
+
+    (void) customMsg;
+    if (info->EMI_manufacturerID != MANUFACTURER_ID_GEOWORKS)
+	return TE_EXPORT_INVALID_CLIPBOARD_FORMAT;
+    if (info->EMI_clipboardFormat == CIF_BITMAP)
+	return ExportHugeBitmapToDIB(xferFile, block, dib,
+				     info->EMI_bitCount);
+    if (info->EMI_clipboardFormat == CIF_GRAPHICS_STRING)
+	return ExportGStringToDIB(xferFile, block, dib, info->EMI_bitCount);
+    return TE_EXPORT_INVALID_CLIPBOARD_FORMAT;
+}

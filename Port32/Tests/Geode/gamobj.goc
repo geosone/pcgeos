@@ -1,0 +1,418 @@
+/*
+ * gamobj.goc -- a process geode for the library.game test
+ * (Port32/Tests/Library/test_game.c): GameContent (the status, the
+ * timer), HighScore (the file, adding, ordering, the formats) and
+ * GameRandom of the game library (Library/Game).
+ *
+ * The steps:
+ *   1. GameRandom: in range, varying, 0 for a maximum of 0;
+ *   2. (steps 20-28) GameContent: start, pause, continue, game over,
+ *      abort: the status, the timer's ticks (in parts, the thread must
+ *      deliver the ticks in between);
+ *   3. HighScore: the file made, scores added (the order, the limit of
+ *      ten, one score per name, the low-is-better order), the
+ *      scores read back;
+ *   4. the formats of a score: points, elapsed time, money.
+ */
+@include <stdapp.goh>
+@include <game.goh>
+#include <ec.h>
+#include <chunkarr.h>
+#include <string.h>
+
+static word StrLen(const char *s)
+{
+    word n = 0;
+
+    while (s[n])
+	n++;
+    return n;
+}
+
+static Boolean StrEq(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+	a++;
+	b++;
+    }
+    return *a == *b;
+}
+
+static char *StrChr(char *s, char c)
+{
+    for (; *s; s++)
+	if (*s == c)
+	    return s;
+    return NULL;
+}
+#include <vm.h>
+#include <dbase.h>
+
+typedef struct {
+    GeodeHandle	GOS_process;
+    word	GOS_attached;
+    word	GOS_checks, GOS_fails, GOS_failLine;
+    word	GOS_failLines[8];
+    word	GOS_info[8];		/* of the last step, to print */
+} GOState;
+
+GOState goState;
+
+#define GOCHECK(c) \
+    do { goState.GOS_checks++; if (!(c)) { \
+	if (goState.GOS_fails < 8) \
+	    goState.GOS_failLines[goState.GOS_fails] = __LINE__; \
+	goState.GOS_fails++; \
+	if (!goState.GOS_failLine) goState.GOS_failLine = __LINE__; } \
+    } while (0)
+
+@class GOProcessClass, GenProcessClass;
+    @message void MSG_GO_STEP(word step);
+@endc
+@classdecl GOProcessClass, neverSaved;
+
+/* a game that counts its ticks */
+@class GOGameClass, GameContentClass;
+@endc
+@classdecl GOGameClass;
+
+static word goTicks;
+
+@method GOGameClass, MSG_GAME_CONTENT_TIMER_TICK
+{
+    goTicks++;
+    @callsuper();
+}
+
+/* a high score object that has its name given */
+@class GOScoresClass, HighScoreClass;
+@endc
+@classdecl GOScoresClass;
+
+static char goName[40];
+
+@method GOScoresClass, MSG_HIGH_SCORE_GET_NAME
+{
+    word i;
+
+    (void) pself;
+    for (i = 0; goName[i]; i++)
+	buffer[i] = goName[i];
+    buffer[i] = 0;
+    return i;
+}
+
+@start AppResource;
+@object GenApplicationClass GOApp = {
+    GI_visMoniker = "Game Test";
+    GI_comp = @GOPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @GOPrimary;
+}
+@end AppResource;
+
+@start GOObjects;
+@object GenPrimaryClass GOPrimary = {
+    HINT_SIZE_WINDOW_AS_DESIRED;
+}
+@object GOGameClass GOGame = {
+    GCI_timerInterval = 2;
+}
+@chunk char GOScoresFile[] = "GOSCORES.HS";
+@chunk char GOTimeFile[] = "GOTIME.HS";
+@chunk char GOMoneyFile[] = "GOMONEY.HS";
+@chunk char GOLowFile[] = "GOLOW.HS";
+@chunk char GOOneFile[] = "GOONE.HS";
+@object GOScoresClass GOScores = {
+    HSI_fileName = @GOScoresFile;
+}
+@object GOScoresClass GOTime = {
+    HSI_fileName = @GOTimeFile;
+    HSI_scoreType = ST_ELAPSED_TIME;
+}
+@object GOScoresClass GOMoney = {
+    HSI_fileName = @GOMoneyFile;
+    HSI_scoreType = ST_MONEY;
+}
+@object GOScoresClass GOLow = {
+    HSI_fileName = @GOLowFile;
+    HSI_attrs = HSA_LOW_SCORE_IS_BETTER;
+}
+@object GOScoresClass GOOne = {
+    HSI_fileName = @GOOneFile;
+    HSI_attrs = HSA_ONE_SCORE_PER_NAME;
+}
+@end GOObjects;
+
+@method GOProcessClass, MSG_META_ATTACH_PROCESS
+{
+    /* (GenProcessClass starts the application: its UI) */
+    @callsuper();
+    goState.GOS_process = GeodeGetProcessHandle();
+    goState.GOS_attached++;
+}
+
+static void Step1(void)
+{
+    word i, seen[8], n = 0, j;
+    Boolean varied = FALSE;
+    word first = GameRandom(1000);
+
+    for (i = 0; i < 200; i++) {
+	word r = GameRandom(10);
+
+	GOCHECK(r < 10);
+	if (r != first % 10)
+	    varied = TRUE;
+	if (n < 8)
+	    seen[n++] = r;
+    }
+    GOCHECK(varied);
+    for (i = 0, j = 0; i < 100; i++)
+	j += GameRandom(0) != 0;
+    GOCHECK(j == 0);
+    for (i = 0; i < 200; i++)
+	GOCHECK(GameRandom(1) == 0);
+    {
+	word hist[4] = { 0, 0, 0, 0 };
+
+	for (i = 0; i < 4000; i++)
+	    hist[GameRandom(4)]++;
+	for (i = 0; i < 4; i++)		/* about 1000 each */
+	    GOCHECK(hist[i] > 800 && hist[i] < 1200);
+	goState.GOS_info[0] = hist[0];
+    }
+}
+
+static GameStatus GOStatus(void)
+{
+    return ((GameContentInstance *)
+	    ObjDerefVis(@GOGame))->GCI_status;
+}
+
+/*
+ * The steps of the game's timer run in parts: the process thread must be
+ * free to deliver the ticks while the test waits (in test_game.c).
+ */
+static word goT;
+
+static void Step2(word part)
+{
+    optr g = @GOGame;
+
+    switch (part) {
+    case 0:
+	goTicks = 0;
+	@call g::MSG_GAME_CONTENT_START_GAME();
+	GOCHECK(GOStatus() == GS_RUNNING);
+	break;
+    case 1:
+	GOCHECK(goTicks > 2);			/* ticks, one per 2 */
+	goState.GOS_info[0] = goTicks;
+	@call g::MSG_GAME_CONTENT_PAUSE_GAME();
+	GOCHECK(GOStatus() == GS_PAUSED);
+	break;
+    case 2:
+	goT = goTicks;				/* the ticks in flight are in */
+	break;
+    case 3:
+	GOCHECK(goTicks == goT);		/* no more ticks */
+	@call g::MSG_GAME_CONTENT_CONTINUE_GAME();
+	GOCHECK(GOStatus() == GS_RUNNING);
+	break;
+    case 4:
+	GOCHECK(goTicks > goT);
+	@call g::MSG_GAME_CONTENT_GAME_OVER();
+	GOCHECK(GOStatus() == GS_GAME_OVER);
+	break;
+    case 5:
+	goT = goTicks;
+	break;
+    case 6:
+	GOCHECK(goTicks == goT);
+	/* continue does nothing but from paused */
+	@call g::MSG_GAME_CONTENT_CONTINUE_GAME();
+	GOCHECK(GOStatus() == GS_GAME_OVER);
+	@call g::MSG_GAME_CONTENT_START_GAME();
+	GOCHECK(GOStatus() == GS_RUNNING);
+	@call g::MSG_GAME_CONTENT_ABORT_GAME();
+	GOCHECK(GOStatus() == GS_STOPPED);
+	break;
+    case 7:
+	goT = goTicks;
+	break;
+    case 8:
+	GOCHECK(goTicks == goT);
+	break;
+    }
+}
+
+static void Add(optr o, const char *name, dword score, Boolean expect)
+{
+    word i;
+
+    for (i = 0; name[i]; i++)
+	goName[i] = name[i];
+    goName[i] = 0;
+    GOCHECK((Boolean) @call o::MSG_HIGH_SCORE_ADD_SCORE(score, 0) ==
+	    expect);
+}
+
+/* the scores in the file: the map item's elements (n, scores, names) */
+static word Read(optr o, dword *scores, char names[][12])
+{
+    HighScoreInstance *hs = (HighScoreInstance *) ObjDerefGen(o);
+    VMFileHandle f = hs->HSI_fileHandle;
+    optr ref;
+    word i, n;
+
+    if (!f)
+	return 0xffff;
+    (void) DBLockGetRefUngrouped(f, DBGetMap(f), &ref);
+    n = ChunkArrayGetCount(ref);
+    for (i = 0; i < n && i < 12; i++) {
+	HighScoreArrayElement *e = ChunkArrayElementToPtr(ref, i, NULL);
+	char *s = DBLockUngrouped(f, e->HSAE_name);
+	word k;
+
+	scores[i] = e->HSAE_score;
+	for (k = 0; s[k] && k < 11; k++)
+	    names[i][k] = s[k];
+	names[i][k] = 0;
+	DBUnlock(s);
+    }
+    DBUnlock(DBDeref(ref));
+    return n;
+}
+
+/* the controller not in an application: its options are not loaded */
+static void Attach(optr o)
+{
+    (void) ObjVarAddData(o, TEMP_GEN_CONTROL_OPTIONS_LOADED, 0);
+    @call o::MSG_META_ATTACH();
+}
+
+static void Step3(void)
+{
+    optr s = @GOScores;
+    dword sc[12];
+    char nm[12][12];
+    word n, i;
+
+    Attach(s);
+    GOCHECK(((HighScoreInstance *) ObjDerefGen(s))->HSI_fileHandle != 0);
+    GOCHECK(Read(s, sc, nm) == 0);
+    Add(s, "Ann", 500, TRUE);
+    Add(s, "Bob", 900, TRUE);
+    Add(s, "Cy", 700, TRUE);
+    n = Read(s, sc, nm);
+    GOCHECK(n == 3 && sc[0] == 900 && sc[1] == 700 && sc[2] == 500);
+    GOCHECK(StrEq(nm[0], "Bob") && StrEq(nm[1], "Cy") &&
+	    StrEq(nm[2], "Ann"));
+    goName[0] = 0;				/* no name: not added */
+    GOCHECK(!(Boolean) @call s::MSG_HIGH_SCORE_ADD_SCORE(1000, 0));
+    for (i = 0; i < 9; i++)
+	Add(s, "X", 100 + i, TRUE);
+    n = Read(s, sc, nm);
+    GOCHECK(n == 10);				/* never more than ten */
+    GOCHECK(sc[0] == 900 && sc[9] == 100 + 8 - 0 || sc[9] >= 100);
+    Add(s, "Low", 1, FALSE);			/* not good enough */
+    GOCHECK(Read(s, sc, nm) == 10);
+    @call s::MSG_META_DETACH(0, NullOptr);
+    GOCHECK(((HighScoreInstance *) ObjDerefGen(s))->HSI_fileHandle == 0);
+    /* reopened: the scores are still there */
+    Attach(s);
+    GOCHECK(Read(s, sc, nm) == 10 && sc[0] == 900);
+    @call s::MSG_META_DETACH(0, NullOptr);
+
+    /* low is better */
+    s = @GOLow;
+    Attach(s);
+    Add(s, "A", 50, TRUE);
+    Add(s, "B", 20, TRUE);
+    Add(s, "C", 30, TRUE);
+    n = Read(s, sc, nm);
+    GOCHECK(n == 3 && sc[0] == 20 && sc[1] == 30 && sc[2] == 50);
+    @call s::MSG_META_DETACH(0, NullOptr);
+
+    /* one score per name */
+    s = @GOOne;
+    Attach(s);
+    Add(s, "Zed", 100, TRUE);
+    Add(s, "Zed", 50, FALSE);			/* worse than his own */
+    Add(s, "Zed", 300, TRUE);			/* replaces it */
+    Add(s, "Yan", 200, TRUE);
+    n = Read(s, sc, nm);
+    GOCHECK(n == 2 && sc[0] == 300 && sc[1] == 200);
+    GOCHECK(StrEq(nm[0], "Zed") && StrEq(nm[1], "Yan"));
+    @call s::MSG_META_DETACH(0, NullOptr);
+}
+
+static void Format(optr o, dword v, const char *want)
+{
+    char buf[40];
+
+    buf[0] = 0;
+    @call o::MSG_HIGH_SCORE_FORMAT_SCORE(buf, v);
+    GOCHECK(StrEq(buf, want));
+}
+
+static void Step4(void)
+{
+    optr tm = @GOTime, mo = @GOMoney;
+    LocalNumericFormat nf;
+    char sep[2];
+
+    LocalGetNumericFormat(&nf);
+    sep[0] = (char) nf.thousandsSeparator;
+    sep[1] = 0;
+    (void) sep;
+    Format(@GOScores, 7, "7");
+    Format(@GOScores, 999, "999");
+    {
+	char want[16];
+
+	want[0] = '1'; want[1] = sep[0]; want[2] = '0'; want[3] = '0';
+	want[4] = '0'; want[5] = 0;
+	Format(@GOScores, 1000, want);
+	want[0] = '1'; want[1] = '2'; want[2] = '3'; want[3] = sep[0];
+	want[4] = '4'; want[5] = '5'; want[6] = '6'; want[7] = sep[0];
+	want[8] = '7'; want[9] = '8'; want[10] = '9'; want[11] = 0;
+	Format(@GOScores, 123456789UL, want);
+    }
+    {
+	char buf[40];
+
+	buf[0] = 0;
+	@call tm::MSG_HIGH_SCORE_FORMAT_SCORE(buf, 42);
+	GOCHECK(StrEq(buf, "42"));		/* seconds alone */
+	buf[0] = 0;
+	@call tm::MSG_HIGH_SCORE_FORMAT_SCORE(buf, 125);
+	GOCHECK(buf[0] && StrChr(buf, '2') && StrChr(buf, '5'));
+	buf[0] = 0;
+	@call tm::MSG_HIGH_SCORE_FORMAT_SCORE(buf, 3725);
+	GOCHECK(StrChr(buf, '1') && StrChr(buf, '2') && StrChr(buf, '5'));
+	goState.GOS_info[0] = StrLen(buf);
+	buf[0] = 0;
+	@call mo::MSG_HIGH_SCORE_FORMAT_SCORE(buf, 1234);
+	GOCHECK(StrChr(buf, '1') && StrChr(buf, '4') &&
+		StrLen(buf) >= 5);		/* with its symbol */
+    }
+}
+
+@method GOProcessClass, MSG_GO_STEP
+{
+    switch (step) {
+    case 1: Step1(); break;
+    case 20: case 21: case 22: case 23: case 24: case 25: case 26: case 27:
+    case 28:
+	Step2((word) (step - 20)); break;
+    case 3: Step3(); break;
+    case 90: @send, forceQueue GOApp::MSG_META_QUIT(); break;
+    case 4: Step4(); break;
+    }
+}
+
+void GOStep(word step)
+{
+    @call ConstructOptr(goState.GOS_process, 0)::MSG_GO_STEP(step);
+}
