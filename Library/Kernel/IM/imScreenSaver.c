@@ -122,9 +122,10 @@ static void ReachedZero(void)
 /* IMSaverCountdown */
 static void Countdown(void)
 {
-    if (im.ssCurCount)
-	im.ssCurCount--;
-    if (!im.ssCurCount)
+    /* as the asm: only the step to zero fires; a count that is zero
+     * already (the saver is on) does not, or the saver would be started
+     * again every 15 seconds and its wakeup monitor linked twice */
+    if (im.ssCurCount && --im.ssCurCount == 0)
 	ReachedZero();
 }
 

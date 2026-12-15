@@ -30,7 +30,7 @@ const word soundBoardInfoTable[] = {
 /* the SoundExtendedInfoSegment of the asm (CInclude/geosdriver.h) */
 const DriverDeviceTable DriverDevices = {
     sizeof(soundBoardNames) / sizeof(soundBoardNames[0]), soundBoardNames,
-    soundBoardInfoTable
+    soundBoardInfoTable, 0
 };
 
 /* SBDDeviceQuery: the voices and DACs found, SBI instruments, ADSR
