@@ -1,0 +1,241 @@
+/*
+ * resolverUtils.c -- after resolverUtils.asm: the request tree, the cache
+ * tree, the domain names (DNS format: a length byte and the label for each
+ * label, a zero byte at the end) and the "valid id" mask.  The trees are
+ * linked C structures; the asm has them in LMem chunks (NodeCommon).
+ */
+@include "resolverInt.goh"
+
+/* TreeAddChild: the new node is the first child of the parent */
+void
+TreeAddChild(RequestNode *parent, RequestNode *n)
+{
+    n->parent = parent;
+    n->level = parent->level + 1;
+    n->next = parent->child;
+    parent->child = n;
+}
+
+/* TreeRemoveNode: out of the list of its parent's children (not its own
+ * children, RequestExit frees them) */
+void
+TreeRemoveNode(RequestNode *n)
+{
+    RequestNode **pp;
+
+    if (!n->parent)
+	return;
+    for (pp = &n->parent->child; *pp; pp = &(*pp)->next)
+	if (*pp == n) {
+	    *pp = n->next;
+	    break;
+	}
+    n->next = NULL;
+}
+
+RequestNode *
+TreeRecursiveSearchId(RequestNode *n, word id)
+{
+    RequestNode *c, *r;
+
+    if (n->id == id)
+	return n;
+    for (c = n->child; c; c = c->next)
+	if ((r = TreeRecursiveSearchId(c, id)) != NULL)
+	    return r;
+    return NULL;
+}
+
+/* TreeSearchId: the request of the ID (NULL: not found) */
+RequestNode *
+TreeSearchId(word id)
+{
+    return R.requestRoot ? TreeRecursiveSearchId(R.requestRoot, id) : NULL;
+}
+
+/* ----- domain names ----- */
+
+word
+DomainNameLength(const byte *name)
+{
+    word l = 0;
+
+    while (name[l] && l < MAX_HOST_NAME_SIZE)
+	l += name[l] + 1;
+    return l + 1;
+}
+
+word
+DomainNameCountLabels(const byte *name)
+{
+    word n = 0;
+
+    while (*name) {
+	name += *name + 1;
+	n++;
+    }
+    return n;
+}
+
+/* the index-th label (0 is the first, the host's) */
+const byte *
+DomainNameGotoLabel(const byte *name, word index)
+{
+    while (index-- && *name)
+	name += *name + 1;
+    return name;
+}
+
+static byte
+Lower(byte c)
+{
+    return (c >= 'A' && c <= 'Z') ? (byte) (c + 'a' - 'A') : c;
+}
+
+/* DomainNameMatchLabel: the two labels (length byte first) are equal,
+ * letters in either case */
+Boolean
+DomainNameMatchLabel(const byte *a, const byte *b)
+{
+    word i, n = a[0];
+
+    if (b[0] != n)
+	return FALSE;
+    for (i = 1; i <= n; i++)
+	if (Lower(a[i]) != Lower(b[i]))
+	    return FALSE;
+    return TRUE;
+}
+
+/* DomainNameCompare: two names (null terminated strings, the labels'
+ * length bytes included) are equal, letters in either case.  *len: the
+ * length compared, with the null, as the asm's cx. */
+Boolean
+DomainNameCompare(const byte *a, const byte *b, word *len)
+{
+    word n = 1;
+
+    for (;; a++, b++, n++) {
+	if (*a != *b && Lower(*a) != Lower(*b))
+	    break;
+	if (!*a) {
+	    if (len)
+		*len = n;
+	    return TRUE;
+	}
+    }
+    if (len)
+	*len = n;
+    return FALSE;
+}
+
+/* ----- the cache tree ----- */
+
+/*
+ * TreeSearchDomainName: the node that matches most of the name, labels
+ * from the top level down; *unmatched: how many labels are left.
+ */
+RRNode *
+TreeSearchDomainName(const byte *name, word *unmatched)
+{
+    RRNode *node = R.cacheRoot, *c;
+    word cx = DomainNameCountLabels(name);
+
+    while (cx) {
+	const byte *label = DomainNameGotoLabel(name, cx - 1);
+
+	for (c = node->child; c; c = c->next)
+	    if (DomainNameMatchLabel(c->label, label))
+		break;
+	if (!c)
+	    break;
+	node = c;
+	cx--;
+    }
+    *unmatched = cx;
+    return node;
+}
+
+/* TreeAddCacheLabel: a child with the label (length byte first) */
+RRNode *
+TreeAddCacheLabel(RRNode *parent, const byte *label)
+{
+    RRNode *n = Alloc(sizeof(RRNode) + label[0] + 1);
+
+    if (!n)
+	return NULL;
+    memcpy(n->label, label, label[0] + 1);
+    n->parent = parent;
+    n->level = parent->level + 1;
+    n->next = parent->child;
+    parent->child = n;
+    return n;
+}
+
+/* TreeAddDomainName: the node of the name, made with the labels it lacks;
+ * NULL if there is no memory */
+RRNode *
+TreeAddDomainName(const byte *name)
+{
+    word cx;
+    RRNode *n = TreeSearchDomainName(name, &cx);
+
+    while (cx && n) {
+	n = TreeAddCacheLabel(n, DomainNameGotoLabel(name, cx - 1));
+	cx--;
+    }
+    return n;
+}
+
+/* CacheRRClose: free a subtree: its records and nodes (not the node) */
+static void
+FreeRecords(RRNode *n)
+{
+    ResourceRecord *rr;
+
+    while ((rr = n->resource) != NULL) {
+	n->resource = rr->RR_next;
+	Free(rr);
+	if (R.cacheSize)
+	    R.cacheSize--;
+    }
+}
+
+void
+CacheRRClose(RRNode *n)
+{
+    RRNode *c;
+
+    while ((c = n->child) != NULL) {
+	n->child = c->next;
+	CacheRRClose(c);
+	FreeRecords(c);
+	Free(c);
+    }
+    FreeRecords(n);
+}
+
+/* ----- the valid IDs: a mask of the low bits of the IDs of the requests
+ * in use, so that two clients do not share one ----- */
+Boolean
+IdValidate(word id)		/* TRUE: in use */
+{
+    word bit = 1 << (id & CLIENT_COUNT_MASK);
+
+    if (R.validId & bit)
+	return TRUE;
+    R.validId |= bit;
+    return FALSE;
+}
+
+void
+IdInvalidate(word id)
+{
+    R.validId &= ~(1 << (id & CLIENT_COUNT_MASK));
+}
+
+Boolean
+IdCheck(word id)		/* TRUE: valid */
+{
+    return (R.validId & (1 << (id & CLIENT_COUNT_MASK))) != 0;
+}

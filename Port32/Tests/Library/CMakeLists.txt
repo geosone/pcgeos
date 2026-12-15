@@ -280,6 +280,12 @@ geos_test_program(test_wav EMBED wav sound stream tsnddrv
   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal ${GEOS_TESTS_SRC}/Geode)
 geos_add_test(library.wav test_wav)
 
+# the CD-ROM library (Library/CDRom): MSCDEX through INT 2Fh; on dos32 against
+# a stand-in for MSCDEX and a drive (../Common/fakemscdex.c), elsewhere no drive
+geos_test_program(test_cdrom EMBED cdrom
+  SOURCES ${GEOS_TESTS_SRC}/Common/fakemscdex.c)
+geos_add_test(library.cdrom test_cdrom)
+
 # the game library (Library/Game): GameContent status and ticks, HighScore
 # files, the random numbers
 geos_test_program(test_game
@@ -580,10 +586,18 @@ if(TARGET geode_thumbdb)
 endif()
 
 # the socket library with the loopback driver: datagram sockets
-geos_test_program(test_socket EMBED socket netutils loopback ansic math ui)
+geos_test_program(test_socket EMBED socket netutils loopback ansic math ui config color)
 geos_add_test(library.socket test_socket)
 # the index based memory library of Breadbox (blocks, lists, trees by index)
 if(TARGET geode_ibms)
   geos_test_program(test_ibms EMBED ibms dib ui impex ansic math vidmem)
   geos_add_test(library.ibms test_ibms)
 endif()
+
+# the resolver library (Library/Resolver): DNS over a socket data driver
+# (Tests/Geode/dnsdrv), a name server thread of the test on port 53, the
+# cache and its file
+geos_test_program(test_resolver
+                  EMBED resolver accpnt socket netutils dnsdrv ansic math ui
+                        config color)
+geos_add_test(library.resolver test_resolver)

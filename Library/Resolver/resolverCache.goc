@@ -1,0 +1,463 @@
+/*
+ * resolverCache.c -- after resolverCache.asm: the cache of resource
+ * records (the tree of resolverUtils.c), its file (rescache in
+ * PRIVDATA) and its aging.  The file is the asm's: a word with the day it
+ * was written (1 to 365), then the nodes of the tree, each the way the
+ * asm's chunk is (flags, three chunk pointers that are not read back, the
+ * optr of its records, the label with its length byte), a node's children
+ * after it, the last of them with NF_LAST, and after a node that has
+ * records its records (the 14 bytes of a ResourceRecord and the data), all
+ * but the last with a "next".
+ *
+ * The asm's timer for midnight is a check of the date the event thread
+ * makes (resolverEvents.c): a routine timer runs in interrupt context here.
+ * CacheDecrementTTL makes a record that has fewer days than the age 0; the
+ * asm subtracts after clearing and wraps (the record lives for ever).
+ */
+@include "resolverInt.goh"
+
+#define NF_ROOT		0x8000
+#define NF_LAST		0x4000
+#define NF_HAS_CHILD	0x2000
+#define NF_RESERVED	0x0ff0
+#define NF_LEVEL	0x000f
+
+static const char cacheFileName[] = "rescache";
+static const char resCategory[] = "resolver";
+static const char errorCountStr[] = "errorCount";
+
+/* ResolverGetCurrentDate: today as 1 to 365 (February has 28 days) */
+word
+ResolverGetCurrentDate(void)
+{
+    static const byte monthTable[12] =
+	{ 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    TimerDateAndTime t;
+    word d, m;
+
+    TimerGetDateAndTime(&t);
+    d = t.TDAT_day;
+    for (m = 1; m < t.TDAT_month && m <= 12; m++)
+	d += monthTable[m - 1];
+    return d;
+}
+
+/* ----- the file: writing ----- */
+
+static Boolean
+WriteBytes(FileHandle fh, const void *p, word n)
+{
+    return FileWrite(fh, p, n, FALSE) != n;
+}
+
+static Boolean
+WriteRecords(FileHandle fh, ResourceRecord *rr)
+{
+    for (; rr; rr = rr->RR_next) {
+	byte rec[14];
+
+	memset(rec, 0, sizeof(rec));
+	Wr16(rec, rr->RR_next ? 1 : 0);		/* the optr: chunk, handle */
+	Wr16(rec + 2, rr->RR_next ? 1 : 0);
+	Wr16(rec + 4, rr->RRC_type);
+	Wr16(rec + 6, rr->RRC_class);
+	Wr32(rec + 8, rr->RRC_ttl);
+	Wr16(rec + 12, rr->RRC_dataLen);
+	if (WriteBytes(fh, rec, 14) ||
+	    WriteBytes(fh, rr->RR_data, rr->RRC_dataLen))
+	    return TRUE;
+    }
+    return FALSE;
+}
+
+/* a node, its records, its children */
+static Boolean
+WriteTree(FileHandle fh, RRNode *n)
+{
+    byte h[13];
+    word flags = n->level & NF_LEVEL;
+    RRNode *c;
+
+    if (!n->parent)
+	flags |= NF_ROOT | NF_LAST;
+    else if (!n->next)
+	flags |= NF_LAST;
+    if (n->child)
+	flags |= NF_HAS_CHILD;
+    memset(h, 0, sizeof(h));
+    Wr16(h, flags);
+    Wr16(h + 8, n->resource ? 1 : 0);	/* RRN_resource: handle, chunk */
+    Wr16(h + 10, n->resource ? 1 : 0);
+    h[12] = n->label[0];
+    if (WriteBytes(fh, h, 13) ||
+	(n->label[0] && WriteBytes(fh, n->label + 1, n->label[0])))
+	return TRUE;
+    if (WriteRecords(fh, n->resource))
+	return TRUE;
+    for (c = n->child; c; c = c->next)
+	if (WriteTree(fh, c))
+	    return TRUE;
+    return FALSE;
+}
+
+/*
+ * CacheReinitialize: with a file (not 0) the date and the tree go to it;
+ * the tree is emptied in either case (RE_DELETE_CACHE has no file).
+ * Returns the file error.
+ */
+void
+CacheReinitialize(FileHandle fh)
+{
+    Boolean err = FALSE;
+
+    if (fh) {
+	word date = ResolverGetCurrentDate();
+	byte b[2];
+
+	Wr16(b, date);
+	err = WriteBytes(fh, b, 2) || WriteTree(fh, R.cacheRoot);
+    }
+    CacheRRClose(R.cacheRoot);
+    R.cacheSize = 0;
+    R.deleteCount = err;	/* (CacheSave reads it back: the error) */
+}
+
+/* CacheSave: the cache into the file, then emptied; TRUE: error (the file is
+ * deleted) */
+Boolean
+CacheSave(void)
+{
+    FileHandle fh;
+    Boolean err = FALSE;
+
+    if (!R.cacheSizeAllowed) {
+	R.cacheSize = 0;
+	return FALSE;
+    }
+    FilePushDir();
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    fh = FileCreate(cacheFileName,
+		    (FILE_CREATE_TRUNCATE | FILE_DENY_NONE | FILE_ACCESS_RW), 0);
+    if (!fh) {
+	CacheRRClose(R.cacheRoot);
+	R.cacheSize = 0;
+	FilePopDir();
+	return TRUE;
+    }
+    CacheReinitialize(fh);
+    err = R.deleteCount ? TRUE : FALSE;
+    R.deleteCount = 0;
+    FileClose(fh, FALSE);
+    if (err)
+	FileDelete(cacheFileName);
+    FilePopDir();
+    R.cacheSize = 0;
+    return err;
+}
+
+/* ----- the file: reading ----- */
+
+static Boolean
+ReadBytes(FileHandle fh, void *p, word n)
+{
+    return FileRead(fh, p, n, FALSE) != n;
+}
+
+/* the records of a node (CacheFileReadRRChain): those that have not
+ * lived out in the days since the file was written */
+static Boolean
+ReadRecords(FileHandle fh, word elapsed, RRNode *n)
+{
+    ResourceRecord *head = NULL, *prev = NULL;
+    byte h[14];
+
+    do {
+	word len, left;
+	ResourceRecord *rr;
+
+	if (ReadBytes(fh, h, 14))
+	    return TRUE;
+	len = Rd16(h + 12);
+	left = Rd16(h + 8);		/* the days, the low word of the ttl */
+	if (left <= elapsed) {		/* ttlZero: skip its data */
+	    byte skip[256];
+	    word k = len;
+
+	    while (k) {
+		word t = k > sizeof(skip) ? (word) sizeof(skip) : k;
+
+		if (ReadBytes(fh, skip, t))
+		    return TRUE;
+		k -= t;
+	    }
+	    continue;
+	}
+	rr = Alloc(sizeof(ResourceRecord) + len);
+	if (!rr)
+	    return TRUE;
+	rr->RR_next = NULL;
+	rr->RRC_type = Rd16(h + 4);
+	rr->RRC_class = Rd16(h + 6);
+	rr->RRC_ttl = (dword) (left - elapsed) | ((dword) Rd16(h + 10) << 16);
+	rr->RRC_dataLen = len;
+	if (ReadBytes(fh, rr->RR_data, len)) {
+	    Free(rr);
+	    return TRUE;
+	}
+	R.cacheSize++;
+	if (!head)
+	    head = rr;
+	else
+	    prev->RR_next = rr;
+	prev = rr;
+    } while (Rd16(h + 2) != 0);		/* RR_next.high */
+    n->resource = head;
+    return FALSE;
+}
+
+/* a node and its subtree; NULL: the file is corrupted */
+static RRNode *
+ReadSubTree(FileHandle fh, word elapsed, RRNode *parent, Boolean *last)
+{
+    byte h[13], lab[64];
+    word flags, len;
+    RRNode *n;
+
+    if (ReadBytes(fh, h, 13))
+	return NULL;
+    flags = Rd16(h);
+    len = h[12];
+    if ((flags & NF_RESERVED) || len > 63)
+	return NULL;
+    if (len && ReadBytes(fh, lab, len))
+	return NULL;
+    n = Alloc(sizeof(RRNode) + len + 1);
+    if (!n)
+	return NULL;
+    n->label[0] = (byte) len;
+    memcpy(n->label + 1, lab, len);
+    n->parent = parent;
+    n->level = parent ? parent->level + 1 : 0;
+    if ((flags & NF_ROOT) != 0 && parent)
+	goto bad;
+    *last = (flags & NF_LAST) != 0;
+    if (Rd16(h + 10) && ReadRecords(fh, elapsed, n))
+	goto bad;
+    if (flags & NF_HAS_CHILD) {
+	Boolean l;
+
+	do {
+	    RRNode *c = ReadSubTree(fh, elapsed, n, &l);
+
+	    if (!c)
+		goto bad;
+	    c->next = n->child;		/* TreeAddChild: at the front */
+	    n->child = c;
+	} while (!l);
+    }
+    return n;
+bad:
+    CacheRRClose(n);
+    Free(n);
+    return NULL;
+}
+
+static void
+CacheCorrupted(void)
+{
+    InitFileWriteInteger(resCategory, errorCountStr, 0);
+    InitFileCommit();
+    R.cacheSize = 0;
+    FileDelete(cacheFileName);
+}
+
+/* CacheLoad: the file into the cache (the records that are still good);
+ * a file that fails often or is corrupted is deleted */
+void
+CacheLoad(void)
+{
+    FileHandle fh;
+    word fails, saved, now, elapsed;
+    byte b[2];
+    RRNode *root;
+    Boolean last;
+
+    FilePushDir();
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    if (!R.cacheSizeAllowed) {
+	CacheCorrupted();
+	goto done;
+    }
+    if (InitFileReadInteger(resCategory, errorCountStr, &fails) == 0 &&
+	fails > RESOLVER_FAILURE_ALLOWANCE) {
+	CacheCorrupted();
+	goto done;
+    }
+    fh = FileOpen(cacheFileName, FILE_ACCESS_R | FILE_DENY_NONE);
+    if (!fh)
+	goto done;
+    if (ReadBytes(fh, b, 2)) {
+	FileClose(fh, FALSE);
+	CacheCorrupted();
+	goto done;
+    }
+    saved = Rd16(b);
+    now = ResolverGetCurrentDate();
+    if (saved > DAYS_IN_A_YEAR) {
+	FileClose(fh, FALSE);
+	CacheCorrupted();
+	goto done;
+    }
+    if (now < saved)
+	now += DAYS_IN_A_YEAR;
+    elapsed = now - saved;
+    root = ReadSubTree(fh, elapsed, NULL, &last);
+    FileClose(fh, FALSE);
+    if (!root || !(root->level == 0)) {
+	if (root) {
+	    CacheRRClose(root);
+	    Free(root);
+	}
+	CacheCorrupted();
+	goto done;
+    }
+    CacheRRClose(R.cacheRoot);
+    Free(R.cacheRoot);
+    R.cacheRoot = root;
+done:
+    FilePopDir();
+}
+
+/* ----- aging ----- */
+
+/* the records of a subtree, deepest first (the asm's TreeEnum comes up the
+ * tree): CacheRRUpdateCB */
+static Boolean
+UpdateTree(RRNode *n, word value)
+{
+    RRNode *c, *nx;
+
+    for (c = n->child; c; c = nx) {
+	nx = c->next;
+	if (UpdateTree(c, value))
+	    return TRUE;
+    }
+    if (n->parent) {
+	RecordDeleteOld(n, value);
+	if (!n->resource && !n->child) {
+	    RRNode **pp;
+
+	    for (pp = &n->parent->child; *pp; pp = &(*pp)->next)
+		if (*pp == n) {
+		    *pp = n->next;
+		    break;
+		}
+	    Free(n);
+	}
+    }
+    return R.deleteCount == 0;
+}
+
+static void
+ExpireNS(RRNode *n)
+{
+    ResourceRecord *rr;
+    RRNode *c;
+
+    for (rr = n->resource; rr; rr = rr->RR_next)
+	if (rr->RRC_type == RRT_NS)
+	    rr->RRC_ttl &= 0xffff0000UL;	/* the low word: 0 days */
+    for (c = n->child; c; c = c->next)
+	ExpireNS(c);
+}
+
+static void
+DecrementTTL(RRNode *n, word days)
+{
+    ResourceRecord *rr;
+    RRNode *c;
+
+    for (rr = n->resource; rr; rr = rr->RR_next) {
+	word ttl = (word) rr->RRC_ttl;
+
+	rr->RRC_ttl = (rr->RRC_ttl & 0xffff0000UL) | (ttl > days ? ttl - days : 0);
+    }
+    for (c = n->child; c; c = c->next)
+	DecrementTTL(c, days);
+}
+
+/*
+ * CacheDeallocateHalf: the cache is over its size: save and load it
+ * again, the name servers expired, then the records that live shortest
+ * go until half the allowed size is left.
+ */
+void
+CacheDeallocateHalf(void)
+{
+    word half;
+
+    if (!R.cacheSizeAllowed || R.cacheSize <= R.cacheSizeAllowed)
+	return;
+    half = R.cacheSizeAllowed >> 1;
+    R.deleteCount = R.cacheSize - half;
+    if (CacheSave())
+	return;
+    CacheLoad();
+    if (!R.cacheSize)
+	return;
+    if (R.deleteCount == 0)
+	R.deleteCount = 1;
+    ExpireNS(R.cacheRoot);
+    if (UpdateTree(R.cacheRoot, 1))
+	return;
+    if (UpdateTree(R.cacheRoot, MAX_CACHE_ENTRY_LIFE))
+	return;
+    UpdateTree(R.cacheRoot, MAX_CACHE_ENTRY_LIFE + 1);
+}
+
+/* CacheUpdateTTL: the days that went by since the cache was last aged:
+ * TRUE: there were some (the caller refreshes) */
+Boolean
+CacheUpdateTTL(void)
+{
+    word age = R.status & RSF_CACHE_AGE;
+
+    if (!age)
+	return FALSE;
+    R.status &= ~RSF_CACHE_AGE;
+    DecrementTTL(R.cacheRoot, age);
+    return TRUE;
+}
+
+/* CacheRefresh: the records that have lived out go */
+void
+CacheRefresh(void)
+{
+    R.deleteCount = R.cacheSize;
+    if (R.deleteCount)
+	UpdateTree(R.cacheRoot, 1);
+}
+
+/* CacheRefreshCheck: the date changed: the cache is a day older (the
+ * asm's timer for 00:01) */
+void
+CacheRefreshCheck(void)
+{
+    word today = ResolverGetCurrentDate(), age;
+
+    if (today == R.lastDate)
+	return;
+    R.lastDate = today;
+    age = R.status & RSF_CACHE_AGE;
+    if (age < MAX_CACHE_ENTRY_LIFE)
+	age++;
+    R.status = (R.status & ~RSF_CACHE_AGE) | age;
+}
+
+/* RE_DELETE_CACHE: all records */
+word
+ResolverCacheDeleteAll(void)
+{
+    CacheReinitialize(0);
+    return 0;
+}

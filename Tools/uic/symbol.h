@@ -205,6 +205,9 @@ typedef struct _ObjectField {
 					     */
 #define SYM_EXTERNAL	    	0x00200000  /* symbol defined in another
 					     * compilation */
+#define SYM_CLASS_IN_UI	0x00400000  /* class is of a .ui file, not of a .uih:
+					     * its component defaults are the class's,
+					     * not those of C */
 /*
  * Structure of a symbol.  All symbol types that have a first/next link put the
  * link at the start of the union structure.

@@ -34,6 +34,9 @@ typedef struct {
 
 extern LoopbackState Loopback;
 
+/* loopbackPrefCtrl.goc: the preference controller (SGIT_PREF_CTRL) */
+extern ClassStruct LoopbackPreferenceControlClass;
+
 /* the client operation: the library's strategy */
 extern Boolean LoopbackIndication(word operation, DriverRegs *r);
 

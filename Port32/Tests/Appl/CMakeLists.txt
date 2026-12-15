@@ -351,6 +351,13 @@ if(TARGET geode_pyramid AND TARGET geode_cards AND TARGET embed_deck)
                           pyrtest compress berkeley)
   geos_add_test(app.pyramid test_pyramid DISPLAY)
 endif()
+if(TARGET geode_cdplay AND TARGET geode_cdrom AND TARGET geode_cdptest)
+  geos_test_program(test_cdplayer
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic cdrom cdplay cdptest compress berkeley
+                    SOURCES ${GEOS_TESTS_SRC}/Common/fakemscdex.c)
+  geos_add_test(app.cdplayer test_cdplayer DISPLAY)
+endif()
 # The small applications (the EduApps, TicTac, FFinder, ...): started as
 # the UI starts an application, looked at by the generic driver apptest
 # (up: the application object attached, its primary built and on the
@@ -372,7 +379,7 @@ if(TARGET geode_apptest)
   set(_apps_bb
     gpcbase:gpcbase: bbgrmt:bbg10: frotz:frotz:)
   set(_apps
-    tictac:tictac: firstrun:firstrun::selfquit laserl:laserl::enter ffinder:FFinder: ctedit:ctedit:spell
+    tictac:tictac: calc:calc: firstrun:firstrun::selfquit laserl:laserl::enter ffinder:FFinder: ctedit:ctedit:spell
     wavplay:wavplay:wav+sound+stream flash:flash: hangman:hangman:wmlib
     mflash:mflash:treplib numbers:numbers: pvault:pvault: thinker:thinker:
     ttkr:ttkr:basicdb wsm:wsm: wsplay:wsplay: xwplay:xwplay: xwm:xwm:

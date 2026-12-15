@@ -54,6 +54,9 @@ geos_geode(kgapp GP kgapp.gp GOC kgapp.goc)
 geos_geode(kgdrv kgdrv.c GP kgdrv.gp)
 # for the sound library's test: a sound driver that logs what it is told
 geos_geode(tsnddrv tsnddrv.c GP tsnddrv.gp PROTOCOL 3.0)
+# for the resolver's test: a socket data driver with an openable medium
+geos_geode(dnsdrv dnsdrv.c GP dnsdrv.gp PROTOCOL 7.2
+           INCLUDES ${PROJECT_SOURCE_DIR}/Library/NetUtils)
 
 # for the tests of the libraries (../Library)
 # the visual classes in a window
@@ -345,3 +348,10 @@ geos_geode(apptest GP apptest.gp GOC apptest.goc)
 # the driver of the app.<game> tests of the games (Appl/Games,
 # Appl/Breadbox), one program for all of them (test_bbgames.c)
 geos_geode(bbgtest GP bbgtest.gp GOC bbgtest.goc)
+# the driver of app.cdplayer (the CD Player on a stand-in for MSCDEX)
+if(TARGET geode_cdplay)
+  geos_geode(cdptest GP cdptest.gp GOC cdptest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Calendar/CDPlayer
+                      ${CMAKE_BINARY_DIR}/Appl/Calendar/CDPlayer/goc/cdplayer32)
+  add_dependencies(geode_cdptest geode_cdplay)
+endif()

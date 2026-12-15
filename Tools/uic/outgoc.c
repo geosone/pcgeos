@@ -380,6 +380,15 @@ EspExprTo(Str *out, const char *in, int len)
 		StrAdd(out, start + 3, n - 3);
 		continue;
 	    }
+	    if (pending == 0 && WordIs(start, n, "bb_false")) {
+		/* BooleanByte (geos.def) */
+		StrAdd(out, "FALSE", -1);
+		continue;
+	    }
+	    if (pending == 0 && WordIs(start, n, "bb_true")) {
+		StrAdd(out, "0xff", -1);
+		continue;
+	    }
 	    if (pending == 1) {
 		if (ChunkSym(start, n) != NullSymbol) {
 		    StrAdd(out, "OptrToChunk(@", -1);
@@ -1889,6 +1898,33 @@ OutputKbdAccelerator(Symbol *object, ObjectField *field)
 }
 
 /*
+ * Whether the class of a .ui file gives a component a default of its own
+ * that C does not know: the class of the .ui is a class of the .goh, whose
+ * @instance default has to be the .ui's (a number or a name); the
+ * components of the .uih classes are those of the .goh by construction
+ */
+static int
+UiClassDefault(Symbol *class, Symbol *comp, ObjectField *field)
+{
+    char *c;
+    int ok;
+
+    if (!(class->flags & SYM_CLASS_IN_UI) || field == NullObjectField ||
+	(comp->type != BYTE_COMP_SYM && comp->type != WORD_COMP_SYM &&
+	 comp->type != DWORD_COMP_SYM) || (comp->flags & SYM_STATIC) ||
+	field->data.fieldByte.type != NULL ||
+	field->data.fieldByte.value == NULL) {
+	return 0;
+    }
+    c = EspExpr(field->data.fieldByte.value);
+    ok = c[0] != '\0' && strcmp(c, "0") != 0 &&
+	strspn(c, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	       "0123456789_") == strlen(c);
+    free(c);
+    return ok;
+}
+
+/*
  * The instance data a class gives the object, superclasses first
  */
 /*
@@ -1915,6 +1951,9 @@ OutputComp(Symbol *class, Symbol *comp, Symbol *object, int index,
 	field = FindDefault(object->data.symObject.class, comp);
 	/* a default of a class counts, the component's own is goc's */
 	explicit = (field != comp->data.symByteComp.defaultValue);
+	if (!explicit && UiClassDefault(class, comp, field)) {
+	    explicit = 1;
+	}
     }
     switch (comp->type) {
 	case BIT_FIELD_COMP_SYM: {
@@ -2284,6 +2323,12 @@ static const CompMap compMaps[] = {
     /* (PTLI_tocInfo: a TocCategoryStruct, the token chars and the two
      * static dwords of the .uih) */
     { "PrefTocList", { "tocFlags", "tokenChars 0 0", NULL } },
+    /* (STAI_windowRect: a Rectangle, the .ui has four words and two
+     * chunk words more than the C class) */
+    { "StringApplication", { "speed", "numLines", "numCurves",
+			     "eraseMethod", "colorSelection", "pauseTime",
+			     "", "", "", "", "", "", "", "", "", "",
+			     NULL } },
     { "GrObjBody", { "boundsLeft boundsTop boundsRight boundsBottom", "",
 		     "", "", "", "", "", "", "", "defaultOptions", "", "",
 		     "bodyFlags", "drawFlags", "fileStatus", "", "head", "oam",

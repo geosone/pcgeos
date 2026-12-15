@@ -36,15 +36,19 @@
 #include <disk.h>
 #include <timer.h>
 #include <thread.h>
+#include <driver.h>
+#include <geosdriver.h>
+#include <Internal/socketDr.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 extern const unsigned char socket_geode[], netutils_geode[], loopback_geode[],
-    ansic_geode[], math_geode[], ui_geode[];
+    ansic_geode[], math_geode[], ui_geode[], config_geode[], color_geode[];
 extern const unsigned long socket_geode_size, netutils_geode_size,
-    loopback_geode_size, ansic_geode_size, math_geode_size, ui_geode_size;
+    loopback_geode_size, ansic_geode_size, math_geode_size, ui_geode_size,
+    config_geode_size, color_geode_size;
 
 static int fails;
 #define CHECK(c) \
@@ -572,6 +576,28 @@ static void Info(void)
     CHECK(F(CtrlFn, E_ADDRCTRL)("loopback") == NULL &&
 	  Err() == SE_INFO_NOT_AVAILABLE);
 
+    /* the preference controller the driver hands out (loopback.ui): a class
+     * below PrefControlClass (SGIT_PREF_CTRL), no address controller */
+    {
+	GeodeHandle lb = GeodeFind("loopback", 8, 0, 0);
+	DriverInfoStruct *di = lb ? GeodeInfoDriver(lb) : NULL;
+	DriverRegs r;
+
+	CHECK(di != NULL);
+	if (di) {
+	    memset(&r, 0, sizeof(r));
+	    r.DR_ax = SGIT_PREF_CTRL;
+	    CHECK(!((DriverStrategy *) (void *) di->DIS_strategy)(
+			DR_SOCKET_GET_INFO, &r));
+	    CHECK(r.DR_farPtr != NULL &&
+		  ((ClassStruct *) r.DR_farPtr)->Class_superClass != NULL);
+	    memset(&r, 0, sizeof(r));
+	    r.DR_ax = SGIT_ADDR_CTRL;
+	    CHECK(((DriverStrategy *) (void *) di->DIS_strategy)(
+			DR_SOCKET_GET_INFO, &r));
+	}
+    }
+
     /* resolving: the address is its own result */
     typedef int ResFn(const char *, const void *, int, void *, int);
     memset(buf, 0, sizeof(buf));
@@ -729,6 +755,7 @@ int main(int argc, char **argv)
 	top[0] = 0;
     strcat(top, "SOCKTOP");
     ghal_fs_mkdir(top);
+    Put("PRIVDATA", NULL, 0);	/* config.geo makes its TOC file there */
     Put("SYSTEM", NULL, 0);
     Put("SYSTEM/SOCKET", NULL, 0);
     Put("SYSTEM/socket.geo", socket_geode, socket_geode_size);
@@ -737,6 +764,8 @@ int main(int argc, char **argv)
     Put("SYSTEM/ansic.geo", ansic_geode, ansic_geode_size);
     Put("SYSTEM/math.geo", math_geode, math_geode_size);
     Put("SYSTEM/ui.geo", ui_geode, ui_geode_size);
+    Put("SYSTEM/config.geo", config_geode, config_geode_size);
+    Put("SYSTEM/color.geo", color_geode, color_geode_size);
     {
 	char ini[300];
 
@@ -784,6 +813,13 @@ int main(int argc, char **argv)
     ansic = GeodeUseLibrary("ansic.geo", 0, 0, &e);
     CHECK(ansic != 0);
     HandleModifyOwner(KernelThisThread(), ansic);
+    {
+	GeodeHandle cf = GeodeUseLibrary("config.geo", 0, 0, &e);
+
+	if (!cf)
+	    printf("config.geo: GeodeLoadError %d\n", (int) e);
+	CHECK(cf != 0);
+    }
     lib = GeodeUseLibrary("socket.geo", 0, 0, &e);
     CHECK(lib != 0);
     if (!lib) {

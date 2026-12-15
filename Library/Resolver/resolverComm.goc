@@ -1,0 +1,478 @@
+/*
+ * resolverComm.c -- after resolverComm.asm: the packets (RFC 1035), the
+ * server thread that waits for the answers and the query to the name
+ * servers.
+ *
+ * A packet in "host form" (what the rest of the library works on) is the
+ * asm's converted message: the id and the flags as the wire's bytes read
+ * little endian, the four counts, the types, classes, ttls and lengths in
+ * host (little endian) order, the names uncompressed and the lengths of the
+ * records recomputed.  Rd16/Rd32 read it.  The asm converts in place with a
+ * second HugeLMem buffer for the uncompressed copy; here
+ * ResolverConvertPacket makes the host form in one pass from the wire form.
+ *
+ * The asm's timers of the queries (RN_queryTimer) are deadlines the event
+ * thread looks at (resolverEvents.c): a routine timer runs in interrupt
+ * context here and has no malloc to post an event with.
+ */
+@include "resolverInt.goh"
+
+#define NUM_RRTS 9
+static const word RRTTable[NUM_RRTS] = {
+    RRT_A, RRT_NS, RRT_CNAME, RRT_SOA, RRT_WKS, RRT_PTR, RRT_HINFO,
+    RRT_MX, RRT_TXT
+};
+
+static word Be16(const byte *p) { return (word) ((p[0] << 8) | p[1]); }
+static dword Be32(const byte *p)
+{ return ((dword) p[0] << 24) | ((dword) p[1] << 16) | ((dword) p[2] << 8) |
+	 p[3]; }
+
+/* SkipDomainNameBC: the length of the (compressed) name at off in the
+ * packet; the pointer ends it.  -1: it runs past the end. */
+static int
+SkipName(const byte *p, word size, word off)
+{
+    word o = off;
+
+    for (;;) {
+	if (o >= size)
+	    return -1;
+	if (!p[o])
+	    return o + 1 - off;
+	if ((p[o] & 0xc0)) {
+	    if (o + 2 > size)
+		return -1;
+	    return o + 2 - off;
+	}
+	o += p[o] + 1;
+    }
+}
+
+static Boolean
+KnownType(word t)
+{
+    word i;
+
+    for (i = 0; i < NUM_RRTS; i++)
+	if (RRTTable[i] == t)
+	    return TRUE;
+    return FALSE;
+}
+
+/*
+ * ResolverGetPacketSize: is the packet (the wire form) whole?  FALSE:
+ * yes.  A truncated one (TC) loses the records it lacks (the counts are
+ * lowered in place).  TRUE: corrupted.
+ */
+Boolean
+ResolverGetPacketSize(const byte *pkt, word size)
+{
+    word qd, rr, off = RM_DATA;
+    word cnt[3];
+
+    if (size < RM_DATA)
+	return TRUE;
+    qd = Be16(pkt + RM_QDCOUNT);
+    cnt[0] = Be16(pkt + RM_ANCOUNT);
+    cnt[1] = Be16(pkt + RM_NSCOUNT);
+    cnt[2] = Be16(pkt + RM_ARCOUNT);
+    rr = cnt[0] + cnt[1] + cnt[2];
+    while (qd--) {
+	int n = SkipName(pkt, size, off);
+
+	if (n < 0 || off + n + 4 > size)
+	    return TRUE;
+	off += n + 4;
+    }
+    while (rr) {
+	int n;
+	word type, dlen;
+
+	if (off >= size)
+	    break;
+	n = SkipName(pkt, size, off);
+	if (n < 0 || off + n + RRC_SIZE > size)
+	    return TRUE;
+	off += n;
+	type = Be16(pkt + off);
+	dlen = Be16(pkt + off + RRC_DATALEN);
+	off += RRC_SIZE;
+	if (!KnownType(type))
+	    return TRUE;
+	switch (type) {
+	case RRT_A:
+	    off += 4;
+	    break;
+	case RRT_SOA:
+	    n = SkipName(pkt, size, off);
+	    if (n < 0)
+		return TRUE;
+	    off += n;
+	    n = SkipName(pkt, size, off);
+	    if (n < 0)
+		return TRUE;
+	    off += n + 20;
+	    break;
+	case RRT_WKS:
+	    off += dlen;
+	    break;
+	case RRT_MX:
+	    off += 2;
+	    __attribute__((fallthrough));
+	case RRT_PTR: case RRT_NS: case RRT_CNAME:
+	    if (off > size)
+		return TRUE;
+	    n = SkipName(pkt, size, off);
+	    if (n < 0)
+		return TRUE;
+	    off += n;
+	    break;
+	case RRT_HINFO:
+	    if (off >= size)
+		return TRUE;
+	    off += pkt[off] + 1;
+	    __attribute__((fallthrough));
+	case RRT_TXT:
+	    if (off >= size)
+		return TRUE;
+	    off += pkt[off] + 1;
+	    break;
+	}
+	if (off > size)
+	    return TRUE;
+	rr--;
+    }
+    if (rr) {				/* truncated: rr records missing */
+	word missing = rr, i;
+
+	if (!(Rd16(pkt + RM_FLAGS) & RMF_TC))
+	    return TRUE;
+	/* the counts in the wire form are big endian; edit a copy of the
+	 * sections later: the caller passes a writable packet */
+	for (i = 3; i && missing; i--) {
+	    word c = cnt[i - 1];
+	    byte *p = (byte *) pkt + RM_ANCOUNT + (i - 1) * 2;
+
+	    if (missing <= c) {
+		c -= missing;
+		missing = 0;
+	    } else {
+		missing -= c;
+		c = 0;
+	    }
+	    p[0] = (byte) (c >> 8);
+	    p[1] = (byte) c;
+	}
+    }
+    return FALSE;
+}
+
+/* UncompressName: the name at *in (the packet is the whole message) to out;
+ * returns the length written (with the null), *in advances past the name's
+ * first form */
+static Boolean
+UncompressName(const byte *pkt, word size, word *in, byte *out, word *outLen)
+{
+    word o = *in, w = 0, jumps = 0;
+    Boolean jumped = FALSE;
+
+    for (;;) {
+	byte c;
+
+	if (o >= size)
+	    return TRUE;
+	c = pkt[o];
+	if (!c) {
+	    out[w++] = 0;
+	    o++;
+	    break;
+	}
+	if (c & 0xc0) {
+	    word target;
+
+	    if (o + 2 > size)
+		return TRUE;
+	    target = (word) (((c & 0x3f) << 8) | pkt[o + 1]);
+	    if (!jumped) {
+		*in = o + 2;
+		jumped = TRUE;
+	    }
+	    if (++jumps > 32 || target >= size)
+		return TRUE;
+	    o = target;
+	    continue;
+	}
+	if (o + 1 + c > size || w + c + 2 > MAX_HOST_NAME_SIZE)
+	    return TRUE;
+	memcpy(out + w, pkt + o, c + 1);
+	w += c + 1;
+	o += c + 1;
+    }
+    if (!jumped)
+	*in = o;
+    *outLen = w;
+    return FALSE;
+}
+
+/*
+ * ResolverConvertPacket: the wire packet (checked by ResolverGetPacketSize)
+ * to the host form, malloc'ed; NULL if it does not fit.
+ */
+byte *
+ResolverConvertPacket(const byte *wire, word size, word *newSize)
+{
+    byte *out = Alloc(MAX_UDP_RESPONSE_LENGTH * 4), name[MAX_HOST_NAME_SIZE];
+    word o = RM_DATA, w = RM_DATA, qd, rr, nl;
+
+    if (!out)
+	return NULL;
+    memcpy(out, wire, 4);			/* id and flags raw */
+    qd = Be16(wire + RM_QDCOUNT);
+    rr = Be16(wire + RM_ANCOUNT) + Be16(wire + RM_NSCOUNT) +
+	 Be16(wire + RM_ARCOUNT);
+    Wr16(out + RM_QDCOUNT, qd);
+    Wr16(out + RM_ANCOUNT, Be16(wire + RM_ANCOUNT));
+    Wr16(out + RM_NSCOUNT, Be16(wire + RM_NSCOUNT));
+    Wr16(out + RM_ARCOUNT, Be16(wire + RM_ARCOUNT));
+#define NAME() do { if (UncompressName(wire, size, &o, name, &nl)) goto bad; \
+		    if (w + nl > MAX_UDP_RESPONSE_LENGTH * 4 - 600) goto bad; \
+		    memcpy(out + w, name, nl); w += nl; } while (0)
+    while (qd--) {
+	NAME();
+	if (o + 4 > size)
+	    goto bad;
+	Wr16(out + w, Be16(wire + o));
+	Wr16(out + w + 2, Be16(wire + o + 2));
+	w += 4;
+	o += 4;
+    }
+    while (rr--) {
+	word type, dlen, dstart, ostart;
+
+	NAME();
+	if (o + RRC_SIZE > size)
+	    goto bad;
+	type = Be16(wire + o);
+	Wr16(out + w + RRC_TYPE, type);
+	Wr16(out + w + RRC_CLASS, Be16(wire + o + 2));
+	Wr32(out + w + RRC_TTL, Be32(wire + o + 4));
+	dlen = Be16(wire + o + RRC_DATALEN);
+	o += RRC_SIZE;
+	ostart = o;
+	w += RRC_SIZE;
+	dstart = w;
+	if (o + dlen > size && type != RRT_A)
+	    goto bad;
+	switch (type) {
+	case RRT_A:
+	    if (o + 4 > size)
+		goto bad;
+	    memcpy(out + w, wire + o, 4);
+	    w += 4;
+	    o += 4;
+	    break;
+	case RRT_SOA: {
+	    word i;
+
+	    NAME();
+	    NAME();
+	    if (o + 20 > size)
+		goto bad;
+	    for (i = 0; i < 5; i++, o += 4, w += 4)
+		Wr32(out + w, Be32(wire + o));
+	    break;
+	}
+	case RRT_WKS:
+	    o += dlen;			/* the data is dropped, length 0 */
+	    break;
+	case RRT_MX:
+	    if (o + 2 > size)
+		goto bad;
+	    Wr16(out + w, Be16(wire + o));
+	    w += 2;
+	    o += 2;
+	    __attribute__((fallthrough));
+	case RRT_PTR: case RRT_NS: case RRT_CNAME:
+	    NAME();
+	    break;
+	case RRT_HINFO:
+	    if (o >= size || o + wire[o] + 1 > size)
+		goto bad;
+	    memcpy(out + w, wire + o, wire[o] + 1);
+	    w += wire[o] + 1;
+	    o += wire[o] + 1;
+	    __attribute__((fallthrough));
+	case RRT_TXT:
+	    if (o >= size || o + wire[o] + 1 > size)
+		goto bad;
+	    memcpy(out + w, wire + o, wire[o] + 1);
+	    w += wire[o] + 1;
+	    o += wire[o] + 1;
+	    break;
+	default:
+	    goto bad;
+	}
+	(void) ostart;
+	Wr16(out + dstart - 2, (word) (w - dstart));
+    }
+#undef NAME
+    *newSize = w;
+    return out;
+bad:
+    Free(out);
+    return NULL;
+}
+
+/* ----- the server thread ----- */
+
+/* ResolverCheckExit: TRUE: the thread goes */
+static Boolean
+CheckExit(void)
+{
+    if (R.status & RSF_SHUTTING_DOWN)
+	return TRUE;
+    if (R.status & RSF_CACHE_AGE) {
+	ResolverEvent *ev = ResolverNewEvent(RE_UPDATE_CACHE);
+
+	if (ev)
+	    ResolverPostEvent(ev);
+    }
+    return FALSE;
+}
+
+word
+ResolverServerThread(word sktHandle)
+{
+    byte buf[MAX_UDP_RESPONSE_LENGTH + 4];
+
+    for (;;) {
+	int n;
+	word size, newSize;
+	byte *pkt;
+	ResolverEvent *ev;
+
+	if (CheckExit())
+	    break;
+	n = SocketRecv(sktHandle, buf, 0, RESOLVER_POLL_INTERVAL, SRF_PEEK, NULL);
+	if (n == 0)
+	    continue;
+	if (CheckExit())
+	    break;
+	n = SocketRecv(sktHandle, buf, sizeof(buf), 0, 0, NULL);
+	if (n <= 0 || n > MAX_UDP_RESPONSE_LENGTH)
+	    continue;			/* read what is there, too big: drop */
+	size = (word) n;
+	if (ResolverGetPacketSize(buf, size))
+	    continue;			/* corrupted */
+	pkt = ResolverConvertPacket(buf, size, &newSize);
+	if (!pkt)
+	    continue;
+	ev = ResolverNewEvent(RE_RESPONSE);
+	if (!ev) {
+	    Free(pkt);
+	    continue;
+	}
+	ev->packet = pkt;
+	ev->packetSize = newSize;
+	ResolverPostEvent(ev);
+    }
+    SocketClose(sktHandle);
+    R.status &= ~RSF_SHUTTING_DOWN;
+    ThreadVSem(R.exitSem);
+    return 0;
+}
+
+/* ----- the query ----- */
+
+/* the address the packet goes to: the tcpip domain, the link (the access
+ * point's ID) and the IP address */
+typedef struct {
+    SocketAddress sa;
+    byte	  addr[TCPIP_ADDR_SIZE];
+} ResolverSocketAddress;
+
+Boolean
+ResolverSendMessage(RequestNode *r, const byte *ip, const byte *pkt, word size)
+{
+    ResolverSocketAddress a;
+
+    memset(&a, 0, sizeof(a));
+    a.sa.SA_port.SP_port = DOMAIN_NAME_SERVER_PORT;
+    a.sa.SA_port.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+    a.sa.SA_domainSize = RESOLVER_DOMAIN_NAME_SIZE;
+    a.sa.SA_domain = (TCHAR *) "tcpip";
+    a.sa.SA_addressSize = TCPIP_ADDR_SIZE;
+    Wr16(a.addr, LINK_DATA_SIZE);
+    a.addr[2] = LT_ID;
+    Wr16(a.addr + 3, r->accessId);
+    memcpy(a.addr + 5, ip, IP_ADDR_SIZE);
+    return SocketSend(R.socketHandle, (void *) pkt, size, SSF_ADDRESS,
+		      &a.sa) != SE_NORMAL;
+}
+
+/* ResolverBuildQuery: the question for the request in the wire form */
+void
+ResolverBuildQuery(RequestNode *r, byte *pkt, word *size)
+{
+    word w = RM_DATA;
+
+    memset(pkt, 0, RM_DATA);
+    Wr16(pkt + RM_ID, r->id);
+    Wr16(pkt + RM_FLAGS, RMF_RD);
+    pkt[RM_QDCOUNT + 1] = 1;
+    memcpy(pkt + w, r->name, r->nameLen);
+    w += r->nameLen;
+    pkt[w] = (byte) (r->stype >> 8);
+    pkt[w + 1] = (byte) r->stype;
+    pkt[w + 2] = (byte) (r->sclass >> 8);
+    pkt[w + 3] = (byte) r->sclass;
+    *size = w + 4;
+}
+
+/*
+ * QueryNameServers: the question to the first name server of the request's
+ * list (the asm sends to it only; the timer moves the next one to the
+ * front).  A server without an address is looked up in the cache, or a
+ * request for it is spawned.
+ */
+void
+QueryNameServers(RequestNode *r)
+{
+    byte pkt[MAX_UDP_RESPONSE_LENGTH];
+    word size;
+    SlistElement *e;
+    byte ip[4];
+
+    if (!r->slist.count)
+	return;
+    e = &r->slist.e[0];
+    r->nsQueried = e->serverName;
+    ResolverBuildQuery(r, pkt, &size);
+    if (e->address[0] | e->address[1] | e->address[2] | e->address[3])
+	memcpy(ip, e->address, 4);
+    else {
+	ResourceRecord *rr = e->serverName ? RecordFind(e->serverName, RRT_A)
+					   : NULL;
+
+	if (!rr) {
+	    if (r->level <= RESOLVER_MAX_REQUEST_TREE_LEVEL) {
+		ResolverEvent *ev = ResolverNewEvent(RE_SPAWN_CHILD_QUERY);
+
+		if (ev) {
+		    ev->id = r->id;
+		    ev->server = e->serverName;
+		    ResolverPostEvent(ev);
+		}
+	    }
+	    goto timer;
+	}
+	FindBestAddress(rr, ip);
+    }
+    if (ResolverSendMessage(r, ip, pkt, size))
+	e->flags |= SF_SEND_ERROR;
+timer:
+    r->queryDeadline = TimerGetCount() + r->queryTimeout;
+    if (!r->queryDeadline)
+	r->queryDeadline = 1;
+}

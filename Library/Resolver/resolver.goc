@@ -1,0 +1,457 @@
+/*
+ * resolver.c -- after resolver.asm: the library's start and end, the
+ * clients that register, and what the clients call (ResolverResolveAddress
+ * and its helpers).  See resolverInt.goh for how the C version differs from
+ * the asm's blocks: the state is the structure R, the lock resLock covers
+ * the trees and the answers, the mutex the registration.
+ */
+@include "resolverInt.goh"
+
+struct ResolverState R;
+
+static const char resCategory[] = "resolver";
+static const char errorCountStr[] = "errorCount";
+
+void ResolverLock(void) { ThreadPSem(R.resLock); }
+void ResolverUnlock(void) { ThreadVSem(R.resLock); }
+
+/* ConvertToDomainName: "a.b.c" to the labels' form, the length bytes in
+ * place of the dots; out has len + 2 bytes */
+int
+ResolverNameForm(const char *s, word len, byte *out)
+{
+    word i, start = 0, n = 0;
+
+    out[0] = 0;
+    memcpy(out + 1, s, len);
+    out[len + 1] = 0;
+    for (i = 1; i <= len + 1; i++) {
+	if (out[i] == 0 || out[i] == '.') {
+	    out[start] = (byte) n;
+	    start = i;
+	    n = 0;
+	    if (out[i] == 0)
+		break;
+	} else
+	    n++;
+    }
+    return len + 2;
+}
+
+static void
+ReadInt(const char *key, word def, word *to)
+{
+    word v;
+
+    *to = InitFileReadInteger(resCategory, key, &v) ? def : v;
+}
+
+/* ResolverInit: LCT_ATTACH; TRUE: failed */
+Boolean
+ResolverInit(void)
+{
+    static const byte rootName[1] = { 0 };
+
+    memset(&R, 0, sizeof(R));
+    R.resolverPort = RESOLVER_PORT;
+    R.mutex = ThreadAllocSem(1);
+    R.resLock = ThreadAllocSem(1);
+    R.queueLock = ThreadAllocSem(1);
+    R.queueSem = ThreadAllocSem(0);
+    R.exitSem = ThreadAllocSem(0);
+    R.evExitSem = ThreadAllocSem(0);
+    R.cacheRoot = Alloc(sizeof(RRNode) + 1);
+    R.requestRoot = RequestCreate(rootName, 1);
+    if (!R.cacheRoot || !R.requestRoot)
+	return TRUE;
+    ReadInt("cacheSize", RESOLVER_DEFAULT_CACHE_SIZE, &R.cacheSizeAllowed);
+    ReadInt("clientTimeout", RESOLVER_DEFAULT_TIMEOUT, &R.clientTimeout);
+    ReadInt("minQueryTimeout", RESOLVER_MIN_QUERY_TIMEOUT, &R.minQueryTimeout);
+    ReadInt("maxQueryTimeout", RESOLVER_MAX_QUERY_TIMEOUT, &R.maxQueryTimeout);
+    ReadInt("nsRetry", RESOLVER_RETRY_NS_COUNT, &R.nsRetry);
+    ReadInt("detachDelay", RESOLVER_DETACH_SECONDS, &R.detachSeconds);
+    CacheLoad();
+    R.lastDate = ResolverGetCurrentDate();
+    if (R.cacheSize >= R.cacheSizeAllowed)
+	CacheDeallocateHalf();
+    return FALSE;
+}
+
+/* ResolverShutdown: the threads go (the last client left, or the library
+ * ends).  The mutex is held by the caller. */
+void
+ResolverShutdown(Boolean fromEventThread)
+{
+    ResolverEvent *ev;
+
+    if (!R.threads)
+	return;
+    R.status |= RSF_SHUTTING_DOWN;
+    R.evStop = TRUE;
+    ThreadPSem(R.queueLock);
+    R.queueOpen = FALSE;
+    while ((ev = R.queueHead) != NULL) {
+	R.queueHead = ev->next;
+	ResolverEventFree(ev);
+    }
+    R.queueTail = NULL;
+    ThreadVSem(R.queueLock);
+    ThreadPTimedSem(R.exitSem, 90);
+    if (!fromEventThread)
+	ThreadPTimedSem(R.evExitSem, 90);
+    R.threads = FALSE;
+}
+
+/* ResolverExit: LCT_DETACH */
+void
+ResolverExit(void)
+{
+    ThreadPSem(R.mutex);
+    ResolverShutdown(FALSE);
+    ThreadVSem(R.mutex);
+    ResolverLock();
+    CacheSave();
+    CacheRRClose(R.cacheRoot);
+    Free(R.cacheRoot);
+    R.cacheRoot = NULL;
+    RequestFree(R.requestRoot);
+    R.requestRoot = NULL;
+    ResolverUnlock();
+    ThreadFreeSem(R.mutex);
+    ThreadFreeSem(R.resLock);
+    ThreadFreeSem(R.queueLock);
+    ThreadFreeSem(R.queueSem);
+    ThreadFreeSem(R.exitSem);
+    ThreadFreeSem(R.evExitSem);
+}
+
+/* ResolverRegister: a client; TRUE: failed */
+Boolean
+ResolverRegister(void)
+{
+    SocketPort port;
+    Boolean fail = FALSE;
+
+    ThreadPSem(R.mutex);
+    R.registerCount++;
+    if (R.registerCount > 1)
+	goto success;
+    if (R.status & RSF_TIMER_STARTED) {
+	R.detachDeadline = 0;
+	R.status &= ~RSF_TIMER_STARTED;
+	goto success;
+    }
+    R.status &= ~RSF_SHUTTING_DOWN;
+    R.socketHandle = SocketCreate(SDT_DATAGRAM);
+    if (!R.socketHandle) {
+	fail = TRUE;
+	goto out;
+    }
+    port.SP_port = R.resolverPort;
+    port.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+    if (SocketBind(R.socketHandle, port, 0)) {
+	SocketClose(R.socketHandle);
+	fail = TRUE;
+	goto out;
+    }
+    R.resolverPort++;
+    ThreadFreeSem(R.queueSem);
+    R.queueSem = ThreadAllocSem(0);
+    ThreadFreeSem(R.evExitSem);
+    R.evExitSem = ThreadAllocSem(0);
+    R.queueOpen = TRUE;
+    R.evStop = FALSE;
+    if (!ThreadCreate(PRIORITY_STANDARD, 0, ResolverEventThread,
+		      RESOLVER_EVENT_THREAD_STACK, GeodeGetCodeProcessHandle())) {
+	SocketClose(R.socketHandle);
+	fail = TRUE;
+	goto out;
+    }
+    if (!ThreadCreate(PRIORITY_UI, R.socketHandle, ResolverServerThread,
+		      RESOLVER_SERVER_THREAD_STACK, GeodeGetCodeProcessHandle())) {
+	R.status |= RSF_SHUTTING_DOWN;
+	R.threads = TRUE;
+	ResolverShutdown(FALSE);
+	SocketClose(R.socketHandle);
+	fail = TRUE;
+	goto out;
+    }
+    R.threads = TRUE;
+success:
+    ResolverLock();
+    if (CacheUpdateTTL())
+	CacheRefresh();
+    ResolverUnlock();
+out:
+    if (fail)
+	R.registerCount--;
+    ThreadVSem(R.mutex);
+    return fail;
+}
+
+void
+ResolverUnregister(void)
+{
+    ThreadPSem(R.mutex);
+    if (R.registerCount && !--R.registerCount) {
+	R.detachDeadline = TimerGetCount() + 60UL * R.detachSeconds;
+	if (!R.detachDeadline)
+	    R.detachDeadline = 1;
+	R.status |= RSF_TIMER_STARTED;
+    }
+    ThreadVSem(R.mutex);
+}
+
+/* ----- the errors ----- */
+
+static const word errorTable[][2] = {
+    { REC_FORMAT_ERROR,   RE_INTERNAL_FAILURE },
+    { REC_SERVER_FAILURE, RE_TEMPORARY },
+    { REC_NAME_ERROR,     RE_HOST_NOT_AVAILABLE },
+    { REC_NOT_IMPLEMENTED, RE_INFO_NOT_AVAILABLE },
+    { REC_REFUSED,        RE_INFO_NOT_AVAILABLE },
+    { REC_NO_NAME_SERVER, RE_NO_NAME_SERVER },
+    { REC_INTERRUPTED,    RE_INTERRUPTED },
+};
+
+/* ResolverHandleError: errors count; too many in a row and the cache is
+ * dropped (it may be what is wrong) */
+static void
+ResolverHandleError(word err)
+{
+    word n;
+
+    if (err == RE_INFO_NOT_AVAILABLE || err == RE_HOST_NOT_AVAILABLE)
+	return;
+    if (InitFileReadInteger(resCategory, errorCountStr, &n))
+	n = 0;
+    n++;
+    if (n >= RESOLVER_FAILURE_ALLOWANCE) {
+	ResolverEvent *ev = ResolverNewEvent(RE_DELETE_CACHE);
+
+	if (ev)
+	    ResolverPostEvent(ev);
+	n = 0;
+    }
+    InitFileWriteInteger(resCategory, errorCountStr, n);
+    InitFileCommit();
+}
+
+/* OpenResolverDomainMedium: the link of the access point is up; TRUE: it
+ * could not be opened */
+static Boolean
+OpenResolverDomainMedium(word accessId)
+{
+    struct {
+	SocketAddress sa;
+	byte	      addr[TCPIP_ADDR_SIZE];
+    } a;
+
+    memset(&a, 0, sizeof(a));
+    a.sa.SA_port.SP_port = DOMAIN_NAME_SERVER_PORT;
+    a.sa.SA_port.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+    a.sa.SA_domainSize = RESOLVER_DOMAIN_NAME_SIZE;
+    a.sa.SA_domain = (TCHAR *) "tcpip";
+    a.sa.SA_addressSize = TCPIP_ADDR_SIZE;
+    Wr16(a.addr, LINK_DATA_SIZE);
+    a.addr[2] = LT_ID;
+    Wr16(a.addr + 3, accessId);
+    return SocketOpenDomainMedium(&a.sa, OPEN_DOMAIN_TIMEOUT) != SE_NORMAL;
+}
+
+/*
+ * ResolverGetHostInfoLow: the records of the type for the name; the answer
+ * (accessId set) is filled in.  Returns a ResolverError.
+ */
+word
+ResolverGetHostInfoLow(const char *name, word type, Answer *answer)
+{
+    SemaphoreHandle sem;
+    ResolverEvent *ev;
+    word id, nameLen = (word) strlen(name), err, i;
+    Boolean timedOut;
+    RequestNode *r;
+
+    if (ResolverRegister())
+	return RE_OUT_OF_RESOURCE;
+    if (OpenResolverDomainMedium(answer->accessId)) {
+	err = RE_OPEN_DOMAIN_MEDIUM;
+	goto done;
+    }
+    sem = ThreadAllocSem(0);
+    ev = ResolverNewEvent(RE_QUERY_INFO);
+    ResolverLock();
+    id = RequestAllocId();
+    if (!id || !ev || nameLen > MAX_HOST_NAME_SIZE - 2) {
+	ResolverUnlock();
+	if (ev)
+	    ResolverEventFree(ev);
+	ThreadFreeSem(sem);
+	err = RE_TEMPORARY;
+	goto done;
+    }
+    ev->name = Alloc(nameLen + 2);
+    if (!ev->name) {
+	IdInvalidate(id);
+	ResolverUnlock();
+	ResolverEventFree(ev);
+	ThreadFreeSem(sem);
+	err = RE_TEMPORARY;
+	goto done;
+    }
+    ResolverNameForm(name, nameLen, ev->name);
+    ev->packetSize = nameLen + 2;		/* the name's length */
+    ev->id = id;
+    ev->type = type;
+    ev->accessId = answer->accessId;
+    ev->answer = answer;
+    ev->sem = sem;
+    answer->id = id;
+    answer->next = R.answers;
+    R.answers = answer;
+    ResolverUnlock();
+    ResolverPostEvent(ev);
+    timedOut = ThreadPTimedSem(sem, R.clientTimeout) == SE_TIMEOUT;
+    if (timedOut) {
+	ev = ResolverNewEvent(RE_END_REQUEST_NO_V);
+	if (ev) {
+	    ev->id = id;
+	    ResolverPostEvent(ev);
+	}
+    }
+    ResolverLock();
+    {
+	Answer **pp;
+
+	for (pp = &R.answers; *pp; pp = &(*pp)->next)
+	    if (*pp == answer) {
+		*pp = answer->next;
+		break;
+	    }
+    }
+    r = TreeSearchId(id);
+    if (r && r->answer == answer) {
+	r->answer = NULL;
+	r->blockSem = 0;
+    }
+    IdInvalidate(id);
+    if (timedOut)
+	answer->error = REC_SERVER_FAILURE;
+    ResolverUnlock();
+    ThreadFreeSem(sem);
+    err = RE_NO_ERROR;
+    if (answer->error) {
+	err = RE_MEMORY_ERROR;
+	for (i = 0; i < sizeof(errorTable) / sizeof(errorTable[0]); i++)
+	    if (errorTable[i][0] == answer->error) {
+		err = errorTable[i][1];
+		break;
+	    }
+    }
+done:
+    ResolverUnregister();
+    return err;
+}
+
+static void
+AnswerFree(Answer *a)
+{
+    word i;
+
+    for (i = 0; i < a->count; i++)
+	Free(a->sec[i].data);
+    Free(a->sec);
+}
+
+/* ResolverResolveAddress: the IP address of a host name (the asm's
+ * RESOLVERRESOLVEADDRESS); result: the four bytes as a dword */
+word
+ResolverResolveAddress(const char *addr, word addrSize, word accessId,
+		       dword *result)
+{
+    Answer a;
+    char *name = Alloc(addrSize + 1);
+    word err, i;
+
+    if (!name)
+	return RE_MEMORY_ERROR;
+    memcpy(name, addr, addrSize);
+    name[addrSize] = 0;
+    memset(&a, 0, sizeof(a));
+    a.accessId = accessId;
+    err = ResolverGetHostInfoLow(name, RRT_A, &a);
+    Free(name);
+    if (!err) {
+	err = RE_TIMEOUT;			/* very strange */
+	for (i = 0; i < a.count; i++)
+	    if (a.sec[i].type == RRT_A && a.sec[i].len >= 4) {
+		*result = Rd32(a.sec[i].data);
+		err = RE_NO_ERROR;
+		break;
+	    }
+    }
+    AnswerFree(&a);
+    if (err)
+	ResolverHandleError(err);
+    return err;
+}
+
+void
+ResolverDeleteCache(void)
+{
+    ResolverEvent *ev;
+
+    if (ResolverRegister())
+	return;
+    ev = ResolverNewEvent(RE_DELETE_CACHE);
+    if (ev)
+	ResolverPostEvent(ev);
+    ResolverUnregister();
+}
+
+void
+ResolverStopResolve(const char *addr, word addrSize)
+{
+    ResolverEvent *ev;
+
+    if (ResolverRegister())
+	return;
+    ev = ResolverNewEvent(RE_INTERRUPT_QUERY);
+    if (ev) {
+	ev->name = Alloc(addrSize + 2);
+	if (ev->name) {
+	    ResolverNameForm(addr, addrSize, ev->name);
+	    ResolverPostEvent(ev);
+	} else
+	    ResolverEventFree(ev);
+    }
+    ResolverUnregister();
+}
+
+/* the name servers of the dial-up (DHCP); the addresses are four bytes each */
+void
+ResolverAddDhcpDnsServers(const byte *ips, word size)
+{
+    if (size < IP_ADDR_SIZE)
+	return;
+    memcpy(R.dhcpDns1, ips, IP_ADDR_SIZE);
+    if (size >= IP_ADDR_SIZE * 2)
+	memcpy(R.dhcpDns2, ips + IP_ADDR_SIZE, IP_ADDR_SIZE);
+}
+
+void
+ResolverRemoveDhcpDnsServers(void)
+{
+    ResolverEvent *ev;
+
+    memset(R.dhcpDns1, 0, IP_ADDR_SIZE);
+    memset(R.dhcpDns2, 0, IP_ADDR_SIZE);
+    if (ResolverRegister())
+	return;
+    ev = ResolverNewEvent(RE_REQUEST_RESTART);
+    if (ev) {
+	ev->reason = RRR_DHCP_EXPIRED;
+	ResolverPostEvent(ev);
+    }
+    ResolverUnregister();
+}

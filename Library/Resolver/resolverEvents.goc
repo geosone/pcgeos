@@ -1,0 +1,431 @@
+/*
+ * resolverEvents.c -- after resolverEvents.asm: the event thread and what
+ * it does for each event.  The asm's queue is a QueueLMem of
+ * ResolverEventStructs in its own LMem block and its events are posted from
+ * timer routines and the server thread; here the queue is a FIFO of
+ * malloc'ed events behind a lock, and the thread waits on a semaphore that
+ * counts them.  The timers of the asm (the query timers and the detach
+ * timer) are deadlines this thread looks at whenever it has waited
+ * RESOLVER_POLL_INTERVAL ticks (ResolverCheckTimers).
+ */
+@include "resolverInt.goh"
+
+ResolverEvent *
+ResolverNewEvent(word code)
+{
+    ResolverEvent *ev = Alloc(sizeof(ResolverEvent));
+
+    if (ev)
+	ev->code = code;
+    return ev;
+}
+
+void
+ResolverEventFree(ResolverEvent *ev)
+{
+    Free(ev->name);
+    Free(ev->packet);
+    Free(ev);
+}
+
+/* ResolverPostEvent: the event is the queue's from here on (dropped if the
+ * queue is closed) */
+void
+ResolverPostEvent(ResolverEvent *ev)
+{
+    ThreadPSem(R.queueLock);
+    if (!R.queueOpen) {
+	ThreadVSem(R.queueLock);
+	ResolverEventFree(ev);
+	return;
+    }
+    ev->next = NULL;
+    if (R.queueTail)
+	R.queueTail->next = ev;
+    else
+	R.queueHead = ev;
+    R.queueTail = ev;
+    ThreadVSem(R.queueLock);
+    ThreadVSem(R.queueSem);
+}
+
+static ResolverEvent *
+Dequeue(void)
+{
+    ResolverEvent *ev;
+
+    ThreadPSem(R.queueLock);
+    ev = R.queueHead;
+    if (ev) {
+	R.queueHead = ev->next;
+	if (!R.queueHead)
+	    R.queueTail = NULL;
+    }
+    ThreadVSem(R.queueLock);
+    return ev;
+}
+
+/* a client's answer is still waited for */
+static Boolean
+AnswerAlive(const Answer *a)
+{
+    const Answer *p;
+
+    for (p = R.answers; p; p = p->next)
+	if (p == a)
+	    return TRUE;
+    return FALSE;
+}
+
+static void
+Post(word code, word id)
+{
+    ResolverEvent *ev = ResolverNewEvent(code);
+
+    if (ev) {
+	ev->id = id;
+	ResolverPostEvent(ev);
+    }
+}
+
+/* ----- the timers ----- */
+
+static Boolean
+Expired(dword deadline, dword now)
+{
+    return deadline && (int32_t) (now - deadline) >= 0;
+}
+
+static void
+CheckRequestTimers(RequestNode *n, dword now)
+{
+    RequestNode *c;
+
+    if (Expired(n->queryDeadline, now)) {
+	n->queryDeadline = 0;
+	Post(RE_QUERY_TIMER_EXPIRED, n->id);
+    }
+    for (c = n->child; c; c = c->next)
+	CheckRequestTimers(c, now);
+}
+
+void
+ResolverCheckTimers(void)
+{
+    dword now = TimerGetCount();
+
+    ResolverLock();
+    if (R.requestRoot)
+	CheckRequestTimers(R.requestRoot, now);
+    if (Expired(R.detachDeadline, now)) {
+	R.detachDeadline = 0;
+	Post(RE_DETACH, 0);
+    }
+    CacheRefreshCheck();
+    ResolverUnlock();
+}
+
+/* ----- the thread ----- */
+
+word
+ResolverEventThread(word unused)
+{
+    (void) unused;
+    Boolean quit = FALSE;
+    SemaphoreHandle evExit = R.evExitSem;
+
+    while (!quit && !R.evStop) {
+	ResolverEvent *ev;
+
+	if (ThreadPTimedSem(R.queueSem, RESOLVER_POLL_INTERVAL) == SE_TIMEOUT) {
+	    ResolverCheckTimers();
+	    continue;
+	}
+	ev = Dequeue();
+	if (!ev)
+	    continue;
+	ResolverLock();
+	quit = ResolverHandleEvent(ev);
+	ResolverUnlock();
+	ResolverEventFree(ev);
+    }
+    ThreadVSem(evExit);
+    return 0;
+}
+
+/* ----- the handlers ----- */
+
+static void
+EventQueryInfo(ResolverEvent *ev)
+{
+    RequestNode *r;
+    ResourceRecord *rr;
+    Slist s;
+    word match;
+
+    if (!IdCheck(ev->id) || !AnswerAlive(ev->answer))
+	return;
+    r = RequestCreate(ev->name, ev->packetSize);	/* the name's length */
+    if (!r)
+	return;
+    r->initRequest = TRUE;
+    r->id = ev->id;
+    r->stype = ev->type;
+    r->sclass = NC_IN;
+    r->answer = ev->answer;
+    r->accessId = ev->accessId;
+    r->blockSem = ev->sem;
+    TreeAddChild(R.requestRoot, r);
+    rr = RecordFind(r->name, r->stype);
+    if (rr) {
+	ConstructAnswer(r, rr, r->stype);
+	Post(RE_END_REQUEST, r->id);
+	return;
+    }
+    r->timeStamp = TimerGetCount() + RESOLVER_REQUEST_TTL;
+    r->workAllowed = RESOLVER_REQUEST_WORK_ALLOWED;
+    memset(&s, 0, sizeof(s));
+    if (SlistInitialize(r, r->name, &s, &match)) {
+	r->answer->error = REC_NO_NAME_SERVER;
+	Post(RE_END_REQUEST, r->id);
+	return;
+    }
+    r->slist = s;
+    r->matchCount = match;
+    Post(RE_QUERY_NAME_SERVERS, r->id);
+}
+
+static void
+EventSpawnChildQuery(ResolverEvent *ev)
+{
+    RequestNode *parent = TreeSearchId(ev->id), *c;
+    word i, id;
+    SlistElement *e = NULL;
+    Slist s;
+    word match;
+
+    if (!parent)
+	return;
+    for (i = 0; i < parent->slist.count; i++)
+	if (parent->slist.e[i].serverName == ev->server) {
+	    e = &parent->slist.e[i];
+	    break;
+	}
+    if (!e || !e->serverName)
+	return;
+    c = RequestCreate(e->serverName, e->nameLen);
+    if (!c)
+	return;
+    id = RequestAllocId();
+    if (!id) {
+	RequestFree(c);
+	return;
+    }
+    TreeAddChild(parent, c);
+    c->id = id;
+    c->stype = RRT_A;
+    c->sclass = NC_IN;
+    c->accessId = parent->accessId;
+    memset(&s, 0, sizeof(s));
+    if (c->level >= MAX_REQUEST_TREE_DEPTH) {
+	if (SlistUseAccessPoint(&s, c->accessId)) {
+	    SlistDestroy(&s);
+	    return;
+	}
+	match = DomainNameCountLabels(c->name);
+    } else if (SlistInitialize(c, c->name, &s, &match))
+	return;
+    c->slist = s;
+    c->matchCount = match;
+    Post(RE_QUERY_NAME_SERVERS, c->id);
+}
+
+static void
+EventQueryNameServers(ResolverEvent *ev)
+{
+    RequestNode *r = TreeSearchId(ev->id);
+    word t;
+
+    if (!r)
+	return;
+    t = R.clientTimeout;
+    if (r->slist.count)
+	t /= r->slist.count;
+    if (R.nsRetry)
+	t /= R.nsRetry;
+    if (t <= R.minQueryTimeout)
+	t = R.minQueryTimeout;
+    if (t >= R.maxQueryTimeout)
+	t = R.maxQueryTimeout;
+    r->queryTimeout = t;
+    QueryNameServers(r);
+}
+
+static void
+EventRequestRestart(ResolverEvent *ev)
+{
+    RequestNode *r;
+
+    if (ev->reason == RRR_DHCP_EXPIRED) {
+	for (r = R.requestRoot->child; r; r = r->next)
+	    RequestRestart(r, RRR_DHCP_EXPIRED);
+	return;
+    }
+    r = TreeSearchId(ev->id);
+    if (!r)
+	return;
+    if (RecordFind(r->name, r->stype))
+	ResponseReturnAnswer(r);
+    else
+	RequestRestart(r, ev->reason);
+}
+
+static void
+EndRequest(word id, Boolean unblock)
+{
+    RequestNode *r = TreeSearchId(id);
+
+    if (!r)
+	return;
+    TreeRemoveNode(r);
+    RequestExit(r, unblock);
+}
+
+static void
+EventResponse(ResolverEvent *ev)
+{
+    byte *pkt = ev->packet;
+    RequestNode *r;
+    word err;
+    const byte *cname;
+
+    ResponseCacheData(pkt, ev->packetSize);
+    r = TreeSearchId(Rd16(pkt + RM_ID));
+    if (!r)
+	return;
+    if (ResponseCheckError(pkt, r, &err)) {
+	if (err)
+	    ResponseHandleError(r, err);
+	return;
+    }
+    cname = ResponseCheckCname(pkt);
+    if (cname) {
+	if (RequestChangeSname(r, cname, DomainNameLength(cname)))
+	    return;
+	ev = ResolverNewEvent(RE_REQUEST_RESTART);
+	if (ev) {
+	    ev->id = r->id;
+	    ev->reason = RRR_SNAME_CHANGED;
+	    ResolverPostEvent(ev);
+	}
+	return;
+    }
+    if (Rd16(pkt + RM_ANCOUNT)) {
+	ResponseReturnAnswer(r);
+	return;
+    }
+    if (Rd16(pkt + RM_NSCOUNT)) {	/* a delegation */
+	ev = ResolverNewEvent(RE_REQUEST_RESTART);
+	if (ev) {
+	    ev->id = r->id;
+	    ev->reason = RRR_DELEGATION;
+	    ResolverPostEvent(ev);
+	}
+    }
+}
+
+/* EventDetach: the last client has been gone for the delay: the threads go.
+ * TRUE: this thread */
+static Boolean
+EventDetach(void)
+{
+    Boolean quit = FALSE;
+    ResolverEvent *ev;
+
+    ThreadPSem(R.mutex);
+    R.status &= ~RSF_TIMER_STARTED;
+    if (!R.registerCount) {
+	R.status |= RSF_SHUTTING_DOWN;
+	ThreadPSem(R.queueLock);
+	R.queueOpen = FALSE;
+	while ((ev = R.queueHead) != NULL) {
+	    R.queueHead = ev->next;
+	    ResolverEventFree(ev);
+	}
+	R.queueTail = NULL;
+	ThreadVSem(R.queueLock);
+	ThreadPSem(R.exitSem);		/* the server thread is gone */
+	R.threads = FALSE;
+	quit = TRUE;
+    }
+    ThreadVSem(R.mutex);
+    return quit;
+}
+
+static void
+EventQueryTimerExpired(ResolverEvent *ev)
+{
+    RequestNode *r = TreeSearchId(ev->id);
+
+    if (!r || !r->slist.count)
+	return;
+    r->queryDeadline = 0;
+    if (r->slist.e[0].serverName == r->nsQueried && r->slist.count > 1) {
+	SlistElement first = r->slist.e[0];
+
+	memmove(&r->slist.e[0], &r->slist.e[1],
+		(r->slist.count - 1) * sizeof(SlistElement));
+	r->slist.e[r->slist.count - 1] = first;
+    }
+    QueryNameServers(r);
+}
+
+static void
+InterruptRequests(RequestNode *n, const byte *name)
+{
+    RequestNode *c;
+
+    for (c = n->child; c; c = c->next)
+	if (c->initRequest && DomainNameCompare(c->name, name, NULL)) {
+	    if (c->answer)
+		c->answer->error = REC_INTERRUPTED;
+	    Post(RE_END_REQUEST, c->id);
+	}
+}
+
+/* ResolverHandleEvent: TRUE: the thread is to end */
+Boolean
+ResolverHandleEvent(ResolverEvent *ev)
+{
+    switch (ev->code) {
+    case RE_QUERY_INFO:		EventQueryInfo(ev); break;
+    case RE_QUERY_NAME:		break;
+    case RE_SPAWN_CHILD_QUERY:	EventSpawnChildQuery(ev); break;
+    case RE_QUERY_NAME_SERVERS:	EventQueryNameServers(ev); break;
+    case RE_REQUEST_RESTART:	EventRequestRestart(ev); break;
+    case RE_END_REQUEST:	EndRequest(ev->id, TRUE); break;
+    case RE_END_REQUEST_NO_V:	EndRequest(ev->id, FALSE); break;
+    case RE_RESPONSE:		EventResponse(ev); break;
+    case RE_DETACH:
+	/* the lock is not held while this waits for the server thread */
+	ResolverUnlock();
+	{
+	    Boolean q = EventDetach();
+
+	    ResolverLock();
+	    return q;
+	}
+    case RE_REDUCE_CACHE:	CacheDeallocateHalf(); break;
+    case RE_UPDATE_CACHE:
+	if (CacheUpdateTTL())
+	    CacheRefresh();
+	break;
+    case RE_DELETE_CACHE:	CacheReinitialize(0); break;
+    case RE_QUERY_TIMER_EXPIRED: EventQueryTimerExpired(ev); break;
+    case RE_INTERRUPT_QUERY:
+	if (ev->name)
+	    InterruptRequests(R.requestRoot, ev->name);
+	break;
+    }
+    return FALSE;
+}

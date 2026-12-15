@@ -541,6 +541,17 @@ classDecl	: CLASS IDENT '=' superclass
 			Symbol_PopScopeTo(curClass->data.symClass.localSymbols);
 			curClass->data.symClass.superclass = $4;
 			curClass->flags |= $6;
+			{
+			    /* a class of a .ui file, not of a .uih */
+			    size_t n = strlen(inFile);
+
+			    while (n > 0 && inFile[n - 1] == '"') {
+				n--;
+			    }
+			    if (n < 4 || strncmp(inFile + n - 4, ".uih", 4) != 0) {
+				curClass->flags |= SYM_CLASS_IN_UI;
+			    }
+			}
 			curClass->data.symClass.componentPtr = $8;
 			if ($4 == NullSymbol) {
 			    curClass->data.symClass.masterLevel = 0;

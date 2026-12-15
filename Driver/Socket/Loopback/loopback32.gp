@@ -11,6 +11,8 @@ type driver, single
 
 library geos
 library netutils
+library ui
+library config
 
 longname "Loopback driver"
 tokenchars "SKDR"

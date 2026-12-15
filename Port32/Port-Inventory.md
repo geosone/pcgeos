@@ -95,7 +95,7 @@ are obsolete for Port32 by design (marked *obsolete*).
 | borlandc, watcomc | Library/Math/Compiler/* | 3972 | compiler runtime helpers; maybe obsolete |
 | int8087, intx87 | Library/CoProcessor/* | 416 | *obsolete* (math is GEOS-80 software float) |
 | swap | Library/Swap | 2064 | *obsolete* (no swapping, GHAL-Concept §5) |
-| cdaudio, cdados | Library/Breadbox/CD* | 708 / 960 C | dos32 |
+| cdaudio, cdados | Library/Breadbox/CD* | 708 / 960 C | dos32 (NOT built yet; CDPlayer needs only Library/CDRom) |
 | zlib, minizip | Library/Breadbox/* | 0 / 9299 C | |
 | svglib, pnglib, webplib, thumbdb, fjpeg | Library/* | 402 / 24051 C | Graphvwr |
 | bmptools, rsftool, icmtool | Library/RabeSoft, IcmTool | 0 / 19611 C | |
@@ -256,7 +256,7 @@ Ratings for them:
   - `Appl/Breadbox/NView` + `Library/Breadbox/NViewLib` (2k C; the `.goh`
     include is missing, so it was never finished: rate C if not repaired);
   - `Appl/Calc` (4.8k asm, 1.6k UI; an older Calculator beside BigCalc);
-  - `Appl/Calendar/CDPlayer` (needs `cdaudio`, which is built);
+  - `Appl/Calendar/CDPlayer` (needs `Library/CDRom` only; ported 2026-12-15, see ABI.md 13cz);
   - `Appl/Test/KernelErrorTest`, `TestTextDir` (tests of the kernel);
   - Pref modules with a C or small asm body: `Prefsndn` (1.1k C; the
     `.goh` is missing), `Prefbrow`, `Prefpag`, `Prefint`;
@@ -589,6 +589,6 @@ on Unix; "@start x, data" makes a plain LMem resource even if the .gp says
   git history: CALC_NO_ART takes the text moniker "Calculator".  The GCM
   variant (calcgcm.gp) is not ported.  uic -g: kbdAccelerator fields of
   classes other than Gen now output as the KeyboardShortcut word.
-- CDRom, CDPlayer: not started.  Album: the `options` library source was
+- CDRom, CDPlayer: ported (ABI.md 13cz); the earlier "cdaudio built" was wrong, Library/Breadbox/CDAudio is not in CMake.  Album: the `options` library source was
   not found in the tree or git history (only Include/options.def/.uih);
   skipped.

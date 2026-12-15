@@ -1,0 +1,616 @@
+/*
+ * resolverActions.c -- after resolverActions.asm: the requests (RequestNode),
+ * the name server lists, the answers, the resource records of the cache.
+ * Called with resLock held (by the event thread, as the asm's blocks are
+ * locked).
+ */
+@include "resolverInt.goh"
+
+#define AP_STD(x)	((char *) (unsigned long) (x))
+
+/* ----- the request ----- */
+
+RequestNode *
+RequestCreate(const byte *name, word nameLen)
+{
+    RequestNode *r = Alloc(sizeof(RequestNode));
+
+    if (!r)
+	return NULL;
+    r->name = Alloc(nameLen);
+    if (!r->name) {
+	Free(r);
+	return NULL;
+    }
+    memcpy(r->name, name, nameLen);
+    r->nameLen = nameLen;
+    return r;
+}
+
+/* SlistDestroy */
+void
+SlistDestroy(Slist *s)
+{
+    word i;
+
+    for (i = 0; i < s->count; i++)
+	Free(s->e[i].serverName);
+    Free(s->e);
+    s->e = NULL;
+    s->count = s->cap = 0;
+}
+
+/* RequestDestroyChildren and the node itself, no unblocking */
+void
+RequestFree(RequestNode *r)
+{
+    RequestNode *c;
+
+    while ((c = r->child) != NULL) {
+	r->child = c->next;
+	RequestFree(c);
+    }
+    SlistDestroy(&r->slist);
+    if (!r->initRequest && r->id)
+	IdInvalidate(r->id);
+    Free(r->name);
+    Free(r);
+}
+
+/* RequestExit: the request (out of the tree already) is over; the client
+ * waits on its semaphore if it is the initial request (unblock) */
+void
+RequestExit(RequestNode *r, Boolean unblock)
+{
+    if (r->initRequest && unblock && r->blockSem)
+	ThreadVSem(r->blockSem);
+    RequestFree(r);
+}
+
+/* RequestAllocId: a new request ID that no other client's request has
+ * (low bits); 0 if all are in use */
+word
+RequestAllocId(void)
+{
+    word id;
+
+    if (R.validId == 0xffff)
+	return 0;
+    do {
+	id = ++R.curId;
+	if (!id)
+	    id = ++R.curId;
+    } while (IdValidate(id));
+    return id;
+}
+
+Boolean
+RequestChangeSname(RequestNode *r, const byte *name, word len)
+{
+    byte *n = Alloc(len);
+
+    if (!n)
+	return TRUE;
+    memcpy(n, name, len);
+    Free(r->name);
+    r->name = n;
+    r->nameLen = len;
+    return FALSE;
+}
+
+/* RequestRestart: the name servers again (a CNAME changed the name, a
+ * delegation, the child's answer, DHCP servers gone) */
+void
+RequestRestart(RequestNode *r, word reason)
+{
+    Slist s;
+    word match;
+
+    if (SlistInitialize(r, r->name, &s, &match))
+	return;
+    if (reason != RRR_SNAME_CHANGED && reason != RRR_DHCP_EXPIRED &&
+	match >= r->matchCount) {
+	SlistDestroy(&s);
+	return;
+    }
+    r->matchCount = match;
+    SlistDestroy(&r->slist);
+    r->slist = s;
+    if (reason != RRR_DHCP_EXPIRED) {
+	ResolverEvent *ev = ResolverNewEvent(RE_QUERY_NAME_SERVERS);
+
+	if (ev) {
+	    ev->id = r->id;
+	    ResolverPostEvent(ev);
+	}
+    }
+}
+
+/* ----- the answer ----- */
+
+/* ConstructAnswer: the records of the type from the first on, as the
+ * sections of the request's answer */
+void
+ConstructAnswer(RequestNode *r, ResourceRecord *rr, word type)
+{
+    Answer *a = r->answer;
+
+    if (!a)
+	return;
+    while (rr) {
+	if (a->count == a->cap) {
+	    word cap = a->cap ? a->cap * 2 : 4;
+	    AnswerSection *s = ReAlloc(a->sec, cap * sizeof(AnswerSection));
+
+	    if (!s) {
+		a->error = REC_INTERNAL_ERROR;
+		return;
+	    }
+	    a->sec = s;
+	    a->cap = cap;
+	}
+	a->sec[a->count].data = Alloc(rr->RRC_dataLen ? rr->RRC_dataLen : 1);
+	if (!a->sec[a->count].data) {
+	    a->error = REC_INTERNAL_ERROR;
+	    return;
+	}
+	a->sec[a->count].type = rr->RRC_type;
+	a->sec[a->count].len = rr->RRC_dataLen;
+	memcpy(a->sec[a->count].data, rr->RR_data, rr->RRC_dataLen);
+	a->count++;
+	rr = RecordFindNext(rr->RR_next, type);
+    }
+    a->error = REC_NO_ERROR;
+}
+
+/* ----- the response ----- */
+
+/*
+ * ResponseCheckError: is the packet the answer to the request?  FALSE if
+ * it is; TRUE if not, *err the response code of the packet (0 if it is
+ * not an answer at all).
+ */
+Boolean
+ResponseCheckError(const byte *pkt, RequestNode *r, word *err)
+{
+    word flags = Rd16(pkt + RM_FLAGS), len;
+    const byte *p;
+
+    *err = 0;
+    if (!(flags & RMF_QR) || (flags & RMF_OPCODE) || (flags & RMF_Z))
+	return TRUE;
+    p = pkt + RM_DATA;
+    if (!DomainNameCompare(p, r->name, &len))
+	return TRUE;
+    p += len;
+    *err = (word) ((flags & RMF_RCODE) >> RMF_RCODE_SHIFT);
+    if (*err)
+	return TRUE;
+    if (Rd16(p) != r->stype || Rd16(p + 2) != r->sclass)
+	return TRUE;
+    return FALSE;
+}
+
+/* ResponseHandleError: the request is over with the code (the client's gets
+ * it as the answer's error); the response had an error */
+void
+ResponseHandleError(RequestNode *r, word err)
+{
+    ResolverEvent *ev;
+
+    if (err == RE_NO_ERROR)
+	return;
+    if (r->initRequest && r->answer)
+	r->answer->error = err;
+    ev = ResolverNewEvent(RE_END_REQUEST);
+    if (ev) {
+	ev->id = r->id;
+	ResolverPostEvent(ev);
+    }
+}
+
+/* the data of a CNAME record of the answer section (NULL: none) */
+const byte *
+ResponseCheckCname(const byte *pkt)
+{
+    word an = Rd16(pkt + RM_ANCOUNT);
+    const byte *p;
+
+    if (!an)
+	return NULL;
+    p = pkt + RM_DATA;
+    p += DomainNameLength(p) + 4;		/* the question */
+    while (an--) {
+	p += DomainNameLength(p);
+	if (Rd16(p + RRC_TYPE) == RRT_CNAME)
+	    return p + RRC_SIZE;
+	p += RRC_SIZE + Rd16(p + RRC_DATALEN);
+    }
+    return NULL;
+}
+
+/* RecordConvertTTL: seconds to days (1 to 7) */
+void
+RecordConvertTTL(ResourceRecord *rr)
+{
+    dword s = rr->RRC_ttl, d;
+
+    if (s > MAX_CACHE_ENTRY_LIFE_IN_SEC)
+	d = MAX_CACHE_ENTRY_LIFE;
+    else {
+	d = 1;
+	while (s > SECONDS_IN_A_DAY) {
+	    s -= SECONDS_IN_A_DAY;
+	    d++;
+	}
+    }
+    rr->RRC_ttl = d;
+}
+
+/* the node's name is the string (from the leaf up) */
+Boolean
+RecursiveCompareRRNWithString(RRNode *n, const byte *name)
+{
+    while (n->level > 0) {
+	if (!*name || !DomainNameMatchLabel(n->label, name))
+	    return FALSE;
+	name += *name + 1;
+	n = n->parent;
+    }
+    return !*name;
+}
+
+/* RecordFindDuplicate: the record of the node that is the one in the
+ * packet (rrc, data) */
+ResourceRecord *
+RecordFindDuplicate(RRNode *node, const byte *rrc, const byte *data)
+{
+    ResourceRecord *rr;
+    word type = Rd16(rrc + RRC_TYPE), len = Rd16(rrc + RRC_DATALEN);
+
+    for (rr = node->resource; rr; rr = rr->RR_next)
+	if (rr->RRC_type == type && rr->RRC_dataLen == len &&
+	    !memcmp(rr->RR_data, data, len))
+	    return rr;
+    return NULL;
+}
+
+/* RecordAppend: a new record of the packet on the node's list.  TRUE: no
+ * memory. */
+Boolean
+RecordAppend(RRNode *node, const byte *rrc, const byte *data)
+{
+    ResourceRecord *rr;
+    word len = Rd16(rrc + RRC_DATALEN);
+
+    if (Rd16(rrc + RRC_TYPE) == RRT_CNAME &&
+	RecursiveCompareRRNWithString(node, data))
+	return FALSE;			/* an alias of itself */
+    rr = Alloc(sizeof(ResourceRecord) + len);
+    if (!rr)
+	return TRUE;
+    rr->RRC_type = Rd16(rrc + RRC_TYPE);
+    rr->RRC_class = Rd16(rrc + RRC_CLASS);
+    rr->RRC_ttl = Rd32(rrc + RRC_TTL);
+    rr->RRC_dataLen = len;
+    memcpy(rr->RR_data, data, len);
+    rr->RR_next = node->resource;
+    node->resource = rr;
+    RecordConvertTTL(rr);
+    R.cacheSize++;
+    if (R.cacheSize > R.cacheSizeAllowed) {
+	ResolverEvent *ev = ResolverNewEvent(RE_REDUCE_CACHE);
+
+	if (ev)
+	    ResolverPostEvent(ev);
+    }
+    return FALSE;
+}
+
+/*
+ * ResponseCacheData: each record of the answer, authority and additional
+ * sections into the cache (CacheResourceRecordCallback).  A record with an
+ * empty owner name belongs to the owner before it.
+ */
+void
+ResponseCacheData(const byte *pkt, word size)
+{
+    word n = Rd16(pkt + RM_ANCOUNT) + Rd16(pkt + RM_NSCOUNT) +
+	     Rd16(pkt + RM_ARCOUNT);
+    const byte *p = pkt + RM_DATA, *owner = NULL, *end = pkt + size;
+
+    if (!n)
+	return;
+    if (Rd16(pkt + RM_QDCOUNT))
+	p += DomainNameLength(p) + 4;
+    while (n-- && p < end) {
+	const byte *name = p, *rrc, *data;
+	RRNode *node;
+	ResourceRecord *dup;
+
+	p += DomainNameLength(p);
+	rrc = p;
+	data = rrc + RRC_SIZE;
+	p = data + Rd16(rrc + RRC_DATALEN);
+	if (!*name) {
+	    if (!owner)
+		continue;
+	    name = owner;
+	}
+	node = TreeAddDomainName(name);
+	if (!node)
+	    return;
+	owner = name;
+	dup = RecordFindDuplicate(node, rrc, data);
+	if (dup) {
+	    ResourceRecord tmp = *dup;
+
+	    tmp.RRC_ttl = Rd32(rrc + RRC_TTL);
+	    RecordConvertTTL(&tmp);
+	    dup->RRC_ttl = tmp.RRC_ttl;
+	} else if (RecordAppend(node, rrc, data))
+	    return;
+    }
+}
+
+/* RecordFindNext: the first record of the type in the chain; a CNAME
+ * sends the search to the canonical name's records */
+ResourceRecord *
+RecordFindNext(ResourceRecord *rr, word type)
+{
+    int depth = 0;
+
+    while (rr) {
+	if (rr->RRC_type == type)
+	    return rr;
+	if (rr->RRC_type == RRT_CNAME) {
+	    word cx;
+	    RRNode *n;
+
+	    if (++depth > 8)
+		return NULL;
+	    n = TreeSearchDomainName(rr->RR_data, &cx);
+	    if (cx)
+		return NULL;
+	    rr = n->resource;
+	    continue;
+	}
+	rr = rr->RR_next;
+    }
+    return NULL;
+}
+
+/* RecordFind: the record of the name and type in the cache */
+ResourceRecord *
+RecordFind(const byte *name, word type)
+{
+    word cx;
+    RRNode *n = TreeSearchDomainName(name, &cx);
+
+    if (cx)
+	return NULL;
+    return RecordFindNext(n->resource, type);
+}
+
+/* the first address of an A record */
+void
+FindBestAddress(const ResourceRecord *rr, byte *ip)
+{
+    memcpy(ip, rr->RR_data, IP_ADDR_SIZE);
+}
+
+/*
+ * RecordDeleteOld: the node's records that live less than value days go,
+ * while R.deleteCount says so (RecordDeleteOld, one more each call of
+ * the asm's callback).
+ */
+void
+RecordDeleteOld(RRNode *n, word value)
+{
+    ResourceRecord **pp = &n->resource, *rr;
+
+    while ((rr = *pp) != NULL) {
+	if ((word) rr->RRC_ttl < value && R.deleteCount > 0) {
+	    *pp = rr->RR_next;
+	    Free(rr);
+	    if (R.cacheSize)
+		R.cacheSize--;
+	    R.deleteCount--;
+	    if (!R.deleteCount)
+		return;
+	} else
+	    pp = &rr->RR_next;
+    }
+}
+
+/* ----- the lists of name servers ----- */
+
+static Boolean
+SlistAppend(Slist *s, const byte *name, word nameLen, const byte *ip)
+{
+    SlistElement *e;
+
+    if (s->count == s->cap) {
+	word cap = s->cap ? s->cap * 2 : 4;
+
+	e = ReAlloc(s->e, cap * sizeof(SlistElement));
+	if (!e)
+	    return TRUE;
+	s->e = e;
+	s->cap = cap;
+    }
+    e = &s->e[s->count];
+    memset(e, 0, sizeof(*e));
+    if (name) {
+	e->serverName = Alloc(nameLen ? nameLen : 1);
+	if (!e->serverName)
+	    return TRUE;
+	memcpy(e->serverName, name, nameLen);
+	e->nameLen = nameLen;
+    }
+    if (ip)
+	memcpy(e->address, ip, IP_ADDR_SIZE);
+    s->count++;
+    return FALSE;
+}
+
+/* ParseAndStoreIPAddress: one number of a dotted address; TRUE: error */
+Boolean
+ParseAndStoreIPAddress(const char **sp, byte *out)
+{
+    const char *s = *sp;
+    word v = 0;
+
+    if (*s == '.')
+	return TRUE;
+    for (;;) {
+	char c = *s;
+
+	if (c >= '0' && c <= '9') {
+	    v = (word) (v * 10 + (c - '0'));
+	    s++;
+	    continue;
+	}
+	if (c == '.' || c == ' ' || c == 0) {
+	    *out = (byte) v;
+	    *sp = c ? s + 1 : s;
+	    return FALSE;
+	}
+	return TRUE;
+    }
+}
+
+/* SlistUseAccessPoint: the name servers of the access point (and the
+ * ones the dial-up gave); TRUE: no memory */
+Boolean
+SlistUseAccessPoint(Slist *s, word accessId)
+{
+    static const word dnsEntry[4] = {
+	APSP_AUTOMATIC | APSP_DNS1, APSP_AUTOMATIC | APSP_DNS2,
+	APSP_DNS1, APSP_DNS2
+    };
+    word i;
+
+    for (i = 0; i < 4; i++) {
+	char buf[MAX_ADDR_STRING_PROPERTY_SIZE + 4];
+	int len = MAX_ADDR_STRING_PROPERTY_SIZE;
+	const char *p = buf;
+	byte ip[4];
+	word k;
+
+	memset(buf, 0, sizeof(buf));
+	if (AccessPointGetStringPropertyBuffer(accessId, AP_STD(dnsEntry[i]),
+					       buf, &len))
+	    continue;
+	for (k = 0; k < 4; k++)
+	    if (ParseAndStoreIPAddress(&p, &ip[k]))
+		return TRUE;		/* the asm stops here too */
+	if (SlistAppend(s, NULL, 0, ip))
+	    return TRUE;
+    }
+    return FALSE;
+}
+
+static Boolean
+HasAddress(const Slist *s, const byte *ip)
+{
+    word i;
+
+    for (i = 0; i < s->count; i++)
+	if (!memcmp(s->e[i].address, ip, IP_ADDR_SIZE))
+	    return TRUE;
+    return FALSE;
+}
+
+static Boolean
+ZeroAddress(const byte *ip)
+{
+    return !(ip[0] | ip[1] | ip[2] | ip[3]);
+}
+
+/*
+ * SlistInitialize: the name servers for the request: the NS records of the
+ * deepest node of the name that has any (the cache), then the access
+ * point's and the DHCP name servers.  *match: how many labels of the name
+ * the cache did not match.  TRUE: no server at all (or no memory).
+ */
+Boolean
+SlistInitialize(RequestNode *r, const byte *name, Slist *out, word *match)
+{
+    Slist s;
+    word cx;
+    RRNode *node = TreeSearchDomainName(name, &cx);
+    ResourceRecord *rr;
+
+    memset(&s, 0, sizeof(s));
+    for (;;) {
+	rr = RecordFindNext(node->resource, RRT_NS);
+	if (rr)
+	    break;
+	if (!node->parent)
+	    break;
+	cx++;
+	node = node->parent;
+    }
+    while (rr) {
+	if (SlistAppend(&s, rr->RR_data, rr->RRC_dataLen, NULL)) {
+	    SlistDestroy(&s);
+	    return TRUE;
+	}
+	rr = RecordFindNext(rr->RR_next, RRT_NS);
+    }
+    if (SlistUseAccessPoint(&s, r->accessId)) {
+	SlistDestroy(&s);
+	return TRUE;
+    }
+    if (!ZeroAddress(R.dhcpDns1)) {
+	if (!HasAddress(&s, R.dhcpDns1) &&
+	    SlistAppend(&s, NULL, 0, R.dhcpDns1)) {
+	    SlistDestroy(&s);
+	    return TRUE;
+	}
+	if (!ZeroAddress(R.dhcpDns2) && !HasAddress(&s, R.dhcpDns2) &&
+	    SlistAppend(&s, NULL, 0, R.dhcpDns2)) {
+	    SlistDestroy(&s);
+	    return TRUE;
+	}
+    }
+    if (!s.count) {
+	SlistDestroy(&s);
+	return TRUE;
+    }
+    *out = s;
+    *match = cx;
+    return FALSE;
+}
+
+/*
+ * ResponseReturnAnswer: the request has what it asked for.  The client's
+ * gets its answer from the cache and its request ends; a child request
+ * (the address of a name server) ends and its parent asks the name servers
+ * again.
+ */
+void
+ResponseReturnAnswer(RequestNode *r)
+{
+    ResolverEvent *ev;
+
+    if (r->initRequest) {
+	ResourceRecord *rr = RecordFind(r->name, r->stype);
+
+	if (!rr)
+	    return;			/* the asm: a bizarre case, nothing */
+	ConstructAnswer(r, rr, r->stype);
+    } else if (r->parent) {
+	ev = ResolverNewEvent(RE_QUERY_NAME_SERVERS);
+	if (ev) {
+	    ev->id = r->parent->id;
+	    ResolverPostEvent(ev);
+	}
+    }
+    ev = ResolverNewEvent(RE_END_REQUEST);
+    if (ev) {
+	ev->id = r->id;
+	ResolverPostEvent(ev);
+    }
+}

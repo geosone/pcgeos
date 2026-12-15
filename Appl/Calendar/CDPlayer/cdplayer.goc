@@ -1,0 +1,566 @@
+/***********************************************************************
+ * cdplayer.goc -- after cdplayer.asm: the CD Player (Fred Crimi, 1991),
+ * a CD-ROM drive as an audio CD player on the CD-ROM library (MSCDEX):
+ * the process class with the buttons, the track list and the timer that
+ * asks the drive every 50 ticks what it plays.  Port32/ABI.md 13cz.
+ *
+ * Differences from the asm (which is not in the 16-bit build: its
+ * cdplayer.ui had the time display commented out, MakeTime handed the
+ * text object an unset buffer, ChangeMonikerToNumber was "ret"):
+ *   - cdplayer.ui has TimeDisplay again (in SecondLineDisplay, after the
+ *     TIME button); MakeTime writes "m:ss" to it.
+ *   - ChangeMonikers writes the track numbers into the buttons of the
+ *     list.
+ *   - The table of contents block (tcHandle) was never made; the code
+ *     that read it (NoQUpdateTimeAndTrack) has nothing to read: it
+ *     asks the drive for the head location and returns, as the asm did.
+ *   - CD_METHOD_VOLUME_CONTROL takes the value of the range's apply
+ *     (VolRange is not in the UI).
+ ***********************************************************************/
+@include "cdplayerInt.goh"
+@include "cdplayerObjs.goh"
+#include <string.h>
+
+@classdecl CDProcessClass, neverSaved;
+
+static word cdFirstDrive;
+static word cdNumDrives;
+static byte diskPresent;
+static byte diskType;
+static byte startTrack;
+static byte runTime;
+static CDContent cdInfo;
+static TimerHandle timerHandle;
+static word timerID;
+static dword BCDvolSize;		/* RBStruct: the lead-out */
+static dword playStart, playLength;	/* PStruct */
+
+#define RB_MINUTE(rb)	((byte) ((rb) >> 16))
+#define RB_SECOND(rb)	((byte) ((rb) >> 8))
+
+/* the Table of the asm: the ten buttons of the list */
+static optr buttons[10];
+
+static void InitButtons(void)
+{
+    buttons[0] = @Button1;
+    buttons[1] = @Button2;
+    buttons[2] = @Button3;
+    buttons[3] = @Button4;
+    buttons[4] = @Button5;
+    buttons[5] = @Button6;
+    buttons[6] = @Button7;
+    buttons[7] = @Button8;
+    buttons[8] = @Button9;
+    buttons[9] = @Button10;
+}
+
+/* ConvertBinaryToASCII: two characters, the tens digit blank below 10 */
+static void BinaryToAscii(byte n, char *two)
+{
+    two[0] = n > 9 ? '0' + n / 10 : ' ';
+    two[1] = '0' + n % 10;
+}
+
+/***********************************************************************
+ *		The dialogs
+ ***********************************************************************/
+static void Dialog(optr string)
+{
+    MemLock(OptrToHandle(string));
+    UserStandardDialog(0, 0, 0, 0, LMemDeref(string),
+		       (CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+		       (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(OptrToHandle(string));
+}
+
+static void DialogNoExtensions(void)
+{
+    Dialog(@CustomNoExString);
+}
+
+static void DialogNotAudioDisk(void)
+{
+    Dialog(@CustomNotAudioString);
+}
+
+static void DialogWrongCDExtension(void)
+{
+    Dialog(@CustomWrongExtensions);
+}
+
+/***********************************************************************
+ *		The display
+ ***********************************************************************/
+
+/* MakeTime: minutes high, seconds low, as "m:ss" in the time display */
+static void MakeTime(word minSec)
+{
+    char text[8];
+    byte minutes = minSec >> 8, seconds = minSec & 0xff;
+
+    BinaryToAscii(minutes, text);
+    text[2] = ':';
+    text[3] = '0' + (seconds % 100) / 10;
+    text[4] = '0' + seconds % 10;
+    text[5] = 0;
+    @call TimeDisplay::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+}
+
+static void UpdateNumberList(word entry)
+{
+    @call NumberList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(entry, FALSE);
+}
+
+/* MakeTracks: "cc-ll" and the selection of the list */
+static void MakeTracks(void)
+{
+    char text[8];
+
+    BinaryToAscii(cdInfo.CD_currentTrack, text);
+    text[2] = '-';
+    BinaryToAscii(cdInfo.CD_lastTrack, text + 3);
+    text[5] = 0;
+    @call TrackDisplay::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+    UpdateNumberList(cdInfo.CD_currentTrack - startTrack);
+}
+
+static void SetEnabled(optr o, Boolean on)
+{
+    if (on)
+	@call o::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    else
+	@call o::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* MakeButtonList: the ten buttons on */
+static void MakeButtonList(void)
+{
+    int i;
+
+    for (i = 0; i < 10; i++)
+	SetEnabled(buttons[i], TRUE);
+}
+
+/* ChangeMonikers: the numbers on the ten buttons from startTrack, those
+ * past the last track off, the -10 and +10 as the page allows */
+static void ChangeMonikers(void)
+{
+    int i;
+
+    for (i = 0; i < 10; i++) {
+	char text[4];
+	byte track = startTrack + i;
+
+	BinaryToAscii(track, text);
+	text[2] = 0;
+	(void) @call buttons[i]::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(text,
+						VUM_DELAYED_VIA_UI_QUEUE);
+	SetEnabled(buttons[i], track <= cdInfo.CD_lastTrack);
+    }
+    SetEnabled(@Minus10List, startTrack != 1);
+    SetEnabled(@Plus10List, (byte) (cdInfo.CD_lastTrack - startTrack) >= 10);
+}
+
+/***********************************************************************
+ *		The drive
+ ***********************************************************************/
+static void StopAudio(void)
+{
+    (void) CDStopAudio(cdFirstDrive);
+}
+
+/* PlayAudio: from playStart (Red Book) for playLength sectors */
+static void PlayAudio(void)
+{
+    StopAudio();
+    (void) CDPlayAudio(cdFirstDrive, RED_BOOK_MODE, playStart, playLength);
+}
+
+static void PlayCurrent(void)
+{
+    (void) CDPlayTrack(cdFirstDrive, cdInfo.CD_currentTrack,
+		       cdInfo.CD_lastTrack + 1);
+}
+
+static void StartUpdateTimer(void)
+{
+    timerHandle = TimerStart(TIMER_EVENT_CONTINUAL,
+			     ConstructOptr(GeodeGetProcessHandle(), 0),
+			     50, CD_METHOD_TIMER_TICK, 50, &timerID);
+}
+
+static void StopUpdateTimer(void)
+{
+    if (timerHandle) {
+	TimerStop(timerHandle, timerID);
+	timerHandle = 0;
+    }
+}
+
+static void RemoveDiskRoutine(void)
+{
+    MakeTime(0);
+    cdInfo.CD_lastTrack = 1;
+    startTrack = 1;
+    cdInfo.CD_currentTrack = 1;
+    ChangeMonikers();
+    MakeTracks();
+}
+
+/* StopRoutine: stop; the display shows the length of the disk and the
+ * first track */
+static void StopRoutine(void)
+{
+    StopAudio();
+    MakeTime((word) ((RB_MINUTE(BCDvolSize) << 8) | RB_SECOND(BCDvolSize)));
+    MakeTracks();
+    startTrack = cdInfo.CD_firstTrack;
+    cdInfo.CD_currentTrack = cdInfo.CD_firstTrack;
+    ChangeMonikers();
+    UpdateNumberList(0);
+}
+
+/* MakeTableofContents: a disk has come: its tracks */
+static void MakeTableofContents(void)
+{
+    DiskInfo disk;
+
+    memset(&disk, 0, sizeof(disk));
+    (void) CDAudioDiskInfo(cdFirstDrive, &disk);
+    if (disk.HiTrackNum <= 1) {		/* the asm: more than one track */
+	DialogNotAudioDisk();
+	diskType = DISK_NOT_AUDIO;
+	return;
+    }
+    diskType = DISK_AUDIO;
+    cdInfo.CD_lastTrack = disk.HiTrackNum;
+    cdInfo.CD_firstTrack = disk.LowTrackNum;
+    cdInfo.CD_currentTrack = disk.LowTrackNum;
+    BCDvolSize = disk.LeadOut;
+    cdInfo.CD_volumeSize = ConvertRedBookToAbsolute(disk.LeadOut);
+    ChangeMonikers();
+    cdInfo.CD_currentTrack = 1;
+    MakeTracks();
+}
+
+static byte BCDtoBinary(byte b)
+{
+    return (b & 0x0f) + (b >> 4) * 10;
+}
+
+/* UpdateTimeAndTrack: the drive plays: the Q channel's track and time */
+static void UpdateTimeAndTrack(void)
+{
+    LocHead head;
+    Qinfo q;
+    word dx;
+    byte track;
+
+    memset(&head, 0, sizeof(head));
+    memset(&q, 0, sizeof(q));
+    (void) CDHeadLocation(cdFirstDrive, RED_BOOK_MODE, &head);
+    (void) CDQChannelInfo(cdFirstDrive, &q);
+    dx = (word) ((q.Q_amin << 8) | q.Q_asec);
+    cdInfo.CD_currentTimeDisk = dx;
+    track = BCDtoBinary(q.Q_trackNum);
+    if (track == 0)
+	return;
+    if (cdInfo.CD_currentTrack != track) {
+	cdInfo.CD_currentTrack = track;
+	if (track >= startTrack + 10) {
+	    startTrack += 10;
+	    ChangeMonikers();
+	}
+	MakeTracks();
+    }
+    /* the end of the disk: the lead-out's minute and second */
+    if (RB_MINUTE(BCDvolSize) == q.Q_amin &&
+	RB_SECOND(BCDvolSize) == q.Q_asec) {
+	StopRoutine();
+	return;
+    }
+    if (runTime == 1)
+	dx = (word) ((q.Q_minutes << 8) | q.Q_seconds);
+    if (cdInfo.CD_currentTimeTrack != dx) {
+	cdInfo.CD_currentTimeTrack = dx;
+	MakeTime(dx);
+    }
+}
+
+/* NoQUpdateTimeAndTrack: a drive without a Q channel (the table of
+ * contents it would read was never made: see the file's top) */
+static void NoQUpdateTimeAndTrack(void)
+{
+    LocHead head;
+
+    memset(&head, 0, sizeof(head));
+    (void) CDHeadLocation(cdFirstDrive, RED_BOOK_MODE, &head);
+}
+
+/* Init_CD: the drives, MSCDEX 2.2 */
+static void Init_CD(void)
+{
+    word version;
+
+    InitButtons();
+    cdNumDrives = CDGetDriveNumbers(&cdFirstDrive);
+    if (cdNumDrives == 0) {		/* MSCDEX is not installed */
+	DialogNoExtensions();
+	return;
+    }
+    runTime = 1;
+    cdInfo.CD_currentTrack = 1;
+    cdInfo.CD_currentTimeDisk = 0;
+    startTrack = 1;
+    cdInfo.CD_lastTrack = 1;
+    diskPresent = NO_DISK;
+    diskType = DISK_NOT_AUDIO;
+    version = CDGetExtenVersion();	/* 2.2 or later */
+    if ((version >> 8) < 2 || (byte) version < 2) {
+	DialogWrongCDExtension();
+	return;
+    }
+    MakeTime(0);
+    StartUpdateTimer();
+    MakeButtonList();
+    ChangeMonikers();
+    MakeTracks();
+}
+
+/***********************************************************************
+ *		The process
+ ***********************************************************************/
+@method CDProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    @callsuper();
+    Init_CD();
+}
+
+@method CDProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    StopUpdateTimer();
+    return 0;
+}
+
+@method CDProcessClass, CD_METHOD_STOP_PRESSED
+{
+    if (diskPresent == DISK)
+	StopRoutine();
+}
+
+@method CDProcessClass, CD_METHOD_PREVIOUS_PRESSED
+{
+    if (diskPresent != DISK || diskType != DISK_AUDIO)
+	return;
+    if (cdInfo.CD_firstTrack < cdInfo.CD_currentTrack) {
+	cdInfo.CD_currentTrack--;
+	if (cdInfo.CD_currentTrack < startTrack) {
+	    startTrack -= 10;
+	    ChangeMonikers();
+	}
+    }
+    MakeTracks();
+    PlayCurrent();
+}
+
+@method CDProcessClass, CD_METHOD_NEXT_PRESSED
+{
+    if (diskPresent != DISK || diskType != DISK_AUDIO)
+	return;
+    if (cdInfo.CD_lastTrack > cdInfo.CD_currentTrack) {
+	cdInfo.CD_currentTrack++;
+	if (cdInfo.CD_currentTrack >= startTrack + 10) {
+	    startTrack += 10;
+	    ChangeMonikers();
+	}
+    }
+    MakeTracks();
+    PlayCurrent();
+}
+
+@method CDProcessClass, CD_METHOD_EJECT_PRESSED
+{
+    if (diskPresent != DISK)
+	return;
+    StopUpdateTimer();
+    diskPresent = NO_DISK;
+    RemoveDiskRoutine();
+    (void) CDEjectDisk(cdFirstDrive);
+    StartUpdateTimer();
+}
+
+@method CDProcessClass, CD_METHOD_VOLUME_CONTROL
+{
+    (void) stateFlags;
+    /* sixteen steps; the same level on both channels */
+    byte volume = (byte) (((word) (value >> 16)) << 4);
+
+    (void) CDAudioChannelControl(cdFirstDrive, 0, 1, volume, volume);
+}
+
+@method CDProcessClass, CD_METHOD_TIME_PRESSED
+{
+    runTime ^= 1;		/* the song's time or the disk's */
+}
+
+@method CDProcessClass, CD_METHOD_PLAY_PRESSED
+{
+    if (diskPresent != DISK)
+	return;
+    if (diskType != DISK_AUDIO) {
+	DialogNotAudioDisk();
+	return;
+    }
+    PlayCurrent();
+}
+
+/* the Red Book address of the time (minutes high, seconds low) */
+static dword RedBook(byte minutes, byte seconds)
+{
+    return ((dword) minutes << 16) | ((dword) seconds << 8);
+}
+
+@method CDProcessClass, CD_METHOD_FORWARD_PRESSED
+{
+    byte minutes, seconds;
+    dword absolute;
+
+    if (diskPresent != DISK)
+	return;
+    minutes = cdInfo.CD_currentTimeDisk >> 8;
+    seconds = (byte) cdInfo.CD_currentTimeDisk;
+    if (seconds >= 50) {
+	seconds -= 50;
+	minutes++;
+    } else {
+	seconds += TEN_SECONDS;
+    }
+    playStart = RedBook(minutes, seconds);
+    absolute = ConvertRedBookToAbsolute(playStart);
+    playLength = cdInfo.CD_volumeSize - absolute;
+    PlayAudio();
+}
+
+@method CDProcessClass, CD_METHOD_BACK_PRESSED
+{
+    byte minutes, seconds;
+    dword absolute;
+
+    if (diskPresent != DISK)
+	return;
+    minutes = cdInfo.CD_currentTimeDisk >> 8;
+    seconds = (byte) cdInfo.CD_currentTimeDisk;
+    if (seconds < 10) {
+	if (minutes == 0)		/* the first ten seconds */
+	    return;
+	seconds += 50;
+	minutes--;
+    } else {
+	seconds -= TEN_SECONDS;
+    }
+    playStart = RedBook(minutes, seconds);
+    absolute = ConvertRedBookToAbsolute(playStart);
+    playLength = cdInfo.CD_volumeSize - absolute;
+    PlayAudio();
+}
+
+@method CDProcessClass, CD_METHOD_PAUSE_PRESSED
+{
+    AudStat stat;
+
+    if (diskPresent != DISK)
+	return;
+    memset(&stat, 0, sizeof(stat));
+    (void) CDAudioStatus(cdFirstDrive, &stat);
+    if (stat.AudStatus & AUDIO_PAUSED)
+	(void) CDResumeAudio(cdFirstDrive);
+    else
+	StopAudio();			/* a stop pauses */
+}
+
+/* the timer: what the drive does */
+@method CDProcessClass, CD_METHOD_TIMER_TICK
+{
+    DevStat dev;
+    Qinfo q;
+    word status;
+
+    memset(&dev, 0, sizeof(dev));
+    (void) CDDeviceStatus(cdFirstDrive, &dev);
+    if (dev.Parameters & DTS_DISK_ABSENT) {
+	if (diskPresent == DISK) {	/* the disk just left */
+	    RemoveDiskRoutine();
+	    diskPresent = NO_DISK;
+	}
+	return;
+    }
+    if (diskPresent == NO_DISK) {	/* just inserted */
+	cdInfo.CD_currentTrack = 1;
+	MakeTableofContents();
+	diskPresent = DISK;
+	return;
+    }
+    memset(&q, 0, sizeof(q));
+    status = CDQChannelInfo(cdFirstDrive, &q);
+    if (status & CDS_ERROR)
+	NoQUpdateTimeAndTrack();	/* a drive with no Q channel */
+    else if (status & CDS_BUSY)
+	UpdateTimeAndTrack();
+}
+
+@method CDProcessClass, CD_METHOD_BUTTON_ITEM_SELECTED
+{
+    byte track;
+
+    (void) numSelections;
+    (void) stateFlags;
+    if (diskPresent != DISK || diskType != DISK_AUDIO)
+	return;
+    track = (byte) selection + startTrack;
+    if (track > cdInfo.CD_lastTrack)
+	track = cdInfo.CD_lastTrack;
+    cdInfo.CD_currentTrack = track;
+    MakeTracks();
+    PlayCurrent();
+}
+
+@method CDProcessClass, CD_METHOD_MINUS_10_SELECTED
+{
+    (void) selection;
+    (void) numSelections;
+    (void) stateFlags;
+    if (diskPresent != DISK || diskType != DISK_AUDIO)
+	return;
+    if (cdInfo.CD_currentTrack <= 10)
+	return;
+    cdInfo.CD_currentTrack -= 10;
+    startTrack -= 10;
+    ChangeMonikers();
+    MakeTracks();
+    PlayCurrent();
+}
+
+@method CDProcessClass, CD_METHOD_PLUS_10_SELECTED
+{
+    (void) selection;
+    (void) numSelections;
+    (void) stateFlags;
+    byte track;
+
+    if (diskPresent != DISK || diskType != DISK_AUDIO)
+	return;
+    if ((byte) (cdInfo.CD_lastTrack - startTrack) <= 9)
+	return;
+    track = cdInfo.CD_currentTrack + 10;
+    startTrack += 10;
+    if (track > cdInfo.CD_lastTrack) {
+	track = cdInfo.CD_lastTrack;
+	if (track < startTrack)
+	    startTrack -= 10;
+    }
+    cdInfo.CD_currentTrack = track;
+    ChangeMonikers();
+    MakeTracks();
+    PlayCurrent();
+}

@@ -136,7 +136,7 @@ LoopbackGetInfo(DriverRegs *r)
     case SGIT_MTU:
 	return TRUE;
     case SGIT_PREF_CTRL:
-	r->DR_farPtr = NULL;		/* Port32: no preference controller yet */
+	r->DR_farPtr = &LoopbackPreferenceControlClass;
 	return FALSE;
     case SGIT_MEDIUM_CONNECTION: {	/* the medium of dx:bx, a connection? */
 	const MediumAndUnit *mau = r->DR_farPtr;

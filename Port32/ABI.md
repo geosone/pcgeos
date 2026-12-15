@@ -14002,3 +14002,41 @@ is under `HIGH_SCORES`.  Order of the rest: the scores need the user name
 from the game file's VM map block, so the document stage (`OpenAndInitGameFile`,
 `SaveGameToFile`, document control) comes first, then scores, editor,
 external levels.
+
+## 13cz. CD-ROM library and CD Player (`Library/CDRom`, `Appl/Calendar/CDPlayer`)
+
+`cdrom.geo` (`cdrom32.gp`, C in `Library/CDRom/cdextensions.c` beside the asm)
+is the MSCDEX interface: `CInclude/cdrom.h` is the C view of
+`Include/cdrom.def` (packed request structs, the `CDxxx(drive, ...)` request
+functions returning the request status word, `Int2f`, `CDGetDriveNumbers` ...,
+`ConvertRedBookToAbsolute`).
+
+- On dos32 the library owns a 4 KB conventional-memory block
+  (`ghal_dos_mem_alloc`, allocated on `LCT_ATTACH`, freed on `LCT_DETACH`)
+  holding the request header (offset 0) and the IOCTL control block (offset
+  64). Every call is `ghal_dos_int(0x2f, ...)` with AH=15h under
+  `ghal_hostlock_enter/leave`; no hardware backend in GHAL.
+- Elsewhere there is no MSCDEX: the INT 2Fh calls return `CD_NOT_INSTALLED`
+  (drive count 0, version 0), the request functions return
+  `CDS_ERROR | DRIVE_NOT_READY`.
+- New export `CDPlayTrack(drive, startTrack, endTrack)` (end exclusive,
+  to the lead-out past the last track): the 16-bit `cdrom.gp` never exported
+  it, but the CD Player calls it.
+
+`cdplay.geo` is a full C port of `cdplayer.asm` (`cdplayer.goc`, UI classes in
+`cdplayerInt.goh`): track buttons 1-10 with +10/-10, play, pause (a stop of a
+playing drive pauses, a second pause resumes), next/previous, forward/back by
+ten seconds, stop (shows the disk length), eject, the track/disk time button,
+a timer (continual, 50 ticks) polling the Q channel. Differences from the
+asm, all because the asm was broken or incomplete: `TimeDisplay` is a
+`GenText` in `cdplayer.ui` again (the asm sends text to it but the .ui had it
+commented out), `ChangeMonikerToNumber` really writes the numbers into the
+buttons, `MakeTime` no longer hands over an unset buffer, a drive without a
+Q channel only gets its head location read.
+
+Tests: `library.cdrom` (no MSCDEX behaviour everywhere; the whole API on
+dos32 against `Port32/Tests/Common/fakemscdex.c`, a fake INT 2Fh handler
+behind a GHAL real-mode callback, a drive D: with an audio disk of six
+tracks), `app.cdplayer` (driver geode `cdptest`: buttons, list, time button,
+eject and re-insert, data disk dialog; on other hosts the "no MSCDEX"
+notification). Nothing touches a real drive.

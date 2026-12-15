@@ -1,0 +1,386 @@
+/*
+ * resolverInt.goh -- the resolver library (resolver.lib, DNS) in C: what its
+ * files share (resolverInt.def and the globals of resolver.asm).
+ *
+ * The asm keeps the request tree, the cache tree, the name server lists
+ * and the answers in LMem blocks and chunk arrays and the packets in a
+ * HugeLMem; here they are C structures (malloc).  What the code does is
+ * what the asm does: the same events (resolverEvents.c), the same cache
+ * rules (the days a record lives, which records go first) and the same
+ * cache file (rescache in PRIVDATA, the nodes and their records as the asm
+ * wrote them), the same packets (RFC 1035).
+ *
+ * One lock (resLock) is held by whoever touches the trees or an answer: the
+ * event thread while it handles an event, the clients when they read or
+ * detach their answer.  (The asm has the answer block's exclusive lock and
+ * the "valid id" mask for that.)
+ */
+#ifndef _RESOLVERINT_GOH_
+#define _RESOLVERINT_GOH_
+
+@include <stdapp.goh>
+@include <socket.goh>
+@include <accpnt.goh>
+#include <sockmisc.h>
+#include <library.h>
+#include <geos.h>
+#include <geoMisc.h>
+#include <geode.h>
+#include <heap.h>
+#include <sem.h>
+#include <thread.h>
+#include <timer.h>
+#include <timedate.h>
+#include <file.h>
+#include <initfile.h>
+#include <medium.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* resolverInt.def */
+#define DOMAIN_NAME_SERVER_PORT		53
+#define MAX_UDP_RESPONSE_LENGTH		512
+#define RESOLVER_DOMAIN_NAME_SIZE	6
+#define RESOLVER_EVENT_THREAD_STACK	8192
+#define RESOLVER_SERVER_THREAD_STACK	8192
+#define RESOLVER_POLL_INTERVAL		30
+#define RESOLVER_DEFAULT_TIMEOUT	(60*30)
+#define RESOLVER_RETRY_NS_COUNT		2
+#define RESOLVER_MIN_QUERY_TIMEOUT	(60*4)
+#define RESOLVER_MAX_QUERY_TIMEOUT	(60*10)
+#define RESOLVER_DETACH_SECONDS	(3600*3)
+#define RESOLVER_REQUEST_TTL		RESOLVER_DEFAULT_TIMEOUT
+#define RESOLVER_PORT			36101
+#define RESOLVER_MAX_REQUEST_TREE_LEVEL	5
+#define RESOLVER_DEFAULT_CACHE_SIZE	100
+#define OPEN_DOMAIN_TIMEOUT		1800
+#define RESOLVER_REQUEST_WORK_ALLOWED	100
+#define MAX_REQUEST_TREE_DEPTH		RESOLVER_MAX_REQUEST_TREE_LEVEL
+#define MAX_ADDR_STRING_PROPERTY_SIZE	18
+#define MAX_CACHE_ENTRY_LIFE		7
+#define MAX_CACHE_ENTRY_LIFE_IN_SEC	(MAX_CACHE_ENTRY_LIFE * 24UL * 3600UL)
+#define RESOLVER_FAILURE_ALLOWANCE	3
+#define DAYS_IN_A_YEAR			365
+#define SECONDS_IN_A_DAY		(24UL * 60UL * 60UL)
+#define TCPIP_ADDR_SIZE			9	/* IP address + link address */
+#define LINK_DATA_SIZE			3	/* link type + link ID */
+#define IP_ADDR_SIZE			4
+#define CLIENT_COUNT_MASK		0x000f
+#define MAX_HOST_NAME_SIZE		256
+
+/* resolver.goh: the record types, the class, the error codes */
+#define RRT_A         0x01
+#define RRT_NS        0x02
+#define RRT_CNAME     0x05
+#define RRT_SOA       0x06
+#define RRT_WKS       0x0b
+#define RRT_PTR       0x0c
+#define RRT_HINFO     0x0d
+#define RRT_MX        0x0f
+#define RRT_TXT       0x10
+#define NC_IN         0x01
+
+#define RE_NO_ERROR                   0x00
+#define RE_TIMEOUT                    0x01
+#define RE_OUT_OF_RESOURCE            0x02
+#define RE_TEMPORARY                  0x03
+#define RE_INFO_NOT_AVAILABLE         0x04
+#define RE_HOST_NOT_AVAILABLE         0x05
+#define RE_MEMORY_ERROR               0x06
+#define RE_UNSUPPORTED_FUNCTION       0x07
+#define RE_INTERNAL_FAILURE           0x08
+#define RE_NO_NAME_SERVER             0x09
+#define RE_INTERRUPTED                0x0a
+#define RE_OPEN_DOMAIN_MEDIUM         0x0b
+
+#define REC_NO_ERROR           0x00
+#define REC_FORMAT_ERROR       0x01
+#define REC_SERVER_FAILURE     0x02
+#define REC_NAME_ERROR         0x03
+#define REC_NOT_IMPLEMENTED    0x04
+#define REC_REFUSED            0x05
+#define REC_INTERNAL_ERROR     0x07
+#define REC_NO_NAME_SERVER     0x08	/* the asm's own codes */
+#define REC_INTERRUPTED        0x09
+
+/* ResolverEvent */
+enum {
+    RE_QUERY_INFO, RE_QUERY_NAME, RE_SPAWN_CHILD_QUERY, RE_QUERY_NAME_SERVERS,
+    RE_REQUEST_RESTART, RE_END_REQUEST, RE_END_REQUEST_NO_V, RE_RESPONSE,
+    RE_DETACH, RE_REDUCE_CACHE, RE_UPDATE_CACHE, RE_DELETE_CACHE,
+    RE_QUERY_TIMER_EXPIRED, RE_INTERRUPT_QUERY
+};
+
+/* RequestRestartReason */
+enum {
+    RRR_SNAME_CHANGED, RRR_CHILD_REQUEST_ANSWERED, RRR_DELEGATION,
+    RRR_DHCP_EXPIRED
+};
+
+/* the resolver message (RFC 1035) in the form the code works on: host
+ * byte order, names uncompressed.  Byte offsets: the packet has no
+ * alignment. */
+#define RM_ID		0
+#define RM_FLAGS	2
+#define RM_QDCOUNT	4
+#define RM_ANCOUNT	6
+#define RM_NSCOUNT	8
+#define RM_ARCOUNT	10
+#define RM_DATA		12
+/* the flags as the asm reads them: the word of the two wire bytes, little
+ * endian (the first byte, QR OPCODE AA TC RD, is the low one); not
+ * swapped, as the id */
+#define RMF_QR		0x0080
+#define RMF_OPCODE	0x0078
+#define RMF_AA		0x0004
+#define RMF_TC		0x0002
+#define RMF_RD		0x0001
+#define RMF_RA		0x8000
+#define RMF_Z		0x7000
+#define RMF_RCODE	0x0f00
+#define RMF_RCODE_SHIFT	8
+
+/* a resource record in a packet: after the name, RRC_type RRC_class
+ * RRC_ttl RRC_dataLen (10 bytes) and the data */
+#define RRC_TYPE	0
+#define RRC_CLASS	2
+#define RRC_TTL		4
+#define RRC_DATALEN	8
+#define RRC_SIZE	10
+
+typedef struct {
+    word	id;
+    word	flags;
+    word	qdCount, anCount, nsCount, arCount;
+} ResolverHeader;
+
+/* the C library's malloc lists belong to the geode of the thread that calls
+ * it; a block the event thread frees was made by a client's thread: the
+ * blocks are the library's own, as in the socket library */
+static inline void *Alloc(word n)
+{ return _Malloc(n, GeodeGetCodeProcessHandle(), 1); }
+static inline void *ReAlloc(void *p, word n)
+{ return _ReAlloc(p, n, GeodeGetCodeProcessHandle()); }
+static inline void Free(void *p)
+{ if (p) _Free(p, GeodeGetCodeProcessHandle()); }
+
+static inline word Rd16(const byte *p) { return (word) (p[0] | (p[1] << 8)); }
+static inline void Wr16(byte *p, word v) { p[0] = (byte) v; p[1] = (byte) (v >> 8); }
+static inline dword Rd32(const byte *p)
+{ return (dword) p[0] | ((dword) p[1] << 8) | ((dword) p[2] << 16) |
+	 ((dword) p[3] << 24); }
+static inline void Wr32(byte *p, dword v)
+{ Wr16(p, (word) v); Wr16(p + 2, (word) (v >> 16)); }
+
+/* a resource record of the cache (ResourceRecord, the chunk in the
+ * HugeLMem of the asm) */
+typedef struct _ResourceRecord {
+    struct _ResourceRecord *RR_next;
+    word	RRC_type;
+    word	RRC_class;
+    dword	RRC_ttl;		/* days (the low word) once cached */
+    word	RRC_dataLen;
+    byte	RR_data[1];		/* variable sized */
+} ResourceRecord;
+
+/* a node of the cache tree: one label of a domain name, the top level
+ * first (ResourceRecordNode) */
+typedef struct _RRNode {
+    struct _RRNode *parent, *child, *next;	/* the children: a list */
+    ResourceRecord *resource;
+    word	level;			/* the root is 0 */
+    byte	label[1];		/* length byte, the label; variable */
+} RRNode;
+
+/* the name server list (SlistElement) */
+typedef struct {
+    word	flags;			/* SF_SEND_ERROR */
+    byte	address[4];		/* IP address (0: none known) */
+    word	nameLen;
+    byte	*serverName;		/* the name, DNS format; owned */
+} SlistElement;
+#define SF_SEND_ERROR	1
+
+typedef struct {
+    word	count, cap;
+    SlistElement *e;
+} Slist;
+
+/* what the client gets (ResolverAnswerHeader and the sections) */
+typedef struct {
+    word	type;
+    word	len;
+    byte	*data;
+} AnswerSection;
+
+typedef struct _Answer {
+    struct _Answer *next;		/* the list of the clients' answers */
+    word	id;
+    word	error;			/* ResponseErrorCode */
+    word	accessId;
+    word	count, cap;
+    AnswerSection *sec;
+} Answer;
+
+/* a request (RequestNode) */
+typedef struct _RequestNode {
+    struct _RequestNode *parent, *child, *next;
+    word	level;
+    Boolean	initRequest;		/* NF_INIT_REQUEST: the client's */
+    word	id;
+    dword	timeStamp;
+    word	workAllowed;
+    word	stype, sclass;
+    Slist	slist;
+    byte	*nsQueried;		/* the name of the name server asked */
+    word	matchCount;
+    Answer	*answer;
+    word	accessId;
+    SemaphoreHandle blockSem;
+    word	queryTimeout;
+    dword	queryDeadline;		/* tick count; 0: no timer (the asm: a timer) */
+    word	nameLen;		/* with the null */
+    byte	*name;			/* DNS format, with the null; owned */
+} RequestNode;
+
+/* an event (ResolverEventStruct) */
+typedef struct _ResolverEvent {
+    struct _ResolverEvent *next;
+    word	code;
+    word	id;			/* the request */
+    word	reason;			/* restart reason */
+    word	type;
+    Answer	*answer;
+    SemaphoreHandle sem;
+    word	accessId;
+    byte	*name;			/* a name (owned by the event) */
+    byte	*packet;		/* RE_RESPONSE: the converted packet */
+    word	packetSize;
+    byte	*server;		/* RE_SPAWN_CHILD_QUERY */
+} ResolverEvent;
+
+/* the state (dgroup) */
+extern struct ResolverState {
+    word	status;			/* RSF_ */
+    word	registerCount;
+    Socket	socketHandle;
+    word	resolverPort;
+    word	cacheSize, cacheSizeAllowed, deleteCount;
+    word	detachSeconds;		/* [resolver] detachDelay: an addition to the asm's 3 hours */
+    word	clientTimeout, minQueryTimeout, maxQueryTimeout, nsRetry;
+    byte	dhcpDns1[4], dhcpDns2[4];
+    word	validId;
+    SemaphoreHandle mutex;		/* the clients and the threads */
+    SemaphoreHandle resLock;		/* the trees and the answers */
+    SemaphoreHandle exitSem;
+    SemaphoreHandle evExitSem;
+    Boolean	evStop;
+    struct _Answer *answers;
+    SemaphoreHandle queueSem;		/* counts the events in the queue */
+    SemaphoreHandle queueLock;
+    ResolverEvent *queueHead, *queueTail;
+    Boolean	queueOpen;
+    dword	detachDeadline;		/* the detach timer; 0: not running */
+    word	lastDate;
+    word	curId;
+    byte	*queryMessage;
+    RequestNode *requestRoot;
+    RRNode	*cacheRoot;
+    Boolean	threads;
+} R;
+
+#define RSF_SHUTTING_DOWN	0x8000
+#define RSF_TIMER_STARTED	0x4000
+#define RSF_CACHE_AGE		0x001f
+
+/* resolver.c */
+extern Boolean ResolverInit(void);
+extern void ResolverShutdown(Boolean fromEventThread);
+extern void ResolverExit(void);
+extern Boolean ResolverRegister(void);		/* TRUE: failed */
+extern void ResolverUnregister(void);
+extern word ResolverGetHostInfoLow(const char *name, word type, Answer *answer);
+extern int ResolverNameForm(const char *s, word len, byte *out);
+extern word ResolverResolveAddress(const char *addr, word addrSize, word accessId, dword *result);
+extern void ResolverDeleteCache(void);
+extern void ResolverStopResolve(const char *addr, word addrSize);
+extern void ResolverAddDhcpDnsServers(const byte *ips, word size);
+extern void ResolverRemoveDhcpDnsServers(void);
+extern void ResolverLock(void);
+extern void ResolverUnlock(void);
+
+/* resolverEvents.c */
+extern word ResolverEventThread(word unused);
+extern void ResolverPostEvent(ResolverEvent *ev);	/* the event is owned */
+extern ResolverEvent *ResolverNewEvent(word code);
+extern Boolean ResolverHandleEvent(ResolverEvent *ev);
+extern void ResolverEventFree(ResolverEvent *ev);
+extern void ResolverCheckTimers(void);
+
+/* resolverActions.c */
+extern RequestNode *RequestCreate(const byte *name, word nameLen);
+extern void RequestFree(RequestNode *r);
+extern void RequestExit(RequestNode *r, Boolean unblock);
+extern word RequestAllocId(void);
+extern Boolean RequestChangeSname(RequestNode *r, const byte *name, word len);
+extern void RequestRestart(RequestNode *r, word reason);
+extern void ConstructAnswer(RequestNode *r, ResourceRecord *first, word type);
+extern Boolean ResponseCheckError(const byte *pkt, RequestNode *r, word *err);
+extern void ResponseHandleError(RequestNode *r, word err);
+extern const byte *ResponseCheckCname(const byte *pkt);
+extern void ResponseCacheData(const byte *pkt, word size);
+extern void ResponseReturnAnswer(RequestNode *r);
+extern Boolean SlistInitialize(RequestNode *r, const byte *name, Slist *out,
+			       word *matchCount);
+extern void SlistDestroy(Slist *s);
+extern Boolean SlistUseAccessPoint(Slist *s, word accessId);
+extern Boolean ParseAndStoreIPAddress(const char **s, byte *out);
+extern void RecordConvertTTL(ResourceRecord *rr);
+extern ResourceRecord *RecordFind(const byte *name, word type);
+extern ResourceRecord *RecordFindNext(ResourceRecord *rr, word type);
+extern Boolean RecordAppend(RRNode *node, const byte *rrc, const byte *data);
+extern ResourceRecord *RecordFindDuplicate(RRNode *node, const byte *rrc,
+					   const byte *data);
+extern void RecordDeleteOld(RRNode *n, word value);
+extern void FindBestAddress(const ResourceRecord *rr, byte *ip);
+extern Boolean RecursiveCompareRRNWithString(RRNode *n, const byte *name);
+
+/* resolverUtils.c */
+extern void TreeAddChild(RequestNode *parent, RequestNode *n);
+extern void TreeRemoveNode(RequestNode *n);
+extern RequestNode *TreeSearchId(word id);
+extern RequestNode *TreeRecursiveSearchId(RequestNode *n, word id);
+extern RRNode *TreeSearchDomainName(const byte *name, word *unmatched);
+extern RRNode *TreeAddDomainName(const byte *name);
+extern RRNode *TreeAddCacheLabel(RRNode *parent, const byte *label);
+extern word DomainNameCountLabels(const byte *name);
+extern const byte *DomainNameGotoLabel(const byte *name, word index);
+extern Boolean DomainNameMatchLabel(const byte *a, const byte *b);
+extern Boolean DomainNameCompare(const byte *a, const byte *b, word *len);
+extern word DomainNameLength(const byte *name);		/* with the null */
+extern Boolean IdValidate(word id);
+extern void IdInvalidate(word id);
+extern Boolean IdCheck(word id);
+extern void CacheRRClose(RRNode *n);			/* frees a subtree */
+
+/* resolverCache.c */
+extern void CacheReinitialize(FileHandle fh);
+extern word ResolverGetCurrentDate(void);
+extern void CacheDeallocateHalf(void);
+extern void CacheRefreshCheck(void);
+extern Boolean CacheUpdateTTL(void);
+extern void CacheRefresh(void);
+extern Boolean CacheSave(void);
+extern void CacheLoad(void);
+extern word ResolverCacheDeleteAll(void);
+
+/* resolverComm.c */
+extern word ResolverServerThread(word sktHandle);
+extern void QueryNameServers(RequestNode *r);
+extern Boolean ResolverSendMessage(RequestNode *r, const byte *ip,
+				   const byte *pkt, word size);
+extern Boolean ResolverGetPacketSize(const byte *pkt, word size);
+extern byte *ResolverConvertPacket(const byte *wire, word size, word *newSize);
+extern void ResolverBuildQuery(RequestNode *r, byte *pkt, word *size);
+
+#endif /* _RESOLVERINT_GOH_ */
