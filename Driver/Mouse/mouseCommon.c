@@ -25,7 +25,7 @@
  * MOUSE_COMBINE_DISCARD of the asm has no counterpart: the C kernel does
  * not combine in the driver (above).
  *
- * Not yet: ImSetPtrFlags (MOUSE_PTR_FLAGS), calibration, the coordinate
+ * Not yet: ImSetPtrFlags (MOUSE_PTR_FLAGS), the coordinate
  * buffer escapes, wheel keys (MOUSE_HAS_WHEEL_KEYS).
  */
 #include "mouseCommon.h"
@@ -65,6 +65,12 @@ static void ToIM(Message m, word cx, word dx, word bp)
     p.IMP_si = 0;
     CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(mouseOutputHandle, 0), m,
 		 &p, sizeof(p), NULL, 0);
+}
+
+/* a message to the input process (the mouse's output): the hard icons */
+void MouseSendToOutput(Message m, word cx, word dx, word bp)
+{
+    ToIM(m, cx, dx, bp);
 }
 
 /* MouseAccelerate: past the threshold, the motion is multiplied */
@@ -274,6 +280,22 @@ Boolean MouseStrategy(word function, DriverRegs *r)
 	mouseOutputHandle = (Handle) r->DR_bx;
 	r->DR_bx = old;
 	return FALSE;
+#ifdef MOUSE_CAN_BE_CALIBRATED
+    case DR_MOUSE_GET_CALIBRATION_POINTS:
+	r->DR_cx = MouseGetCalibrationPoints(r->DR_farPtr);
+	return FALSE;
+    case DR_MOUSE_SET_CALIBRATION_POINTS:
+	MouseSetCalibrationPoints(r->DR_farPtr, (word) r->DR_cx);
+	return FALSE;
+    case DR_MOUSE_GET_RAW_COORDINATE:
+	return MouseGetRawCoordinate(r);
+    case DR_MOUSE_START_CALIBRATION:
+	MouseStartCalibration();
+	return FALSE;
+    case DR_MOUSE_STOP_CALIBRATION:
+	MouseStopCalibration();
+	return FALSE;
+#endif
     default:
 	/* calibration: no device of this kind */
 	return TRUE;

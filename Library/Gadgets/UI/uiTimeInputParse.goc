@@ -1,0 +1,333 @@
+/***********************************************************************
+ *
+ * FILE:	uiTimeInputParse.goc (uiTimeInputParse.asm in C)
+ *
+ * DESCRIPTION:
+ *	The state machine that parses (and completes) what the user types
+ *	into a time input: time of day ("12:30pm"), time interval and time
+ *	offset ("-1:30"), and the relaxed time of day.  Each state is a
+ *	table of transitions (the digits, separator, "a"/"p", "m" or "-"
+ *	it is taken on; the state to go to; the function that puts the
+ *	right text into the destination string).  The first transition
+ *	that matches is taken; a state with no match makes the character
+ *	illegal.
+ *
+ *	The asm states are labels of tables laid one after the other: here
+ *	the states are the numbers of their first rows in one array
+ *	(TimeParseState), so the overlap the asm uses to save bytes is
+ *	kept (oStart's one row continues into oValStart's, o3Chars's one
+ *	row into oComplete's end mark).
+ *
+ * (Copyright (c) Geoworks 1994 -- All Rights Reserved.)
+ *
+ ***********************************************************************/
+@include <stdapp.goh>
+@include <Objects/gadgets.goh>
+#include <localize.h>
+#include <char.h>
+#include "gadgetsConst.goh"
+#include "gadgetsCommon.h"
+#include "gadgetsTimeParse.h"
+
+/*
+ * The things the user can type: the digits 0-9 are the bits 0-9 (the
+ * code relies on that), then the separator, "a" or "p", "m", and "-".
+ */
+#define TPI_ILLEGAL	0
+#define T0		0x0001
+#define T1		0x0002
+#define T2		0x0004
+#define T3		0x0008
+#define T4		0x0010
+#define T5		0x0020
+#define T6		0x0040
+#define T7		0x0080
+#define T8		0x0100
+#define T9		0x0200
+#define SEP		0x0400
+#define AP		0x0800
+#define EM		0x1000
+#define NEG_SIGN	0x2000
+
+#define T0_TO_3		(T0 | T1 | T2 | T3)
+#define T0_TO_5		(T0 | T1 | T2 | T3 | T4 | T5)
+#define T0_TO_9		(T0 | T1 | T2 | T3 | T4 | T5 | T6 | T7 | T8 | T9)
+#define T3_TO_9		(T3 | T4 | T5 | T6 | T7 | T8 | T9)
+#define T6_TO_9		(T6 | T7 | T8 | T9)
+
+#define TPS_NULL	0xffff
+
+/* the actions: what goes into the destination, besides nothing */
+typedef enum {
+    TPF_NULL,
+    TPF_INSERT_SELF,
+    TPF_INSERT_SEP,
+    TPF_INSERT_SEP_SELF,
+    TPF_INSERT_ZERO_SELF,
+    TPF_INSERT_SEP_ZERO_SELF,
+    TPF_DO_NOTHING
+} TimeParseFunction;
+
+typedef struct {
+    word		TPT_input;	/* what this transition is taken on */
+    word		TPT_state;	/* the state to move into */
+    TimeParseFunction	TPT_function;	/* done when moving to TPT_state */
+} TimeParseTransition;
+
+#define END	{ TPI_ILLEGAL, TPS_NULL, TPF_NULL }
+
+/* the rows of a state, in order: <state> = the row it begins with */
+static const TimeParseTransition timeMachine[] = {
+    /* --- time of day --- */
+    /* tmEmpty: no text has been entered yet */
+    { T0 | T1,	TPS_tm0To1,	TPF_INSERT_SELF },
+    { T2,	TPS_tm2,	TPF_INSERT_SELF },
+    { T3_TO_9,	TPS_tm2Chars,	TPF_INSERT_SELF },
+    END,
+    /* tm0To1: "[01]" */
+    { T0_TO_9,	TPS_tm2Chars,	TPF_INSERT_SELF },
+    { SEP,	TPS_tmSep,	TPF_INSERT_SEP },
+    { AP,	TPS_tmNeedM,	TPF_INSERT_SELF },
+    END,
+    /* tm2: "2" */
+    { T0_TO_3,	TPS_tm2Chars,	TPF_INSERT_SELF },
+    { T4 | T5,	TPS_tm3Chars,	TPF_INSERT_SEP_SELF },
+    { T6_TO_9,	TPS_tm4Chars,	TPF_INSERT_SEP_ZERO_SELF },
+    { SEP,	TPS_tmSep,	TPF_INSERT_SEP },
+    { AP,	TPS_tmNeedM,	TPF_INSERT_SELF },
+    END,
+    /* tm2Chars: "[3-9]" or "[0-2][0-3]" or "[0-1][0-9]" */
+    { T0_TO_5,	TPS_tm3Chars,	TPF_INSERT_SEP_SELF },
+    { T6_TO_9,	TPS_tm4Chars,	TPF_INSERT_SEP_ZERO_SELF },
+    { SEP,	TPS_tmSep,	TPF_INSERT_SEP },
+    { AP,	TPS_tmNeedM,	TPF_INSERT_SELF },
+    END,
+    /* tmSep: anything from tm2 followed by a separator, or "[01]<SEP>" */
+    { T0_TO_5,	TPS_tm3Chars,	TPF_INSERT_SELF },
+    { T6_TO_9,	TPS_tm4Chars,	TPF_INSERT_ZERO_SELF },
+    { AP,	TPS_tmNeedM,	TPF_INSERT_SELF },
+    END,
+    /* tm3Chars: anything from tmSep plus "[0-5]" */
+    { T0_TO_9,	TPS_tm4Chars,	TPF_INSERT_SELF },
+    { AP,	TPS_tmNeedM,	TPF_INSERT_SELF },
+    END,
+    /* tm4Chars: the time is complete, unless we're in AM/PM mode, in which
+     * case the AM/PM has yet to be added */
+    { AP,	TPS_tmNeedM,	TPF_INSERT_SELF },
+    END,
+    /* tmNeedM: a trailing "a" but no "m" */
+    { EM,	TPS_tmAPComplete, TPF_INSERT_SELF },
+    END,
+    /* tmAPComplete: complete in AM/PM mode; accept "M" because otherwise
+     * some weird cases won't work, but don't print it */
+    { EM,	TPS_tmAPComplete, TPF_DO_NOTHING },
+    END,
+    /* --- time of day, with much relaxed rules --- */
+    /* tmrStart */
+    { SEP,	TPS_tmrStart,	TPF_INSERT_SEP },
+    { T0_TO_9,	TPS_tmrStart,	TPF_INSERT_SELF },
+    { AP,	TPS_tmrStart,	TPF_INSERT_SELF },
+    { EM,	TPS_tmrStart,	TPF_INSERT_SELF },
+    END,
+    /* --- time interval --- */
+    /* iStart */
+    { T0_TO_9,	TPS_iStart,	TPF_INSERT_SELF },
+    { SEP,	TPS_iSep,	TPF_INSERT_SEP },
+    END,
+    /* iSep */
+    { T0_TO_9,	TPS_iSep,	TPF_INSERT_SELF },
+    END,
+    /* --- time offset --- */
+    /* oStart: no text has been entered yet; the rows of oValStart are
+     * the rest of this table */
+    { NEG_SIGN,	TPS_oValStart,	TPF_INSERT_SELF },
+    /* oValStart: "-" */
+    { T0 | T1,	TPS_o0To1,	TPF_INSERT_SELF },
+    { T2,	TPS_o2,		TPF_INSERT_SELF },
+    { T3_TO_9,	TPS_o2Chars,	TPF_INSERT_SELF },
+    END,
+    /* o0To1: "\-?[01]" */
+    { T0_TO_9,	TPS_o2Chars,	TPF_INSERT_SELF },
+    { SEP,	TPS_oSep,	TPF_INSERT_SEP },
+    END,
+    /* o2: "\-?2" */
+    { T0_TO_3,	TPS_o2Chars,	TPF_INSERT_SELF },
+    { T4 | T5,	TPS_o3Chars,	TPF_INSERT_SEP_SELF },
+    { T6_TO_9,	TPS_oComplete,	TPF_INSERT_SEP_ZERO_SELF },
+    { SEP,	TPS_oSep,	TPF_INSERT_SEP },
+    END,
+    /* o2Chars: "\-?[3-9]" or "\-?2[0-3]" or "\-?[0-1][0-9]" */
+    { T0_TO_5,	TPS_o3Chars,	TPF_INSERT_SEP_SELF },
+    { T6_TO_9,	TPS_oComplete,	TPF_INSERT_SEP_ZERO_SELF },
+    { SEP,	TPS_oSep,	TPF_INSERT_SEP },
+    END,
+    /* oSep: anything valid followed by a separator */
+    { T0_TO_5,	TPS_o3Chars,	TPF_INSERT_SELF },
+    { T6_TO_9,	TPS_oComplete,	TPF_INSERT_ZERO_SELF },
+    END,
+    /* o3Chars: anything from oSep plus "[0-5]"; the end mark of oComplete
+     * ends this table too */
+    { T0_TO_9,	TPS_oComplete,	TPF_INSERT_SELF },
+    /* oComplete: the time offset is complete, nothing is legal */
+    END
+};
+
+/* the characters taken as time separators */
+static const char timeSeparators[] = {
+    C_SLASH, C_MINUS, C_COMMA, C_PERIOD, C_COLON, C_SEMICOLON
+};
+
+typedef struct {
+    char    *dest;		/* where the text goes (es:di) */
+    char    curChar;		/* the character under scrutiny */
+    word    state;		/* the node of the state machine we're in */
+    byte    ampmMode;		/* non-zero if "[apm]" is legal */
+    word    timeType;		/* TimeInputType */
+} ParseFrame;
+
+/* the character under scrutiny goes into the destination */
+static void
+TPInsertSelf(ParseFrame *f)
+{
+    *f->dest++ = f->curChar;
+}
+
+/* the system's time separator */
+static void
+TPInsertSep(ParseFrame *f)
+{
+    *f->dest++ = GetSystemTimeSeparator();
+}
+
+static void
+TPInsertZero(ParseFrame *f)
+{
+    *f->dest++ = '0';
+}
+
+static void
+TimeParseDo(ParseFrame *f, TimeParseFunction fn)
+{
+    switch (fn) {
+    case TPF_INSERT_SELF:
+	TPInsertSelf(f);
+	break;
+    case TPF_INSERT_SEP:
+	TPInsertSep(f);
+	break;
+    case TPF_INSERT_SEP_SELF:
+	TPInsertSep(f);
+	TPInsertSelf(f);
+	break;
+    case TPF_INSERT_ZERO_SELF:
+	TPInsertZero(f);
+	TPInsertSelf(f);
+	break;
+    case TPF_INSERT_SEP_ZERO_SELF:
+	TPInsertSep(f);
+	TPInsertZero(f);
+	TPInsertSelf(f);
+	break;
+    default:		/* TPDoNothing */
+	break;
+    }
+}
+
+/* is curChar one of the time separators? */
+static Boolean
+TimeParseIsSep(const ParseFrame *f)
+{
+    word i;
+
+    for (i = 0; i < sizeof(timeSeparators); i++) {
+	if (f->curChar == timeSeparators[i]) {
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/*
+ * Finds the transition for what was typed (the TimeParseInput bits in
+ * input) in the current state and takes it.  Returns TRUE if there is
+ * none: the character is illegal.
+ */
+static Boolean
+TimeParseTake(ParseFrame *f, word input)
+{
+    const TimeParseTransition *t = &timeMachine[f->state];
+
+    /* a state with no matching transition: the end mark has no state */
+    for (; t->TPT_state != TPS_NULL; t++) {
+	if (input & t->TPT_input) {
+	    TimeParseDo(f, t->TPT_function);
+	    f->state = t->TPT_state;
+	    return FALSE;
+	}
+    }
+    return TRUE;
+}
+
+/*
+ * Finds the proper transition for the current character.  Returns TRUE
+ * if it is bad.
+ */
+static Boolean
+TimeParseCallParser(ParseFrame *f)
+{
+    char c = f->curChar;
+
+    if (LocalIsDigit((unsigned char) c)) {
+	/* 1 shl'd the digit: 1 -> 010b, 2 -> 0100b ... */
+	return TimeParseTake(f, 1 << (c - '0'));
+    }
+    /* In a time offset the minus sign is legal, and not a separator. */
+    if (f->timeType == TIT_TIME_OFFSET && c == C_MINUS) {
+	return TimeParseTake(f, NEG_SIGN);
+    }
+    /* it might be the time separator */
+    if (TimeParseIsSep(f)) {
+	return TimeParseTake(f, SEP);
+    }
+    /* if it's not the separator, it could only be "[apm]": legal? */
+    if (!f->ampmMode) {
+	return TRUE;
+    }
+    c = (char) LocalDowncaseChar((unsigned char) c);
+    f->curChar = c;		/* (the asm says upcase; it keeps this) */
+    if (c == C_SMALL_A || c == C_SMALL_P) {
+	return TimeParseTake(f, AP);
+    }
+    if (c == C_SMALL_M) {
+	return TimeParseTake(f, EM);
+    }
+    /* not an "a", "p" or "m": invalid */
+    return TRUE;
+}
+
+/*
+ * Parse a time string, completing it if needed: src is checked a
+ * character at a time against the state machine starting in `start',
+ * and what the transitions make of it goes to dest, ended with a NULL if
+ * all of src was good.  Returns TRUE if the string is no good (dest is
+ * then not ended).
+ */
+Boolean
+TimeInputParseString(char *dest, const char *src, TimeInputType timeType,
+		     byte ampmMode, TimeParseState start)
+{
+    ParseFrame f;
+
+    f.dest = dest;
+    f.ampmMode = ampmMode;
+    f.state = start;
+    f.timeType = timeType;
+    while (*src != C_NULL) {
+	f.curChar = *src++;
+	if (TimeParseCallParser(&f)) {
+	    return TRUE;
+	}
+    }
+    *f.dest = C_NULL;
+    return FALSE;
+}

@@ -1,0 +1,494 @@
+/*
+ * socketConnection.goc -- after socketConnection.asm: the connections of
+ * the sequenced sockets: the listen queues, what a link driver's
+ * connection control packets do (open, accept, begin, refuse, close,
+ * cancel), closing, resetting, connecting through a data driver.
+ *
+ * Deviation: the asm leaves a socket that is closing with its link
+ * for good when both sides have closed (the link is never closed, the
+ * socket is only freed at the exit of its owner); here the last close of
+ * both directions lets go of the link (it is closed with the last
+ * reference) and frees the closing socket.
+ */
+@include "socketInt.goh"
+
+#define OWNER()		GeodeGetCodeProcessHandle()
+
+/* ------------------------------------------------------------------ */
+/* the listen queue                                                    */
+
+static ListenEntry *
+ListenQueueFind(ListenQueue *q, Domain *d, word link, SocketPort port)
+{
+    ListenEntry *e;
+
+    for (e = q->head; e; e = e->next)
+	if (e->domain == d && e->link == link &&
+	    e->port.SP_port == port.SP_port &&
+	    e->port.SP_manuf == port.SP_manuf)
+	    return e;
+    return NULL;
+}
+
+/* a request: not twice, not more than the queue holds; TRUE if not taken */
+Boolean
+ListenQueueAppend(ListenQueue *q, Domain *d, word link, SocketPort port)
+{
+    ListenEntry *e, **pp;
+
+    if (ListenQueueFind(q, d, link, port))
+	return TRUE;
+    if (q->maxEntries <= q->count)
+	return TRUE;
+    e = SocketAlloc(sizeof(ListenEntry));
+    if (!e)
+	return TRUE;
+    e->domain = d;
+    e->link = link;
+    e->port = port;
+    for (pp = &q->head; *pp; pp = &(*pp)->next)
+	;
+    *pp = e;
+    q->count++;
+    if (d->driverType != SDT_DATA)
+	LinkIncRefCount(d, link);
+    return FALSE;
+}
+
+void
+ListenQueueDelete(ListenQueue *q, Domain *d, word link, SocketPort port)
+{
+    ListenEntry *e = ListenQueueFind(q, d, link, port), **pp;
+
+    if (!e)
+	return;
+    for (pp = &q->head; *pp != e; pp = &(*pp)->next)
+	;
+    *pp = e->next;
+    q->count--;
+    SocketFree(e);
+    LinkDecRefCount(d, link);
+}
+
+/* ------------------------------------------------------------------ */
+/* connection control packets of a link driver                         */
+
+static Sock *
+FindSocketByConnection(Port *p, Domain *d, word link, SocketPort port)
+{
+    Sock *s;
+
+    for (s = p->socks; s; s = s->portNext)
+	if (s->connection.domain == d && s->connection.link == link &&
+	    s->connection.port.SP_port == port.SP_port &&
+	    s->connection.port.SP_manuf == port.SP_manuf)
+	    return s;
+    return NULL;
+}
+
+/* the reply to a control packet: the same link, the ports swapped */
+static void
+ConnectionControlReply(Domain *d, word link, ConnectionControlPacket *c,
+		       byte op)
+{
+    PacketInfo info;
+
+    info.link = link;
+    info.srcPort = c->CCP_dest;
+    info.destPort = c->CCP_source;
+    info.client = d->client;
+    info.entry = d->entry;
+    info.driverType = d->driverType;
+    info.headerSize = d->seqHeaderSize;
+    SocketControlEnd();
+    SendConnectionControl(&info, op);
+    SocketControlStart();
+}
+
+static void
+ConnectionOpen(Domain *d, word link, ConnectionControlPacket *c)
+{
+    Port *p = SocketFindPort(c->CCP_dest, d);
+    ListenQueue *q;
+
+    if (!p || FindSocketByConnection(p, d, link, c->CCP_source) ||
+	!(q = p->listenQueue) ||
+	ListenQueueAppend(q, d, link, c->CCP_source)) {
+	ConnectionControlReply(d, link, c, CCO_REFUSE);
+	return;
+    }
+    if (p->listener)
+	WakeUpSocket(p->listener);
+    else if (q->count == 1 && SocketActivateLoadOnMsg(p))
+	FreePortListenQueue(p);
+}
+
+static void
+ConnectionAccept(Domain *d, word link, ConnectionControlPacket *c)
+{
+    Port *p = SocketFindPort(c->CCP_dest, d);
+    Sock *s;
+    word h;
+    byte op = CCO_CANCEL;
+
+    if (!p)
+	return;
+    s = FindSocketByConnection(p, d, link, c->CCP_source);
+    if (s) {
+	s->state = ISS_CONNECTED;
+	s->flags |= SF_SEND_ENABLE | SF_RECV_ENABLE | SF_INTERRUPTIBLE;
+	op = CCO_BEGIN;
+    }
+    h = s ? s->handle : 0;
+    ConnectionControlReply(d, link, c, op);
+    s = SOCK(h);
+    if (s)
+	WakeUpSocket(s);
+}
+
+static void
+ConnectionBegin(Domain *d, word link, ConnectionControlPacket *c)
+{
+    Port *p = SocketFindPort(c->CCP_dest, d);
+    Sock *s;
+
+    if (!p)
+	return;
+    s = FindSocketByConnection(p, d, link, c->CCP_source);
+    if (!s)
+	return;
+    s->state = ISS_CONNECTED;
+    s->flags |= SF_SEND_ENABLE | SF_RECV_ENABLE | SF_INTERRUPTIBLE;
+    WakeUpSocket(s);
+}
+
+static void
+ConnectionRefuse(Domain *d, word link, ConnectionControlPacket *c)
+{
+    Port *p = SocketFindPort(c->CCP_dest, d);
+    Sock *s;
+    word h;
+
+    if (!p)
+	return;
+    s = FindSocketByConnection(p, d, link, c->CCP_source);
+    if (!s)
+	return;
+    h = s->handle;
+    s->state = ISS_ERROR;
+    s->error = SE_CONNECTION_REFUSED;
+    LinkDecRefCount(d, link);
+    s = SOCK(h);
+    if (s)
+	WakeUpSocket(s);
+}
+
+/* the other side has closed its sending: no more data to come */
+static void
+ConnectionClose(Domain *d, word link, ConnectionControlPacket *c)
+{
+    Port *p = SocketFindPort(c->CCP_dest, d);
+    Sock *s;
+    if (!p)
+	return;
+    s = FindSocketByConnection(p, d, link, c->CCP_source);
+    if (!s)
+	return;
+    s->flags &= ~SF_RECV_ENABLE;
+    if (s->flags & SF_SEND_ENABLE) {
+	WakeUpForClose(s);
+	return;
+    }
+    /* both directions are closed: the link is let go of */
+    s->connection.link = 0;
+    if (s->state == ISS_CLOSING) {
+	RemoveSocketFromPort(s);
+	SocketFreeLow(s);
+    } else
+	WakeUpForClose(s);
+    LinkDecRefCount(d, link);
+}
+
+static void
+ConnectionCancel(Domain *d, word link, ConnectionControlPacket *c)
+{
+    Port *p = SocketFindPort(c->CCP_dest, d);
+    Sock *s;
+    word h;
+
+    if (!p)
+	return;
+    s = FindSocketByConnection(p, d, link, c->CCP_source);
+    if (!s) {
+	if (p->listenQueue)
+	    ListenQueueDelete(p->listenQueue, d, link, c->CCP_source);
+	return;
+    }
+    h = s->handle;
+    if (s->state == ISS_CONNECTED) {
+	s->flags |= SF_FAILED;
+	s->flags &= ~(SF_RECV_ENABLE | SF_SEND_ENABLE);
+    } else {
+	s->state = ISS_ERROR;
+	s->error = SE_CONNECTION_CANCELED;
+    }
+    s->connection.link = 0;
+    LinkDecRefCount(d, link);
+    s = SOCK(h);
+    if (s)
+	WakeUpForClose(s);
+}
+
+/* the packet of a link driver that is a connection control packet */
+void
+ReceiveConnectionControlPacket(Domain *d, SequencedHeader *h,
+			       ConnectionControlPacket *c)
+{
+    switch (c->CCP_opcode) {
+    case CCO_OPEN:	ConnectionOpen(d, h->SH_link, c); break;
+    case CCO_ACCEPT:	ConnectionAccept(d, h->SH_link, c); break;
+    case CCO_BEGIN:	ConnectionBegin(d, h->SH_link, c); break;
+    case CCO_REFUSE:	ConnectionRefuse(d, h->SH_link, c); break;
+    case CCO_CLOSE:	ConnectionClose(d, h->SH_link, c); break;
+    case CCO_CANCEL:	ConnectionCancel(d, h->SH_link, c); break;
+    }
+}
+
+/* the socket of an incoming data packet, by the endpoint it comes from */
+Sock *
+SocketFindSocketByConnection(Port *p, Domain *d, word link, SocketPort port)
+{
+    return FindSocketByConnection(p, d, link, port);
+}
+
+/* ------------------------------------------------------------------ */
+/* closing                                                             */
+
+/*
+ * Close the sending side.  A link driver gets the close as a packet; a
+ * data driver half closes if it can and closes fully when the receiving
+ * side is closed too (or it can not half close).
+ */
+word
+SocketFullClose(Sock *s)
+{
+    Domain *d = s->connection.domain;
+    word link = s->connection.link, h = s->handle;
+    DriverRegs r;
+    Boolean failed;
+
+    s->flags &= ~SF_SEND_ENABLE;
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = link;
+    r.DR_ax = SCT_FULL;
+    failed = SocketCallDriver(d, DR_SOCKET_DISCONNECT_REQUEST, &r);
+    s = SOCK(h);
+    if (!s)
+	return SE_NORMAL;
+    if (failed) {
+	s->flags |= SF_SEND_ENABLE;
+	return SE_INTERNAL_ERROR | ((r.DR_ax & 0xff) << 8);
+    }
+    s->flags &= ~SF_RECV_ENABLE;
+    s->connection.domain = NULL;
+    SocketRemoveConnection(d, link, 0);
+    return SE_NORMAL;
+}
+
+word
+SocketSendClose(Sock *s)
+{
+    Domain *d = s->connection.domain;
+    word h = s->handle, e = SE_NORMAL;
+
+    SocketGrabMiscLock(d);
+    if (d->driverType == SDT_DATA) {
+	if (!(s->flags & SF_RECV_ENABLE) && (s->flags & SF_LINGER))
+	    e = SocketFullClose(s);
+	else {
+	    DriverRegs r;
+	    word link = s->connection.link;
+	    Boolean failed;
+
+	    memset(&r, 0, sizeof(r));
+	    r.DR_bx = link;
+	    r.DR_ax = SCT_HALF;
+	    failed = SocketCallDriver(d, DR_SOCKET_DISCONNECT_REQUEST, &r);
+	    s = SOCK(h);
+	    if (!failed) {
+		if (s)
+		    s->flags &= ~SF_SEND_ENABLE;
+	    } else if ((r.DR_ax & 0xff) == SDE_UNSUPPORTED_FUNCTION) {
+		if (s)
+		    e = SocketFullClose(s);
+	    } else
+		e = SE_INTERNAL_ERROR | ((r.DR_ax & 0xff) << 8);
+	}
+    } else {
+	PacketInfo info;
+	Boolean bothClosed = !(s->flags & SF_RECV_ENABLE);
+	word link = s->connection.link;
+
+	SetupPacketInfo(s, &info);
+	SocketControlEnd();
+	SendConnectionControl(&info, CCO_CLOSE);
+	SocketControlStart();
+	s = SOCK(h);
+	if (s) {
+	    s->flags &= ~SF_SEND_ENABLE;
+	    if (bothClosed) {
+		s->connection.link = 0;
+		LinkDecRefCount(d, link);
+	    }
+	}
+    }
+    SocketReleaseMiscLock(d);
+    return e;
+}
+
+/* ------------------------------------------------------------------ */
+/* connecting through a data driver                                    */
+
+/*
+ * The driver gives the connection a handle, then connects; its
+ * SCO_CONNECT_CONFIRMED or SCO_CONNECT_FAILED wakes this thread.  The
+ * control lock is held on entry and on return.
+ */
+word
+SocketDataConnect(Sock *s, Domain *d, Conn *c, SocketAddress *addr,
+		  SocketTimeout *t)
+{
+    DriverRegs r;
+    Boolean failed;
+    word h = s->handle, e;
+    SemaphoreHandle sem;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = d->client;
+    failed = SocketCallDriver(d, DR_SOCKET_ALLOC_CONNECTION, &r);
+    s = SOCK(h);
+    if (!s)
+	return SE_INTERNAL_ERROR;
+    if (failed) {
+	e = SocketMapConnectError(r.DR_ax);
+	goto failed;
+    }
+    c->handle = (word) r.DR_ax;
+    s->connection.link = c->handle;
+    sem = s->waitSem;
+    memset(&r, 0, sizeof(r));
+    r.DR_cx = SocketGetTimeout(t);
+    r.DR_bx = c->handle;
+    r.DR_dsSi = addr + 1;
+    r.DR_ax = addr->SA_addressSize;
+    r.DR_dx = addr->SA_port.SP_port;
+    r.DR_bp = s->port->number.SP_port;
+    failed = SocketCallDriver(d, DR_SOCKET_DATA_CONNECT_REQUEST, &r);
+    s = SOCK(h);
+    if (!s)
+	return SE_INTERNAL_ERROR;
+    if (failed) {
+	e = SocketMapConnectError(r.DR_ax);
+	goto failed;
+    }
+    SocketControlEnd();
+    ThreadPSem(sem);
+    SocketControlStart();
+    s = SOCK(h);
+    if (!s)
+	return SE_INTERNAL_ERROR;
+    ThreadFreeSem(sem);
+    s->waitSem = 0;
+    if (s->state == ISS_CONNECTED)
+	return SE_NORMAL;
+    s->state = ISS_UNCONNECTED;
+    e = s->error;
+    RemoveSocketFromPort(s);
+    return e;
+failed:
+    if (s->waitSem) {
+	ThreadFreeSem(s->waitSem);
+	s->waitSem = 0;
+    }
+    {
+	Conn *q;
+
+	for (q = d->conns; q && q != c; q = q->next)
+	    ;
+	if (q)
+	    SocketDeleteConn(d, c);
+    }
+    SocketRemoveDomain(d);
+    SocketFreeQueue(s);
+    s->state = ISS_UNCONNECTED;
+    s->connection.domain = NULL;
+    s->connection.link = 0;
+    memset(&s->connection.port, 0, sizeof(SocketPort));
+    RemoveSocketFromPort(s);
+    return e;
+}
+
+/* ------------------------------------------------------------------ */
+/* reset, interrupt                                                    */
+
+word
+SocketResetLow(Sock *s)
+{
+    Domain *d = s->connection.domain;
+    word link = s->connection.link, h = s->handle;
+
+    s->flags &= ~(SF_SEND_ENABLE | SF_RECV_ENABLE);
+    s->flags |= SF_FAILED | SF_DISCARD;
+    s->error = SE_CONNECTION_RESET;
+    WakeUpForClose(s);
+    if (d->driverType == SDT_DATA) {
+	DriverRegs r;
+	Conn *c;
+
+	SocketGrabMiscLock(d);
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = link;
+	SocketCallDriver(d, DR_SOCKET_RESET_REQUEST, &r);
+	c = SocketFindConn(d, link);
+	if (c)
+	    SocketDeleteConn(d, c);
+	s = SOCK(h);
+	if (s)
+	    s->connection.link = 0;
+	SocketReleaseMiscLock(d);
+    } else {
+	PacketInfo info;
+
+	SetupPacketInfo(s, &info);
+	SocketControlEnd();
+	SendConnectionControl(&info, CCO_CANCEL);
+	SocketControlStart();
+	s = SOCK(h);
+	if (s) {
+	    s->connection.link = 0;
+	    LinkDecRefCount(d, link);
+	}
+    }
+    return SE_NORMAL;
+}
+
+/* a connect that waits: the driver is told to stop */
+void
+SocketInterruptConnect(Sock *s)
+{
+    Domain *d = s->connection.domain;
+    DriverRegs r;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = s->connection.link;
+    SocketCallDriver(d, DR_SOCKET_STOP_DATA_CONNECT, &r);
+}
+
+word
+SocketCheckConnectInterrupt(Sock *s)
+{
+    if (!(s->flags & SF_INTERRUPT))
+	return SE_NORMAL;
+    s->flags &= ~(SF_INTERRUPT | SF_SINTERRUPT);
+    return SE_INTERRUPT;
+}

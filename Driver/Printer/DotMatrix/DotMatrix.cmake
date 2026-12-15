@@ -18,6 +18,9 @@ function(geos_dotmatrix_driver name)
   if(NOT GEOS_BUILD_GEODES)
     return()
   endif()
+  # kept for geos_dotmatrix_variant(): the variant drivers build the same code
+  set_property(GLOBAL PROPERTY GDM_ARGS_${name} "${ARGN}")
+  set_property(GLOBAL PROPERTY GDM_DIR_${name} "${CMAKE_CURRENT_SOURCE_DIR}")
   set(pc ${PROJECT_SOURCE_DIR}/Driver/Printer/PrintCom)
   set(pre ${name})			# the asm files' prefix
   if(D_PREFIX)
@@ -149,3 +152,129 @@ set(DOTMATRIX_IBM_COMMON
 set(DOTMATRIX_IBMX24_GRAPHICS
     Graphics/graphicsIBMX24Common.c
     Graphics/graphicsMed24.c Graphics/Rotate/rotate24.c)
+
+# The .gp of a variant driver: the parent's with the variant's name and long
+# name, written to the build directory with the variant's local.mk (the
+# notice of the geode) beside it.  <out> gets its path.
+function(geos_printer_variant_gp out vname parent_gp variant_gp)
+  file(READ ${variant_gp} vgp)
+  string(REGEX MATCH "\nname[ \t]+([^ \t\r\n]+)" _ "${vgp}")
+  set(gpname ${CMAKE_MATCH_1})
+  string(REGEX MATCH "\nlongname[ \t]+\"([^\"]*)\"" _ "${vgp}")
+  set(gplong ${CMAKE_MATCH_1})
+  file(READ ${parent_gp} pgp)
+  string(REGEX REPLACE "\nname[ \t]+[^ \t\r\n]+" "\nname\t${gpname}" pgp
+         "${pgp}")
+  string(REGEX REPLACE "\nlongname[ \t]+\"[^\"]*\"" "\nlongname \"${gplong}\""
+         pgp "${pgp}")
+  set(gp ${CMAKE_CURRENT_BINARY_DIR}/${vname}.gp)
+  file(WRITE ${gp}.new "${pgp}")
+  execute_process(COMMAND ${CMAKE_COMMAND} -E copy_if_different ${gp}.new ${gp})
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+               ${variant_gp} ${parent_gp})
+  get_filename_component(vdir ${variant_gp} DIRECTORY)
+  if(EXISTS ${vdir}/local.mk)
+    execute_process(COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    ${vdir}/local.mk ${CMAKE_CURRENT_BINARY_DIR}/local.mk)
+  endif()
+  set(${out} ${gp} PARENT_SCOPE)
+endfunction()
+
+# The variant drivers of the Zoomer, JEDI and Pizza (Japanese) devices: the
+# same printer driver code as the desktop driver, with its own device list
+# (<variant>DriverInfo.asm and the *Info.asm its Manager includes), its own
+# .gp (a name and a long name) and .rev.  A Pizza driver has its own
+# constants and control codes too (SOURCES, CONSTANT).
+#
+# geos_dotmatrix_variant(<parent> <variant name> VARIANT_GP <variant .gp>
+#     [SOURCES <own files>] [PRINTCOM <more PrintCom files>]
+#     [CONSTANT <variant .def>] [TREE <tree>] [FILE <geode file name>])
+# is called from the CMakeLists.txt in the variant's directory, after the
+# parent's geos_dotmatrix_driver(); <parent> is that driver's name.  The
+# result is ${<variant name>_GEO}.  The geode takes the .gp of the parent's
+# Port32 build with the name and long name of the variant's .gp.
+function(geos_dotmatrix_variant parent vname)
+  cmake_parse_arguments(V "" "VARIANT_GP;CONSTANT;TREE;FILE"
+                        "SOURCES;PRINTCOM" ${ARGN})
+  if(NOT GEOS_BUILD_GEODES)
+    return()
+  endif()
+  get_property(pargs GLOBAL PROPERTY GDM_ARGS_${parent})
+  get_property(pdir GLOBAL PROPERTY GDM_DIR_${parent})
+  cmake_parse_arguments(D "" "GP;REV;PREFIX" "FONTS;INFOS;PRINTCOM;SOURCES"
+                        ${pargs})
+  set(pc ${PROJECT_SOURCE_DIR}/Driver/Printer/PrintCom)
+  set(vdir ${CMAKE_CURRENT_SOURCE_DIR})
+  set(ppre ${parent})
+  if(D_PREFIX)
+    set(ppre ${D_PREFIX})
+  endif()
+
+  geos_printer_variant_gp(gp ${vname} ${pdir}/${D_GP} ${vdir}/${V_VARIANT_GP})
+
+  # its devices: the DriverInfo and the *Info.asm its Manager includes
+  # (in its own directory or the parent's)
+  file(GLOB mgr ${vdir}/*Manager.asm)
+  file(STRINGS ${mgr} incs REGEX "^[ \t]*include[ \t]+[A-Za-z0-9_]+Info\\.asm")
+  set(infos)
+  set(vinfo)
+  foreach(l ${incs})
+    string(REGEX REPLACE "^[ \t]*include[ \t]+([A-Za-z0-9_]+Info\\.asm).*" "\\1"
+           f "${l}")
+    if(f MATCHES "^printcom")
+      # the common code (printcomInfo.asm), not a device
+    elseif(f MATCHES "DriverInfo\\.asm$")
+      set(vinfo ${vdir}/${f})
+    elseif(EXISTS ${vdir}/${f})
+      list(APPEND infos ${vdir}/${f})
+    else()
+      list(APPEND infos ${pdir}/${f})
+    endif()
+  endforeach()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${mgr})
+  if(V_CONSTANT)
+    set(const ${vdir}/${V_CONSTANT})
+  else()
+    set(const ${pdir}/${ppre}Constant.def)
+  endif()
+  set(fonts)
+  set(fontdep)
+  foreach(f ${D_FONTS})
+    list(APPEND fonts --fonts ${pc}/${f})
+    list(APPEND fontdep ${pc}/${f})
+  endforeach()
+  set(devices ${CMAKE_CURRENT_BINARY_DIR}/${vname}Devices.c)
+  add_custom_command(OUTPUT ${devices}
+    COMMAND ${GEOS_DMDEVINFO2C}
+            -o ${devices} -D ${const} ${fonts} ${vinfo} ${infos}
+    DEPENDS ${vinfo} ${infos} ${const} ${fontdep} ${GEOS_DMDEVINFO2C}
+            geos_host_tools
+    COMMENT "dmdevinfo2c ${vname}"
+    VERBATIM)
+
+  # the code: the parent's, or the variant's own SOURCES in place of its
+  set(printcom ${D_PRINTCOM} ${V_PRINTCOM})
+  list(TRANSFORM printcom PREPEND ${pc}/)
+  set(own)
+  if(V_SOURCES)
+    list(TRANSFORM V_SOURCES PREPEND ${vdir}/ OUTPUT_VARIABLE own)
+  else()
+    list(TRANSFORM D_SOURCES PREPEND ${pdir}/ OUTPUT_VARIABLE own)
+  endif()
+  set(rev ${pdir}/${D_REV})
+  file(GLOB vrev ${vdir}/*.rev)
+  if(vrev)
+    list(GET vrev 0 rev)
+  endif()
+  set(tree SYSTEM/PRINTER)
+  if(V_TREE)
+    set(tree ${V_TREE})
+  endif()
+  set(file ${vname})
+  if(V_FILE)
+    set(file ${V_FILE})
+  endif()
+  geos_geode(${vname} TREE ${tree} FILE ${file} ${printcom} ${own} ${devices}
+             GP ${gp} REV ${rev} PROTOCOL 5.0
+             INCLUDES ${vdir} ${pdir} ${pc} ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+endfunction()

@@ -1,0 +1,567 @@
+/***********************************************************************
+ * taipeiContent.goc -- after taipeiContent.asm: the content of Taipei
+ * Mahjongg (the board): it makes the tiles (children of its own, placed
+ * by their level and position), knows which are still in, which are
+ * free, pairs the selected ones, undo, cheat, the timer and hints.
+ * Port32/ABI.md 13ct.
+ ***********************************************************************/
+@include "taipeiInt.goh"
+@include "taipeiObjs.goh"
+
+@classdecl TaipeiContentClass;
+
+/* what the asm's tables have: the shift of each level */
+static const sword xOffsetTable[] = {
+    LEVEL_0_X_OFFSET, LEVEL_1_X_OFFSET, LEVEL_2_X_OFFSET, LEVEL_3_X_OFFSET,
+    LEVEL_4_X_OFFSET, LEVEL_5_X_OFFSET, LEVEL_6_X_OFFSET
+};
+static const sword yOffsetTable[] = {
+    LEVEL_0_Y_OFFSET, LEVEL_1_Y_OFFSET, LEVEL_2_Y_OFFSET, LEVEL_3_Y_OFFSET,
+    LEVEL_4_Y_OFFSET, LEVEL_5_Y_OFFSET, LEVEL_6_Y_OFFSET
+};
+
+/***********************************************************************
+ *		TaipeiIgnoreInput
+ ***********************************************************************
+ * SYNOPSIS:	The application ignores (or accepts again) the input:
+ *		while the hint flashes.
+ ***********************************************************************/
+static void
+TaipeiIgnoreInput(Boolean ignore)
+{
+    if (ignore)
+	@call TaipeiApp::MSG_GEN_APPLICATION_IGNORE_INPUT();
+    else
+	@call TaipeiApp::MSG_GEN_APPLICATION_ACCEPT_INPUT();
+}
+
+/***********************************************************************
+ *		TaipeiContentDisableUndo
+ ***********************************************************************/
+static void
+TaipeiContentDisableUndo(void)
+{
+    @send UndoMoveTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/***********************************************************************
+ *		TaipeiContentInitialize
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TAIPEI_CONTENT_INITIALIZE: all tiles in, the timer
+ *		running, nothing selected, the clock and the count of
+ *		tiles reset, no undo.
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_INITIALIZE
+{
+    word i;
+
+    pself->TCI_tilesLeft = INITIAL_NUMBER_OF_TILES;
+    for (i = 0; i < INITIAL_NUMBER_OF_TILES; i++)
+	pself->TCI_stillIn[i] = 1;
+    @call oself::MSG_TAIPEI_CONTENT_START_TIMER();
+    pself = (TaipeiContentInstance *) ObjDerefVis(oself);
+    pself->TCI_selectedTileHandle = 0;
+    pself->TCI_selectedTileType = 0;
+    pself->TCI_miscFlags = 0;
+    pself->TCI_lastRemovedTile1Handle = 0;
+    pself->TCI_lastRemovedTile2Handle = 0;
+    pself->TCI_time = 0;
+    @call TaipeiTilesCount::MSG_GEN_VALUE_SET_INTEGER_VALUE(
+	INITIAL_NUMBER_OF_TILES, FALSE);
+    TaipeiContentDisableUndo();
+}
+
+/***********************************************************************
+ *		TaipeiContentGetCorner
+ ***********************************************************************
+ * SYNOPSIS:	Where the tile of a level and a grid position (half a
+ *		tile) is: its left and top.
+ ***********************************************************************/
+static void
+TaipeiContentGetCorner(word level, word gx, word gy, sword *left,
+		       sword *top)
+{
+    *left = (sword) ((word) (gx * TILE_WIDTH) >> 1) + xOffsetTable[level];
+    *top = (sword) ((word) (gy * TILE_HEIGHT) >> 1) + yOffsetTable[level];
+}
+
+/***********************************************************************
+ *		TaipeiContentAddAsChild
+ ***********************************************************************
+ * SYNOPSIS:	Add a tile as the first child (it is in the same block),
+ *		mark it invalid and redraw it.
+ ***********************************************************************/
+static void
+TaipeiContentAddAsChild(optr content, optr tile)
+{
+    @call content::MSG_VIS_ADD_CHILD(tile, CCF_MARK_DIRTY | CCO_FIRST);
+    @call tile::MSG_VIS_MARK_INVALID(VOF_WINDOW_INVALID, VUM_NOW);
+    @call tile::MSG_VIS_INVALIDATE();
+}
+
+/***********************************************************************
+ *		TaipeiContentMakeOneTile
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TAIPEI_CONTENT_MAKE_ONE_TILE: a tile for the entry
+ *		(index - 1) of BoardInfo: placed, sized, with its info,
+ *		added to the content.
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_MAKE_ONE_TILE
+{
+    BoardConfigBlock info;
+    MemHandle block = OptrToHandle(oself);
+    optr tile;
+    sword left, top;
+
+    TaipeiGetBoardInfo(index - 1, &info);
+    tile = ConstructOptr(block,
+			 ObjInstantiate(block, &TaipeiTileClass));
+    TaipeiContentGetCorner(info.BCT_level, info.BCT_position.P_x,
+			   info.BCT_position.P_y, &left, &top);
+    @call tile::MSG_VIS_SET_POSITION(left, top);
+    VisSetSize(tile, TILE_WIDTH_WITH_SHADOW, TILE_HEIGHT_WITH_SHADOW);
+    @call tile::MSG_TAIPEI_TILE_SET_INFO(info.BCT_type, info.BCT_index,
+					 info.BCT_top1, info.BCT_top2,
+					 info.BCT_level,
+					 info.BCT_position.P_x,
+					 info.BCT_position.P_y);
+    TaipeiContentAddAsChild(oself, tile);
+}
+
+/***********************************************************************
+ *		TaipeiContentCreateTiles
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TAIPEI_CONTENT_CREATE_TILES: all the tiles, the last
+ *		first (each added as the first child).
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_CREATE_TILES
+{
+    word i;
+
+    for (i = INITIAL_NUMBER_OF_TILES; i; i--)
+	@call oself::MSG_TAIPEI_CONTENT_MAKE_ONE_TILE(i);
+}
+
+/***********************************************************************
+ *		TaipeiCallLastChildUnderPointCallBack
+ ***********************************************************************
+ * SYNOPSIS:	For each child: if it is enabled, detectable and
+ *		realized (both) and not a window and the point is in its
+ *		bounds, it is the one, so far.  All children are looked at:
+ *		the last one that hits is on top.
+ ***********************************************************************/
+typedef struct {
+    sword	x, y;
+    optr	hit;
+} TaipeiHitData;
+
+static Boolean _pascal
+TaipeiCallLastChildUnderPointCallBack(optr parent, optr child, void *cbData)
+{
+    TaipeiHitData *d = cbData;
+    VisAttrs attrs;
+
+    (void) parent;
+    if (@call child::MSG_VIS_GET_TYPE_FLAGS() & VTF_IS_WINDOW)
+	return FALSE;
+    attrs = @call child::MSG_VIS_GET_ATTRS();
+    if (!(attrs & VA_FULLY_ENABLED))
+	return FALSE;
+    if ((attrs & (VA_DETECTABLE | VA_REALIZED)) !=
+	(VA_DETECTABLE | VA_REALIZED))
+	return FALSE;
+    if (VisTestPointInBounds(child, d->x, d->y))
+	d->hit = child;
+    return FALSE;			/* all children */
+}
+
+/***********************************************************************
+ *		TaipeiContentStartSelect
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_START_SELECT: the message to the tile on top
+ *		under the point, if there is one.
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_META_START_SELECT
+{
+    TaipeiHitData d;
+
+    d.x = xPosition;
+    d.y = yPosition;
+    d.hit = NullOptr;
+    (void) ObjCompProcessChildren(oself, NullOptr,
+				  OCCT_DONT_SAVE_PARAMS_DONT_TEST_ABORT, &d,
+				  word_offsetof(VisBase, Vis_offset),
+				  word_offsetof(VisCompInstance, VCI_comp),
+				  word_offsetof(VisInstance, VI_link),
+				  TaipeiCallLastChildUnderPointCallBack);
+    if (!d.hit) {
+	retVal->flags = 0;
+	return;
+    }
+    @call d.hit::MSG_META_START_SELECT(retVal, xPosition, yPosition,
+				       inputState | (UIFA_IN << 8));
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		TaipeiContentIsTileIn
+ ***********************************************************************
+ * SYNOPSIS:	TRUE if a tile is in the board (NO_TILE never is).
+ ***********************************************************************/
+static Boolean
+TaipeiContentIsTileInHelper(const TaipeiContentInstance *pself, word index)
+{
+    if (index == NO_TILE)
+	return FALSE;
+    return pself->TCI_stillIn[index] != 0;
+}
+
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_IS_TILE_IN
+{
+    return TaipeiContentIsTileInHelper(pself, index);
+}
+
+/***********************************************************************
+ *		TaipeiContentIsTileFree
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TAIPEI_CONTENT_IS_TILE_FREE: TRUE if nothing is at the
+ *		tile's left or nothing at its right, and nothing above it.
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_IS_TILE_FREE
+{
+    BoardConfigBlock info;
+
+    TaipeiGetBoardInfo(index, &info);
+    if (TaipeiContentIsTileInHelper(pself, info.BCT_left1) ||
+	TaipeiContentIsTileInHelper(pself, info.BCT_left2)) {
+	/* the left is not clear: the right has to be */
+	if (TaipeiContentIsTileInHelper(pself, info.BCT_right1) ||
+	    TaipeiContentIsTileInHelper(pself, info.BCT_right2))
+	    return FALSE;
+    }
+    if (TaipeiContentIsTileInHelper(pself, info.BCT_top1) ||
+	TaipeiContentIsTileInHelper(pself, info.BCT_top2) ||
+	TaipeiContentIsTileInHelper(pself, info.BCT_top3) ||
+	TaipeiContentIsTileInHelper(pself, info.BCT_top4))
+	return FALSE;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		TaipeiContentTileGone
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TAIPEI_CONTENT_TILE_GONE: a tile is not in the board
+ *		any more; the last one cleared the game.  The count of
+ *		tiles goes down.
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_TILE_GONE
+{
+    pself->TCI_stillIn[index] = 0;
+    pself->TCI_tilesLeft--;
+    if (!pself->TCI_tilesLeft)
+	@call oself::MSG_TAIPEI_CONTENT_GAME_CLEARED();
+    @call TaipeiTilesCount::MSG_GEN_VALUE_DECREMENT();
+}
+
+/***********************************************************************
+ *		TaipeiContentTileComeBack
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TAIPEI_CONTENT_TILE_COME_BACK: a tile is in the board
+ *		again (undo).
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_TILE_COME_BACK
+{
+    pself->TCI_stillIn[index] = 1;
+    pself->TCI_tilesLeft++;
+    @call TaipeiTilesCount::MSG_GEN_VALUE_INCREMENT();
+}
+
+/***********************************************************************
+ *		TaipeiContentTileEqual
+ ***********************************************************************
+ * SYNOPSIS:	TRUE if the selected tile and a tile of the type make a
+ *		pair: the same type, or two seasons, or two flowers; and
+ *		always when the user cheats (once).
+ ***********************************************************************/
+static Boolean
+TaipeiContentTileEqual(TaipeiContentInstance *pself, word type)
+{
+    word sel = pself->TCI_selectedTileType;
+
+    if (pself->TCI_miscFlags & TCF_CHEATING) {
+	pself->TCI_miscFlags &= ~TCF_CHEATING;
+	return TRUE;
+    }
+    if (sel == type)
+	return TRUE;
+    if (sel >= TTT_FLOWER_PLUM)
+	return type >= TTT_FLOWER_PLUM;		/* one is a flower */
+    if (sel < TTT_SEASON_SP)
+	return FALSE;				/* not a flower, no season */
+    return type >= TTT_SEASON_SP && type < TTT_FLOWER_PLUM;
+}
+
+/***********************************************************************
+ *		TaipeiContentOneTileSelected
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TAIPEI_CONTENT_ONE_TILE_SELECTED: none selected
+ *		before: remember it.  The same: not selected any more.
+ *		A pair: both are removed (undo can enable).  Another: the
+ *		old one is unselected and this one is remembered.
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_ONE_TILE_SELECTED
+{
+    MemHandle block = OptrToHandle(oself);
+    word old = pself->TCI_selectedTileHandle;
+    word before;
+
+    if (!old) {
+	pself->TCI_selectedTileHandle = tile;
+	pself->TCI_selectedTileType = type;
+	return;
+    }
+    if (old == tile) {
+	pself->TCI_selectedTileHandle = 0;
+	return;
+    }
+    if (!TaipeiContentTileEqual(pself, type)) {
+	pself->TCI_selectedTileHandle = tile;
+	pself->TCI_selectedTileType = type;
+	@call ConstructOptr(block, old)::MSG_TAIPEI_TILE_UNSELECTED();
+	return;
+    }
+    /* the two tiles are removed */
+    pself->TCI_lastRemovedTile1Handle = tile;
+    pself->TCI_lastRemovedTile2Handle = old;
+    pself->TCI_selectedTileHandle = 0;
+    before = pself->TCI_tilesLeft;
+    @call ConstructOptr(block, tile)::MSG_TAIPEI_TILE_HIDE();
+    @call ConstructOptr(block, old)::MSG_TAIPEI_TILE_HIDE();
+    if (before != 2)
+	@send UndoMoveTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/***********************************************************************
+ *		TaipeiContentCheatNow
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_CHEAT_NOW
+{
+    pself->TCI_miscFlags |= TCF_CHEATING | TCF_CHEATED;
+}
+
+/***********************************************************************
+ *		TaipeiContentNoCheat
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TAIPEI_CONTENT_NO_CHEAT: tell the user there is no
+ *		cheating (the first time only).
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_NO_CHEAT
+{
+    if (pself->TCI_miscFlags & TCF_TRIED_TO_CHEAT)
+	return;
+    pself->TCI_miscFlags |= TCF_TRIED_TO_CHEAT;
+    @send TaipeiNoCheatBox::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *		TaipeiContentUndo
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TAIPEI_CONTENT_UNDO: the last two removed tiles come
+ *		back; a tile selected is not any more.
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_UNDO
+{
+    MemHandle block = OptrToHandle(oself);
+    word sel = pself->TCI_selectedTileHandle;
+    word t1, t2;
+
+    if (sel) {
+	pself->TCI_selectedTileHandle = 0;
+	@call ConstructOptr(block, sel)::MSG_TAIPEI_TILE_UNSELECTED();
+	pself = (TaipeiContentInstance *) ObjDerefVis(oself);
+    }
+    t1 = pself->TCI_lastRemovedTile1Handle;
+    t2 = pself->TCI_lastRemovedTile2Handle;
+    @call ConstructOptr(block, t1)::MSG_TAIPEI_TILE_UNHIDE();
+    @call ConstructOptr(block, t2)::MSG_TAIPEI_TILE_UNHIDE();
+    TaipeiContentDisableUndo();
+}
+
+/* the timer's ID: TimerStop only finds the timer with it (as Mine does) */
+static word taipeiTimerID = 0;
+
+/***********************************************************************
+ *		TaipeiContentStartTimer
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TAIPEI_CONTENT_START_TIMER: a message every second,
+ *		unless it runs already.
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_START_TIMER
+{
+    word id = 0;
+    TimerHandle timer;
+
+    if (pself->TCI_timerHandle)
+	return;
+    timer = TimerStart(TIMER_EVENT_CONTINUAL, oself, ONE_SECOND,
+		       MSG_TAIPEI_CONTENT_ONE_SECOND_ELAPSED, ONE_SECOND,
+		       &id);
+    pself = (TaipeiContentInstance *) ObjDerefVis(oself);
+    taipeiTimerID = id;
+    pself->TCI_timerHandle = timer;
+}
+
+/***********************************************************************
+ *		TaipeiContentStopTimer
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_STOP_TIMER
+{
+    if (!pself->TCI_timerHandle)
+	return;
+    TimerStop(pself->TCI_timerHandle, taipeiTimerID);
+    pself->TCI_timerHandle = 0;
+}
+
+/***********************************************************************
+ *		TaipeiContentOneSecondElapsed
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TAIPEI_CONTENT_ONE_SECOND_ELAPSED: after a hint, the
+ *		tiles flash back after HINT_TIME_BETWEEN_FLASH seconds;
+ *		the clock counts one more second.
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_ONE_SECOND_ELAPSED
+{
+    if (pself->TCI_hintTimeElapsed) {
+	pself->TCI_hintTimeElapsed++;
+	if (pself->TCI_hintTimeElapsed >= HINT_TIME_BETWEEN_FLASH + 1) {
+	    pself->TCI_hintTimeElapsed = 0;
+	    VisSendToChildren(oself, MSG_TAIPEI_TILE_HINT_FLASH, NULL, 0);
+	    TaipeiIgnoreInput(FALSE);
+	    pself = (TaipeiContentInstance *) ObjDerefVis(oself);
+	}
+    }
+    pself->TCI_time++;
+    TimeToTextObject(@TimeValue, pself->TCI_time);
+}
+
+/***********************************************************************
+ *		TaipeiContentGameCleared
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TAIPEI_CONTENT_GAME_CLEARED: the timer stops, the
+ *		box of the winner (or the cheater) comes up, no undo.
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_GAME_CLEARED
+{
+    Boolean cheated;
+
+    @call oself::MSG_TAIPEI_CONTENT_STOP_TIMER();
+    pself = (TaipeiContentInstance *) ObjDerefVis(oself);
+    cheated = (pself->TCI_miscFlags & TCF_CHEATED) != 0;
+    if (cheated)
+	@send WinGameWithCheatBox::MSG_GEN_INTERACTION_INITIATE();
+    else
+	@send WinGameNoCheatBox::MSG_GEN_INTERACTION_INITIATE();
+    TaipeiContentDisableUndo();
+}
+
+/***********************************************************************
+ *		TaipeiContentHint
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TAIPEI_CONTENT_HINT: the free tiles that have a free
+ *		partner flash (the input is ignored meanwhile); if there
+ *		are none, the timer stops and the no-moves box comes up.
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_HINT
+{
+    if (!pself->TCI_tilesLeft)
+	return;
+    TaipeiIgnoreInput(TRUE);
+    pself = (TaipeiContentInstance *) ObjDerefVis(oself);
+    pself->TCI_miscFlags &= ~TCF_FREE_PAIR_FOUND;
+    @call oself::MSG_TAIPEI_CONTENT_UPDATE_FREE_STATUS();
+    VisSendToChildren(oself, MSG_TAIPEI_TILE_HINT_FLASH, NULL, 0);
+    pself = (TaipeiContentInstance *) ObjDerefVis(oself);
+    pself->TCI_hintTimeElapsed = 1;
+    if (pself->TCI_miscFlags & TCF_FREE_PAIR_FOUND)
+	return;
+    TaipeiIgnoreInput(FALSE);
+    pself = (TaipeiContentInstance *) ObjDerefVis(oself);
+    pself->TCI_hintTimeElapsed = 0;
+    @call oself::MSG_TAIPEI_CONTENT_STOP_TIMER();
+    @send NoLegalMoveBox::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *		TaipeiContentUpdateFreeStatus
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TAIPEI_CONTENT_UPDATE_FREE_STATUS: count the free tiles
+ *		of each type: none, then each tile checks and tells.
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_UPDATE_FREE_STATUS
+{
+    word i;
+
+    for (i = 0; i < NUM_OF_DIFF_TILE_TYPES; i++)
+	pself->TCI_numFreeTileOfType[i] = 0;
+    VisSendToChildren(oself, MSG_TAIPEI_TILE_CHECK_STATUS, NULL, 0);
+}
+
+/***********************************************************************
+ *		TaipeiContentTypeFree
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TAIPEI_CONTENT_TYPE_FREE: one more free tile of a type.
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_TYPE_FREE
+{
+    pself->TCI_numFreeTileOfType[type]++;
+}
+
+/***********************************************************************
+ *		TaipeiContentNumFree
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TAIPEI_CONTENT_NUM_OF_FREE_WITH_TYPE: the free tiles
+ *		of a type or a compatible one: any season for a season,
+ *		any flower for a flower.  Two or more are a free pair.
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_NUM_OF_FREE_WITH_TYPE
+{
+    word n;
+
+    if (type < TTT_SEASON_SP) {
+	n = pself->TCI_numFreeTileOfType[type];
+    } else if (type < TTT_FLOWER_PLUM) {
+	n = pself->TCI_numFreeTileOfType[TTT_SEASON_SP] +
+	    pself->TCI_numFreeTileOfType[TTT_SEASON_SU] +
+	    pself->TCI_numFreeTileOfType[TTT_SEASON_AU] +
+	    pself->TCI_numFreeTileOfType[TTT_SEASON_WI];
+    } else {
+	n = pself->TCI_numFreeTileOfType[TTT_FLOWER_PLUM] +
+	    pself->TCI_numFreeTileOfType[TTT_FLOWER_BAMBOO] +
+	    pself->TCI_numFreeTileOfType[TTT_FLOWER_ORCHID] +
+	    pself->TCI_numFreeTileOfType[TTT_FLOWER_MUM];
+    }
+    if (n >= 2)
+	pself->TCI_miscFlags |= TCF_FREE_PAIR_FOUND;
+    return n;
+}
+
+/***********************************************************************
+ *		TaipeiContentNewRestartGame
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TAIPEI_CONTENT_ANOTHER_GAME / _RESTART_GAME: the tiles
+ *		are told (a new game has a new random order of types
+ *		first), the instance data reset, the board redrawn.
+ ***********************************************************************/
+@extern method TaipeiContentClass, MSG_TAIPEI_CONTENT_ANOTHER_GAME,
+				   MSG_TAIPEI_CONTENT_RESTART_GAME
+{
+    Message tileMessage = MSG_TAIPEI_TILE_RESTART_GAME;
+
+    if (message == MSG_TAIPEI_CONTENT_ANOTHER_GAME) {
+	TaipeiRandomizeIndexArray();
+	tileMessage = MSG_TAIPEI_TILE_ANOTHER_GAME;
+    }
+    VisSendToChildren(oself, tileMessage, NULL, 0);
+    @call oself::MSG_TAIPEI_CONTENT_INITIALIZE();
+    @call oself::MSG_VIS_INVALIDATE();
+}

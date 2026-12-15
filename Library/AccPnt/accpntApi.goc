@@ -1,0 +1,563 @@
+/*
+ * accpntApi.goc -- after accpntApi.asm: what the API does once the access
+ * point is known (the asm's ...Direct routines), with the lock list and the
+ * dialing options.  accpntCApi.goc has the exported routines, which first
+ * look for the active access point of the type.  All of these (but the
+ * dialing options, the active points and the phone string) hold the
+ * database (ApEnter / ApExit).
+ */
+@include "accpntInt.goh"
+
+#define PREAMBLE_LEN	32
+
+static word lockIds[AP_MAX_LOCKS];
+static word lockCount;
+
+static const char accpntCategory[] = "accpnt";
+
+/* the key of the active access point of a type: "active" and the digit of
+ * the type (the asm patched the "0" of "active0") */
+static void
+ActiveKey(word type, char *key)
+{
+    strcpy(key, "active0");
+    key[6] = (char) ('0' + type);
+}
+
+/* the active access point of the type (0: none) */
+word
+ApGetActivePoint(word type)
+{
+    char key[8];
+    word v;
+
+    ActiveKey(type, key);
+    if (InitFileReadInteger(accpntCategory, key, &v))
+	return 0;
+    return v;
+}
+
+/* AccessPointGetActivePoint with the access point as the default */
+word
+ApGetActivePointLow(word id, word type)
+{
+    char key[8];
+    word v;
+
+    ActiveKey(type, key);
+    if (InitFileReadInteger(accpntCategory, key, &v))
+	return id;
+    return v;
+}
+
+Boolean
+ApSetActivePoint(word id, word type)
+{
+    char key[8];
+
+    ActiveKey(type, key);
+    InitFileWriteInteger(accpntCategory, key, id);
+    return FALSE;
+}
+
+/* AccessPointCheckLock: TRUE if the access point is locked */
+Boolean
+ApCheckLock(word id)
+{
+    word i;
+
+    for (i = 0; i < lockCount; i++)
+	if (lockIds[i] == id)
+	    return TRUE;
+    return FALSE;
+}
+
+word
+ApCreateEntry(word loc, word apt)
+{
+    word id;
+
+    ApEnter();
+    id = ApNextFreeID();
+    if (id)
+	id = ApAllocateEntry(loc, id, apt);
+    if (id) {
+	ApGenerateCreationNotice(id, apt);
+	InitFileWriteInteger(accpntCategory, "prevID", id);
+    }
+    ApExit();
+    return id;
+}
+
+static Boolean
+DestroyEntry(word id, Boolean notify)
+{
+    Boolean failed = TRUE;
+
+    ApEnter();
+    if (!ApCheckLock(id)) {
+	word type = ApGetTypeLow(id);
+
+	if (!ApFreeEntry(id)) {
+	    char cat[AP_CATEGORY_SIZE];
+
+	    ApBuildEntryCategory(id, cat);
+	    InitFileDeleteCategory(cat);
+	    if (notify)
+		ApGenerateDeletionNotice(id, type);
+	    failed = FALSE;
+	}
+    }
+    ApExit();
+    return failed;
+}
+
+/* TRUE if it is locked or there is none */
+Boolean
+ApDestroyEntryDirect(word id)
+{
+    return DestroyEntry(id, TRUE);
+}
+
+Boolean
+ApDestroyEntryNoNotify(word id)
+{
+    return DestroyEntry(id, FALSE);
+}
+
+void
+ApMultiDestroyDone(word *ids, word count)
+{
+    ApGenerateMultiDeletionNotice(ids, count);
+}
+
+word
+ApGetType(word id)
+{
+    word t;
+
+    ApEnter();
+    t = ApGetTypeLow(id);
+    ApExit();
+    return t;
+}
+
+/* does the lock apply: not to a standard property with APSP_AUTOMATIC */
+static Boolean
+CheckPropLock(word id, const char *prop)
+{
+    if (AP_IS_STANDARD(prop) && ((unsigned long) prop & APSP_AUTOMATIC))
+	return FALSE;
+    return ApCheckLock(id);
+}
+
+Boolean
+ApSetStringPropertyDirect(word id, const char *prop, const char *val)
+{
+    char cat[AP_CATEGORY_SIZE], autoBuf[AP_AUTO_SIZE];
+    const char *key;
+    word std;
+
+    ApEnter();
+    if (ApValidateEntry(id) || CheckPropLock(id, prop)) {
+	ApExit();
+	return TRUE;
+    }
+    key = ApParseStandardProperty(prop, autoBuf, &std);
+    ApBuildEntryCategory(id, cat);
+    InitFileWriteString(cat, key, val);
+    ApGenerateChangeNotice(id, std, key);
+    ApExit();
+    return FALSE;
+}
+
+Boolean
+ApSetIntegerPropertyDirect(word id, const char *prop, word val)
+{
+    char cat[AP_CATEGORY_SIZE], autoBuf[AP_AUTO_SIZE];
+    const char *key;
+    word std;
+
+    ApEnter();
+    if (ApValidateEntry(id) || CheckPropLock(id, prop)) {
+	ApExit();
+	return TRUE;
+    }
+    key = ApParseStandardProperty(prop, autoBuf, &std);
+    ApBuildEntryCategory(id, cat);
+    InitFileWriteInteger(cat, key, val);
+    ApGenerateChangeNotice(id, std, key);
+    ApExit();
+    return FALSE;
+}
+
+/* the string as a block (*data: 0 to allocate) or in a buffer (size: the
+ * buffer's, then the length) */
+Boolean
+ApGetStringPropertyDirect(word id, const char *prop, MemHandle *data,
+			  char *buf, word *size)
+{
+    char cat[AP_CATEGORY_SIZE], autoBuf[AP_AUTO_SIZE];
+    const char *key;
+    word std;
+    Boolean err;
+
+    ApEnter();
+    key = ApParseStandardProperty(prop, autoBuf, &std);
+    ApBuildEntryCategory(id, cat);
+    if (buf)
+	err = InitFileReadStringBuffer(cat, key, buf, *size & IFRF_SIZE,
+				       size);
+    else
+	err = InitFileReadStringBlock(cat, key, data, 0, size);
+    ApExit();
+    return err;
+}
+
+Boolean
+ApGetIntegerPropertyDirect(word id, const char *prop, word *val)
+{
+    char cat[AP_CATEGORY_SIZE], autoBuf[AP_AUTO_SIZE];
+    const char *key;
+    word std;
+    Boolean err;
+
+    ApEnter();
+    key = ApParseStandardProperty(prop, autoBuf, &std);
+    ApBuildEntryCategory(id, cat);
+    err = InitFileReadInteger(cat, key, val);
+    ApExit();
+    return err;
+}
+
+Boolean
+ApDestroyPropertyDirect(word id, const char *prop)
+{
+    char cat[AP_CATEGORY_SIZE], autoBuf[AP_AUTO_SIZE];
+    const char *key;
+    word std;
+
+    ApEnter();
+    if (CheckPropLock(id, prop)) {
+	ApExit();
+	return TRUE;
+    }
+    key = ApParseStandardProperty(prop, autoBuf, &std);
+    ApBuildEntryCategory(id, cat);
+    InitFileDeleteEntry(cat, key);
+    ApGenerateChangeNotice(id, std, key);
+    ApExit();
+    return FALSE;
+}
+
+/*
+ * AccessPointGetEntries: the ids of the type (APT_ALL: all) as the elements
+ * of the chunk array in the chunk of the block mh (0: a new one).
+ */
+ChunkHandle
+ApGetEntries(MemHandle mh, ChunkHandle chunk, word apt)
+{
+    word i;
+
+    ApEnter();
+    chunk = ChunkArrayCreateAt(ConstructOptr(mh, chunk), sizeof(word), 0, 0);
+    for (i = 0; i < ApEntryCount(); i++) {
+	word type;
+	word id = ApEntryAt(i, &type);
+
+	if (type == apt || apt == APT_ALL) {
+	    word *p = ChunkArrayAppendHandles(mh, chunk, 0);
+
+	    *p = id;
+	}
+    }
+    ApExit();
+    return chunk;
+}
+
+/* TRUE if the property is the standard property (AccessPointCompare...) */
+Boolean
+ApCompareStandardProperty(word prop, const char *str)
+{
+    char autoBuf[AP_AUTO_SIZE];
+    word std;
+    const char *name;
+
+    ApEnter();
+    name = ApParseStandardProperty((const char *) (unsigned long) prop,
+				   autoBuf, &std);
+    ApExit();
+    return LocalCmpStringsNoCase(name, str, 0) == 0;
+}
+
+Boolean
+ApIsEntryValidDirect(word id)
+{
+    Boolean ok;
+
+    ApEnter();
+    ok = !ApValidateEntry(id);
+    ApExit();
+    return ok;
+}
+
+void
+ApLockDirect(word id)
+{
+    word i;
+
+    ApEnter();
+    for (i = 0; i < lockCount; i++)
+	if (lockIds[i] == id)
+	    break;
+    if (i == lockCount && lockCount < AP_MAX_LOCKS) {
+	lockIds[lockCount++] = id;
+	ApGenerateLockNotice(id);
+    }
+    ApExit();
+}
+
+void
+ApUnlockDirect(word id)
+{
+    word i;
+
+    ApEnter();
+    for (i = 0; i < lockCount; i++)
+	if (lockIds[i] == id)
+	    break;
+    if (i < lockCount) {
+	lockIds[i] = lockIds[--lockCount];
+	ApGenerateLockNotice(id);
+    }
+    ApExit();
+}
+
+Boolean
+ApInUseDirect(word id)
+{
+    Boolean r;
+
+    ApEnter();
+    r = ApCheckLock(id);
+    ApExit();
+    return r;
+}
+
+/* the dialing options (the init file's accpnt category) */
+static const char dialingAreaCodeKey[] = "areaCode";
+static const char dialingCallWaitingKey[] = "callWaiting";
+static const char dialingOutsideLineKey[] = "outsideLine";
+static const char dialingDialMethodKey[] = "dialMethod";
+static const char dialTenDigitKey[] = "tenDigit";
+static const char dialtoneKey[] = "dialtone";
+
+void
+ApGetDialingOptions(AccessPointDialingOptions *o)
+{
+    char m[2];
+    word size;
+    Boolean b;
+
+    o->APDO_areaCode[0] = 0;
+    size = sizeof(o->APDO_areaCode) & IFRF_SIZE;
+    if (!InitFileReadStringBuffer(accpntCategory, dialingAreaCodeKey,
+				  o->APDO_areaCode, size, &size) &&
+	size != APDO_AREA_CODE_LEN)
+	o->APDO_areaCode[0] = 0;
+
+    o->APDO_callWaiting[0] = 0;
+    size = sizeof(o->APDO_callWaiting) & IFRF_SIZE;
+    InitFileReadStringBuffer(accpntCategory, dialingCallWaitingKey,
+			     o->APDO_callWaiting, size, &size);
+    o->APDO_outsideLine[0] = 0;
+    size = sizeof(o->APDO_outsideLine) & IFRF_SIZE;
+    InitFileReadStringBuffer(accpntCategory, dialingOutsideLineKey,
+			     o->APDO_outsideLine, size, &size);
+
+    o->APDO_dialMethod = APDM_TONE;
+    size = 2;
+    if (!InitFileReadStringBuffer(accpntCategory, dialingDialMethodKey, m, 2,
+				  &size) &&
+	(m[0] == APDM_PULSE || m[0] == APDM_TONE))
+	o->APDO_dialMethod = m[0];
+
+    o->APDO_tenDigit = FALSE;
+    if (!InitFileReadBoolean(accpntCategory, dialTenDigitKey, &b))
+	o->APDO_tenDigit = b;
+    o->APDO_waitForDialtone = TRUE;
+    if (!InitFileReadBoolean(accpntCategory, dialtoneKey, &b))
+	o->APDO_waitForDialtone = b;
+}
+
+void
+ApSetDialingOptions(const AccessPointDialingOptions *o)
+{
+    char m[2];
+
+    InitFileWriteString(accpntCategory, dialingAreaCodeKey, o->APDO_areaCode);
+    InitFileWriteString(accpntCategory, dialingCallWaitingKey,
+			o->APDO_callWaiting);
+    InitFileWriteString(accpntCategory, dialingOutsideLineKey,
+			o->APDO_outsideLine);
+    m[0] = o->APDO_dialMethod;
+    m[1] = 0;
+    InitFileWriteString(accpntCategory, dialingDialMethodKey, m);
+    InitFileWriteBoolean(accpntCategory, dialTenDigitKey, o->APDO_tenDigit);
+    InitFileWriteBoolean(accpntCategory, dialtoneKey,
+			 o->APDO_waitForDialtone);
+    InitFileCommit();
+}
+
+/* copy a string of the dialing options (the outside line, the call
+ * waiting), then a comma unless it has one */
+static char *
+CopyWithComma(char *d, const char *s)
+{
+    Boolean comma = FALSE;
+
+    while (*s) {
+	*d++ = *s;
+	if (*s++ == ',')
+	    comma = TRUE;
+    }
+    if (!comma)
+	*d++ = ',';
+    return d;
+}
+
+/*
+ * ApGetPhoneStringWithOptions (AccessPointGetPhoneStringWithOptions): the
+ * phone number of the access point, with the dialing options applied (if
+ * APSP_USE_DIALING_OPTIONS): the dial method, the preamble, the outside line
+ * and call waiting, and the area code when it is needed or wanted.
+ * *pHan: the block for the string (0: one is allocated), *len its length.
+ * Returns TRUE if there is a phone number (FALSE: nothing is changed).
+ */
+Boolean
+ApGetPhoneStringWithOptions(word id, MemHandle *pHan, int *len)
+{
+    MemHandle phoneHan = 0, retHan = *pHan;
+    int dummy;
+    char *src, *dst, *d;
+    const char *s;
+    char preamble[PREAMBLE_LEN], areaCode[4], prefix[4], extension[5];
+    AccessPointDialingOptions opts;
+    int local = 0, useOpts;
+    int bl = 0, bh = 0, cl = 0, ch = 0;
+    int ac = 0, pc = 0, ec = 0;
+
+    if (AccessPointGetStringPropertyBlock(id, AP_STD(APSP_PHONE), &phoneHan,
+					   &dummy))
+	return FALSE;
+    if (!retHan) {
+	retHan = MemAlloc(112, 0, HAF_STANDARD_NO_ERR);
+    }
+    src = MemLock(phoneHan);
+    dst = MemLock(retHan);
+    d = dst;
+
+    if (AccessPointGetIntegerProperty(id, AP_STD(APSP_USE_DIALING_OPTIONS),
+				   &useOpts) ||
+	!useOpts) {
+	/* no options: the string as it is */
+	strcpy(d, src);
+	d += strlen(src);
+	goto done;
+    }
+
+    /* what is in the number */
+    for (s = src; *s; s++) {
+	char c = *s;
+
+	if (c == '#' || c == '*') {
+	    bh++;			/* a digit, but no phone number */
+	    bl++;
+	} else if (c >= '0' && c <= '9') {
+	    if (!bl && c == '1')
+		cl++;
+	    bl++;
+	} else if (c == '-' || c == '(' || c == ')') {
+	    continue;
+	} else if (!bl && ch < PREAMBLE_LEN) {
+	    preamble[ch++] = c;
+	} else {
+	    bh++;
+	}
+    }
+    ApGetDialingOptions(&opts);
+    if (AccessPointGetIntegerProperty(id, AP_STD(APSP_LOCAL_DIALING_OPTIONS),
+				   &local))
+	local = 0;
+    *d++ = (char) opts.APDO_dialMethod;
+    if (bh || (cl ? bl != 11 : (bl != 7 && bl != 10))) {
+	/* it is left alone */
+	strcpy(d, src);
+	d += strlen(src);
+	goto done;
+    }
+
+    /* the digits: area code (when 10), prefix (3), extension (4) */
+    bh = 0;
+    for (s = src; *s; s++) {
+	char c = *s;
+
+	if (c < '0' || c > '9')
+	    continue;
+	if (!bh && cl) {
+	    cl = 0;
+	    continue;
+	}
+	if (bl >= 10 && ac <= 2)
+	    areaCode[ac++] = c;
+	else if (pc <= 2)
+	    prefix[pc++] = c;
+	else if (ec <= 3)
+	    extension[ec++] = c;
+	else
+	    break;
+	bh++;
+    }
+    {
+	const char *area = NULL;
+
+	memcpy(d, preamble, ch);
+	d += ch;
+	if (opts.APDO_outsideLine[0])
+	    d = CopyWithComma(d, opts.APDO_outsideLine);
+	if (opts.APDO_callWaiting[0])
+	    d = CopyWithComma(d, opts.APDO_callWaiting);
+	if ((local & APLDO_ALWAYS_ADD_AREA_CODE) || opts.APDO_tenDigit) {
+	    if (bh == 10)
+		area = areaCode;
+	    else if (opts.APDO_areaCode[0])
+		area = opts.APDO_areaCode;
+	} else if (bh == 10) {
+	    if (!opts.APDO_areaCode[0] ||
+		memcmp(opts.APDO_areaCode, areaCode, 3))
+		area = areaCode;
+	}
+	if (area) {
+	    if (!(local & APLDO_OMIT_ONE_FOR_LONG_DISTANCE)) {
+		*d++ = '1';
+		*d++ = '-';
+	    }
+	    memcpy(d, area, 3);
+	    d += 3;
+	    *d++ = '-';
+	}
+	memcpy(d, prefix, 3);
+	d += 3;
+	*d++ = '-';
+	memcpy(d, extension, 4);
+	d += 4;
+    }
+done:
+    *d = 0;
+    *len = (int) (d - dst);
+    MemUnlock(retHan);
+    MemUnlock(phoneHan);
+    MemFree(phoneHan);
+    *pHan = retHan;
+    return TRUE;
+}

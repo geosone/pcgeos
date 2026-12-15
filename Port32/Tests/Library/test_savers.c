@@ -260,6 +260,15 @@ int main(int argc, char **argv)
     Put("USERDATA", NULL, 0);
     Put("USERDATA/FONT", NULL, 0);
     Put("USERDATA/FONT/Berkeley.fnt", berkeley_fnt, berkeley_fnt_size);
+    if (!strcmp(saver, "pith")) {
+	/* Pith & Moan: its messages (two, a comment, blank lines) */
+	static const char msgs[] =
+	    "# comment\r\n\r\nFirst message,\r\nin two lines.\r\n\r\n"
+	    "\r\nSecond message.\r\n\r\n";
+
+	Put("USERDATA/GAME", NULL, 0);
+	Put("USERDATA/GAME/MESSAGES.TXT", msgs, sizeof(msgs) - 1);
+    }
     Put("WORLD", NULL, 0);
     Put("DOCUMENT", NULL, 0);
     Put("geos.ini", ini, strlen(ini));

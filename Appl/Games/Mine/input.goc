@@ -1,0 +1,315 @@
+/***********************************************************************
+ * input.goc -- after input.asm: the minefield's mouse (a click of the
+ * select button uncovers a tile, the other button flags it), the levels
+ * and the sounds of the game.  Port32/ABI.md 13cs.
+ ***********************************************************************/
+@include "mineInt.goh"
+@include "mineObjs.goh"
+
+/* the levels: width, height, mines and tiles to clear of each */
+static const byte X_Level[4] = { 10, 16, 30, 36 };
+static const byte Y_Level[4] = { 10, 16, 16, 24 };
+static const byte Mines_at_Level[4] = { 10, 40, 99, 180 };
+static const word Tiles_to_Clear[4] = { 90, 216, 381, 684 };
+
+/***********************************************************************
+ *		SetGameLevel
+ ***********************************************************************
+ * SYNOPSIS:	MSG_MINE_SET_LEVEL: the size of the field and the number
+ *		of mines of the level chosen; a new game; the window
+ *		resized to the field.
+ ***********************************************************************/
+@extern method MineFieldClass, MSG_MINE_SET_LEVEL
+{
+    VisInstance *vis;
+
+    (void) numSelections;
+    (void) stateFlags;
+    if (selection > 3)
+	selection = 3;
+    pself->MF_Mines = Mines_at_Level[selection];
+    pself->MF_MinesLeft = Mines_at_Level[selection];
+    pself->MF_Width = X_Level[selection];
+    pself->MF_Height = Y_Level[selection];
+    vis = ObjDerefVis(oself);
+    vis->VI_bounds.R_right = (word) X_Level[selection] << 4;
+    vis->VI_bounds.R_bottom = (word) Y_Level[selection] << 4;
+    TotTilesLeft = Tiles_to_Clear[selection];
+    TilesLeft = Tiles_to_Clear[selection];
+    MineArraySize = (word) X_Level[selection] * Y_Level[selection];
+    @call oself::MSG_MINE_INITIALIZE();
+    @call MineVisContent::MSG_VIS_MARK_INVALID(VOF_GEOMETRY_INVALID,
+					       VUM_DELAYED_VIA_APP_QUEUE);
+    @send MinePrimary::MSG_GEN_RESET_TO_INITIAL_SIZE(
+					       VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/***********************************************************************
+ *		The sounds
+ ***********************************************************************
+ * One voice each, the notes of input.asm's buffers.
+ ***********************************************************************/
+#define PRIO	General(GE_SET_PRIORITY), SP_GAME
+#define NOTE(note, ticks, gap) \
+    VoiceOn(0, note, DYNAMIC_F), DeltaTick(ticks), VoiceOff(0), \
+    DeltaTick(gap)
+
+const word MineGameWonSoundBuffer[] = {
+    ChangeEnvelope(0, IP_DRAWBAR_ORGAN, IT_STANDARD_TABLE),
+    PRIO, DeltaTick(0),
+    NOTE(MIDDLE_C, 15, 1),
+    NOTE(MIDDLE_C, 7, 0),
+    NOTE(MIDDLE_G, 35, 0),
+    General(GE_END_OF_SONG)
+};
+
+const word MineHitSoundBuffer[] = {
+    ChangeEnvelope(0, IP_DRAWBAR_ORGAN, IT_STANDARD_TABLE),
+    PRIO, DeltaTick(0),
+    NOTE(LOW_D, 20, 1),
+    NOTE(LOW_D, 20, 1),
+    NOTE(LOW_D, 7, 1),
+    NOTE(LOW_D, 20, 0),
+    NOTE(LOW_F, 20, 0),
+    NOTE(LOW_E, 7, 1),
+    NOTE(LOW_E, 20, 0),
+    NOTE(LOW_D, 7, 1),
+    NOTE(LOW_D, 20, 0),
+    NOTE(LOW_D_b, 7, 0),
+    NOTE(LOW_D, 20, 0),
+    General(GE_END_OF_SONG)
+};
+
+const word MineFlagSoundBuffer[] = {
+    ChangeEnvelope(0, IP_TRUMPET, IT_STANDARD_TABLE),
+    PRIO, DeltaTick(0),
+    NOTE(400, 1, 0),
+    NOTE(600, 1, 0),
+    General(GE_END_OF_SONG)
+};
+
+static void PlaySound(MemHandle sound)
+{
+    if (sound && MineCheckIfSoundOn())
+	UserStandardSound(SST_CUSTOM_SOUND, sound, 1);
+}
+
+/***********************************************************************
+ *		The high score of the level being played
+ ***********************************************************************/
+static optr CurrentHighScoreControl(void)
+{
+    switch (@call DifficultyList::MSG_GEN_ITEM_GROUP_GET_SELECTION()) {
+    case 0:
+	return @MineLevel0HighScoreControl;
+    case 1:
+	return @MineLevel1HighScoreControl;
+    case 2:
+	return @MineLevel2HighScoreControl;
+    default:
+	return @MineLevel3HighScoreControl;
+    }
+}
+
+@extern method MineProcessClass, MSG_SHOW_HIGH_SCORES
+{
+    optr ctrl = CurrentHighScoreControl();
+
+    @send ctrl::MSG_HIGH_SCORE_SHOW_SCORES((word) -1);
+}
+
+/***********************************************************************
+ *		Drawing a tile or the field again
+ ***********************************************************************/
+static void RedrawField(optr oself)
+{
+    GStateHandle gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+
+    @call oself::MSG_VIS_DRAW(0, gs);
+    GrDestroyState(gs);
+}
+
+static void StopTimer(void)
+{
+    MemHandle h = MineTimerHandle;
+
+    MineTimerHandle = 0;
+    if (h)
+	TimerStop(h, MineTimerID);
+}
+
+/***********************************************************************
+ *		MineTile
+ ***********************************************************************
+ * SYNOPSIS:	The select button on the tile (x, y) (also the asm's
+ *		recursive MSG_META_START_SELECT to the neighbors of a
+ *		tile with no mines around it).  The first click starts
+ *		the timer.  A tile exposed or flagged stays as it is; a
+ *		mine ends the game, showing all the mines and the flags
+ *		that were wrong; any other tile is uncovered, with the
+ *		number of mines around it, and the tiles around it
+ *		uncovered too if there is none; the last tile uncovered
+ *		wins the game, with the time as the score.
+ ***********************************************************************/
+static void MineTile(optr oself, word x, word y)
+{
+    MineFieldInstance *pself = ObjDerefVis(oself);
+    byte state = pself->MF_GameState;
+    word w = pself->MF_Width, h = pself->MF_Height;
+    byte *a;
+    word idx, counter, i;
+    sword dx, dy;
+    byte tile;
+    optr ctrl;
+
+    if (state & GAME_OVER)
+	return;
+    if (state & NEW_GAME) {
+	MineTimerHandle = TimerStart(TIMER_EVENT_CONTINUAL, oself, 60,
+				     MSG_MINE_CLOCK, 60, &MineTimerID);
+	pself->MF_GameState = GAME_ON;
+    }
+    if (x >= w || y >= h)
+	return;
+    idx = x + w * y;
+    a = (byte *) MemLock(MineArray);
+    if (a[idx] & (MINE_EXPOSED | MINE_FLAGGED)) {
+	MemUnlock(MineArray);
+	return;
+    }
+    if ((a[idx] & MINE_MASK1) && (a[idx] & MINE_MASK2)) {
+	/* a mine: the game is over */
+	PlaySound(MineHitSound);
+	for (i = w * h; i;) {
+	    i--;
+	    if (a[i] & MINE_EXPOSED)
+		continue;
+	    if ((a[i] & MINE_FLAGGED) ||
+		((a[i] & MINE_MASK1) && (a[i] & MINE_MASK2)))
+		a[i] += MINE_EXPOSED;
+	}
+	MemUnlock(MineArray);
+	pself = ObjDerefVis(oself);
+	pself->MF_GameState = GAME_OVER;
+	RedrawField(oself);
+	StopTimer();
+	return;
+    }
+    /* uncover it, the mines around it counted */
+    a[idx] += MINE_EXPOSED;
+    counter = 0;
+    for (dy = -1; dy <= 1; dy++) {
+	for (dx = -1; dx <= 1; dx++) {
+	    sword nx = (sword) x + dx, ny = (sword) y + dy;
+
+	    if (ny < 0 || ny >= (sword) h || nx < 0 || nx >= (sword) w)
+		continue;
+	    i = nx + w * ny;
+	    if ((a[i] & MINE_MASK1) && (a[i] & MINE_MASK2))
+		counter++;
+	}
+    }
+    a[idx] += counter;
+    tile = a[idx];
+    MemUnlock(MineArray);
+    if (!counter) {
+	/* nothing around it: the tiles around it too */
+	for (dy = -1; dy <= 1; dy++) {
+	    for (dx = -1; dx <= 1; dx++) {
+		sword nx = (sword) x + dx, ny = (sword) y + dy;
+
+		if (ny < 0 || ny >= (sword) h || nx < 0 || nx >= (sword) w)
+		    continue;
+		MineTile(oself, (word) nx, (word) ny);
+	    }
+	}
+    }
+    if (--TilesLeft) {
+	/* the tile uncovered, drawn (a mono display clears the tile
+	 * first: the rectangle is invalidated) */
+	GStateHandle gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+
+	if (GraphicsMode & VGA_COLOR)
+	    GrDrawBitmap(gs, x << 4, y << 4, MineColorTiles[tile], NULL);
+	else
+	    GrInvalRect(gs, x << 4, y << 4, (x << 4) + 16, (y << 4) + 16);
+	GrDestroyState(gs);
+	return;
+    }
+    /* the game is won: the clock stopped, all the mines flagged */
+    StopTimer();
+    PlaySound(MineGameWonSound);
+    a = (byte *) MemLock(MineArray);
+    for (i = w * h; i;) {
+	i--;
+	if ((a[i] & MINE_MASK1) && (a[i] & MINE_MASK2) &&
+	    !(a[i] & MINE_FLAGGED))
+	    a[i] += MINE_FLAGGED;
+    }
+    MemUnlock(MineArray);
+    pself = ObjDerefVis(oself);
+    pself->MF_GameState = GAME_OVER;
+    RedrawField(oself);
+    ctrl = CurrentHighScoreControl();
+    @send ctrl::MSG_HIGH_SCORE_ADD_SCORE(MineTime, 0);
+}
+
+/***********************************************************************
+ *		MineFieldLButtonClick
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_START_SELECT: the tile under the mouse.
+ ***********************************************************************/
+@extern method MineFieldClass, MSG_META_START_SELECT
+{
+    (void) inputState;
+    if (!(pself->MF_GameState & GAME_OVER))
+	MineTile(oself, (word) (xPosition & 0xff0) >> 4,
+		 (word) (yPosition & 0xff0) >> 4);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		MineFieldRButtonClick
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_START_MOVE_COPY: a flag on the tile under the
+ *		mouse, or off it if it has one; none on a tile
+ *		uncovered, and no more flags than there are mines.
+ ***********************************************************************/
+@extern method MineFieldClass, MSG_META_START_MOVE_COPY
+{
+    word x, y, idx;
+    byte *a;
+    byte left;
+    GStateHandle gs;
+
+    (void) inputState;
+    retVal->flags = MRF_PROCESSED;
+    if (pself->MF_GameState & GAME_OVER)
+	return;
+    x = (word) (xPosition & 0xfff0) >> 4;
+    y = (word) (yPosition & 0xfff0) >> 4;
+    if (x >= pself->MF_Width || y >= pself->MF_Height)
+	return;
+    idx = x + pself->MF_Width * y;
+    a = (byte *) MemLock(MineArray);
+    if (a[idx] & MINE_FLAGGED) {
+	a[idx] -= MINE_FLAGGED;
+	pself->MF_MinesLeft++;
+    } else if (a[idx] & MINE_EXPOSED) {
+	MemUnlock(MineArray);
+	return;
+    } else if (!pself->MF_MinesLeft) {
+	MemUnlock(MineArray);
+	return;
+    } else {
+	a[idx] += MINE_FLAGGED;
+	pself->MF_MinesLeft--;
+    }
+    left = pself->MF_MinesLeft;
+    MemUnlock(MineArray);
+    UpdateMineDisplay(left);
+    PlaySound(MineFlagSound);
+    gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    GrInvalRect(gs, x << 4, y << 4, (x << 4) + 16, (y << 4) + 16);
+    GrDestroyState(gs);
+}

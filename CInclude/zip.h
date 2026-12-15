@@ -91,6 +91,9 @@ extern "C" {
  ---------------------------------------------------------------------------*/
 
 /* The local header is used as start of any file inside of the zip archive */
+#ifdef GEOS_PORT32
+#pragma pack(push, 1)	/* the headers are written as they are */
+#endif
 typedef struct {
 	dword	local_magic;    /* 'P','K',01,02 */
 	word	version_need,
@@ -143,6 +146,9 @@ typedef struct {
 		offset_central_dir_respecting_disk_number;
 	word	zip_file_comment_len;
 	} EndOfDirRecord;
+#ifdef GEOS_PORT32
+#pragma pack(pop)
+#endif
 /* will be followed by zipfile comment (var len) */
 
 typedef struct

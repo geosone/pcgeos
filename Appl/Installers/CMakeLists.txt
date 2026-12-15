@@ -1,0 +1,56 @@
+# The installers of the Breadbox products (plain goc, each with the product as
+# resource data in its RES*.GOC files).  Only built where geodes are.
+if(NOT GEOS_BUILD_GEODES)
+  return()
+endif()
+
+# geos_installer(<name> GP <gp> GOC <files>): the installer's geode, the goc
+# files through goc -cg.  The installers include their icon as "instico.goh"
+# for INSTICO.GOH (DOS is case insensitive): lower case links to the .GOH
+# files in the build directory are on the include path.
+function(geos_installer name)
+  cmake_parse_arguments(I "" "GP" "GOC" ${ARGN})
+  file(GLOB goh ${CMAKE_CURRENT_SOURCE_DIR}/*.GOH ${CMAKE_CURRENT_SOURCE_DIR}/*.goh)
+  set(lc ${CMAKE_CURRENT_BINARY_DIR}/lc)
+  file(MAKE_DIRECTORY ${lc})
+  foreach(f ${goh})
+    get_filename_component(n ${f} NAME)
+    string(TOLOWER ${n} l)
+    if(NOT n STREQUAL l)
+      file(CREATE_LINK ${f} ${lc}/${l} SYMBOLIC)
+    endif()
+  endforeach()
+  geos_geode(${name} TREE "INSTALLERS" GP ${I_GP} GOC ${I_GOC}
+             INCLUDES ${CMAKE_CURRENT_SOURCE_DIR} ${lc}
+             OPTIONS ${GEOS_OLD_GOC_OPTIONS})
+endfunction()
+
+add_subdirectory(BGINST)
+add_subdirectory(bmlinst)
+add_subdirectory(cvt1xins)
+add_subdirectory(dtpvinst)
+add_subdirectory(fcinst)
+add_subdirectory(fmrinst)
+add_subdirectory(fntinst)
+add_subdirectory(fsinst)
+add_subdirectory(gfrinst)
+add_subdirectory(gpinst)
+add_subdirectory(gpoldm)
+add_subdirectory(hainst)
+add_subdirectory(hainstorig)
+add_subdirectory(hminst)
+add_subdirectory(kninst)
+add_subdirectory(llinst)
+add_subdirectory(MFINST)
+add_subdirectory(olinst)
+add_subdirectory(p1inst)
+add_subdirectory(tainst)
+add_subdirectory(tginst)
+add_subdirectory(tpinst)
+add_subdirectory(ttinst)
+add_subdirectory(ttkinst)
+add_subdirectory(ttoolins)
+add_subdirectory(wmatInst)
+add_subdirectory(wsminst)
+add_subdirectory(wspinst)
+add_subdirectory(XWMINST)

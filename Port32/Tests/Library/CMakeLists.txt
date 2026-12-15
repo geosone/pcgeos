@@ -305,6 +305,23 @@ endif()
 # two threads at once
 geos_test_program(test_compress EMBED compress)
 geos_add_test(library.compress test_compress)
+geos_test_program(test_accpnt EMBED accpnt ansic math ui)
+geos_add_test(library.accpnt test_accpnt)
+
+# the network utilities library (Library/NetUtils): HugeLMem, the queues,
+# the random numbers
+geos_test_program(test_netutils EMBED netutils accpnt ansic math ui)
+geos_add_test(library.netutils test_netutils)
+geos_test_program(test_zlib EMBED zlib ansic math ui)
+geos_add_test(library.zlib test_zlib)
+geos_test_program(test_minizip EMBED minizip zlib ansic math ui)
+geos_add_test(library.minizip test_minizip)
+geos_test_program(test_svglib EMBED svglib ansic math ui)
+geos_add_test(library.svglib test_svglib)
+geos_test_program(test_pnglib EMBED pnglib zlib extgraph dib ui impex ansic math vidmem)
+geos_add_test(library.pnglib test_pnglib)
+geos_test_program(test_png EMBED png pnglib zlib extgraph color dib ui impex ansic math vidmem)
+geos_add_test(library.png test_png)
 
 # the ANSI C library (Library/AnsiC): the string and memory routines and
 # malloc, each by its entry number, with their edge cases
@@ -367,12 +384,16 @@ geos_test_program(test_pref_mod
                   EMBED ui motif hostvid vidmem styles text ruler color
                         config pfmbtest ansic math berkeley stream serial
                         parallel prefcomp prefvid prefmous prefbg
-                        preflo saver svtest sand sandpref hostmse msser)
+                        preflo saver svtest sand sandpref hostmse msser prefsndn sound prefbrow prefint prefpag)
 geos_add_test(library.pref.prefcomp test_pref_mod DISPLAY prefcomp)
 geos_add_test(library.pref.prefvid test_pref_mod DISPLAY prefvid)
 geos_add_test(library.pref.prefmous test_pref_mod DISPLAY prefmous)
 geos_add_test(library.pref.prefbg test_pref_mod DISPLAY prefbg)
 geos_add_test(library.pref.preflo test_pref_mod DISPLAY preflo)
+geos_add_test(library.pref.prefsndn test_pref_mod DISPLAY prefsndn)
+geos_add_test(library.pref.prefbrow test_pref_mod DISPLAY prefbrow)
+geos_add_test(library.pref.prefint test_pref_mod DISPLAY prefint)
+geos_add_test(library.pref.prefpag test_pref_mod DISPLAY prefpag)
 # The screen saver library (saver.geo) and the way savers start: the UI
 # turns the input manager's screen saver on ([ui] screenBlanker), the
 # Lights Out Launcher (lol.geo) starts Geode/svtest.goc, a saver on the
@@ -401,7 +422,7 @@ set(_savers_tests
     blank:-:still bobbin:bobbinpr:- circles:circlesp:- dribble:dribblep:-
     dust:dustpref:- "fades:fadespre:still:[fades]/type=16" flame:flamepre:-
     "lastword:lwpref:-:[lastwords]/message=Port32" maze:mazepref:- melt:meltpref:- noodle:noodlepr:-
-    pieces:piecespr:- qix:qixpref:- sand:sandpref:- stars:starspre:-
+    logosavr:-:- rotate:-:- blackhol:blackpf:- hopalong:hopapf:- palette:paletpf:still letter:ltrpref:- pith:pithpf:- eyes:eyespf:- spotligh:spotpf:- pieces:piecespr:- qix:qixpref:- sand:sandpref:- stars:starspre:-
     string:stringpr:- swarm:swarmpre:- tickerta:ttpref:-
     tiles:tilespre:- worms:wormspre:-)
 set(_savers_embed)
@@ -480,8 +501,89 @@ geos_add_test(library.clp test_clp)
 # GIF file
 geos_test_program(test_gif EMBED gif dib ui impex ansic math vidmem)
 geos_add_test(library.gif test_gif)
+geos_test_program(test_jpeg EMBED jpeg ijgjpeg dib ui impex ansic math vidmem)
+geos_add_test(library.jpeg test_jpeg)
+# xjpeg: the import over the fast decoder (fjpeg)
+if(TARGET geode_xjpeg)
+  geos_test_program(test_xjpeg EMBED xjpeg fjpeg dib ui impex ansic math vidmem)
+  geos_add_test(library.xjpeg test_xjpeg)
+endif()
 
 # the Tif translation library: TIFF files into huge bitmaps, a bitmap into a
 # TIFF file
 geos_test_program(test_tif EMBED tif dib ui impex ansic math vidmem)
 geos_add_test(library.tif test_tif)
+
+# the GString Owner Link library (Library/Breadbox/Gsol): gstrings marked
+# with a creator's token and protocol, found again by check and identify
+if(TARGET geode_gsol)
+  geos_test_program(test_gsol EMBED gsol ansic math ui compress)
+  geos_add_test(library.gsol test_gsol)
+endif()
+
+# the C stream library (Library/StreamC) over the C serial driver, COM1 a
+# pseudo terminal of the host
+if(GEOS_HOST STREQUAL "linux" AND TARGET geode_streamc)
+  geos_test_program(test_streamc EMBED stream serial streamc LIBS geos_kernel util
+    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(library.streamc test_streamc)
+endif()
+
+# the RabeSoft tool libraries and icmtool through their entries
+if(TARGET geode_bmptools AND TARGET geode_rsftool AND TARGET geode_icmtool)
+  geos_test_program(test_rabesoft EMBED bmptools rsftool icmtool dib ui impex ansic math vidmem)
+  geos_add_test(library.rabesoft test_rabesoft)
+endif()
+
+# the camera library (Library/PhotoPC) over streamc and the serial driver,
+# COM1 a pseudo terminal of the host with a thread as the camera
+if(GEOS_HOST STREQUAL "linux" AND TARGET geode_photopc AND TARGET geode_streamc)
+  geos_test_program(test_photopc EMBED stream serial ui math ansic streamc photopc
+    LIBS geos_kernel util
+    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(library.photopc test_photopc)
+endif()
+
+# the Breadbox GIF translator (bbgif.geo) over giflib and extgraph
+if(TARGET geode_bbgif)
+  geos_test_program(test_bbgif EMBED bbgif giflib extgraph dib ui impex ansic math vidmem)
+  geos_add_test(library.bbgif test_bbgif)
+endif()
+
+# the access point library's UI (Library/AccPnt): an AccessPointControl with
+# its list in an application (Geode/apuitest.goc): the type, selecting, a new
+# and a deleted access point
+geos_test_program(test_accpntui
+                  EMBED ui motif hostvid vidmem styles text ruler color
+                        accpnt apuitest ansic math berkeley)
+geos_add_test(library.accpnt.ui test_accpntui DISPLAY)
+# the small Breadbox libraries (n2txt, impdoc, ps2pdf, arabtool, sbarutil)
+if(TARGET geode_n2txt AND TARGET geode_impdoc AND TARGET geode_ps2pdf AND
+   TARGET geode_arabtool AND TARGET geode_text)
+  geos_test_program(test_bbsmall EMBED n2txt impdoc ps2pdf arabtool text styles ruler color dib ui impex ansic math vidmem)
+  geos_add_test(library.bbsmall test_bbsmall)
+endif()
+# the structured storage library (OLE2 compound files) of Breadbox
+if(TARGET geode_sstor)
+  geos_test_program(test_sstor EMBED sstor dib ui impex ansic math vidmem)
+  geos_add_test(library.sstor test_sstor)
+endif()
+# the directory list support library of Breadbox (index arrays, icons)
+if(TARGET geode_dirlist)
+  geos_test_program(test_dirlist EMBED dirlist dib ui impex ansic math vidmem)
+  geos_add_test(library.dirlist test_dirlist)
+endif()
+# the thumbnail database library of Breadbox
+if(TARGET geode_thumbdb)
+  geos_test_program(test_thumbdb EMBED thumbdb dib ui impex ansic math vidmem)
+  geos_add_test(library.thumbdb test_thumbdb)
+endif()
+
+# the socket library with the loopback driver: datagram sockets
+geos_test_program(test_socket EMBED socket netutils loopback ansic math ui)
+geos_add_test(library.socket test_socket)
+# the index based memory library of Breadbox (blocks, lists, trees by index)
+if(TARGET geode_ibms)
+  geos_test_program(test_ibms EMBED ibms dib ui impex ansic math vidmem)
+  geos_add_test(library.ibms test_ibms)
+endif()

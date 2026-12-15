@@ -1,0 +1,357 @@
+/***********************************************************************
+ * spotlight.goc -- the Spotlight screen saver in C, beside spotlight.asm: the
+ * screen as it was is shown through a round spotlight bouncing off the
+ * walls, the rest of the screen black.  Options "[spotlight] size, speed".
+ *
+ * The screen is grabbed into a huge bitmap (in the clipboard's VM file);
+ * a second bitmap, the size of the spotlight (and FUDGE_FACTOR pixels more
+ * on each side), is made of the part of the screen under the spotlight,
+ * drawn over with an eraser bitmap (black, its mask the inverse of the
+ * circle) and drawn to the screen.
+ ***********************************************************************/
+@include "spotlightInt.goh"
+@include "spotlightObjs.goh"
+#include <hugearr.h>
+#include <vm.h>
+#include <string.h>
+#include <Internal/im.h>
+@include <Objects/clipbrd.goh>
+
+@classdecl SpotlightProcessClass, neverSaved;
+@classdecl SpotlightApplicationClass;
+
+/* the options of "[spotlight]" */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[2];
+} spotlightOptions = {
+    {(char *) "spotlight", 2},
+    {
+	{(char *) "size", sizeof(word),
+	 word_offsetof(SpotlightApplicationInstance, SLI_size)},
+	{(char *) "speed", sizeof(word),
+	 word_offsetof(SpotlightApplicationInstance, SLI_speed)},
+    }
+};
+
+/* the format of the bitmaps (that of the screen's) */
+static BMFormat bitmapFormat;
+
+/* MSG_META_LOAD_OPTIONS: our options from the ini file */
+@method SpotlightApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    SaverApplicationGetOptions((SAOptionTable *) &spotlightOptions, oself);
+    @callsuper();
+}
+
+/* MSG_SAVER_APP_GET_WIN_COLOR: the window transparent */
+@method SpotlightApplicationClass, MSG_SAVER_APP_GET_WIN_COLOR
+{
+    return @callsuper() | (WCF_TRANSPARENT << 8);
+}
+
+/* SpotlightSetTimer: the next step in a tick */
+static void SpotlightSetTimer(optr oself)
+{
+    SpotlightApplicationInstance *pself = ObjDerefGen(oself);
+
+    pself->SLI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, 1, MSG_SPOTLIGHT_APP_DRAW, 0,
+		   &pself->SLI_timerID);
+}
+
+/* GetBitmapFormat: the bitmap format of the display class */
+static BMFormat GetBitmapFormat(optr oself)
+{
+    DisplayScheme ds;
+
+    @call oself::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&ds);
+    switch (ds.DS_displayType & DT_DISP_CLASS) {
+    case DC_COLOR_4:	return BMF_4BIT;
+    case DC_GRAY_1:	return BMF_MONO;
+    case DC_COLOR_8:	return BMF_8BIT;
+    case DC_CF_RGB:	return BMF_24BIT;
+    case DC_GRAY_4:	return BMF_4BIT;
+    case DC_GRAY_8:	return BMF_8BIT;
+    default:		return BMF_4BIT;
+    }
+}
+
+/* CalcBitmapDataSize: the bytes of a scan line of the bitmap */
+static word CalcBitmapDataSize(const Bitmap *b)
+{
+    switch (b->B_type & BMT_FORMAT) {
+    case BMF_MONO:	return (word) ((b->B_width + 7) >> 3);
+    case BMF_4BIT:	return (word) ((b->B_width + 1) >> 1);
+    case BMF_24BIT:	return (word) (b->B_width * 3);
+    default:		return b->B_width;
+    }
+}
+
+/*
+ * InitScreenBitmap: the screen (the pointer's root window) grabbed, line
+ * by line (GrGetBitmap is said to be "hosed beyond belief"), into a new
+ * huge bitmap of the clipboard's VM file.  Returns the gstate for editing
+ * it (the mask), the file and the block.
+ */
+static void InitScreenBitmap(optr oself, GStateHandle *bmgs,
+			     VMFileHandle *file, VMBlockHandle *block)
+{
+    GeodeHandle drv;
+    WindowHandle root = ImGetPtrWin(&drv);
+    GStateHandle screen = GrCreateState(root);
+    Rectangle bounds;
+    word width, height, line;
+    VMFileHandle vm;
+    VMBlockHandle blk;
+    GStateHandle bm;
+
+    GrGrabExclusive(drv, screen);
+    GrGetWinBounds(screen, &bounds);
+    width = (word) (bounds.R_right - bounds.R_left);
+    height = (word) (bounds.R_bottom - bounds.R_top);
+    bitmapFormat = GetBitmapFormat(oself);
+    vm = ClipboardGetClipboardFile();
+    blk = GrCreateBitmap(bitmapFormat, width, height, vm, 0, &bm);
+    for (line = 0; line < height; line++) {
+	XYSize copied;
+	MemHandle grabbed = GrGetBitmap(screen, 0, (sword) line, width, 1,
+					&copied);
+	void *elem;
+	word elemSize;
+
+	if (!grabbed)
+	    continue;
+	{
+	    byte *data = MemLock(grabbed);
+
+	    HugeArrayLock(vm, blk, line, &elem, &elemSize);
+	    memcpy(elem, data + sizeof(Bitmap),
+		   CalcBitmapDataSize((Bitmap *) data));
+	    HugeArrayUnlock(elem);
+	    MemUnlock(grabbed);
+	}
+	MemFree(grabbed);
+    }
+    {
+	Rectangle unused;
+
+	GrReleaseExclusive(drv, screen, &unused);
+    }
+    GrDestroyState(screen);
+    GrSetBitmapMode(bm, BM_EDIT_MASK, 0);
+    *bmgs = bm;
+    *file = vm;
+    *block = blk;
+}
+
+/* InitEraseBitmap: black everywhere but the spotlight's circle: a bitmap
+ * with a mask, 1 outside the circle and 0 in it (the data black) */
+static VMBlockHandle InitEraseBitmap(SpotlightApplicationInstance *pself)
+{
+    word size = (word) (pself->SLI_size + 2 * FUDGE_FACTOR);
+    GStateHandle gs;
+    VMBlockHandle blk;
+
+    blk = GrCreateBitmap((BMFormat) (BMF_4BIT | BMT_MASK), size, size,
+			 pself->SLI_bitmapVMFile, 0, &gs);
+    GrSetBitmapMode(gs, BM_EDIT_MASK, 0);
+    GrSetMixMode(gs, MM_SET);
+    GrFillRect(gs, 0, 0, (sword) size, (sword) size);
+    GrSetMixMode(gs, MM_CLEAR);			/* (the mask's circle: 0's) */
+    GrFillEllipse(gs, FUDGE_FACTOR, FUDGE_FACTOR,
+		  (sword) (size - FUDGE_FACTOR), (sword) (size - FUDGE_FACTOR));
+    GrSetBitmapMode(gs, 0, 0);			/* (the data) */
+    GrFillRect(gs, 0, 0, (sword) size, (sword) size);
+    GrDestroyBitmap(gs, BMD_LEAVE_DATA);
+    return blk;
+}
+
+/* InitSpotBitmap: the bitmap of the spotlight square, in the screen's
+ * format; returns its block and its gstate */
+static VMBlockHandle InitSpotBitmap(SpotlightApplicationInstance *pself,
+				    GStateHandle *gs)
+{
+    word size = (word) (pself->SLI_size + 2 * FUDGE_FACTOR);
+
+    return GrCreateBitmap(bitmapFormat, size, size, pself->SLI_bitmapVMFile,
+			  0, gs);
+}
+
+/* InitSpotlightPosition: a random place and direction */
+static void InitSpotlightPosition(SpotlightApplicationInstance *pself)
+{
+    RandomToken r = pself->SLI_random;
+
+    pself->SLI_left = SaverRandom((word) (pself->SAI_bounds.R_right -
+					  pself->SLI_size), r);
+    pself->SLI_top = SaverRandom((word) (pself->SAI_bounds.R_bottom -
+					 pself->SLI_size), r);
+    pself->SLI_dir = (word) (SaverRandom(4, r) << 1);
+}
+
+/* MSG_SAVER_APP_SET_WIN: the screen kept in a bitmap, the spotlight
+ * and eraser bitmaps, the screen black, the spotlight on its way */
+@method SpotlightApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    GStateHandle gs, spotGS;
+    VMFileHandle file;
+    VMBlockHandle block, spot;
+    RectDWord r;
+
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->SLI_random = SaverSeedRandom(TimerGetCount(), 0);
+    InitScreenBitmap(oself, &gs, &file, &block);
+    pself = ObjDerefGen(oself);
+    pself->SLI_bitmapVMFile = file;
+    pself->SLI_screenVMBlock = block;
+    pself->SLI_screenGState = gs;
+    pself->SLI_eraseVMBlock = InitEraseBitmap(pself);
+    spot = InitSpotBitmap(pself, &spotGS);
+    pself->SLI_spotVMBlock = spot;
+    pself->SLI_spotGState = spotGS;
+    gs = pself->SAI_curGState;
+    GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    GrGetWinBoundsDWord(gs, &r);
+    GrFillRect(gs, (sword) r.RD_left, (sword) r.RD_top, (sword) r.RD_right,
+	       (sword) r.RD_bottom);
+    InitSpotlightPosition(pself);
+    GrSetMixMode(gs, MM_COPY);
+    SpotlightSetTimer(oself);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: the timer and the generator gone, the bitmaps
+ * destroyed */
+@method SpotlightApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->SLI_timerHandle;
+    RandomToken r = pself->SLI_random;
+    GStateHandle screen = pself->SLI_screenGState;
+    GStateHandle spot = pself->SLI_spotGState;
+    VMFileHandle file = pself->SLI_bitmapVMFile;
+    VMBlockHandle erase = pself->SLI_eraseVMBlock;
+
+    pself->SLI_timerHandle = 0;
+    pself->SLI_random = 0;
+    TimerStop(t, pself->SLI_timerID);
+    SaverEndRandom(r);
+    if (screen)
+	GrDestroyBitmap(screen, BMD_KILL_DATA);
+    /* (the asm frees the spotlight bitmap's chain and leaves its gstate:
+     * here both go) */
+    if (spot)
+	GrDestroyBitmap(spot, BMD_KILL_DATA);
+    if (erase)
+	VMFreeVMChain(file, VMCHAIN_MAKE_FROM_VM_BLOCK(erase));
+    pself->SLI_screenGState = 0;
+    pself->SLI_spotGState = 0;
+    pself->SLI_eraseVMBlock = 0;
+    return @callsuper();
+}
+
+/* CalcNewPosition: the spotlight a step on, bounced off the walls it
+ * reached (NEHandler .. SWHandler of the asm) */
+static void CalcNewPosition(SpotlightApplicationInstance *pself)
+{
+    sword left = (sword) pself->SLI_left;
+    sword top = (sword) pself->SLI_top;
+    sword speed = (sword) pself->SLI_speed;
+    sword size = (sword) pself->SLI_size;
+    sword right, bottom;
+    Boolean hitL, hitR, hitT, hitB;
+
+    switch (pself->SLI_dir) {
+    case SD_NE:
+	left += speed;
+	top -= speed;
+	pself->SLI_left = (word) left;
+	pself->SLI_top = (word) top;
+	right = left + size + 2 * FUDGE_FACTOR;
+	hitR = !(right < pself->SAI_bounds.R_right);
+	hitT = !(top > pself->SAI_bounds.R_top);
+	if (hitR && hitT)
+	    pself->SLI_dir = SD_SW;
+	else if (hitR)
+	    pself->SLI_dir = SD_NW;
+	else if (hitT)
+	    pself->SLI_dir = SD_SE;
+	break;
+    case SD_NW:
+	left -= speed;
+	top -= speed;
+	pself->SLI_left = (word) left;
+	pself->SLI_top = (word) top;
+	hitL = !(left > pself->SAI_bounds.R_left);
+	hitT = !(top > pself->SAI_bounds.R_top);
+	if (hitL && hitT)
+	    pself->SLI_dir = SD_SE;
+	else if (hitL)
+	    pself->SLI_dir = SD_NE;
+	else if (hitT)
+	    pself->SLI_dir = SD_SW;
+	break;
+    case SD_SE:
+	left += speed;
+	top += speed;
+	pself->SLI_left = (word) left;
+	pself->SLI_top = (word) top;
+	right = left + size + 2 * FUDGE_FACTOR;
+	bottom = top + size + 2 * FUDGE_FACTOR;
+	hitR = !(right < pself->SAI_bounds.R_right);
+	hitB = !(bottom < pself->SAI_bounds.R_bottom);
+	if (hitR && hitB)
+	    pself->SLI_dir = SD_NW;
+	else if (hitR)
+	    pself->SLI_dir = SD_SW;
+	else if (hitB)
+	    pself->SLI_dir = SD_NE;
+	break;
+    case SD_SW:
+	left -= speed;
+	top += speed;
+	pself->SLI_left = (word) left;
+	pself->SLI_top = (word) top;
+	bottom = top + size + 2 * FUDGE_FACTOR;
+	hitL = !(left > pself->SAI_bounds.R_left);
+	hitB = !(bottom < pself->SAI_bounds.R_bottom);
+	if (hitL && hitB)
+	    pself->SLI_dir = SD_NE;
+	else if (hitL)
+	    pself->SLI_dir = SD_SE;
+	else if (hitB)
+	    pself->SLI_dir = SD_NW;
+	break;
+    }
+}
+
+/* UpdateSpotlight: the spotlight bitmap made of the screen's part under
+ * the spotlight, the eraser over it */
+static void UpdateSpotlight(SpotlightApplicationInstance *pself)
+{
+    GStateHandle gs = pself->SLI_spotGState;
+
+    GrDrawHugeBitmap(gs, (sword) -(sword) pself->SLI_left,
+		     (sword) -(sword) pself->SLI_top, pself->SLI_bitmapVMFile,
+		     pself->SLI_screenVMBlock);
+    GrDrawHugeBitmap(gs, 0, 0, pself->SLI_bitmapVMFile,
+		     pself->SLI_eraseVMBlock);
+}
+
+/*
+ * MSG_SPOTLIGHT_APP_DRAW: a step on, the spotlight drawn at its place.
+ * (The gstate can be gone: a timer message queued before the saver
+ * stopped.)
+ */
+@method SpotlightApplicationClass, MSG_SPOTLIGHT_APP_DRAW
+{
+    if (!pself->SAI_curGState)
+	return;
+    CalcNewPosition(pself);
+    UpdateSpotlight(pself);
+    GrDrawHugeBitmap(pself->SAI_curGState, (sword) pself->SLI_left,
+		     (sword) pself->SLI_top, pself->SLI_bitmapVMFile,
+		     pself->SLI_spotVMBlock);
+    SpotlightSetTimer(oself);
+}

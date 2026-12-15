@@ -18,16 +18,21 @@
 #ifndef __STRUCTS_H
 #define __STRUCTS_H
 
+/* These structures are read from the file as they are: no padding */
+#ifdef GEOS_PORT32
+#pragma pack(push,1)
+#endif
+
 /********************* Structures common to all formats **********************/
 
 typedef unsigned char uchar;
 typedef unsigned short ushort;
-typedef unsigned int uint;
-typedef unsigned long ulong;
+typedef unsigned short uint;   /* 16 bits, as in the 16-bit build */
+typedef dword ulong;
 typedef uint BF;
-typedef long FC;
-typedef long CP;
-typedef long PN;
+typedef sdword FC;
+typedef sdword CP;
+typedef sdword PN;
 typedef ushort LID;
 typedef ulong DTTM;
 typedef wchar XCHAR;
@@ -48,7 +53,7 @@ typedef word FTC;
 
 /* Structure used in the FIB FC/LCB pair array. */
 typedef struct {
-    long    fc;
+    sdword    fc;
     ulong   lcb;
 } FIBFCLCB;
 
@@ -160,13 +165,13 @@ typedef struct {
     BF      fDStrike : 1;
     BF      fUsePgsuSettings : 1;
     BF      : 12;
-    long    lRsv4;
+    sdword    lRsv4;
     short   ftc;
     short   ftcAscii;
     short   ftcFE;
     short   ftcOther;
     ushort  hps;
-    long    dxaSpace;
+    sdword    dxaSpace;
     BF      iss : 3;
     BF      kul : 4;
     BF      fSpecSymbol : 1;
@@ -229,8 +234,8 @@ typedef struct {
     BF      : 5;
     BF      clMac : 8;
     short   sRsv2;
-    long    dxaCol;
-    long    dymLine;
+    sdword    dxaCol;
+    sdword    dymLine;
 } PHE;
 
 /******** Autonumbered List Data Descriptor ********/
@@ -306,9 +311,9 @@ typedef struct {
     uchar   cRsv17;
     uchar   fNoAutoHyph;
     uchar   fWidowControl;
-    long    dxaRight;
-    long    dxaLeft;
-    long    dxaLeft1;
+    sdword    dxaRight;
+    sdword    dxaLeft;
+    sdword    dxaLeft1;
     LSPD    lspd;
     ulong   dyaBefore;
     ulong   dyaAfter;
@@ -333,18 +338,18 @@ typedef struct {
     char    fTtp;
     byte    wr;
     byte    fLocked;
-    long    pTap;
-    long    dxaAbs;
-    long    dyaAbs;
-    long    dxaWidth;
+    sdword    pTap;
+    sdword    dxaAbs;
+    sdword    dyaAbs;
+    sdword    dxaWidth;
     BRC     brcTop;
     BRC     brcLeft;
     BRC     brcBottom;
     BRC     brcRight;
     BRC     brcBetween;
     BRC     brcBar;
-    long    dxaFromText;
-    long    dyaFromText;
+    sdword    dxaFromText;
+    sdword    dyaFromText;
     BF      dyaHeight : 15;
     BF      fMinHeight : 1;
     SHD     shd;
@@ -498,7 +503,7 @@ typedef struct {
 //  char    lnc;
 //  char    grpflhdt;
 //  ushort  nLnnMod;
-//  long    dxaLnn;
+//  sdword    dxaLnn;
 //  short   dxaPgn;
 //  short   dyaPgn;
     char    fLBetween;
@@ -513,8 +518,8 @@ typedef struct {
 //  short   fPropRMark;
 //  short   ibstPropRMark;
 //  DTTM    dttmPropRMark;
-//  long    dxtCharSpace;
-//  long    dyaLinePitch;
+//  sdword    dxtCharSpace;
+//  sdword    dyaLinePitch;
 //  ushort  clm;
 //  short   sRsv62;
     uchar   dmOrientPage;
@@ -542,9 +547,9 @@ typedef struct {
     short   ccolM1;
     char    fEvenlySpaced;
 //  char    cRsv123;
-    long    dxaColumns;
-//  long    rgdxaColumnWidthSpacing[89];
-//  long    dxaColumnWidth;
+    sdword    dxaColumns;
+//  sdword    rgdxaColumnWidthSpacing[89];
+//  sdword    dxaColumnWidth;
 //  uchar   dmOrientFirst;
 //  uchar   fLayout;
 //  short   sRsv490;
@@ -553,7 +558,7 @@ typedef struct {
 
 /******** List LeVeL (on File) (LVLF) ********/
 typedef struct {
-    long    iStartAt;
+    sdword    iStartAt;
     byte    nfc;
     BF      jc : 2;
     BF      fLegal : 1;
@@ -563,8 +568,8 @@ typedef struct {
     BF      fWord6 : 1;
     uchar   rgbxchNums[9];
     uchar   ixchFollow;
-    long    dxaSpace;
-    long    dxaIndent;
+    sdword    dxaSpace;
+    sdword    dxaIndent;
     byte    cbGrpprlChpx;
     byte    cbGrpprlPapx;
     short   wRsv26;
@@ -572,8 +577,8 @@ typedef struct {
 
 /******** LiST data (on File) (LSTF) ********/
 typedef struct {
-    long    lsid;
-    long    tplc;
+    sdword    lsid;
+    sdword    tplc;
     short   rgistd[9];
     BF      fSimpleList : 1;
     BF      fRestartHdn : 1;
@@ -587,16 +592,16 @@ typedef struct {
 
 /******** List Format Override (LFO) ********/
 typedef struct {
-    long    lsid;
-    long    lRsv4;
-    long    lRsv8;
+    sdword    lsid;
+    sdword    lRsv4;
+    sdword    lRsv8;
     uchar   clfolvl;
     uchar   cRsv13[3];
 } LFO;
 
 /******** List Format Override for a single LeVeL (LFOLVL) ********/
 typedef struct {
-    long    iStartAt;
+    sdword    iStartAt;
     BF      ilvl : 4;
     BF      fStartAt : 1;
     BF      fFormatting : 1;
@@ -649,12 +654,12 @@ typedef struct {
     DTTM    dttmCreated;
     DTTM    dttmRevised;
     DTTM    dttmLastPrint;
-    int     nRevision;
-    long    tmEdited;
-    long    cWords;
-    long    cCh;
+    sword   nRevision;
+    sdword    tmEdited;
+    sdword    cWords;
+    sdword    cCh;
     int     cPg;
-    long    cParas;
+    sdword    cParas;
     BF      rncEdn : 2;
     BF      nEdn : 14;
     BF      epc : 2;
@@ -665,13 +670,13 @@ typedef struct {
     BF      fShadeFormData : 1;
     BF      : 2;
     BF      fWCFtnEdn : 1;
-    long    cLines;
-    long    cWordsFtnEnd;
-    long    cChFtnEdn;
+    sdword    cLines;
+    sdword    cWordsFtnEnd;
+    sdword    cChFtnEdn;
     short   cPgFtnEdn;
-    long    cParasFtnEdn;
-    long    cLinesFtnEdn;
-    long    lKeyProtDoc;
+    sdword    cParasFtnEdn;
+    sdword    cLinesFtnEdn;
+    sdword    lKeyProtDoc;
     BF      wvkSaved : 3;
     BF      wScaleSaved : 9;
     BF      zkSaved : 2;
@@ -766,11 +771,11 @@ typedef struct {
                                     // chp.chse)
     ushort  chsTables;              // Default extended character set id for
                                     // text in internal data structures
-    long    fcMin;                  // file offset of first character of text.
+    sdword    fcMin;                  // file offset of first character of text.
                                     // In non-complex files a CP can be
                                     // transformed into an FC by the following
                                     // transformation: fc = cp + fib.fcMin.
-    long    fcMac;                  // file offset of last character of text in
+    sdword    fcMac;                  // file offset of last character of text in
                                     // document text stream + 1
 } FIB_FIBH;
 
@@ -805,258 +810,262 @@ typedef struct {
 
 typedef struct {
     ushort  clw;                    // Number of fields in the array of longs
-    long    cbMac;                  // file offset of last byte written to
+    sdword    cbMac;                  // file offset of last byte written to
                                     // file + 1.
-    long    lProductCreated;        // contains the build date of the creator.
-    long    lProductRevised;        // contains the build date of the File's
+    sdword    lProductCreated;        // contains the build date of the creator.
+    sdword    lProductRevised;        // contains the build date of the File's
                                     // last modifier
-    long    ccpText;                // length of main document text stream
-    long    ccpFtn;                 // length of footnote subdocument text
+    sdword    ccpText;                // length of main document text stream
+    sdword    ccpFtn;                 // length of footnote subdocument text
                                     // stream
-    long    ccpHdd;                 // length of header subdocument text
+    sdword    ccpHdd;                 // length of header subdocument text
                                     // stream
-    long    cppMcr;                 // length of macro subdocument text
+    sdword    cppMcr;                 // length of macro subdocument text
                                     // stream, which should now always be 0
-    long    ccpAtn;                 // length of annotation subdocument text
+    sdword    ccpAtn;                 // length of annotation subdocument text
                                     // stream
-    long    ccpEdn;                 // length of endnote subdocument text
+    sdword    ccpEdn;                 // length of endnote subdocument text
                                     // stream
-    long    ccpTxbx;                // length of textbox subdocument text
+    sdword    ccpTxbx;                // length of textbox subdocument text
                                     // stream
-    long    ccpHdrTxbx;             // length of header textbox subdocument
+    sdword    ccpHdrTxbx;             // length of header textbox subdocument
                                     // text stream
-    long    pnFbpChpFirst;          // when were was insufficient memory for
+    sdword    pnFbpChpFirst;          // when were was insufficient memory for
                                     // Word to expand the plcfbte at save time,
                                     // the plcfbte is written to the file in
                                     // a linked list of 512-byte pieces 
                                     // starting with this pn
-    long    pnChpFirst;             // the page number of the lowest numbered
+    sdword    pnChpFirst;             // the page number of the lowest numbered
                                     // page in the document that records CHPX
                                     // FKP information
-    long    cpnBteChp;              // count of CHPX FKPs recorded in file. In
+    sdword    cpnBteChp;              // count of CHPX FKPs recorded in file. In
                                     // non-complex files if the number of
                                     // entries in the plcfbteChpx is less than
                                     // this, the plcfbteChpx is incomplete.
-    long    pnFbpPapFirst;          // when were was insufficient memory for
+    sdword    pnFbpPapFirst;          // when were was insufficient memory for
                                     // Word to expand the plcfbte at save time,
                                     // the plcfbte is written to the file in
                                     // a linked list of 512-byte pieces 
                                     // starting with this pn
-    long    pnPapFirst;             // the page number of the lowest numbered
+    sdword    pnPapFirst;             // the page number of the lowest numbered
                                     // page in the document that records PAPX
                                     // FKP information
-    long    cpnBtePap;              // count of PAPX FKPs recorded in file. In
+    sdword    cpnBtePap;              // count of PAPX FKPs recorded in file. In
                                     // non-complex files if the number of
                                     // entries in the plcfbteChpx is less than
                                     // this, the plcfbtePapx is incomplete.
-    long    pnFbpLvcFirst;          // when were was insufficient memory for
+    sdword    pnFbpLvcFirst;          // when were was insufficient memory for
                                     // Word to expand the plcfbte at save time,
                                     // the plcfbte is written to the file in
                                     // a linked list of 512-byte pieces 
                                     // starting with this pn
-    long    pnLvcFirst;             // the page number of the lowest numbered
+    sdword    pnLvcFirst;             // the page number of the lowest numbered
                                     // page in the document that records LVCX
                                     // FKP information
-    long    cpnBteLvc;              // count of LVCX FKPs recorded in file. In
+    sdword    cpnBteLvc;              // count of LVCX FKPs recorded in file. In
                                     // non-complex files if the number of
                                     // entries in the plcfbteChpx is less than
                                     // this, the plcfbteLvcx is incomplete.
-    long    fcIslandFirst;
-    long    fcIslandLim;
+    sdword    fcIslandFirst;
+    sdword    fcIslandLim;
 } FIB_RGLW;
 
 /**** Array of FC/LCB pairs ****/
-/* This array is located (fib.clw*sizeof(long)) bytes after fib.clw. */
+/* This array is located (fib.clw*sizeof(sdword)) bytes after fib.clw. */
 
 typedef struct {
     ushort  cfclcb;
-    long    fcStshfOrig;
+    sdword    fcStshfOrig;
     ulong   lcbStshfOrig;
-    long    fcStshf;
+    sdword    fcStshf;
     ulong   lcbStshf;
-    long    fcPlcffndRef;
+    sdword    fcPlcffndRef;
     ulong   lcbPlcffndRef;
-    long    fcPlcffndTxt;
+    sdword    fcPlcffndTxt;
     ulong   lcbPlcffndTxt;
-    long    fcPlcfandRef;
+    sdword    fcPlcfandRef;
     ulong   lcbPlcfandRef;
-    long    fcPlcfandTxt;
+    sdword    fcPlcfandTxt;
     ulong   lcbPlcfandTxt;
-    long    fcPlcfsed;
+    sdword    fcPlcfsed;
     ulong   lcbPlcfsed;
-    long    fcPlcpad;
+    sdword    fcPlcpad;
     ulong   lcbPlcpad;
-    long    fcPlcfphe;
+    sdword    fcPlcfphe;
     ulong   lcbPlcfphe;
-    long    fcSttbfglsy;
+    sdword    fcSttbfglsy;
     ulong   lcbSttbfglsy;
-    long    fcPlcfglsy;
+    sdword    fcPlcfglsy;
     ulong   lcbPlcfglsy;
-    long    fcPlcfhdd;
+    sdword    fcPlcfhdd;
     ulong   lcbPlcfhdd;
-    long    fcPlcfbteChpx;
+    sdword    fcPlcfbteChpx;
     ulong   lcbPlcfbteChpx;
-    long    fcPlcfbtePapx;
+    sdword    fcPlcfbtePapx;
     ulong   lcbPlcfbtePapx;
-    long    fcPlcfsea;
+    sdword    fcPlcfsea;
     ulong   lcbPlcfsea;
-    long    fcSttbfffn;
+    sdword    fcSttbfffn;
     ulong   lcbSttbfffn;
-    long    fcPlcffldMom;
+    sdword    fcPlcffldMom;
     ulong   lcbPlcffldMom;
-    long    fcPlcffldHdr;
+    sdword    fcPlcffldHdr;
     ulong   lcbPlcffldHdr;
-    long    fcPlcffldFtn;
+    sdword    fcPlcffldFtn;
     ulong   lcbPlcffldFtn;
-    long    fcPlcffldAtn;
+    sdword    fcPlcffldAtn;
     ulong   lcbPlcffldAtn;
-    long    fcPlcffldMcr;
+    sdword    fcPlcffldMcr;
     ulong   lcbPlcffldMcr;
-    long	fcSttbfbkmk;
+    sdword	fcSttbfbkmk;
     ulong	lcbSttbfbkmk;
-    long	fcPlcfbkf;
+    sdword	fcPlcfbkf;
     ulong	lcbPlcfbkf;
-    long	fcPlcfbkl;
+    sdword	fcPlcfbkl;
     ulong	lcbPlcfbkl;
-    long	fcCmds;
+    sdword	fcCmds;
     ulong	lcbCmds;
-    long	fcPlcmcr;
+    sdword	fcPlcmcr;
     ulong	lcbPlcmcr;
-    long	fcSttbfmcr;
+    sdword	fcSttbfmcr;
     ulong	lcbSttbfmcr;
-    long	fcPrDrvr;
+    sdword	fcPrDrvr;
     ulong	lcbPrDrvr;
-    long	fcPrEnvPort;
+    sdword	fcPrEnvPort;
     ulong	lcbPrEnvPort;
-    long	fcPrEnvLand;
+    sdword	fcPrEnvLand;
     ulong	lcbPrEnvLand;
-    long	fcWss;
+    sdword	fcWss;
     ulong	lcbWss;
-    long	fcDop;
+    sdword	fcDop;
     ulong	lcbDop;
-    long	fcSttbfAssoc;
+    sdword	fcSttbfAssoc;
     ulong	lcbSttbfAssoc;
-    long	fcClx;
+    sdword	fcClx;
     ulong	lcbClx;
-    long	fcPlcfpgdFtn;
+    sdword	fcPlcfpgdFtn;
     ulong	lcbPlcfpgdFtn;
-    long	fcAutosaveSource;
+    sdword	fcAutosaveSource;
     ulong	lcbAutosaveSource;
-    long	fcGrpXstAtnOwners;
+    sdword	fcGrpXstAtnOwners;
     ulong	lcbGrpXstAtnOwners;
-    long	fcSttbfAtnbkmk;
+    sdword	fcSttbfAtnbkmk;
     ulong	lcbSttbfAtnbkmk;
-    long	fcPlcdoaMom;
+    sdword	fcPlcdoaMom;
     ulong	lcbPlcdoaMom;
-    long	fcPlcdoaHdr;
+    sdword	fcPlcdoaHdr;
     ulong	lcbPlcdoaHdr;
-    long	fcPlcspaMom;
+    sdword	fcPlcspaMom;
     ulong	lcbPlcspaMom;
-    long	fcPlcspaHdr;
+    sdword	fcPlcspaHdr;
     ulong	lcbPlcspaHdr;
-    long	fcPlcfAtnbkf;
+    sdword	fcPlcfAtnbkf;
     ulong	lcbPlcfAtnbkf;
-    long	fcPlcfAtnbkl;
+    sdword	fcPlcfAtnbkl;
     ulong	lcbPlcfAtnbkl;
-    long	fcPms;
+    sdword	fcPms;
     ulong	lcbPms;
-    long	fcFormFldSttbs;
+    sdword	fcFormFldSttbs;
     ulong	lcbFormFldSttbs;
-    long	fcPlcfendRef;
+    sdword	fcPlcfendRef;
     ulong	lcbPlcfendRef;
-    long	fcPlcfendTxt;
+    sdword	fcPlcfendTxt;
     ulong	lcbPlcfendTxt;
-    long	fcPlcffldEdn;
+    sdword	fcPlcffldEdn;
     ulong	lcbPlcffldEdn;
-    long	fcPlcfpgdEdn;
+    sdword	fcPlcfpgdEdn;
     ulong	lcbPlcfpgdEdn;
-    long	fcDggInfo;
+    sdword	fcDggInfo;
     ulong	lcbDggInfo;
-    long	fcSttbfRMark;
+    sdword	fcSttbfRMark;
     ulong	lcbSttbfRMark;
-    long	fcSttbCaption;
+    sdword	fcSttbCaption;
     ulong	lcbSttbCaption;
-    long	fcSttbAutoCaption;
+    sdword	fcSttbAutoCaption;
     ulong	lcbSttbAutoCaption;
-    long	fcPlcfwkb;
+    sdword	fcPlcfwkb;
     ulong	lcbPlcfwkb;
-    long	fcPlcfspl;
+    sdword	fcPlcfspl;
     ulong	lcbPlcfspl;
-    long	fcPlcftxbxTxt;
+    sdword	fcPlcftxbxTxt;
     ulong	lcbPlcftxbxTxt;
-    long	fcPlcffldTxbx;
+    sdword	fcPlcffldTxbx;
     ulong	lcbPlcffldTxbx;
-    long	fcPlcfhdrtxbxTxt;
+    sdword	fcPlcfhdrtxbxTxt;
     ulong	lcbPlcfhdrtxbxTxt;
-    long	fcPlcffldHdrTxbx;
+    sdword	fcPlcffldHdrTxbx;
     ulong	lcbPlcffldHdrTxbx;
-    long	fcStwUser;
+    sdword	fcStwUser;
     ulong	lcbStwUser;
-    long	fcSttbttmbd;
+    sdword	fcSttbttmbd;
     ulong	cbSttbttmbd;
-    long	fcUnused;
+    sdword	fcUnused;
     ulong	lcbUnused;
 //  FCPGD	rgpgdbkd;
-    long	fcPgdMother;
+    sdword	fcPgdMother;
     ulong	lcbPgdMother;
-    long	fcBkdMother;
+    sdword	fcBkdMother;
     ulong	lcbBkdMother;
-    long	fcPgdFtn;
+    sdword	fcPgdFtn;
     ulong	lcbPgdFtn;
-    long	fcBkdFtn;
+    sdword	fcBkdFtn;
     ulong	lcbBkdFtn;
-    long	fcPgdEdn;
+    sdword	fcPgdEdn;
     ulong	lcbPgdEdn;
-    long	fcBkdEdn;
+    sdword	fcBkdEdn;
     ulong	lcbBkdEdn;
-    long	fcSttbfIntlFld;
+    sdword	fcSttbfIntlFld;
     ulong	lcbSttbfIntlFld;
-    long	fcRouteSlip;
+    sdword	fcRouteSlip;
     ulong	lcbRouteSlip;
-    long	fcSttbSavedBy;
+    sdword	fcSttbSavedBy;
     ulong	lcbSttbSavedBy;
-    long	fcSttbFnm;
+    sdword	fcSttbFnm;
     ulong	lcbSttbFnm;
-    long	fcPlcfLst;
+    sdword	fcPlcfLst;
     ulong	lcbPlcfLst;
-    long	fcPlfLfo;
+    sdword	fcPlfLfo;
     ulong	lcbPlfLfo;
-    long	fcPlcftxbxBkd;
+    sdword	fcPlcftxbxBkd;
     ulong	lcbPlcftxbxBkd;
-    long	fcPlcftxbxHdrBkd;
+    sdword	fcPlcftxbxHdrBkd;
     ulong	lcbPlcftxbxHdrBkd;
-    long	fcDocUndo;
+    sdword	fcDocUndo;
     ulong	lcbDocUndo;
-    long	fcRgbuse;
+    sdword	fcRgbuse;
     ulong	lcbRgbuse;
-    long	fcUsp;
+    sdword	fcUsp;
     ulong	lcbUsp;
-    long	fcUskf;
+    sdword	fcUskf;
     ulong	lcbUskf;
-    long	fcPlcupcRgbuse;
+    sdword	fcPlcupcRgbuse;
     ulong	lcbPlcupcRgbuse;
-    long	fcPlcupcUsp;
+    sdword	fcPlcupcUsp;
     ulong	lcbPlcupcUsp;
-    long	fcSttbGlsyStyle;
+    sdword	fcSttbGlsyStyle;
     ulong	lcbSttbGlsyStyle;
-    long	fcPlgosl;
+    sdword	fcPlgosl;
     ulong	lcbPlgosl;
-    long	fcPlcocx;
+    sdword	fcPlcocx;
     ulong	lcbPlcocx;
-    long	fcPlcfbteLvc;
+    sdword	fcPlcfbteLvc;
     ulong	lcbPlcfbteLvc;
     ulong	dwLowDateTime;
     ulong	dwHighDateTime;
-    long	fcPlcflvc;
+    sdword	fcPlcflvc;
     ulong	lcbPlcflvc;
-    long	fcPlcasumy;
+    sdword	fcPlcasumy;
     ulong	lcbPlcasumy;
-    long	fcPlcfgram;
+    sdword	fcPlcfgram;
     ulong	lcbPlcfgram;
-    long	fcSttbListNames;
+    sdword	fcSttbListNames;
     ulong	lcbSttbListNames;
-    long	fcSttbfUssr;
+    sdword	fcSttbfUssr;
     ulong	lcbSttbfUssr;
 } FIB_RGFCLCB;
+
+#ifdef GEOS_PORT32
+#pragma pack(pop)
+#endif
 
 #endif /* __STRUCTS_H */

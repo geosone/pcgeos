@@ -39,6 +39,15 @@
 #include <resource.h>
 #include <Ansi/stdio.h>
 
+/* The "far" pointers of the 16-bit code (the memory chain, the deref of
+ * a locked block) are flat pointers on Port32: no segment of their own,
+ * so no keyword */
+#ifdef GEOS_PORT32
+#define FJ_FAR
+#else
+#define FJ_FAR far
+#endif
+
 #if PROGRESS_DISPLAY
 #define MIME_MAXBUF 32          /* shouldn't really have to be here... */
 #include <htmlprog.h>
@@ -219,7 +228,7 @@ typedef struct {
 
 typedef struct {
   MemHandle handle;
-  void far * deref;
+  void FJ_FAR * deref;
   int locked;
   int size;
 } LargeMem;
@@ -283,7 +292,7 @@ typedef struct {
 struct fjpeg_decompress_struct {
   int global_state;		/* for checking call sequence validity */
   int decomp_mode;              /* stores decompressor to use */
-  void far * far * memchain;    /* anchor for smalloc memory chain */
+  void FJ_FAR * FJ_FAR * memchain;    /* anchor for smalloc memory chain */
 
   struct {
     const JOCTET * next_input_byte; /* => next byte to read from buffer */
@@ -610,9 +619,9 @@ JDIMENSION _pascal fjpeg_read_scanlines (j_decompress_ptr cinfo,
 					JDIMENSION max_lines);
 void _pascal fjpeg_destroy_decompress (j_decompress_ptr cinfo);
 
-void far * _pascal smalloc (j_decompress_ptr cinfo, size_t size);
+void FJ_FAR * _pascal smalloc (j_decompress_ptr cinfo, size_t size);
 JSAMPARRAY _pascal fjpeg_smallocarr (j_decompress_ptr cinfo, size_t size, int elements);
-void _pascal fjpeg_smfree (j_decompress_ptr cinfo, void far * far * ptr);
+void _pascal fjpeg_smfree (j_decompress_ptr cinfo, void FJ_FAR * FJ_FAR * ptr);
 
 
 #if PROGRESS_DISPLAY

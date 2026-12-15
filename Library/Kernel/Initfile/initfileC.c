@@ -117,9 +117,13 @@ Boolean InitFileReadStringSectionBlock(const char *category, const char *key,
 static Boolean ReadData(const char *cat, const char *key, byte *buffer,
 			word bufSize, MemHandle *block, word *dataSize)
 {
-    word f = 0, body, n;
+    word f = 0, body, n, unused;
     Boolean found;
     byte *data;
+
+    /* (the size is not wanted: 0 as the 16-bit kernel took it) */
+    if (!dataSize)
+	dataSize = &unused;
 
     *dataSize = 0;
     PInitFile();

@@ -1,0 +1,205 @@
+/*
+ * socketMisc.goc -- after socketMisc.asm: the control lock, timeouts, the
+ * receive queues of the sockets, the parameters of the [socket] category.
+ *
+ * The control lock is one binary semaphore (the asm's reader/writer lock
+ * is never held twice by one thread: every flow releases it before a
+ * call into a driver and before every wait, as here).  A socket's
+ * receive queue is a list of the packets (HugeLMem chunks) with the
+ * chunk sizes; the queue's token (GeodeRequestSpace) is not needed, there
+ * is no swapping.  DomainNameToIniCat/DomainNameDone are DBCS only.
+ */
+@include "socketInt.goh"
+
+#define OWNER()		GeodeGetCodeProcessHandle()
+
+void *
+SocketAlloc(word size)
+{
+    return _Malloc(size, OWNER(), 1);
+}
+
+void
+SocketFree(void *p)
+{
+    if (p)
+	_Free(p, OWNER());
+}
+
+/* the domain names compare without regard to case */
+int
+SocketNameCmp(const char *a, const char *b)
+{
+    for (;; a++, b++) {
+	int ca = (unsigned char) *a, cb = (unsigned char) *b;
+
+	if (ca >= 'a' && ca <= 'z')
+	    ca -= 'a' - 'A';
+	if (cb >= 'a' && cb <= 'z')
+	    cb -= 'a' - 'A';
+	if (ca != cb)
+	    return ca - cb;
+	if (!ca)
+	    return 0;
+    }
+}
+
+void
+SocketControlStart(void)
+{
+    ThreadPSem(SG.control);
+}
+
+void
+SocketControlEnd(void)
+{
+    ThreadVSem(SG.control);
+}
+
+/* [socket] driverCloseDelay and sendTimeout (seconds in the ini file) */
+void
+SocketInitParameters(void)
+{
+    word v;
+    dword t;
+
+    if (InitFileReadInteger("socket", "driverCloseDelay", &v))
+	v = DEFAULT_DRIVER_CLOSE_DELAY;
+    t = (dword) v * 60;
+    SG.driverCloseDelay = t > 0xffff ? 0xffff : (word) t;
+    if (InitFileReadInteger("socket", "sendTimeout", &v))
+	v = DEFAULT_SEND_TIMEOUT;
+    t = (dword) v * 60;
+    SG.sendTimeout = t > 0xffff ? 0xffff : (word) t;
+}
+
+/* timeout in ticks; SOCKET_NO_TIMEOUT (-1) waits forever */
+void
+SocketSetupTimeout(SocketTimeout *t, sword timeout)
+{
+    t->forever = (timeout == SOCKET_NO_TIMEOUT);
+    t->deadline = t->forever ? 0 : TimerGetCount() + (word) timeout;
+}
+
+/* P with the time left: SE_NORMAL or SE_TIMED_OUT */
+word
+SocketPTimedSem(SemaphoreHandle sem, SocketTimeout *t)
+{
+    if (!t || t->forever) {
+	ThreadPSem(sem);
+	return SE_NORMAL;
+    } else {
+	sdword left = (sdword) (t->deadline - TimerGetCount());
+
+	if (left <= 0)
+	    return SE_TIMED_OUT;
+	if (left > 0xfffe)
+	    left = 0xfffe;
+	return ThreadPTimedSem(sem, (word) left) ? SE_TIMED_OUT : SE_NORMAL;
+    }
+}
+
+/* ticks left (0xffff: forever), or -1 when over */
+word
+SocketGetTimeout(SocketTimeout *t)
+{
+    sdword left;
+
+    if (!t || t->forever)
+	return 0xffff;
+    left = (sdword) (t->deadline - TimerGetCount());
+    if (left <= 0)
+	return (word) -1;
+    return left > 0xfffe ? 0xfffe : (word) left;
+}
+
+Boolean
+SocketCheckQueue(Sock *s)
+{
+    return s->qhead != NULL;
+}
+
+/*
+ * Queue a packet: its size is added to the socket's queue size and the
+ * space that is left (0 when over) is returned, what the driver gets back
+ * from SCO_RECEIVE_PACKET.  Sockets that are closing discard the packet.
+ */
+dword
+SocketEnqueue(Sock *s, optr pkt, word size)
+{
+    QPacket *q;
+
+    if (s->flags & SF_DISCARD) {
+	HugeLMemFree(pkt);
+	return s->maxQueueSize;
+    }
+    q = SocketAlloc(sizeof(QPacket));
+    if (!q) {
+	HugeLMemFree(pkt);
+	return 0;
+    }
+    q->pkt = pkt;
+    q->size = size;
+    if (s->qtail)
+	s->qtail->next = q;
+    else
+	s->qhead = q;
+    s->qtail = q;
+    s->qcount++;
+    s->curQueueSize += size;
+    return s->maxQueueSize > s->curQueueSize ?
+	s->maxQueueSize - s->curQueueSize : 0;
+}
+
+/* take the first count packets out and free them; their sizes added */
+word
+SocketDequeuePackets(Sock *s, word count)
+{
+    word total = 0;
+
+    while (count-- && s->qhead) {
+	QPacket *q = s->qhead;
+
+	s->qhead = q->next;
+	if (!s->qhead)
+	    s->qtail = NULL;
+	s->qcount--;
+	total += q->size;
+	HugeLMemFree(q->pkt);
+	SocketFree(q);
+    }
+    return total;
+}
+
+Boolean
+SocketAllocQueue(Sock *s)
+{
+    s->qhead = s->qtail = NULL;
+    s->qcount = 0;
+    return FALSE;
+}
+
+void
+SocketFreeQueue(Sock *s)
+{
+    SocketDequeuePackets(s, s->qcount);
+}
+
+/* LCT_CLIENT_EXIT: the sockets of a geode that exits are freed */
+void
+SocketFreeClientSockets(GeodeHandle client)
+{
+    word i;
+
+    SocketControlStart();
+    for (i = 1; i < MAX_SOCKETS; i++) {
+	Sock *s = SG.sockets[i];
+
+	if (s && s->owner == client) {
+	    s->flags |= SF_DISCARD;
+	    WakeUpForClose(s);
+	    SocketFreeLow(s);
+	}
+    }
+    SocketControlEnd();
+}

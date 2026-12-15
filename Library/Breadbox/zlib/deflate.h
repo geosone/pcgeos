@@ -251,7 +251,12 @@ typedef struct def_internal_state {
 } FAR deflate_state;
 
 // Clean typecasting to avoid two different versions of internal_state struct.
+#ifdef GEOS_PORT32
+/* an lvalue (gcc does not take a cast as one) */
+#define STRM_STATE (*(struct def_internal_state **) &(strm->state))
+#else
 #define STRM_STATE ((struct def_internal_state *)(strm->state))
+#endif
 
 /* Output a byte on the stream.
  * IN assertion: there is enough room in pending_buf.

@@ -1,0 +1,350 @@
+/***********************************************************************
+ *
+ * FILE:	uiTimeInputText.goc (uiTimeInputText.asm in C)
+ *
+ * DESCRIPTION:
+ *	TimeInputTextClass: the text object of the time input.  Keyboard
+ *	shortcuts for the time input's increment, decrement and "now", the
+ *	empty-text handling (a string drawn when empty, the controller told
+ *	of the status), the paste size check and the filter that runs what
+ *	the user types through the parser (uiTimeInputParse).  The key
+ *	maps of the date input and selector are here too, with KeyToMsg.
+ *
+ * (Copyright (c) Geoworks 1994 -- All Rights Reserved.)
+ *
+ ***********************************************************************/
+@include <stdapp.goh>
+@include <Objects/gadgets.goh>
+@include <Objects/gCtrlC.goh>
+@include <Objects/gTextC.goh>
+@include <Objects/vTextC.goh>
+@include <Objects/uiInputC.goh>
+#include <Ansi/string.h>
+#include <localize.h>
+#include <input.h>
+#include <vm.h>
+#include <hugearr.h>
+#include <sound.h>
+#include "gadgetsConst.goh"
+#include "gadgetsCommon.h"
+#include "gadgetsTimeParse.h"
+
+@classdecl TimeInputTextClass;
+@classdecl DateInputTextClass;
+
+/***********************************************************************
+ *	the keyboard shortcuts
+ ***********************************************************************/
+
+#define TIT_SHORTCUT(set, ch) \
+    ((KeyboardShortcut) (KS_PHYSICAL | (((set) & 0xf) << 8) | (ch)))
+
+/* up, down and the UI function "time": the physical keys, no modifiers */
+static const KeyboardShortcut titShortCutList[3] = {
+    TIT_SHORTCUT(CS_CONTROL, VC_UP),		/* MSG_TI_TIME_INC */
+    TIT_SHORTCUT(CS_CONTROL, VC_DOWN),		/* MSG_TI_TIME_DEC */
+    TIT_SHORTCUT(CS_UI_FUNCS, UC_TIME)		/* MSG_TIME_INPUT_SET_CURRENT_TIME */
+};
+
+typedef enum {
+    TIT_INC, TIT_DEC, TIT_SET_CURRENT_TIME
+} TitAction;
+
+/*
+ * Sends the message to the time input that owns this text, by a
+ * recorded event that goes up the generic tree to the object of its
+ * class (CallTimeInput).
+ */
+static void
+CallTimeInput(optr oself, TitAction what)
+{
+    EventHandle ev;
+
+    switch (what) {
+    case TIT_INC:
+	ev = @record TimeInputClass::MSG_TI_TIME_INC();
+	break;
+    case TIT_DEC:
+	ev = @record TimeInputClass::MSG_TI_TIME_DEC();
+	break;
+    default:
+	ev = @record TimeInputClass::MSG_TIME_INPUT_SET_CURRENT_TIME();
+	break;
+    }
+    @call oself::MSG_GEN_GUP_CALL_OBJECT_OF_CLASS(ev);
+}
+
+@method TimeInputTextClass, MSG_META_KBD_CHAR
+{
+    word off;
+
+    /* ignore key releases; see if it is a character we're interested in,
+     * with the desired ctrl/shift/whatever key also pressed */
+    if (!((byte) flags & CF_RELEASE)) {
+	off = FlowCheckKbdShortcut((KeyboardShortcut *) titShortCutList, 3,
+				   character, flags, state);
+	if (off != (word) -1) {
+	    CallTimeInput(oself,
+			  (TitAction) (off / sizeof(KeyboardShortcut)));
+	    return;
+	}
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *	the key maps and KeyToMsg
+ ***********************************************************************/
+
+/* the date input: "date" (with the function key stuck), ctrl up, down */
+const KeyAction ditKeymap[3] = {
+    { (CS_UI_FUNCS << 8) | UC_DATE, KeyFuncStick,
+      MSG_DATE_INPUT_SET_CURRENT_DATE },
+    { (CS_CONTROL << 8) | VC_UP,    NULL, MSG_DI_DATE_INC },
+    { (CS_CONTROL << 8) | VC_DOWN,  NULL, MSG_DI_DATE_DEC }
+};
+
+/* the date selector */
+const KeyAction dsKeymap[4] = {
+    { (CS_CONTROL << 8) | VC_NEXT_BUTTON, NULL, MSG_DS_DATE_INC },
+    { (CS_CONTROL << 8) | VC_PREV_BUTTON, NULL, MSG_DS_DATE_DEC },
+    { (CS_CONTROL << 8) | VC_RIGHT,       NULL, MSG_DS_DATE_INC },
+    { (CS_CONTROL << 8) | VC_LEFT,        NULL, MSG_DS_DATE_DEC }
+};
+
+/*
+ * Searches the key map for the character: keeps the toggle states we
+ * care about (shift and function stick), and takes the first action
+ * whose character matches and whose test passes.
+ */
+Boolean
+KeyToMsg(const KeyAction *map, word numActions, word character,
+	 byte shiftState, byte toggleState, word *msg)
+{
+    word i;
+
+    toggleState &= (TS_SHIFTSTICK | TS_FNCTSTICK);
+    for (i = 0; i < numActions; i++) {
+	if (map[i].KA_char != character) {
+	    continue;
+	}
+	if (map[i].KA_handler != NULL) {
+	    /* test via the handler: FALSE if found */
+	    if (map[i].KA_handler(toggleState, shiftState)) {
+		continue;
+	    }
+	} else if (shiftState != 0 || toggleState != 0) {
+	    /* the ShiftState and ToggleState should both be clear */
+	    continue;
+	}
+	*msg = map[i].KA_msg;
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/* TRUE (not found) unless the function key is stuck and no shift is */
+Boolean
+KeyFuncStick(byte toggleState, byte shiftState)
+{
+    toggleState &= TS_FNCTSTICK;
+    if (toggleState != TS_FNCTSTICK) {
+	return TRUE;
+    }
+    return shiftState != 0;
+}
+
+/***********************************************************************
+ *	empty text
+ ***********************************************************************/
+
+/*
+ * The text becomes empty or not empty: if we are to draw the string for
+ * empty, remember it and redraw; then on to the superclass (which goes
+ * to the generic parent).
+ */
+@method TimeInputTextClass, MSG_META_TEXT_EMPTY_STATUS_CHANGED
+{
+    if (pself->TITI_drawNoneIfEmpty) {
+	pself->TITI_notEmpty = hasTextFlag;
+	@call oself::MSG_VIS_INVALIDATE();
+    }
+    @callsuper();
+}
+
+/*
+ * Replacing all of the text from a pointer: not empty if the text has a
+ * length, or is null-terminated and not the empty string; the controller
+ * is told so that it can disable its triggers.
+ */
+@method TimeInputTextClass, MSG_VIS_TEXT_REPLACE_ALL_PTR
+{
+    Boolean notEmpty = TRUE;
+
+    if (textLen == 0 && *text == C_NULL) {
+	notEmpty = FALSE;
+    }
+    pself->TITI_notEmpty = notEmpty;
+    @callsuper();
+    {
+	EventHandle ev = @record TimeInputClass::MSG_META_TEXT_EMPTY_STATUS_CHANGED(
+							oself, notEmpty);
+
+	@call oself::MSG_GEN_GUP_CALL_OBJECT_OF_CLASS(ev);
+    }
+}
+
+/* Draws the string for empty text, where the text would begin. */
+@method TimeInputTextClass, MSG_VIS_DRAW
+{
+    Rectangle	    bounds;
+    MemHandle	    mh;
+    const char	    *str;
+
+    @callsuper();
+    /* the bounds of the object (a hack to place the string) */
+    @call oself::MSG_VIS_GET_BOUNDS(&bounds);
+    pself = (TimeInputTextInstance *) ObjDerefGen(oself);
+    if (!pself->TITI_drawNoneIfEmpty || pself->TITI_notEmpty) {
+	return;
+    }
+    mh = OptrToHandle(pself->TITI_emptyString);
+    MemLock(mh);
+    str = LMemDeref(pself->TITI_emptyString);
+    GrDrawText(gstate, bounds.R_left + 4, bounds.R_top + 8, str, 0);
+    MemUnlock(mh);
+}
+
+/***********************************************************************
+ *	paste
+ ***********************************************************************/
+
+/*
+ * Check the size of a paste: the text there plus the text of the transfer
+ * item less the range replaced must fit the maximum length; if not,
+ * beep and do nothing, else the superclass pastes.
+ */
+@method TimeInputTextClass, MSG_VIS_TEXT_REPLACE_WITH_TEXT_TRANSFER_FORMAT
+{
+    dword		    cur, add, range, after;
+    TextTransferBlockHeader *t;
+    MemHandle		    mh;
+    VMBlockHandle	    array;
+    dword		    from = start, to = end;
+
+    cur = @call oself::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    /* the size of the text to paste, without its null */
+    t = VMLock(file, block, &mh);
+    array = VMCHAIN_GET_VM_BLOCK(t->TTBH_text);
+    add = HugeArrayGetCount(file, array) - 1;
+    VMUnlock(mh);
+    /* the range replaced: the addresses are clamped to the text */
+    if (from > cur) from = cur;
+    if (to > cur) to = cur;
+    range = to > from ? to - from : 0;
+    after = cur + add - range;
+    if (after > 0xffff || after > @call oself::MSG_VIS_TEXT_GET_MAX_LENGTH()) {
+	/* report the error */
+	UserStandardSound(SST_NO_INPUT);
+	return;
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *	the filter
+ ***********************************************************************/
+
+/* the parser's start states by time type, for typing at the end of the
+ * text and for typing in the middle of it */
+static const TimeParseState timeTypeToStartState[3] = {
+    TPS_tmEmpty, TPS_iStart, TPS_oStart
+};
+static const TimeParseState timeTypeToStartStateMiddle[3] = {
+    TPS_tmrStart, TPS_iStart, TPS_oStart
+};
+
+/* the space for the parser's result, DATE_TIME_BUFFER_SIZE chars: TRUE
+ * if there is none */
+static Boolean
+TITInitializeTempStringIfNeeded(optr oself)
+{
+    TimeInputTextInstance *pself = ObjDerefGen(oself);
+    ChunkHandle ch;
+
+    if (pself->TITI_tempString != 0) {
+	return FALSE;
+    }
+    ch = LMemAlloc(OptrToHandle(oself), DATE_TIME_BUFFER_SIZE);
+    pself = ObjDerefGen(oself);
+    pself->TITI_tempString = ch;
+    return ch == 0;
+}
+
+/*
+ * Run what the user typed through the parser.  If the "before" text is a
+ * prefix of the "after" text the user is adding to the end (the strict
+ * state machine), else in the middle (the relaxed one).  A bad string
+ * beeps; a good one that differs from what was typed is queued to
+ * replace the text (and the modified state set by hand, or the GenText
+ * would send no apply).  The text is always "rejected": the replacement
+ * does it.  Returns TRUE to reject.
+ */
+@method TimeInputTextClass, MSG_VIS_TEXT_FILTER_VIA_BEFORE_AFTER
+{
+    MemHandle	mh = OptrToHandle(oself);
+    char	*beforeStr, *afterStr, *result;
+    word	len;
+    TimeParseState state;
+    Boolean	bad;
+    TimeInputType type;
+
+    if (TITInitializeTempStringIfNeeded(oself)) {
+	return TRUE;
+    }
+    pself = ObjDerefGen(oself);
+    beforeStr = LMemDerefHandles(mh, before);
+    afterStr = LMemDerefHandles(mh, after);
+    len = strlen(beforeStr);
+    type = pself->TITI_timeType;
+    state = (strncmp(beforeStr, afterStr, len) == 0)
+	    ? timeTypeToStartState[type] : timeTypeToStartStateMiddle[type];
+    result = LMemDerefHandles(mh, pself->TITI_tempString);
+    bad = TimeInputParseString(result, afterStr, type, pself->TITI_ampmMode,
+			       state);
+    if (bad) {
+	UserStandardSound(SST_NO_INPUT);
+	return TRUE;
+    }
+    /* the parser-expanded string == the "after" text: just accept the
+     * text, it'll look more elegant to the user */
+    if (strcmp(result, afterStr) == 0) {
+	return FALSE;
+    }
+    /* queue up to replace the text with the parser-expanded string */
+    @send,forceQueue oself::MSG_VIS_TEXT_REPLACE_ALL_OPTR(
+		ConstructOptr(mh, pself->TITI_tempString), 0);
+    @send,forceQueue oself::MSG_GEN_TEXT_SET_MODIFIED_STATE(TRUE);
+    return TRUE;
+}
+
+/***********************************************************************
+ *	instance data
+ ***********************************************************************/
+
+@method TimeInputTextClass, MSG_TIME_INPUT_TEXT_SET_TIME_TYPE
+{
+    pself->TITI_timeType = timeType;
+}
+
+/* Name says it all: the empty string is drawn when the text is empty. */
+@method TimeInputTextClass, MSG_TIME_INPUT_TEXT_DISPLAY_STRING_WHEN_EMPTY
+{
+    pself->TITI_drawNoneIfEmpty = TRUE;
+    pself->TITI_emptyString = string;
+}
+
+@method TimeInputTextClass, MSG_TIME_INPUT_TEXT_SET_AMPM_MODE
+{
+    pself->TITI_ampmMode = ampmMode;
+}

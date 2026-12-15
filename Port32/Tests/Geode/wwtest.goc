@@ -1,0 +1,155 @@
+/*
+ * wwtest.goc -- the application of the app.wwtest test (Port32/Tests/
+ * Appl/test_apps.c): the Word 8 translation library (winword8.geo, on
+ * wfwlib and sstor) reading a Word 97 document (wwdata.h, made with
+ * LibreOffice) into a text transfer item.  The process writes the
+ * document to a file, loads the library as impex does, asks it for the
+ * format of the file (and of a file that is no Word document), imports
+ * it into a transfer VM file and reads the text of the item back.  A
+ * wrong answer is a fatal error (the test fails).
+ */
+@include <stdapp.goh>
+@include <impex.goh>
+#include <library.h>
+#include <xlatLib.h>
+#include <Ansi/string.h>
+#include "wwdata.h"
+
+@class WWTProcessClass, GenProcessClass;
+@endc
+@classdecl WWTProcessClass, neverSaved;
+
+@start AppResource;
+@object GenApplicationClass WwtApp = {
+    GI_visMoniker = "Word 8 Test";
+    GI_comp = @WwtPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @WwtPrimary;
+}
+@object GenPrimaryClass WwtPrimary = {
+    HINT_SIZE_WINDOW_AS_DESIRED;
+}
+@end AppResource;
+
+/* the text of the transfer item, up to 255 characters */
+static char wwText[256];
+
+static void
+WWReadText(VMFileHandle vf, VMBlockHandle header)
+{
+    TextTransferBlockHeader *ttbh;
+    VMBlockHandle text;
+    MemHandle mh;
+    dword count, pos = 0;
+    word n, size, out = 0;
+    void *el;
+
+    ttbh = VMLock(vf, header, &mh);
+    text = VMCHAIN_GET_VM_BLOCK(ttbh->TTBH_text);
+    VMUnlock(mh);
+    count = HugeArrayGetCount(vf, text);
+    while (pos < count && out < sizeof(wwText) - 1) {
+	n = HAL_COUNT(HugeArrayLock(vf, text, pos, &el, &size));
+	if (!n)
+	    break;
+	if (n > sizeof(wwText) - 1 - out)
+	    n = sizeof(wwText) - 1 - out;
+	memcpy(wwText + out, el, n);
+	HugeArrayUnlock(el);
+	out += n;
+	pos += n;
+    }
+    wwText[out] = 0;
+}
+
+@method WWTProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    TransError (*getFormat)(FileHandle, word *);
+    TransError (*import)(ImportFrame *, TransImportResult *);
+    GeodeLoadError e;
+    GeodeHandle lib;
+    FileHandle fh;
+    VMFileHandle vf;
+    ImportFrame frame;
+    TransImportResult result;
+    word format;
+    char junk[600];
+
+    @callsuper();
+
+    /* the document, as a file of the document directory */
+    FilePushDir();
+    FileSetStandardPath(SP_DOCUMENT);
+    fh = FileCreate("wwtest.doc", FCF_NATIVE | FILE_CREATE_TRUNCATE |
+		    FILE_ACCESS_RW | FILE_DENY_W, 0);
+    if (!fh || FileWrite(fh, wfw_doc, sizeof(wfw_doc), FALSE) !=
+	sizeof(wfw_doc))
+	CFatalError(1);
+    FileClose(fh, FALSE);
+    fh = FileOpen("wwtest.doc", FILE_ACCESS_R | FILE_DENY_W);
+    if (!fh)
+	CFatalError(2);
+
+    FileSetStandardPath(SP_IMPORT_EXPORT_DRIVERS);
+    lib = GeodeUseLibraryPermName("winword8", XLATLIB_PROTO_MAJOR,
+				  XLATLIB_PROTO_MINOR, &e);
+    FilePopDir();
+    if (!lib)
+	CFatalError(3);
+    getFormat = (TransError (*)(FileHandle, word *))
+	ProcGetLibraryEntry(lib, TR_GET_FORMAT);
+    import = (TransError (*)(ImportFrame *, TransImportResult *))
+	ProcGetLibraryEntry(lib, TR_IMPORT);
+
+    /* the format: the Word 8 format, number 0 */
+    format = 99;
+    if ((*getFormat)(fh, &format) != TE_NO_ERROR || format != 0)
+	CFatalError(4);
+
+    /* the import */
+    FilePushDir();
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    vf = VMOpen("wwtransf.vm", VMAF_FORCE_READ_WRITE | VMAF_FORCE_DENY_WRITE,
+		VMO_CREATE_TRUNCATE, 0);
+    FilePopDir();
+    if (!vf)
+	CFatalError(5);
+    memset(&frame, 0, sizeof(frame));
+    frame.IF_formatNumber = 0;
+    frame.IF_sourceFile = fh;
+    frame.IF_transferVMFile = vf;
+    memset(&result, 0, sizeof(result));
+    {
+	TransError te = (*import)(&frame, &result);
+
+	if (te != TE_NO_ERROR)
+	    CFatalError(6);
+    }
+    if (result.TIR_clipboardFormat != CIF_TEXT || !result.TIR_transferVMChain)
+	CFatalError(7);
+    WWReadText(vf, VMCHAIN_GET_VM_BLOCK(result.TIR_transferVMChain));
+    /* the paragraphs, their formatting is the text object's; the
+     * numbered list as the library makes it (number, tab) */
+    if (strcmp(wwText, "Hello Word World\rBold text and italic text.\r"
+	       "Centered line\r1.\tFirst item\r2.\tSecond item\r") != 0)
+	CFatalError(8);
+    VMClose(vf, FALSE);
+    FileClose(fh, FALSE);
+
+    /* a file that is no Word document: no format, not an error that
+     * stops the library */
+    FilePushDir();
+    FileSetStandardPath(SP_DOCUMENT);
+    fh = FileCreate("wwjunk.doc", FCF_NATIVE | FILE_CREATE_TRUNCATE |
+		    FILE_ACCESS_RW | FILE_DENY_W, 0);
+    memset(junk, 'x', sizeof(junk));
+    FileWrite(fh, junk, sizeof(junk), FALSE);
+    FileClose(fh, FALSE);
+    fh = FileOpen("wwjunk.doc", FILE_ACCESS_R | FILE_DENY_W);
+    FilePopDir();
+    format = 99;
+    if ((*getFormat)(fh, &format) == TE_NO_ERROR && format == 0)
+	CFatalError(9);
+    FileClose(fh, FALSE);
+
+    GeodeFreeLibrary(lib);
+}

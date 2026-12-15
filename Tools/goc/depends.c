@@ -380,6 +380,22 @@ FindFile(char *file,Boolean searchCurrentDirFirst, FILE **resultFile)
     char        *cp;
     int	    	i;
     FILE	*f = NULL;
+    char	fixed[1024];
+
+#if PATHNAME_SLASH == '/'
+    /* a backslash in the name of an @included file is a directory
+     * separator, as it is for the goc of the DOS and Windows hosts: the
+     * sources of the 16-bit build are full of them (Port32) */
+    if (strchr(file, '\\') && strlen(file) < sizeof(fixed)) {
+	char *p;
+
+	strcpy(fixed, file);
+	for (p = fixed; *p; p++)
+	    if (*p == '\\')
+		*p = '/';
+	file = fixed;
+    }
+#endif
 
     if(searchCurrentDirFirst && allowCurrentDirSearch){
 	strcpy(name,curFile->name);     /* get the file we're in now */

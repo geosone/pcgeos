@@ -23,7 +23,22 @@
 #define DEBUG 1
 
 #ifdef DEBUG
+#ifdef GEOS_PORT32
+/* Port32: photopc.c's own debug printf (to a log file) must not take the
+ * name of the host's libc printf, which a DXE3 cannot export */
+void eph_debugprintf(const char *format, ...);
+#define printf eph_debugprintf
+/* ... nor can the other generic names it defines: the libc's strerror, the
+ * crt's init */
+#define strerror eph_strerror
+#define init eph_init
+#define running eph_running
+#define storing eph_storing
+#define CLOSE eph_CLOSE
+#define WRITE eph_WRITE
+#else
 void printf(const char *format, ...);
+#endif
 #define EPH_ERROR  1
 #endif
 

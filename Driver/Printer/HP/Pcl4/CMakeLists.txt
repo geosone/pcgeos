@@ -35,3 +35,5 @@ geos_dotmatrix_driver(pcl4 GP pcl432.gp REV pcl4.rev
     Color/colorSetNextMono.c Color/colorSetFirstMono.c
     Color/colorGetFormat.c Color/colorSetNone.c
   SOURCES pcl4ControlCodes.c pcl4Tables.c)
+add_subdirectory(Zoomer)
+add_subdirectory(JEDI)

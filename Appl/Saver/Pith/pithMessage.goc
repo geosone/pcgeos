@@ -1,0 +1,190 @@
+/***********************************************************************
+ * pithMessage.goc -- the message file of the Pith & Moan screen saver in
+ * C, beside pithMessage.asm: USERDATA\GAME\MESSAGES.TXT read (at most
+ * 32767 bytes) and cut into messages, each a null-terminated chunk of a
+ * new LMem block; the messages are separated by blank lines and lines
+ * starting with '#' are comments.  (As in the asm: a character read as
+ * the very last one of the file is lost.)
+ ***********************************************************************/
+@include "pithInt.goh"
+#include <file.h>
+#include <localize.h>
+#include <lmem.h>
+#include <string.h>
+
+#define PITH_DEFAULT_CHUNK_SIZE	80
+
+/* what is left of the file */
+typedef struct {
+    const byte	*PS_ptr;
+    word	PS_left;
+} PithSource;
+
+/* PithMessageBlock: the block of the messages and the chunk handle of
+ * each message (a block of words) of the saver running */
+static MemHandle pithIndex;
+
+/* GetMessageChar: the next character: control characters other than CR
+ * and TAB skipped, the others from DOS to GEOS ('_' if there is none).
+ * FALSE when nothing is left (also when that was the last one). */
+static Boolean GetMessageChar(PithSource *s, word *ch)
+{
+    while (s->PS_left) {
+	byte c = *s->PS_ptr++;
+
+	s->PS_left--;
+	if (c == C_CR || c == C_TAB || c >= ' ') {
+	    *ch = (word) LocalDosToGeosChar(c, '_');
+	    return s->PS_left != 0;
+	}
+    }
+    return FALSE;
+}
+
+/* SkipBlankLines: the blank and comment lines skipped, the first
+ * character of the next message put back; FALSE at the end */
+static Boolean SkipBlankLines(PithSource *s)
+{
+    word ch;
+
+    for (;;) {
+	if (!GetMessageChar(s, &ch))
+	    return FALSE;
+	if (ch == C_CR)
+	    continue;
+	if (ch == PITH_MESSAGE_COMMENT_CHAR) {
+	    do {
+		if (!GetMessageChar(s, &ch))
+		    return FALSE;
+	    } while (ch != C_CR);
+	    continue;
+	}
+	s->PS_ptr--;		/* (the char converted may be another; the */
+	s->PS_left++;		/*  source byte is the one put back)      */
+	return TRUE;
+    }
+}
+
+/* ReadMessageFile: the file's bytes (a block, locked), or NullHandle */
+static MemHandle ReadMessageFile(word *size)
+{
+    FileHandle fh;
+    dword fsize;
+    MemHandle blk;
+    word n;
+    byte *buf;
+
+    if (!FileSetCurrentPath(SP_USER_DATA, PITH_MESSAGE_DIRECTORY))
+	return NullHandle;
+    fh = FileOpen(PITH_MESSAGE_FILE, FILE_ACCESS_R | FILE_DENY_NONE);
+    if (!fh)
+	return NullHandle;
+    fsize = FileSize(fh);
+    n = (fsize > PITH_MESSAGE_MAX_FILE_SIZE) ? PITH_MESSAGE_MAX_FILE_SIZE
+					     : (word) fsize;
+    blk = MemAlloc(n + 1, HF_DYNAMIC, HAF_LOCK);
+    if (!blk) {
+	FileClose(fh, FALSE);
+	return NullHandle;
+    }
+    buf = MemDeref(blk);
+    buf[n] = 0;
+    if (FileRead(fh, buf, n, FALSE) == (word) -1) {
+	FileClose(fh, FALSE);
+	MemFree(blk);
+	return NullHandle;
+    }
+    FileClose(fh, FALSE);
+    *size = n;
+    return blk;
+}
+
+/*
+ * PithInitMessages: the messages of the file in a new LMem block; returns
+ * its handle (unlocked) and the number of messages, or NullHandle and 0.
+ */
+MemHandle PithInitMessages(word *numMessages)
+{
+    MemHandle src, dst;
+    word size, count = 0;
+    PithSource s;
+    word ch, prev, written, chunkSize;
+    ChunkHandle cur;
+    byte *text;
+    word maxMessages;
+
+    *numMessages = 0;
+    src = ReadMessageFile(&size);
+    if (!src)
+	return NullHandle;
+    /* (a message has at least one byte and a separator: size/2 + 1) */
+    maxMessages = (word) (size / 2 + 1);
+    pithIndex = MemAlloc(maxMessages * sizeof(word), HF_DYNAMIC, 0);
+    dst = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+    if (!pithIndex || !dst) {
+	if (pithIndex)
+	    MemFree(pithIndex);
+	if (dst)
+	    MemFree(dst);
+	pithIndex = NullHandle;
+	MemFree(src);
+	return NullHandle;
+    }
+    s.PS_ptr = MemDeref(src);
+    s.PS_left = size;
+    MemLock(dst);
+    {
+	word *index = MemLock(pithIndex);
+
+	while (SkipBlankLines(&s)) {
+	    cur = LMemAlloc(dst, PITH_DEFAULT_CHUNK_SIZE);
+	    chunkSize = PITH_DEFAULT_CHUNK_SIZE;
+	    written = 0;
+	    prev = 0;
+	    for (;;) {
+		if (written >= chunkSize) {
+		    chunkSize += PITH_DEFAULT_CHUNK_SIZE;
+		    LMemReAlloc(ConstructOptr(dst, cur), chunkSize);
+		}
+		if (!GetMessageChar(&s, &ch))
+		    break;
+		if (ch == C_CR && prev == C_CR)
+		    break;
+		text = LMemDeref(ConstructOptr(dst, cur));
+		text[written++] = (byte) ch;
+		prev = ch;
+	    }
+	    LMemReAlloc(ConstructOptr(dst, cur), written);
+	    if (written) {
+		text = LMemDeref(ConstructOptr(dst, cur));
+		text[written - 1] = 0;
+	    }
+	    index[count++] = cur;
+	}
+	MemUnlock(pithIndex);
+    }
+    MemUnlock(dst);
+    MemFree(src);
+    *numMessages = count;
+    return dst;
+}
+
+/* PithMessageChunk: the chunk of message n of the block */
+ChunkHandle PithMessageChunk(word n)
+{
+    word *index = MemLock(pithIndex);
+    ChunkHandle ch = index[n];
+
+    MemUnlock(pithIndex);
+    return ch;
+}
+
+/* PithFreeMessages: the block of the messages and the index freed */
+void PithFreeMessages(MemHandle blk)
+{
+    if (blk)
+	MemFree(blk);
+    if (pithIndex)
+	MemFree(pithIndex);
+    pithIndex = NullHandle;
+}

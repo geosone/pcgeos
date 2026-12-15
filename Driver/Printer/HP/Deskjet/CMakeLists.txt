@@ -23,3 +23,5 @@ geos_dotmatrix_driver(deskjet GP deskjet32.gp REV deskjet.rev
     Graphics/graphicsCommon.c Graphics/graphicsPrintSwathPCL.c
     Graphics/graphicsPCLTIFF.c
   SOURCES deskjetControlCodes.c)
+add_subdirectory(Zoomer)
+add_subdirectory(JEDI)

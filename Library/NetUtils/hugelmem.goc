@@ -1,0 +1,377 @@
+/*
+ * hugelmem.goc -- after hugelmem.asm: HugeLMem, chunks from a set of LMem
+ * blocks that can be handed to other threads (packets of the network
+ * drivers).  The map (a block of the library) has the table of the data
+ * blocks; allocating locks a block with MemPLock and leaves it locked for
+ * the caller.  The C entries are in hugelmemC.goc; the asm's EC checks
+ * and lock records (hugelmemEC.asm) are not ported.
+ */
+#include "hugelmemInt.h"
+#include <geode.h>
+#include <timer.h>
+#include <chunkarr.h>
+#include <stddef.h>
+
+#define OWNER()		GeodeGetCodeProcessHandle()
+
+HugeLMemHandle _pascal
+HugeLMemCreate(word maxBlocks, word minSize, word maxSize)
+{
+    MemHandle map, dyn;
+    HugeLMemMap *m;
+    ChunkHandle arr;
+
+    if (!maxBlocks)
+	maxBlocks = DEFAULT_MAX_BLOCK_NUMBER;
+    map = MemAllocSetOwner(OWNER(),
+			   offsetof(HugeLMemMap, HLMM_blockTable) +
+			   maxBlocks * sizeof(HugeLMemBlockEntry),
+			   HF_SHARABLE | HF_SWAPABLE,
+			   HAF_ZERO_INIT | HAF_LOCK);
+    if (!map)
+	return 0;
+    m = MemDeref(map);
+    m->HLMM_handle = map;
+    m->HLMM_maxNumBlock = maxBlocks;
+    m->HLMM_minOptimalSize = minSize;
+    m->HLMM_maxOptimalSize = maxSize;
+    dyn = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+    if (!dyn) {
+	MemFree(map);
+	return 0;
+    }
+    MemModifyFlags(dyn, HF_SHARABLE, 0);
+    HandleModifyOwner(dyn, OWNER());
+    m->HLMM_dynamicStorage = dyn;
+    MemLock(dyn);
+    arr = ChunkArrayCreate(dyn, sizeof(FreeSpaceCallbackStruct), 0, 0);
+    MemUnlock(dyn);
+    if (!arr) {
+	MemFree(dyn);
+	MemFree(map);
+	return 0;
+    }
+    m->HLMM_callbackArray = arr;
+    MemUnlock(map);
+    return map;
+}
+
+static Boolean
+DestroyCommon(HugeLMemHandle h, Boolean check)
+{
+    HugeLMemMap *m = MemPLock(h);
+    word i;
+
+    if (check && (m->HLMM_chunkCount > 0 || m->HLMM_blockSem)) {
+	m->HLMM_status |= HLMS_DESTROYED;
+	if (m->HLMM_blockSem)
+	    ThreadVSem(m->HLMM_blockSem);
+	MemUnlockV(h);
+	return TRUE;
+    }
+    for (i = 0; i < m->HLMM_maxNumBlock; i++)
+	if (m->HLMM_blockTable[i].HLMBE_block)
+	    MemFree(m->HLMM_blockTable[i].HLMBE_block);
+    if (m->HLMM_blockSem)
+	ThreadFreeSem(m->HLMM_blockSem);
+    MemFree(m->HLMM_dynamicStorage);
+    MemFree(h);
+    return FALSE;
+}
+
+void _pascal
+HugeLMemForceDestroy(HugeLMemHandle h)
+{
+    (void) DestroyCommon(h, FALSE);
+}
+
+Boolean _pascal
+HugeLMemDestroy(HugeLMemHandle h)
+{
+    return DestroyCommon(h, TRUE);
+}
+
+/* the callbacks of those who wait for free space, called once */
+static Boolean
+CallbackCallback(void *element, void *enumData)
+{
+    FreeSpaceCallbackStruct *f = element;
+
+    (void) enumData;
+    f->FSCS_callback(f->FSCS_arg1);
+    return FALSE;
+}
+
+static void
+FreeSpaceAvailable(HugeLMemMap *m)
+{
+    MemHandle dyn = m->HLMM_dynamicStorage;
+    optr arr = ConstructOptr(dyn, m->HLMM_callbackArray);
+
+    MemLockExcl(dyn);
+    ChunkArrayEnum(arr, NULL, CallbackCallback);
+    ChunkArrayZero(arr);
+    MemUnlockShared(dyn);
+}
+
+void _pascal
+HugeLMemWaitFreeSpace(HugeLMemHandle h, void (*callback)(word arg), word arg)
+{
+    HugeLMemMap *m = MemPLock(h);
+    MemHandle dyn = m->HLMM_dynamicStorage;
+    optr arr = ConstructOptr(dyn, m->HLMM_callbackArray);
+    FreeSpaceCallbackStruct *f;
+
+    MemLock(dyn);
+    f = ChunkArrayAppend(arr, sizeof(*f));
+    if (f) {
+	f->FSCS_callback = callback;
+	f->FSCS_arg1 = arg;
+    }
+    MemUnlock(dyn);
+    MemUnlockV(h);
+}
+
+/*
+ * ChooseBufferBlock: the entry of a block the chunk can go in (a new one
+ * made if the entry has none), NULL if there is none.  A block that is
+ * locked by someone is passed over.
+ */
+static HugeLMemBlockEntry *
+ChooseBufferBlock(HugeLMemMap *m, word size)
+{
+    word i, n = m->HLMM_maxNumBlock;
+    Boolean oversized = size >= m->HLMM_maxOptimalSize;
+
+    for (i = 0; i < n; i++) {
+	HugeLMemBlockEntry *e = &m->HLMM_blockTable[i];
+	Boolean found;
+
+	if (oversized)
+	    found = !e->HLMBE_numChunks;
+	else
+	    found = !e->HLMBE_block ||
+		    (word) (e->HLMBE_blockSize + size) <= m->HLMM_maxOptimalSize;
+	if (!found)
+	    continue;
+	if (!e->HLMBE_block) {
+	    MemHandle bh = MemAllocLMem(LMEM_TYPE_GENERAL,
+					sizeof(HugeLMemDataBlockHeader));
+	    HugeLMemDataBlockHeader *hdr;
+
+	    if (!bh)
+		return NULL;
+	    e->HLMBE_block = bh;
+	    MemModifyFlags(bh, HF_SHARABLE, 0);
+	    HandleModifyOwner(bh, OWNER());
+	    m->HLMM_numAllocatedBlock++;
+	    m->HLMM_numEmptyBlock++;
+	    hdr = MemLock(bh);
+	    hdr->HLMDBH_hugelmem = m->HLMM_handle;
+	    MemUnlock(bh);
+	    return e;
+	}
+	if (MGI_LOCK_COUNT(MemGetInfo(e->HLMBE_block,
+				      MGIT_FLAGS_AND_LOCK_COUNT)))
+	    continue;
+	return e;
+    }
+    return NULL;
+}
+
+Boolean _pascal
+HugeLMemAllocLock(HugeLMemHandle h, word chunkSize, word timeout,
+		  optr *newBuffer)
+{
+    HugeLMemMap *m = MemPLock(h);
+    word currentTime = 0;
+
+    if (m->HLMM_status & HLMS_DESTROYED) {
+	MemUnlockV(h);
+	return TRUE;
+    }
+    for (;;) {			/* chooseNewBufferBlock */
+	HugeLMemBlockEntry *e = ChooseBufferBlock(m, chunkSize);
+
+	if (e) {
+	    MemHandle bh = e->HLMBE_block;
+	    ChunkHandle ch;
+
+	    MemPLock(bh);
+	    if (MGI_LOCK_COUNT(MemGetInfo(bh, MGIT_FLAGS_AND_LOCK_COUNT)) !=
+		1) {
+		MemUnlockV(bh);
+		continue;
+	    }
+	    ch = LMemAlloc(bh, chunkSize);
+	    HandleV(bh);
+	    if (ch) {
+		if (!e->HLMBE_numChunks)
+		    m->HLMM_numEmptyBlock--;
+		e->HLMBE_numChunks++;
+		m->HLMM_chunkCount++;
+		e->HLMBE_blockSize += chunkSize;
+		MemUnlockV(h);
+		*newBuffer = ConstructOptr(bh, ch);
+		return FALSE;
+	    }
+	    MemUnlock(bh);
+	}
+	/* waitForFree */
+	currentTime = TimerGetCount();
+	for (;;) {		/* waitMore */
+	    SemaphoreHandle sem = m->HLMM_blockSem;
+	    SemaphoreError r;
+	    Boolean timedOut;
+
+	    if (!sem) {
+		sem = ThreadAllocSem(0);
+		m->HLMM_blockSem = sem;
+		HandleModifyOwner(sem, OWNER());
+	    }
+	    m->HLMM_waiters++;
+	    MemUnlockV(h);
+	    r = ThreadPTimedSem(sem, timeout);
+	    m = MemPLock(h);
+	    m->HLMM_waiters--;
+	    timedOut = r == SE_TIMEOUT;
+	    if (!m->HLMM_waiters) {
+		SemaphoreHandle s = m->HLMM_blockSem;
+
+		m->HLMM_blockSem = 0;
+		ThreadFreeSem(s);
+		if (m->HLMM_status & HLMS_DESTROYED) {
+		    if (m->HLMM_chunkCount) {
+			MemUnlockV(h);
+			return TRUE;
+		    }
+		    MemUnlockV(h);
+		    HugeLMemDestroy(h);
+		    return TRUE;
+		}
+	    } else {
+		if (!(m->HLMM_status & HLMS_DESTROYED) && timedOut)
+		    goto timedOut;
+		ThreadVSem(sem);
+		if (m->HLMM_status & HLMS_DESTROYED) {
+		    MemUnlockV(h);
+		    return TRUE;
+		}
+	    }
+	    if (timedOut)
+		goto timedOut;
+	    if (timeout != FOREVER_WAIT)
+		timeout = (word) (timeout - (word) (TimerGetCount() -
+						    currentTime));
+	    break;		/* chooseNewBufferBlock */
+timedOut:
+	    if (timeout == FOREVER_WAIT)
+		continue;
+	    MemUnlockV(h);
+	    return TRUE;
+	}
+    }
+}
+
+Boolean _pascal
+HugeLMemReAlloc(optr chunk, word size)
+{
+    MemHandle bh = OptrToHandle(chunk);
+    HugeLMemDataBlockHeader *hdr = MemLock(bh);
+    MemHandle h = hdr->HLMDBH_hugelmem;
+    HugeLMemMap *m = MemPLock(h);
+    word i, old = LMemGetChunkSize(chunk);
+
+    MemUnlock(bh);
+    for (i = 0; i < m->HLMM_maxNumBlock; i++)
+	if (m->HLMM_blockTable[i].HLMBE_block == bh)
+	    break;
+    if (i < m->HLMM_maxNumBlock && size <= old) {	/* (only smaller) */
+	MemLock(bh);
+	LMemReAlloc(chunk, size);
+	MemUnlock(bh);
+	m->HLMM_blockTable[i].HLMBE_blockSize -= (word) (old - size);
+    }
+    MemUnlockV(h);
+    return FALSE;
+}
+
+/* DeallocateHalfOfEmptyBlocks: half of the empty blocks back to the heap,
+ * and those who wait for free space told */
+static void
+DeallocateHalfOfEmptyBlocks(HugeLMemMap *m)
+{
+    word cx = m->HLMM_numEmptyBlock >> 1, i, left = cx;
+
+    for (i = 0; i < m->HLMM_maxNumBlock && left; i++) {
+	HugeLMemBlockEntry *e = &m->HLMM_blockTable[i];
+
+	if (!e->HLMBE_numChunks && e->HLMBE_block) {
+	    MemFree(e->HLMBE_block);
+	    e->HLMBE_block = 0;
+	    left--;
+	}
+    }
+    m->HLMM_numEmptyBlock -= cx;
+    m->HLMM_numAllocatedBlock -= cx;
+    FreeSpaceAvailable(m);
+}
+
+Boolean _pascal
+HugeLMemFree(optr chunk)
+{
+    MemHandle bh = OptrToHandle(chunk), h;
+    HugeLMemDataBlockHeader *hdr = MemPLock(bh);
+    HugeLMemMap *m;
+    HugeLMemBlockEntry *e = NULL;
+    word i, size;
+
+    h = hdr->HLMDBH_hugelmem;
+    MemUnlockV(bh);
+    m = MemPLock(h);
+    for (i = 0; i < m->HLMM_maxNumBlock; i++)
+	if (m->HLMM_blockTable[i].HLMBE_block == bh) {
+	    e = &m->HLMM_blockTable[i];
+	    break;
+	}
+    if (!e) {
+	MemUnlockV(h);
+	return TRUE;
+    }
+    MemPLock(bh);
+    size = LMemGetChunkSize(chunk);
+    LMemFree(chunk);
+    e->HLMBE_numChunks--;
+    m->HLMM_chunkCount--;
+    e->HLMBE_blockSize -= size;
+    MemUnlockV(bh);
+    if (!e->HLMBE_numChunks)
+	m->HLMM_numEmptyBlock++;
+    if ((word) (m->HLMM_numAllocatedBlock >> 1) < m->HLMM_numEmptyBlock)
+	DeallocateHalfOfEmptyBlocks(m);
+    if (m->HLMM_blockSem)
+	ThreadVSem(m->HLMM_blockSem);
+    MemUnlockV(h);
+    m = MemPLock(h);
+    if ((m->HLMM_status & HLMS_DESTROYED) && !m->HLMM_chunkCount) {
+	MemUnlockV(h);
+	(void) HugeLMemDestroy(h);
+    } else
+	MemUnlockV(h);
+    return FALSE;
+}
+
+void * _pascal
+HugeLMemLock(MemHandle block)
+{
+    void *p = MemPLock(block);
+
+    HandleV(block);
+    return p;
+}
+
+void _pascal
+HugeLMemUnlock(MemHandle block)
+{
+    MemUnlock(block);
+}

@@ -8,6 +8,8 @@
  *
  * Before including: XLAT (the library's name, an identifier), XLAT_TOP (the
  * name of the test's directory) and XLAT_VM (the name of its VM file).
+ * Optionally XLAT_EXTRA_LIB: a library of its own to put in SYSTEM (an
+ * identifier, as XLAT).
  */
 #define _GNU_SOURCE
 #include <geos.h>
@@ -40,6 +42,41 @@ extern const unsigned char vidmem_geode[], dib_geode[], impex_geode[],
 extern const unsigned long vidmem_geode_size, dib_geode_size,
     impex_geode_size, ui_geode_size, ansic_geode_size, math_geode_size,
     XLAT_CAT(XLAT, _geode_size);
+#ifdef XLAT_EXTRA_LIB
+/* a library the one under test uses (the jpeg library of jpeg.geo) */
+extern const unsigned char XLAT_CAT(XLAT_EXTRA_LIB, _geode)[];
+extern const unsigned long XLAT_CAT(XLAT_EXTRA_LIB, _geode_size);
+#endif
+#ifdef XLAT_EXTRA_LIB2
+/* and a second one (pnglib: zlib and extgraph) */
+extern const unsigned char XLAT_CAT(XLAT_EXTRA_LIB2, _geode)[];
+extern const unsigned long XLAT_CAT(XLAT_EXTRA_LIB2, _geode_size);
+#endif
+#ifdef XLAT_EXTRA_LIB3
+/* and a third (png: pnglib, zlib and extgraph) */
+extern const unsigned char XLAT_CAT(XLAT_EXTRA_LIB3, _geode)[];
+extern const unsigned long XLAT_CAT(XLAT_EXTRA_LIB3, _geode_size);
+#endif
+#ifdef XLAT_EXTRA_LIB4
+extern const unsigned char XLAT_CAT(XLAT_EXTRA_LIB4, _geode)[];
+extern const unsigned long XLAT_CAT(XLAT_EXTRA_LIB4, _geode_size);
+#endif
+#ifdef XLAT_EXTRA_LIB5
+extern const unsigned char XLAT_CAT(XLAT_EXTRA_LIB5, _geode)[];
+extern const unsigned long XLAT_CAT(XLAT_EXTRA_LIB5, _geode_size);
+#endif
+#ifdef XLAT_EXTRA_LIB6
+extern const unsigned char XLAT_CAT(XLAT_EXTRA_LIB6, _geode)[];
+extern const unsigned long XLAT_CAT(XLAT_EXTRA_LIB6, _geode_size);
+#endif
+#ifdef XLAT_EXTRA_LIB7
+extern const unsigned char XLAT_CAT(XLAT_EXTRA_LIB7, _geode)[];
+extern const unsigned long XLAT_CAT(XLAT_EXTRA_LIB7, _geode_size);
+#endif
+#ifdef XLAT_EXTRA_LIB8
+extern const unsigned char XLAT_CAT(XLAT_EXTRA_LIB8, _geode)[];
+extern const unsigned long XLAT_CAT(XLAT_EXTRA_LIB8, _geode_size);
+#endif
 
 static int fails;
 #define CHECK(c) \
@@ -384,6 +421,46 @@ static int XlatBoot(char **argv)
     Put("SYSTEM/math.geo", math_geode, math_geode_size);
     Put("SYSTEM/impex.geo", impex_geode, impex_geode_size);
     Put("SYSTEM/dib.geo", dib_geode, dib_geode_size);
+#ifdef XLAT_EXTRA_LIB
+    Put("SYSTEM/" XLAT_STR(XLAT_EXTRA_LIB) ".geo",
+	XLAT_CAT(XLAT_EXTRA_LIB, _geode),
+	XLAT_CAT(XLAT_EXTRA_LIB, _geode_size));
+#endif
+#ifdef XLAT_EXTRA_LIB2
+    Put("SYSTEM/" XLAT_STR(XLAT_EXTRA_LIB2) ".geo",
+	XLAT_CAT(XLAT_EXTRA_LIB2, _geode),
+	XLAT_CAT(XLAT_EXTRA_LIB2, _geode_size));
+#endif
+#ifdef XLAT_EXTRA_LIB3
+    Put("SYSTEM/" XLAT_STR(XLAT_EXTRA_LIB3) ".geo",
+	XLAT_CAT(XLAT_EXTRA_LIB3, _geode),
+	XLAT_CAT(XLAT_EXTRA_LIB3, _geode_size));
+#endif
+#ifdef XLAT_EXTRA_LIB4
+    Put("SYSTEM/" XLAT_STR(XLAT_EXTRA_LIB4) ".geo",
+	XLAT_CAT(XLAT_EXTRA_LIB4, _geode),
+	XLAT_CAT(XLAT_EXTRA_LIB4, _geode_size));
+#endif
+#ifdef XLAT_EXTRA_LIB5
+    Put("SYSTEM/" XLAT_STR(XLAT_EXTRA_LIB5) ".geo",
+	XLAT_CAT(XLAT_EXTRA_LIB5, _geode),
+	XLAT_CAT(XLAT_EXTRA_LIB5, _geode_size));
+#endif
+#ifdef XLAT_EXTRA_LIB6
+    Put("SYSTEM/" XLAT_STR(XLAT_EXTRA_LIB6) ".geo",
+	XLAT_CAT(XLAT_EXTRA_LIB6, _geode),
+	XLAT_CAT(XLAT_EXTRA_LIB6, _geode_size));
+#endif
+#ifdef XLAT_EXTRA_LIB7
+    Put("SYSTEM/" XLAT_STR(XLAT_EXTRA_LIB7) ".geo",
+	XLAT_CAT(XLAT_EXTRA_LIB7, _geode),
+	XLAT_CAT(XLAT_EXTRA_LIB7, _geode_size));
+#endif
+#ifdef XLAT_EXTRA_LIB8
+    Put("SYSTEM/" XLAT_STR(XLAT_EXTRA_LIB8) ".geo",
+	XLAT_CAT(XLAT_EXTRA_LIB8, _geode),
+	XLAT_CAT(XLAT_EXTRA_LIB8, _geode_size));
+#endif
     Put("SYSTEM/" XLAT_STR(XLAT) ".geo", XLAT_CAT(XLAT, _geode),
 	XLAT_CAT(XLAT, _geode_size));
     CHECK(KernelBoot(top, "", &e) == 0 && e == GLE_OK);

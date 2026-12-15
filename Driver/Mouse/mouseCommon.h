@@ -49,6 +49,9 @@ void MouseSendWheel(sbyte turns);
 /* the acceleration of [input] on one relative delta (for the device parts
  * that accelerate themselves, MOUSE_DONT_ACCELERATE) */
 sword MouseAccelerate(sword v);
+/* a message to the output of the mouse (cx, dx, bp in IMParams): the pen
+ * drivers' hard icons */
+void MouseSendToOutput(Message m, word cx, word dx, word bp);
 /* TRUE while DR_SUSPEND turns the device off (MOUSE_SUSPENDING) */
 extern Boolean mouseSuspending;
 
@@ -73,5 +76,19 @@ Boolean MouseSetDevice(DriverRegs *r);
 extern const byte mouseRates[];
 extern const word mouseNumRates;
 void MouseDevSetRate(word index);
+
+/*
+ * Compiled with MOUSE_CAN_BE_CALIBRATED (a digitizer), the device part has
+ * the calibration of the asm (the points are Point[] = word x, y; the
+ * buffer is dx:si of the asm, DR_farPtr here).  MouseGetRawCoordinate:
+ * ax, bx the raw coordinate, cx, dx the adjusted one; TRUE if there is none.
+ */
+#ifdef MOUSE_CAN_BE_CALIBRATED
+word MouseGetCalibrationPoints(void *buf);	/* the number of points */
+void MouseSetCalibrationPoints(const void *buf, word count);
+Boolean MouseGetRawCoordinate(DriverRegs *r);
+void MouseStartCalibration(void);
+void MouseStopCalibration(void);
+#endif
 
 #endif /* MOUSECOMMON_H */

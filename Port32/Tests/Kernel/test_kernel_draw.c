@@ -2546,7 +2546,7 @@ int main(int argc, char **argv)
 	GSBounds(blk, ch[0], sc, 0, &rd);
 	CHECK(RD_IS(rd, 10, 20, 30, 40));
 	gs = GrLoadGString(blk, GST_CHUNK, ch[4]);
-	CHECK(!GrGetGStringBounds(gs, sc, 0, &r) && r.R_left == 5 &&
+	CHECK(GrGetGStringBounds(gs, sc, 0, &r) && r.R_left == 5 &&
 	      r.R_top == 5 && r.R_right == 21 && r.R_bottom == 7);
 	GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
 	GrDestroyState(sc);

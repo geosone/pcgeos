@@ -73,10 +73,18 @@ Boolean fill_input_buffer_i (j_decompress_ptr cinfo)
 
   if (cinfo->src.loadProgressDataP) {
       /* get data */
+#ifdef GEOS_PORT32
+      /* Port32: the callback is a plain function pointer */
+      nbytes = ((proc_LoadProgressCallback *)
+		cinfo->src.loadProgressDataP->LPD_callback)(
+	  cinfo->src.loadProgressDataP, cinfo->global_state == DSTATE_INHEADER ? LPCT_PRE_READ : LPCT_READ,
+	  cinfo->src.buffer, INPUT_BUF_SIZE);
+#else
       nbytes = ((pcfm_LoadProgressCallback *)ProcCallFixedOrMovable_pascal)(
 		  cinfo->src.loadProgressDataP, cinfo->global_state == DSTATE_INHEADER ? LPCT_PRE_READ : LPCT_READ,
 	  cinfo->src.buffer, INPUT_BUF_SIZE,
 	  cinfo->src.loadProgressDataP->LPD_callback);
+#endif
   } else {
 
 	  nbytes = (size_t) fread( (void *) cinfo->src.buffer,
@@ -1077,7 +1085,7 @@ Boolean get_dqt (j_decompress_ptr cinfo)
 
 /* since we're accessing the only global constant here, we have to switch dgroup */
     PUSHDS;
-    GeodeLoadDGroup(GeodeGetCodeProcessHandle());
+    FJ_LOAD_DGROUP();
 
     for (i = 0; i < DCTSIZE2; i++) {
       if (prec)

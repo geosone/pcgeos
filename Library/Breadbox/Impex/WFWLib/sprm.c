@@ -204,7 +204,8 @@ Boolean SprmReadGrpprlMem(byte *pGrpprl, word cbGrpprl, void *p, ushort sgc)
         byte *data;
 
         BUFFER_CHECK(sizeof(op));        
-        op = WORD_TO_SPRM(*(((word *)pGrpprl)++));
+        op = WORD_TO_SPRM(*(word *)pGrpprl);
+        pGrpprl += sizeof(word);
         cbGrpprl -= sizeof(op);
         cch = SprmGetCount(SPRM_TO_WORD(op));
         if (!cch)

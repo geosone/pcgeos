@@ -1,0 +1,212 @@
+/***********************************************************************
+ * palette.goc -- the Palette screen saver in C, beside palette.asm: the
+ * palette of the video driver (16 entries) changed: random colors, the
+ * colors scaled at random, shuffled, or dimmed and brightened; the
+ * palette of the screen put back at the end.  Options "[palette] speed,
+ * color".  The driver is the window's strategy (DR_VID_GET_PALETTE,
+ * DR_VID_SET_PALETTE).
+ ***********************************************************************/
+@include "paletteInt.goh"
+@include "paletteObjs.goh"
+#include <geosdriver.h>
+#include <Internal/videoDr.h>
+#include <string.h>
+
+@classdecl PaletteProcessClass, neverSaved;
+@classdecl PaletteApplicationClass;
+
+#define NUM_PAL_ENTRIES		16
+#define DIM_MAX			128
+#define DIM_SPEED_SHIFT		2
+#define DIM_MAX_SHIFT		2
+
+/* the options of "[palette]" */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[2];
+} paletteOptions = {
+    {(char *) "palette", 2},
+    {
+	{(char *) "speed", sizeof(word),
+	 word_offsetof(PaletteApplicationInstance, PAI_speed)},
+	{(char *) "color", sizeof(word),
+	 word_offsetof(PaletteApplicationInstance, PAI_color)},
+    }
+};
+
+/* the video driver, the palette of the screen, ours, the draw count
+ * (one saver runs at a time) */
+static DriverStrategy *driverStrategy;
+static RGBValue sysPalette[NUM_PAL_ENTRIES], ourPalette[NUM_PAL_ENTRIES];
+static word drawCount;
+
+/* MSG_META_LOAD_OPTIONS: our options from the ini file */
+@method PaletteApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    SaverApplicationGetOptions((SAOptionTable *) &paletteOptions, oself);
+    @callsuper();
+}
+
+/* SetGetPalette: the 16 entries of the driver's palette from / to p */
+static void SetGetPalette(word function, RGBValue *p)
+{
+    DriverRegs r;
+
+    if (!driverStrategy)
+	return;
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = 0;			/* no flags, from entry 0 */
+    r.DR_cx = NUM_PAL_ENTRIES;
+    r.DR_dsSi = p;
+    (void) driverStrategy(function, &r);
+}
+
+/* PaletteStart: the driver of the window, its palette taken twice */
+static void PaletteStart(PaletteApplicationInstance *pself)
+{
+    void *strategy = NULL;
+
+    drawCount = 0;
+    WinGetInfo(pself->SAI_curWindow, WIT_STRATEGY, &strategy);
+    driverStrategy = (DriverStrategy *) strategy;
+    SetGetPalette(DR_VID_GET_PALETTE, sysPalette);
+    SetGetPalette(DR_VID_GET_PALETTE, ourPalette);
+}
+
+/* PaletteSetTimer: the next step in `speed' ticks */
+static void PaletteSetTimer(optr oself)
+{
+    PaletteApplicationInstance *pself = ObjDerefGen(oself);
+
+    pself->PAI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, pself->PAI_speed,
+		   MSG_PALETTE_APP_DRAW, 0, &pself->PAI_timerID);
+}
+
+/* MSG_SAVER_APP_SET_WIN: the generator, the driver, the timer */
+@method PaletteApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->PAI_random = SaverSeedRandom(TimerGetCount(), 0);
+    PaletteStart(pself);
+    PaletteSetTimer(oself);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: the timer and the generator gone, the palette
+ * of the screen put back */
+@method PaletteApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->PAI_timerHandle;
+    RandomToken r = pself->PAI_random;
+
+    pself->PAI_timerHandle = 0;
+    pself->PAI_random = 0;
+    TimerStop(t, pself->PAI_timerID);
+    SaverEndRandom(r);
+    SetGetPalette(DR_VID_SET_PALETTE, sysPalette);
+    return @callsuper();
+}
+
+/* GetRandomRGBValue: 0 to 255 */
+static byte GetRandomRGBValue(RandomToken r)
+{
+    return (byte) SaverRandom(255 + 1, r);
+}
+
+/* ScaleRGBValue: the value (0 to 255) times the scale (16.16), its
+ * integer part as a byte */
+static byte ScaleRGBValue(byte v, WWFixedAsDWord scale)
+{
+    return (byte) IntegerOf(GrMulWWFixed((WWFixedAsDWord) v << 16, scale));
+}
+
+/* RandomRGBColor: entry i at random */
+static void RandomRGBColor(word i, RandomToken r)
+{
+    ourPalette[i].RGB_red = GetRandomRGBValue(r);
+    ourPalette[i].RGB_green = GetRandomRGBValue(r);
+    ourPalette[i].RGB_blue = GetRandomRGBValue(r);
+}
+
+/* ScaleRGBColor: the screen's entry i scaled by (a random value /
+ * its brightest component) */
+static void ScaleRGBColor(word i, RandomToken r)
+{
+    byte m = sysPalette[i].RGB_red, rnd;
+    WWFixedAsDWord scale = 0;
+
+    if (sysPalette[i].RGB_blue > m)
+	m = sysPalette[i].RGB_blue;
+    if (sysPalette[i].RGB_green > m)
+	m = sysPalette[i].RGB_green;
+    rnd = GetRandomRGBValue(r);
+    if (m)
+	scale = GrUDivWWFixed((WWFixedAsDWord) rnd << 16,
+			      (WWFixedAsDWord) m << 16);
+    ourPalette[i].RGB_red = ScaleRGBValue(sysPalette[i].RGB_red, scale);
+    ourPalette[i].RGB_green = ScaleRGBValue(sysPalette[i].RGB_green, scale);
+    ourPalette[i].RGB_blue = ScaleRGBValue(sysPalette[i].RGB_blue, scale);
+}
+
+/* SwapRandomColor: entry i exchanged with a random one */
+static void SwapRandomColor(word i, RandomToken r)
+{
+    word j = SaverRandom(NUM_PAL_ENTRIES, r);
+    RGBValue t = ourPalette[i];
+
+    ourPalette[i] = ourPalette[j];
+    ourPalette[j] = t;
+}
+
+/* DimColor: the screen's entry i dimmed and brightened with the draw
+ * count (a triangle of 64 steps) */
+static void DimColor(word i)
+{
+    word a = (word) (drawCount << DIM_SPEED_SHIFT) & (DIM_MAX - 1);
+    byte v;
+    WWFixedAsDWord scale;
+
+    if (a > DIM_MAX / 2 - 1)
+	v = (byte) (a - DIM_MAX / 2);
+    else
+	v = (byte) (DIM_MAX / 2 - 1 - a);
+    v = (byte) (v << DIM_MAX_SHIFT);
+    scale = (WWFixedAsDWord) ((word) v << 8);	/* v / 256 */
+    ourPalette[i].RGB_red = ScaleRGBValue(sysPalette[i].RGB_red, scale);
+    ourPalette[i].RGB_blue = ScaleRGBValue(sysPalette[i].RGB_blue, scale);
+    ourPalette[i].RGB_green = ScaleRGBValue(sysPalette[i].RGB_green, scale);
+}
+
+/*
+ * MSG_PALETTE_APP_DRAW: every entry changed in the mode; the palette
+ * set.  (The gstate can be gone: a timer message queued before the saver
+ * stopped.)
+ */
+@method PaletteApplicationClass, MSG_PALETTE_APP_DRAW
+{
+    word i;
+
+    drawCount++;
+    if (!pself->SAI_curGState)
+	return;
+    for (i = 0; i < NUM_PAL_ENTRIES; i++) {
+	switch (pself->PAI_color) {
+	case PALETTE_MODE_RANDOM:
+	    RandomRGBColor(i, pself->PAI_random);
+	    break;
+	case PALETTE_MODE_SCALE:
+	    ScaleRGBColor(i, pself->PAI_random);
+	    break;
+	case PALETTE_MODE_SHUFFLE:
+	    SwapRandomColor(i, pself->PAI_random);
+	    break;
+	default:
+	    DimColor(i);
+	    break;
+	}
+    }
+    SetGetPalette(DR_VID_SET_PALETTE, ourPalette);
+    PaletteSetTimer(oself);
+}

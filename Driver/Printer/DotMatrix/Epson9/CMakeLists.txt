@@ -9,3 +9,5 @@ geos_dotmatrix_driver(epson9 GP epson932.gp REV epson9.rev
     Graphics/Rotate/rotate2pass8.c Graphics/graphicsMed8Int3Y.c
     Graphics/Rotate/rotate3x4.c
   SOURCES epson9ControlCodes.c)
+add_subdirectory(Zoomer)
+add_subdirectory(JEDI)

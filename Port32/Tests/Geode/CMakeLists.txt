@@ -16,12 +16,25 @@ endif()
 file(STRINGS ${CMAKE_CURRENT_SOURCE_DIR}/goc_sdk.txt _samples REGEX "^[^#]")
 set(_sdk_geodes)
 foreach(_s IN LISTS _samples)
+  string(REPLACE "/" "_" _n ${_s})
   set(_dir ${PROJECT_SOURCE_DIR}/Appl/SDK_C/${_s})
   file(GLOB _gp ${_dir}/*.gp)
   file(GLOB _gocs ${_dir}/*.goc)
+  if(_s STREQUAL "Benoit")
+    # one application in sub directories (Main, UI, Document)
+    file(GLOB_RECURSE _gocs ${_dir}/*.goc)
+  endif()
   list(GET _gp 0 _gp)
-  geos_geode(sdk_${_s} GP ${_gp} GOC ${_gocs} OPTIONS -w)
-  list(APPEND _sdk_geodes geode_sdk_${_s})
+  if(_s STREQUAL "GCNComm/Server")
+    # its permanent name "server" is IACP/Server's too: the geode of the
+    # sample under another name (a copy of its .gp in the build tree)
+    file(READ ${_gp} _gptext)
+    string(REGEX REPLACE "name[ \t]+server\\.app" "name     gcnsrv.app" _gptext "${_gptext}")
+    set(_gp ${CMAKE_CURRENT_BINARY_DIR}/gcnsrv.gp)
+    file(WRITE ${_gp} "${_gptext}")
+  endif()
+  geos_geode(sdk_${_n} GP ${_gp} GOC ${_gocs} INCLUDES ${_dir} OPTIONS -w)
+  list(APPEND _sdk_geodes geode_sdk_${_n})
 endforeach()
 add_custom_target(goc_sdk DEPENDS ${_sdk_geodes})
 
@@ -102,6 +115,13 @@ if(TARGET geode_geodex)
                       ${CMAKE_BINARY_DIR}/Appl/GeoDex/goc/geodex32)
   add_dependencies(geode_dextest geode_geodex)
 endif()
+# the driver of app.cdex, a copy of dextest for the CAddress Book
+if(TARGET geode_cdex)
+  geos_geode(cdextest GP cdextest.gp GOC cdextest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/CDex
+                      ${CMAKE_BINARY_DIR}/Appl/CDex/goc/cdex32)
+  add_dependencies(geode_cdextest geode_cdex)
+endif()
 # the driver of app.calendar, as dextest GeoDex's
 if(TARGET geode_geoplan)
   geos_geode(caltest GP caltest.gp GOC caltest.goc
@@ -178,6 +198,7 @@ geos_geode(rtcheck GP rtcheck.gp GOC rtcheck.goc)
 geos_geode(inkdbobj GP inkdbobj.gp GOC inkdbobj.goc)
 # the application of library.config: Pref objects, a PrefTimeDateControl
 geos_geode(cfgtest GP cfgtest.gp GOC cfgtest.goc)
+geos_geode(apuitest GP apuitest.gp GOC apuitest.goc)
 # the application of library.pref.<module>: a preference module of
 # SYSTEM/PREF loaded as PrefMgr does (video, mouse, lights out, computer,
 # background)
@@ -229,6 +250,37 @@ geos_geode(pmctest GP pmctest.gp GOC pmctest.goc)
 # the application of library.pref.configui: the Configure UI module of
 # SYSTEM/PREF loaded as PrefMgr does, its dialog worked
 geos_geode(cfuitest GP cfuitest.gp GOC cfuitest.goc)
+# the application of app.cgtest: the C gadgets of Library/CGadget
+geos_geode(cgtest GP cgtest.gp GOC cgtest.goc)
+# the application of app.wwtest: the Word 8 translation library
+geos_geode(wwtest GP wwtest.gp GOC wwtest.goc)
+if(TARGET geode_winword8)
+  add_dependencies(geode_wwtest geode_winword8)
+endif()
+# the application of app.hstest: the HotSpot library with its grobj/spline/text
+geos_geode(hstest GP hstest.gp GOC hstest.goc)
+# the application of app.sbutest: the Startbar utilities
+geos_geode(sbutest GP sbutest.gp GOC sbutest.goc)
+if(TARGET geode_sbarutil)
+  add_dependencies(geode_sbutest geode_sbarutil)
+endif()
+# the application of app.mktest: easyarr and plugcol (Meyer K.)
+geos_geode(mktest GP mktest.gp GOC mktest.goc)
+if(TARGET geode_plugcol AND TARGET geode_easyarr)
+  add_dependencies(geode_mktest geode_plugcol geode_easyarr)
+endif()
+if(TARGET geode_hotspot)
+  add_dependencies(geode_hstest geode_hotspot)
+endif()
+if(TARGET geode_cgadget)
+  add_dependencies(geode_cgtest geode_cgadget)
+endif()
+# the application of app.gadgtest: the Interface Gadgets (Library/Gadgets)
+geos_geode(gadgtest GP gadgtest.gp GOC gadgtest.goc
+           INCLUDES ${PROJECT_SOURCE_DIR}/Library/Gadgets)
+if(TARGET geode_gadgets)
+  add_dependencies(geode_gadgtest geode_gadgets)
+endif()
 # the application of library.parentc and library.pref.prefpntc: the
 # parental control library's routines and dialogs, the KidGuard module of
 # SYSTEM/PREF loaded as PrefMgr does
@@ -252,3 +304,44 @@ if(TARGET geode_setup)
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/Preferences/Setup/goc/setup32)
   add_dependencies(geode_sutest geode_setup)
 endif()
+# the driver of app.ladder, as clktest the Clock's
+if(TARGET geode_ladder)
+  geos_geode(ladtest GP ladtest.gp GOC ladtest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/GeoLadder
+                      ${CMAKE_BINARY_DIR}/Appl/Games/GeoLadder/goc/geoladder32)
+  add_dependencies(geode_ladtest geode_ladder)
+endif()
+# the driver of app.msweep, as clktest the Clock's
+if(TARGET geode_msweep)
+  geos_geode(mntest GP mntest.gp GOC mntest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/Mine
+                      ${CMAKE_BINARY_DIR}/Appl/Games/Mine/goc/mine32)
+  add_dependencies(geode_mntest geode_msweep)
+endif()
+# the driver of app.taipei: it plays Taipei Mahjongg
+if(TARGET geode_taipei)
+  geos_geode(taitest GP taitest.gp GOC taitest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/Taipei
+                      ${CMAKE_BINARY_DIR}/Appl/Games/Taipei/goc/taipei32)
+  add_dependencies(geode_taitest geode_taipei)
+endif()
+# the driver of app.sokoban: it plays Sokoban
+if(TARGET geode_sokoban)
+  geos_geode(sokotest GP sokotest.gp GOC sokotest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/Sokoban
+                      ${CMAKE_BINARY_DIR}/Appl/Games/Sokoban/goc/sokoban32)
+  add_dependencies(geode_sokotest geode_sokoban)
+endif()
+# the driver of app.pyramid, the same way
+if(TARGET geode_pyramid)
+  geos_geode(pyrtest GP pyrtest.gp GOC pyrtest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/Pyramid
+                      ${CMAKE_BINARY_DIR}/Appl/Games/Pyramid/goc/pyramid32)
+  add_dependencies(geode_pyrtest geode_pyramid)
+endif()
+# the generic driver of the app.<name> smoke tests of the small applications
+# (Appl/test_apps.c)
+geos_geode(apptest GP apptest.gp GOC apptest.goc)
+# the driver of the app.<game> tests of the games (Appl/Games,
+# Appl/Breadbox), one program for all of them (test_bbgames.c)
+geos_geode(bbgtest GP bbgtest.gp GOC bbgtest.goc)

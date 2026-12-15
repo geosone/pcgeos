@@ -1,0 +1,188 @@
+/***********************************************************************
+ * letter.goc -- the Letter screen saver ("Typographer's Nightmare") in C,
+ * beside letter.asm: big letters of a font drawn at random places in
+ * random colors (rotated by a multiple of an angle, or dribbling down the
+ * screen); after `interval' letters the screen fades to black.  Options
+ * "[letter] letterfont, interval, dribble, rotate, clear".
+ ***********************************************************************/
+@include "letterInt.goh"
+@include "letterObjs.goh"
+
+@classdecl LetterProcessClass, neverSaved;
+@classdecl LetterApplicationClass;
+
+/* the options of "[letter]" */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[5];
+} letterOptions = {
+    {(char *) "letter", 5},
+    {
+	{(char *) "letterfont", sizeof(word),
+	 word_offsetof(LetterApplicationInstance, LAI_fontID)},
+	{(char *) "interval", sizeof(word),
+	 word_offsetof(LetterApplicationInstance, LAI_interval)},
+	{(char *) "dribble", sizeof(byte),
+	 word_offsetof(LetterApplicationInstance, LAI_dribbling)},
+	{(char *) "rotate", sizeof(word),
+	 word_offsetof(LetterApplicationInstance, LAI_rotate)},
+	{(char *) "clear", sizeof(byte),
+	 word_offsetof(LetterApplicationInstance, LAI_clear)},
+    }
+};
+
+/* the letter being drawn (LetterDrop), the window and the letter size,
+ * the letters drawn since the screen was cleared (one saver runs at a
+ * time) */
+static struct {
+    byte	LD_char;
+    Point	LD_position;
+    Color	LD_color;
+    sword	LD_length;
+    sword	LD_angle;
+} curLetter;
+static word winWidth, winHeight, letterSize, numLetters;
+
+/* MSG_META_LOAD_OPTIONS: our options from the ini file */
+@method LetterApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    SaverApplicationGetOptions((SAOptionTable *) &letterOptions, oself);
+    @callsuper();
+}
+
+/* MSG_SAVER_APP_GET_WIN_COLOR: the window transparent unless the screen
+ * is cleared */
+@method LetterApplicationClass, MSG_SAVER_APP_GET_WIN_COLOR
+{
+    word c = @callsuper();
+
+    if (!pself->LAI_clear)
+	c |= (WCF_TRANSPARENT << 8);
+    return c;
+}
+
+/* LetterSetTimer: the next step in LETTER_PAUSE ticks */
+static void LetterSetTimer(optr oself)
+{
+    LetterApplicationInstance *pself = ObjDerefGen(oself);
+
+    pself->LAI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, LETTER_PAUSE,
+		   MSG_LETTER_APP_DRAW, 0, &pself->LAI_timerID);
+}
+
+/* DrawALetter: the letter at its place, turned by its angle */
+static void DrawALetter(LetterApplicationInstance *pself)
+{
+    GStateHandle gs = pself->SAI_curGState;
+
+    GrSetDefaultTransform(gs);
+    GrApplyTranslation(gs, MakeWWFixed(curLetter.LD_position.P_x),
+		       MakeWWFixed(curLetter.LD_position.P_y));
+    if (pself->LAI_rotate)
+	GrApplyRotation(gs, MakeWWFixed(curLetter.LD_angle));
+    GrSetTextColor(gs, CF_INDEX, curLetter.LD_color, 0, 0);
+    GrDrawChar(gs, 0, 0, curLetter.LD_char);
+}
+
+/* InitLetter: a new letter (random character, place, color, length of
+ * the dribble and angle), drawn */
+static void InitLetter(LetterApplicationInstance *pself)
+{
+    RandomToken r = pself->LAI_random;
+    word a, y;
+
+    curLetter.LD_char = (byte) (SaverRandom(C_CARON - C_SPACE, r) + C_SPACE);
+    curLetter.LD_position.P_x =
+	(sword) (SaverRandom((word) (winWidth + letterSize), r) - letterSize);
+    y = SaverRandom((word) (winHeight + letterSize), r);
+    curLetter.LD_position.P_y = (sword) (y - letterSize);
+    curLetter.LD_length = (sword) (SaverRandom((word) (winHeight -
+						       curLetter.LD_position.P_y),
+					       r) >> 1);
+    curLetter.LD_color = (Color) SaverRandom(16, r);
+    if (pself->LAI_rotate) {
+	a = (word) (360 / (word) pself->LAI_rotate);
+	curLetter.LD_angle = (sword) (SaverRandom(a, r) * pself->LAI_rotate);
+    }
+    DrawALetter(pself);
+}
+
+/* LetterStart: the window's size, dithered text, the font at an eighth
+ * of the height, the first letter */
+static void LetterStart(LetterApplicationInstance *pself)
+{
+    GStateHandle gs = pself->SAI_curGState;
+
+    winWidth = (word) (pself->SAI_bounds.R_right - pself->SAI_bounds.R_left);
+    winHeight = (word) (pself->SAI_bounds.R_bottom - pself->SAI_bounds.R_top);
+    GrSetTextColorMap(gs, CMT_DITHER);
+    letterSize = (word) ((winHeight + 1) >> 3);
+    GrSetFont(gs, pself->LAI_fontID, MakeWWFixed(letterSize));
+    InitLetter(pself);
+    numLetters = 0;
+}
+
+/* MSG_SAVER_APP_SET_WIN: the generator, the first letter, the timer */
+@method LetterApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->LAI_random = SaverSeedRandom(TimerGetCount(), 0);
+    LetterStart(pself);
+    LetterSetTimer(oself);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: the timer and the generator gone */
+@method LetterApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->LAI_timerHandle;
+    RandomToken r = pself->LAI_random;
+
+    pself->LAI_timerHandle = 0;
+    pself->LAI_random = 0;
+    TimerStop(t, pself->LAI_timerID);
+    SaverEndRandom(r);
+    return @callsuper();
+}
+
+/* LetterClear: the screen faded to black */
+static void LetterClear(GStateHandle gs)
+{
+    GrSetDefaultTransform(gs);
+    GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    SaverFadePatternFade(0, 0, (sword) winWidth, (sword) winHeight,
+			 (MemHandle) gs, SAVER_FADE_FAST_SPEED);
+}
+
+/*
+ * MSG_LETTER_APP_DRAW: dribbling, the letter drawn again a pixel lower
+ * and a pixel left, right or not at all, till its length is used up;
+ * then (or not dribbling) the next letter, the screen cleared after
+ * `interval' of them.  (The gstate can be gone: a timer message queued
+ * before the saver stopped.)
+ */
+@method LetterApplicationClass, MSG_LETTER_APP_DRAW
+{
+    if (!pself->SAI_curGState)
+	return;
+    if (pself->LAI_dribbling) {
+	DrawALetter(pself);
+	curLetter.LD_position.P_x = (sword) (curLetter.LD_position.P_x +
+		(sword) SaverRandom(3, pself->LAI_random) - 1);
+	curLetter.LD_position.P_y += LETTER_Y_SPEED;
+	curLetter.LD_length -= LETTER_Y_SPEED;
+	if (curLetter.LD_length >= 0) {
+	    LetterSetTimer(oself);
+	    return;
+	}
+    }
+    numLetters++;
+    if (numLetters >= pself->LAI_interval) {
+	LetterClear(pself->SAI_curGState);
+	numLetters = 0;
+    }
+    InitLetter(pself);
+    LetterSetTimer(oself);
+}

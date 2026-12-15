@@ -1,0 +1,6 @@
+# The libraries of Meyer K.: easyarr (huge array of strings in the clipboard file) and plugcol (file manager tools)
+if(NOT GEOS_BUILD_GEODES)
+  return()
+endif()
+add_subdirectory(easyarr)
+add_subdirectory(plugcol)

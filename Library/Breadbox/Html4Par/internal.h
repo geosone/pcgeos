@@ -83,7 +83,9 @@ extern NameToken _pascal NamePoolConcatStrDOS(optr pool, NameToken tok, char *st
 #define EXPORT_CDECL _export _cdecl     /* external entry, variable args */
 #define LOCAL _near _pascal             /* only used within that module */
 
-#if defined(__WATCOM__)
+#if defined(GEOS_PORT32)
+#define EC_PurgeES()                    /* no segment registers */
+#elif defined(__WATCOM__)
 void _EC_PurgeES();
 #pragma aux _EC_PurgeES = "push cs" "pop es";
 #define EC_PurgeES()   EC(_EC_PurgeES());

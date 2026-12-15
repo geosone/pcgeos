@@ -1712,7 +1712,8 @@ void GrGetGStringBoundsDWord(Handle gstring, GStateHandle gstate,
     bounds->RD_bottom = bt;
 }
 
-/* CheckDWordResult: TRUE if a bound does not fit a word */
+/* TRUE if all bounds fit a word, FALSE on overflow (the C entry of the
+ * asm: TRUE when the routine returns with the carry clear) */
 Boolean GrGetGStringBounds(Handle gstring, GStateHandle gstate,
 			   GSControl flags, Rectangle *bounds)
 {
@@ -1723,12 +1724,12 @@ Boolean GrGetGStringBounds(Handle gstring, GStateHandle gstate,
 	rd.RD_top < -0x8000 || rd.RD_top > 0x7fff ||
 	rd.RD_right < -0x8000 || rd.RD_right > 0x7fff ||
 	rd.RD_bottom < -0x8000 || rd.RD_bottom > 0x7fff)
-	return TRUE;
+	return FALSE;
     bounds->R_left = (sword) rd.RD_left;
     bounds->R_top = (sword) rd.RD_top;
     bounds->R_right = (sword) rd.RD_right;
     bounds->R_bottom = (sword) rd.RD_bottom;
-    return FALSE;
+    return TRUE;
 }
 
 GStateHandle GrCreateGString(Handle han, GStringType hanType, word *vmBlock)

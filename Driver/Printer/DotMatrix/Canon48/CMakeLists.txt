@@ -22,3 +22,5 @@ geos_dotmatrix_driver(canon48 GP canon4832.gp REV canon48.rev
     Graphics/Rotate/rotate48.c
     printcomIBMPPDS24Styles.c
   SOURCES canon48ControlCodes.c)
+add_subdirectory(Zoomer)
+add_subdirectory(JEDI)

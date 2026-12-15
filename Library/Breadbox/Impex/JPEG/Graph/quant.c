@@ -111,7 +111,7 @@ word QuantSplitBox(QuantPalMgr *manager, word entry)
   };
 };
 
-QuantSplitBoxes(QuantPalMgr *manager, word max)
+void QuantSplitBoxes(QuantPalMgr *manager, word max)
 {
   word startsize, count, newboxes;
 

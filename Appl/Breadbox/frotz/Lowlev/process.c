@@ -244,7 +244,7 @@ void interpret (void)
         load_operand ((zbyte) (opcode & 0x20) ? 2 : 1);
 
 #ifdef __GEOS__
-        ((pcfm_OpcodePrototype) ProcCallFixedOrMovable_cdecl)( var_opcodes[opcode & 0x1f] );
+        ( var_opcodes[opcode & 0x1f] )();
 #else
         var_opcodes[opcode & 0x1f] ();
 #endif
@@ -254,7 +254,7 @@ void interpret (void)
         load_operand ((zbyte) (opcode >> 4));
 
 #ifdef __GEOS__
-        ((pcfm_OpcodePrototype) ProcCallFixedOrMovable_cdecl)( op1_opcodes[opcode & 0x0f] );
+        ( op1_opcodes[opcode & 0x0f] )();
 #else
         op1_opcodes[opcode & 0x0f] ();
 #endif
@@ -262,7 +262,7 @@ void interpret (void)
     } else if (opcode < 0xc0) {     /* 0OP opcodes */
 
 #ifdef __GEOS__
-        ((pcfm_OpcodePrototype) ProcCallFixedOrMovable_cdecl)( op0_opcodes[opcode - 0xb0] );
+        ( op0_opcodes[opcode - 0xb0] )();
 #else
         op0_opcodes[opcode - 0xb0] ();
 #endif
@@ -283,7 +283,7 @@ void interpret (void)
         }
 
 #ifdef __GEOS__
-        ((pcfm_OpcodePrototype) ProcCallFixedOrMovable_cdecl)( var_opcodes[opcode - 0xc0] );
+        ( var_opcodes[opcode - 0xc0] )();
 #else
         var_opcodes[opcode - 0xc0] ();
 #endif
@@ -554,7 +554,7 @@ static void __extended__ (void)
     if (opcode < 0x1d)          /* extended opcodes from 0x1d on */
     {
 #ifdef __GEOS__
-        ((pcfm_OpcodePrototype) ProcCallFixedOrMovable_cdecl)( ext_opcodes[opcode] );
+        ( ext_opcodes[opcode] )();
 #else
         ext_opcodes[opcode] ();     /* are reserved for future spec' */
 #endif

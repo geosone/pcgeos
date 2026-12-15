@@ -1969,6 +1969,11 @@ OutputComp(Symbol *class, Symbol *comp, Symbol *object, int index,
 		 * (TextRuler's tabControl): goc takes an optr's value
 		 * only as @<object>, a name or (<expression>) */
 		Output("(%s);\n", c);
+	    } else if (comp->type == WORD_COMP_SYM &&
+		       ChunkSym(c, strlen(c)) != NullSymbol) {
+		/* a word that names a chunk is its handle (VisText's
+		 * paraAttrRuns = ParaAttrRuns) */
+		Output("OptrToChunk(@%s);\n", c);
 	    } else {
 		Output("%s;\n", c);
 	    }
@@ -2054,6 +2059,23 @@ OutputComp(Symbol *class, Symbol *comp, Symbol *object, int index,
 		break;
 	    }
 	    OutputFieldName(class, index, count);
+	    if (strcmp(class->name, "Gen") != 0) {
+		/* the accelerator of a class of its own (Calculator's
+		 * extraAccelerator1): goc has "specificUI '7'" only for
+		 * Gen's kbdAccelerator, here is the KeyboardShortcut word */
+		char *error;
+		int w = CheckShortcut(field->data.fieldKbdAccelerator.flags,
+				field->data.fieldKbdAccelerator.key >> 16,
+				field->data.fieldKbdAccelerator.key & 0xffff,
+				field->data.fieldKbdAccelerator.specificUI |
+				    specificUI, &error);
+
+		if (w == 0) {
+		    uicerror(object, error);
+		}
+		Output("0x%04x;\n", w);
+		break;
+	    }
 	    OutputKbdAccelerator(object, field);
 	    Output(";\n");
 	    break;

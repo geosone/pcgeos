@@ -2,6 +2,7 @@
 add_subdirectory(IFS)
 add_subdirectory(Keyboard)
 add_subdirectory(Mouse)
+add_subdirectory(Socket)
 add_subdirectory(Power)
 add_subdirectory(Video)
 add_subdirectory(Font)

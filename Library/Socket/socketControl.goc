@@ -1,0 +1,869 @@
+/*
+ * socketControl.goc -- after socketControl.asm: sockets, ports and their
+ * binding, the wake-ups of waiting threads.  The ports are a list ordered
+ * by nothing (the asm's sorted array is for its binary search); a port
+ * can be restricted to one domain (SocketBindInDomain), the same number
+ * can then exist once for each domain and once for all of them.
+ * Stage 1: datagram sockets; the listening and connecting parts of the
+ * asm (SocketListenLow, the listen queue, SocketRegisterConnection,
+ * SocketPreAccept, SocketPostLinkAccept, SocketPostDataAccept,
+ * SocketCheckReady*, SocketGetLink, the address queries) follow with the
+ * sequenced sockets.
+ */
+@include "socketInt.goh"
+
+#define OWNER()		GeodeGetCodeProcessHandle()
+
+static word
+ReadPortKey(const char *key, word def)
+{
+    word v;
+
+    return InitFileReadInteger("socket", key, &v) ? def : v;
+}
+
+void
+SocketControlInit(void)
+{
+    word v;
+
+    v = ReadPortKey("minImplicitPort", IMPLICIT_PORT_MIN);
+    if (v == 0xffff)			/* INVALID_MIN_IMPLICIT_PORT */
+	v = 0xfffe;
+    SG.minImplicitPort = SG.curImplicitPort = v;
+    v = ReadPortKey("maxImplicitPort", IMPLICIT_PORT_MAX);
+    if (v <= SG.minImplicitPort)		/* INVALID_MAX_IMPLICIT_PORT */
+	v = SG.minImplicitPort + 1;
+    SG.maxImplicitPort = v;
+}
+
+/* the library detaches: what is left goes */
+void
+SocketControlExit(void)
+{
+    word i;
+
+    for (i = 1; i < MAX_SOCKETS; i++)
+	if (SG.sockets[i])
+	    SocketFreeLow(SG.sockets[i]);
+    while (SG.ports) {
+	Port *p = SG.ports;
+
+	SG.ports = p->next;
+	if (p->loadInfo) {
+	    SocketFree(p->loadInfo->path);
+	    SocketFree(p->loadInfo);
+	}
+	SocketFree(p);
+    }
+    while (SG.domains)
+	SocketFreeDomain(SG.domains);
+}
+
+void
+WakeUpSocketLow(Sock *s)
+{
+    if (s->waitSem) {
+	ThreadVSem(s->waitSem);
+	if (s->waitPtr)
+	    *s->waitPtr = s->handle;
+    }
+}
+
+void
+WakeUpExceptLow(Sock *s)
+{
+    if (s->exceptSem) {
+	ThreadVSem(s->exceptSem);
+	if (s->exceptPtr)
+	    *s->exceptPtr = s->handle;
+    }
+}
+
+void
+WakeUpSocket(Sock *s)
+{
+    ThreadPSem(s->semSem);
+    WakeUpSocketLow(s);
+    ThreadVSem(s->semSem);
+}
+
+void
+WakeUpExcept(Sock *s)
+{
+    ThreadPSem(s->semSem);
+    WakeUpExceptLow(s);
+    s->flags |= SF_EXCEPT;
+    WakeUpSocketLow(s);
+    ThreadVSem(s->semSem);
+}
+
+void
+WakeUpForClose(Sock *s)
+{
+    ThreadPSem(s->semSem);
+    WakeUpExceptLow(s);
+    WakeUpSocketLow(s);
+    ThreadVSem(s->semSem);
+}
+
+void
+SocketClearSemaphore(Sock *s)
+{
+    ThreadPSem(s->semSem);
+    s->waitPtr = NULL;
+    if (s->waitSem) {
+	ThreadFreeSem(s->waitSem);
+	s->waitSem = 0;
+    }
+    ThreadVSem(s->semSem);
+}
+
+void
+SocketClearExcept(Sock *s)
+{
+    ThreadPSem(s->semSem);
+    s->exceptPtr = NULL;
+    if (s->exceptSem) {
+	ThreadFreeSem(s->exceptSem);
+	s->exceptSem = 0;
+    }
+    ThreadVSem(s->semSem);
+}
+
+/*
+ * The port of this number for the domain (NULL: any): the one restricted
+ * to the domain, else the one for all domains.  With no domain the first
+ * port of the number.
+ */
+Port *
+SocketFindPort(SocketPort id, Domain *dom)
+{
+    Port *p;
+
+    for (p = SG.ports; p; p = p->next)
+	if (p->number.SP_port == id.SP_port &&
+	    p->number.SP_manuf == id.SP_manuf &&
+	    (!dom || !p->restriction || p->restriction == dom))
+	    return p;
+    return NULL;
+}
+
+Sock *
+SocketCreateLow(byte delivery)
+{
+    word i;
+    Sock *s;
+
+    for (i = 1; i < MAX_SOCKETS && SG.sockets[i]; i++)
+	;
+    if (i == MAX_SOCKETS)
+	return NULL;
+    s = SocketAlloc(sizeof(Sock));
+    if (!s)
+	return NULL;
+    s->handle = i;
+    s->delivery = delivery;
+    s->owner = GeodeGetProcessHandle();
+    s->semSem = ThreadAllocSem(1);
+    HandleModifyOwner(s->semSem, OWNER());
+    s->state = ISS_UNCONNECTED;
+    s->flags = SF_INTERRUPTIBLE;
+    s->maxQueueSize = DEFAULT_MAX_RECV_QUEUE_SIZE;
+    s->maxSendSize = DEFAULT_MAX_SEND_QUEUE_SIZE;
+    SG.sockets[i] = s;
+    return s;
+}
+
+Port *
+SocketAllocatePort(SocketPort id, Domain *dom)
+{
+    Port *p = SocketAlloc(sizeof(Port));
+
+    if (!p)
+	return NULL;
+    p->number = id;
+    p->restriction = dom;
+    p->next = SG.ports;
+    SG.ports = p;
+    return p;
+}
+
+word
+SocketFindOrCreatePort(SocketPort id, const char *domain, Port **result)
+{
+    Domain *d = NULL;
+    Port *p;
+
+    if (domain) {
+	d = SocketFindDomainLow(domain);
+	if (!d)
+	    d = SocketCreateDomain(domain);
+	if (!d)
+	    return SE_OUT_OF_MEMORY;
+    }
+    p = SocketFindPort(id, d);
+    if (!p) {
+	p = SocketAllocatePort(id, d);
+	if (!p)
+	    return SE_OUT_OF_MEMORY;
+    } else if (p->restriction != d)
+	return SE_BIND_CONFLICT;
+    *result = p;
+    return SE_NORMAL;
+}
+
+/* a socket that is not bound gets a free port of the domain's kind */
+word
+SocketImplicitBind(Sock *s, Domain *dom)
+{
+    SocketPort id;
+    word n, tries;
+    Port *p;
+
+    if (s->port)
+	return SE_NORMAL;
+    id.SP_manuf = dom->driverType == SDT_DATA ?
+	MANUFACTURER_ID_SOCKET_16BIT_PORT : MANUFACTURER_ID_GEOWORKS;
+    n = SG.curImplicitPort;
+    for (tries = SG.maxImplicitPort - SG.minImplicitPort; tries; tries--) {
+	if (n >= SG.maxImplicitPort)
+	    n = SG.minImplicitPort;
+	n++;
+	id.SP_port = n;
+	if (!SocketFindPort(id, NULL))
+	    goto got;
+    }
+    return SE_ALL_PORTS_BUSY;
+got:
+    SG.curImplicitPort = n;
+    p = SocketAllocatePort(id, dom);
+    if (!p)
+	return SE_OUT_OF_MEMORY;
+    if (s->delivery != SDT_DATAGRAM)
+	p->numActive = 1;
+    s->port = p;
+    return SE_NORMAL;
+}
+
+word
+SocketBindLow(Sock *s, SocketPort id, word flags, const char *domain)
+{
+    Port *p;
+    word e = SocketFindOrCreatePort(id, domain, &p);
+
+    if (e != SE_NORMAL)
+	return e;
+    if (s->port) {
+	SocketFreePort(p);
+	return SE_SOCKET_ALREADY_BOUND;
+    }
+    if (s->delivery == SDT_DATAGRAM) {
+	if (p->dgram)
+	    return SE_PORT_IN_USE;
+	if (SocketAllocQueue(s)) {
+	    SocketFreePort(p);
+	    return SE_OUT_OF_MEMORY;
+	}
+	p->dgram = s;
+	s->port = p;
+    } else {
+	if (p->numActive && !(flags & SBF_REUSE_PORT))
+	    return SE_PORT_IN_USE;
+	p->numActive++;
+	s->port = p;
+    }
+    return SE_NORMAL;
+}
+
+/*
+ * connect a datagram socket: send and receive only with this address.
+ * The domain's misc lock (the domain stays loaded) is kept until the
+ * socket is closed or connected again.
+ */
+word
+SocketConnectDatagram(Sock *s, SocketAddress *addr)
+{
+    Domain *d, *old;
+    byte *a;
+    word e;
+
+    e = SocketAddressToDomain(addr, &d);
+    if (e != SE_NORMAL)
+	return e;
+    a = SocketAlloc(addr->SA_addressSize ? addr->SA_addressSize : 1);
+    if (!a) {
+	SocketReleaseMiscLock(d);
+	return SE_OUT_OF_MEMORY;
+    }
+    SocketFree(s->address);
+    s->address = a;
+    s->state = ISS_CONNECTED;
+    old = s->domain;
+    s->domain = d;
+    s->dport = addr->SA_port;
+    s->addrSize = addr->SA_addressSize;
+    memcpy(a, (byte *) (addr + 1), addr->SA_addressSize);
+    e = SE_NORMAL;
+    if (!s->port) {
+	e = SocketImplicitBind(s, d);
+	if (e == SE_NORMAL) {
+	    s->port->dgram = s;
+	    if (SocketAllocQueue(s))
+		e = SE_OUT_OF_MEMORY;
+	}
+    }
+    if (old)
+	SocketReleaseMiscLock(old);
+    return e;
+}
+
+void
+RemoveSocketFromPort(Sock *s)
+{
+    Sock **pp;
+
+    if (!s->port)
+	return;
+    for (pp = &s->port->socks; *pp; pp = &(*pp)->portNext)
+	if (*pp == s) {
+	    *pp = s->portNext;
+	    break;
+	}
+    s->portNext = NULL;
+}
+
+void
+SocketFreeLow(Sock *s)
+{
+    Port *p = s->port;
+
+    if (s->delivery == SDT_DATAGRAM && s->state == ISS_CONNECTED && s->domain)
+	SocketReleaseMiscLock(s->domain);
+    RemoveSocketFromPort(s);
+    if (s->urgentSize > sizeof(s->urgentBuf))
+	HugeLMemFree(s->urgentPkt);
+    ThreadFreeSem(s->semSem);
+    SocketFreeQueue(s);
+    SG.sockets[s->handle] = NULL;
+    if (p) {
+	if (s->delivery == SDT_DATAGRAM)
+	    p->dgram = NULL;
+	else if (p->numActive)
+	    p->numActive--;
+	SocketFreePort(p);
+    }
+    SocketFree(s->address);
+    SocketFree(s);
+}
+
+void
+SocketFreePort(Port *p)
+{
+    Port **pp;
+
+    if (p->numActive || p->dgram || p->loadInfo)
+	return;
+    for (pp = &SG.ports; *pp; pp = &(*pp)->next)
+	if (*pp == p) {
+	    *pp = p->next;
+	    break;
+	}
+    SocketFree(p);
+}
+
+word
+SocketSetSendFlag(Sock *s)
+{
+    word was = s->flags;
+
+    s->flags &= ~SF_SINTERRUPT;
+    if (was & SF_SINTERRUPT)
+	return SE_INTERRUPT;
+    s->flags |= SF_SENDING;
+    return (was & SF_SENDING) ? SE_SOCKET_BUSY : SE_NORMAL;
+}
+
+void
+SocketClearSendFlag(Sock *s)
+{
+    SocketControlStart();
+    s->flags &= ~SF_SENDING;
+    SocketControlEnd();
+}
+
+void
+SetupDatagramInfo(Sock *s, Domain *dom, PacketInfo *info)
+{
+    info->srcPort = s->port->number;
+    info->driverType = dom->driverType;
+    info->client = dom->client;
+    info->entry = dom->entry;
+    info->headerSize = dom->dgramHeaderSize;
+}
+
+/*
+ * The sequenced sockets.  What a socket does when it connects, listens
+ * and accepts; its connection is an endpoint (the domain, the link or
+ * connection handle of the driver, the remote port).  The sockets that
+ * have a connection are in the list of their port; an incoming packet
+ * finds its socket by the endpoint it comes from.
+ */
+
+/* the packet information of a connected socket (SetupPacketInfo) */
+void
+SetupPacketInfo(Sock *s, PacketInfo *info)
+{
+    Domain *d = s->connection.domain;
+
+    info->destPort = s->connection.port;
+    info->srcPort = s->port->number;
+    info->driverType = d->driverType;
+    info->client = d->client;
+    info->entry = d->entry;
+    info->headerSize = d->seqHeaderSize;
+    info->link = s->connection.link;
+}
+
+word
+SocketRegisterConnection(Sock *s, Domain *d, SocketPort port, Link *link,
+			 Conn *conn)
+{
+    if (d->driverType == SDT_DATA &&
+	port.SP_manuf != MANUFACTURER_ID_SOCKET_16BIT_PORT)
+	return SE_DOMAIN_REQUIRES_16BIT_PORTS;
+    if (s->state != ISS_UNCONNECTED)
+	return SE_SOCKET_IN_USE;
+    if (SocketAllocQueue(s))
+	return SE_OUT_OF_MEMORY;
+    s->portNext = s->port->socks;
+    s->port->socks = s;
+    s->state = ISS_CONNECTING;
+    s->connection.domain = d;
+    s->connection.port = port;
+    s->waitSem = ThreadAllocSem(0);
+    HandleModifyOwner(s->waitSem, OWNER());
+    if (d->driverType == SDT_DATA)
+	conn->socket = s;
+    else {
+	LinkIncRefCount(d, link->handle);
+	s->connection.link = link->handle;
+    }
+    return SE_NORMAL;
+}
+
+/* the connection attempt failed: tell the other side, let go of the link */
+void
+SocketClearConnection(Sock *s)
+{
+    Domain *d = s->connection.domain;
+
+    if (s->state == ISS_CONNECTING) {
+	PacketInfo info;
+	word h = s->handle;
+
+	SetupPacketInfo(s, &info);
+	SocketControlEnd();
+	SendConnectionControl(&info, CCO_CANCEL);
+	SocketControlStart();
+	s = SOCK(h);
+	if (!s)
+	    return;
+	LinkDecRefCount(d, s->connection.link);
+	SocketFreeQueue(s);
+    }
+    s->state = ISS_UNCONNECTED;
+    s->connection.domain = NULL;
+    s->connection.link = 0;
+    memset(&s->connection.port, 0, sizeof(SocketPort));
+    RemoveSocketFromPort(s);
+}
+
+ListenQueue *
+SocketCreateListenQueue(Port *p, word maxEntries)
+{
+    ListenQueue *q = SocketAlloc(sizeof(ListenQueue));
+
+    if (!q)
+	return NULL;
+    q->maxEntries = maxEntries;
+    p->listenQueue = q;
+    return q;
+}
+
+word
+SocketListenLow(Sock *s, word qsize)
+{
+    Port *p;
+
+    if (s->state != ISS_UNCONNECTED)
+	return SE_SOCKET_BUSY;
+    p = s->port;
+    if (!p)
+	return SE_SOCKET_NOT_BOUND;
+    if (p->listener)
+	return SE_PORT_ALREADY_LISTENING;
+    if (!p->listenQueue) {
+	if (!SocketCreateListenQueue(p, qsize))
+	    return SE_OUT_OF_MEMORY;
+    } else
+	p->listenQueue->maxEntries = qsize;
+    p->listener = s;
+    s->state = ISS_LISTENING;
+    s->flags |= SF_INTERRUPTIBLE;
+    return SE_NORMAL;
+}
+
+word
+SocketCheckOpenState(Sock *s)
+{
+    switch (s->state) {
+    case ISS_CONNECTED:
+	return SE_NORMAL;
+    case ISS_CONNECTING:
+	return SE_TIMED_OUT;
+    case ISS_ERROR:
+	return s->error;
+    }
+    return SE_INTERNAL_ERROR;		/* UNEXPECTED_SOCKET_STATE */
+}
+
+/*
+ * Accept, first part: the oldest request of the listen queue gets a new
+ * socket, waiting for one when the queue is empty.  The new socket is
+ * accepting, the queue's reference to the link is its own.
+ */
+word
+SocketPreAccept(Sock *s, SocketTimeout *t, Sock **result)
+{
+    ListenQueue *q;
+    ListenEntry *e;
+    Sock *n;
+    word h = s->handle;
+
+    if (s->state != ISS_LISTENING)
+	return SE_SOCKET_NOT_LISTENING;
+    if (s->waitSem)
+	return SE_SOCKET_BUSY;
+    for (;;) {
+	q = s->port->listenQueue;
+	if (s->flags & SF_INTERRUPT) {
+	    s->flags &= ~SF_INTERRUPT;
+	    return SE_INTERRUPT;
+	}
+	e = q ? q->head : NULL;
+	if (e)
+	    break;
+	s->waitSem = ThreadAllocSem(0);
+	HandleModifyOwner(s->waitSem, OWNER());
+	SocketControlEnd();
+	if (SocketPTimedSem(s->waitSem, t) != SE_NORMAL) {
+	    SocketControlStart();
+	    s = SOCK(h);
+	    if (s)
+		SocketClearSemaphore(s);
+	    return SE_TIMED_OUT;
+	}
+	SocketControlStart();
+	s = SOCK(h);
+	if (!s)
+	    return SE_SOCKET_NOT_LISTENING;
+	SocketClearSemaphore(s);
+	if (s->state != ISS_LISTENING)
+	    return SE_SOCKET_NOT_LISTENING;
+    }
+    n = SocketCreateLow(s->delivery);
+    if (!n)
+	return SE_OUT_OF_MEMORY;
+    if (SocketAllocQueue(n)) {
+	SocketFreeLow(n);
+	return SE_OUT_OF_MEMORY;
+    }
+    n->connection.domain = e->domain;
+    n->connection.link = e->link;
+    n->connection.port = e->port;
+    q->head = e->next;
+    q->count--;
+    SocketFree(e);
+    n->state = ISS_ACCEPTING;
+    n->port = s->port;
+    n->waitSem = ThreadAllocSem(0);
+    HandleModifyOwner(n->waitSem, OWNER());
+    n->portNext = n->port->socks;
+    n->port->socks = n;
+    n->port->numActive++;
+    *result = n;
+    return SE_NORMAL;
+}
+
+/* Accept, last part for a link driver: the connection is up or not */
+word
+SocketPostLinkAccept(Sock *n)
+{
+    word e;
+
+    if (n->state == ISS_CONNECTED)
+	return SE_NORMAL;
+    e = n->error;
+    RemoveSocketFromPort(n);
+    SocketFreeLow(n);
+    return e;
+}
+
+/* Accept, last part for a data driver: the driver attaches the connection */
+word
+SocketPostDataAccept(Sock *n, SocketTimeout *t)
+{
+    Domain *d = n->connection.domain;
+    Conn *c = SocketFindConn(d, n->connection.link);
+    DriverRegs r;
+    word h = n->handle, ticks = SocketGetTimeout(t);
+    Boolean failed;
+
+    if (c)
+	c->socket = n;
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = n->connection.link;
+    r.DR_cx = ticks;
+    failed = SocketCallDriver(d, DR_SOCKET_ATTACH, &r);
+    n = SOCK(h);
+    if (!n)
+	return SE_INTERNAL_ERROR;
+    if (failed) {
+	word dr = r.DR_ax & 0xff;
+
+	RemoveSocketFromPort(n);
+	SocketFreeLow(n);
+	if (dr == SDE_CONNECTION_TIMEOUT)
+	    return SE_RETRY;		/* the next one */
+	if (dr == SDE_CONNECTION_REFUSED)
+	    return SE_CONNECTION_REFUSED;
+	if (dr == SDE_INSUFFICIENT_MEMORY)
+	    return SE_OUT_OF_MEMORY;
+	if (dr >= 19)
+	    return SE_CONNECTION_ERROR | (dr << 8);
+	return SE_INTERNAL_ERROR | (dr << 8);
+    }
+    n->state = ISS_CONNECTED;
+    n->flags |= SF_SEND_ENABLE | SF_RECV_ENABLE | SF_INTERRUPTIBLE;
+    return SE_NORMAL;
+}
+
+/* a listening port goes: its pending requests are refused */
+void
+FreePortListenQueue(Port *p)
+{
+    ListenQueue *q = p->listenQueue;
+    ListenEntry *e;
+    SocketPort me = p->number;
+
+    p->listener = NULL;
+    p->listenQueue = NULL;
+    if (p->loadInfo)
+	SocketCreateListenQueue(p, LOM_LISTEN_QUEUE_SIZE);
+    if (!q)
+	return;
+    while ((e = q->head) != NULL) {
+	PacketInfo info;
+	Domain *d = e->domain;
+
+	q->head = e->next;
+	info.srcPort = me;
+	info.destPort = e->port;
+	info.link = e->link;
+	info.driverType = d->driverType;
+	info.client = d->client;
+	info.entry = d->entry;
+	info.headerSize = d->seqHeaderSize;
+	if (d->driverType != SDT_DATA) {
+	    LinkDecRefCountNoClose(d, e->link);
+	    SocketControlEnd();
+	    SendConnectionControl(&info, CCO_REFUSE);
+	    SocketControlStart();
+	} else {
+	    DriverRegs r;
+
+	    memset(&r, 0, sizeof(r));
+	    r.DR_ax = e->link;
+	    SocketCallDriver(d, DR_SOCKET_REJECT, &r);
+	    SocketRemoveConnection(d, e->link, 0);
+	}
+	SocketFree(e);
+    }
+    SocketFree(q);
+}
+
+/* the sockets' conditions of SocketCheckReady */
+static Boolean
+CheckReadyHere(Sock *s, byte cond, SemaphoreHandle sem, word *which,
+	       Boolean *busy, Boolean *error)
+{
+    switch (cond) {
+    case SC_URGENT:
+	if (s->state != ISS_CONNECTED) {
+	    *error = TRUE;
+	    return FALSE;
+	}
+	if (s->urgentSize)
+	    return TRUE;
+	__attribute__((fallthrough));
+    case SC_EXCEPTION:
+	if (s->exceptSem) {
+	    *busy = TRUE;
+	    return FALSE;
+	}
+	s->exceptSem = sem;
+	s->exceptPtr = which;
+	return FALSE;
+    case SC_ACCEPT:
+	if (s->state != ISS_LISTENING) {
+	    *error = TRUE;
+	    return FALSE;
+	}
+	if (s->port->listenQueue && s->port->listenQueue->count)
+	    return TRUE;
+	break;
+    case SC_WRITE:
+	if (s->state == ISS_CONNECTED)
+	    return TRUE;
+	*error = TRUE;
+	return FALSE;
+    case SC_READ:
+	if (s->state != ISS_CONNECTED) {
+	    *error = TRUE;
+	    return FALSE;
+	}
+	if (!(s->flags & SF_RECV_ENABLE) || (s->flags & SF_FAILED) ||
+	    SocketCheckQueue(s))
+	    return TRUE;
+	break;
+    default:
+	*error = TRUE;
+	return FALSE;
+    }
+    if (s->waitSem) {
+	*busy = TRUE;
+	return FALSE;
+    }
+    s->waitSem = sem;
+    s->waitPtr = which;
+    return FALSE;
+}
+
+/* which request is ready: its index, or -1; the registrations go */
+static int
+CheckReadyCleanup(SocketCheckRequest *req, word n, SemaphoreHandle sem,
+		  word which)
+{
+    int found = -1;
+    word i;
+
+    for (i = 0; i < n; i++) {
+	Sock *s = SOCK(req[i].SCR_socket);
+
+	if (which && req[i].SCR_socket == which && found < 0)
+	    found = i;
+	if (!s)
+	    continue;
+	if (s->waitSem == sem) {
+	    s->waitSem = 0;
+	    s->waitPtr = NULL;
+	}
+	if (s->exceptSem == sem) {
+	    s->exceptSem = 0;
+	    s->exceptPtr = NULL;
+	}
+    }
+    return found;
+}
+
+/* the result: the index of a ready request, or the error (negative) */
+int
+SocketCheckReadyLow(SocketCheckRequest *req, word n, SocketTimeout *t,
+		    word *err)
+{
+    SemaphoreHandle sem;
+    word which = 0, ready = 0, i;
+    Boolean busy = FALSE, error = FALSE;
+    int idx;
+
+    *err = SE_NORMAL;
+    if (!n) {
+	*err = SE_TIMED_OUT;
+	return -1;
+    }
+    sem = ThreadAllocSem(0);
+    HandleModifyOwner(sem, OWNER());
+    for (i = 0; i < n; i++) {
+	Sock *s = SOCK(req[i].SCR_socket);
+
+	if (!s) {
+	    error = TRUE;
+	    continue;
+	}
+	if (CheckReadyHere(s, req[i].SCR_condition, sem, &which, &busy,
+			   &error)) {
+	    ready = req[i].SCR_socket;
+	    break;
+	}
+    }
+    if (!ready) {
+	if (error)
+	    *err = SE_IMPROPER_CONDITION;
+	else if (busy)
+	    *err = SE_SOCKET_BUSY;
+    }
+    if (*err == SE_NORMAL && !ready) {
+	SocketControlEnd();
+	if (SocketPTimedSem(sem, t) == SE_NORMAL)
+	    ready = which;
+	SocketControlStart();
+	which = ready;
+    } else
+	which = ready;
+    idx = CheckReadyCleanup(req, n, sem, which);
+    ThreadFreeSem(sem);
+    if (*err == SE_NORMAL && idx < 0)
+	*err = SE_TIMED_OUT;
+    return idx;
+}
+
+/* the link of a connected socket (SocketGetLink) */
+word
+SocketGetLink(Sock *s, Domain **d, word *link)
+{
+    if (s->state != ISS_CONNECTED)
+	return SE_SOCKET_NOT_CONNECTED;
+    if (s->flags & SF_FAILED)
+	return s->error;
+    if (!(s->flags & SF_SEND_ENABLE))
+	return SE_CONNECTION_CLOSED;
+    *d = s->connection.domain;
+    *link = s->connection.link;
+    if ((*d)->driverType != SDT_DATA && !SocketFindLinkByHandle(*d, *link)) {
+	s->flags |= SF_FAILED;
+	return SE_LINK_FAILED;
+    }
+    return SE_NORMAL;
+}
+
+/* the first listen queue of the port number with a request, for
+ * SocketCheckListen */
+word
+SocketFindFirstQueuedListen(SocketPort id, ListenQueue **result)
+{
+    Port *p;
+    word e = SE_PORT_NOT_LISTENING;
+
+    for (p = SG.ports; p; p = p->next) {
+	if (p->number.SP_port != id.SP_port ||
+	    p->number.SP_manuf != id.SP_manuf || !p->listenQueue)
+	    continue;
+	e = SE_LISTEN_QUEUE_EMPTY;
+	if (p->listenQueue->count) {
+	    *result = p->listenQueue;
+	    return SE_NORMAL;
+	}
+    }
+    return e;
+}

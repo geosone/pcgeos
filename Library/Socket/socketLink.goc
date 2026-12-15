@@ -1,0 +1,739 @@
+/*
+ * socketLink.asm's domain part: the domains and their drivers.  A domain
+ * is made when a name is first used (a bind in the domain, an address, a
+ * load request); SocketLoadDriver loads its driver from SP_SYSTEM/socket
+ * as [<domain>] driver says and registers the library with it; a domain
+ * with no use for [socket] driverCloseDelay seconds has its driver
+ * unregistered and freed (RemoveDomainThread).  The links and connections
+ * of the domains (SocketAddLink, SocketFindLink, SocketCloseLink, ...)
+ * follow with the sequenced sockets.
+ */
+@include "socketInt.goh"
+
+#define OWNER()		GeodeGetCodeProcessHandle()
+
+Domain *
+SocketFindDomainLow(const char *name)
+{
+    Domain *d;
+
+    for (d = SG.domains; d; d = d->next)
+	if (!SocketNameCmp(d->name, name))
+	    return d;
+    return NULL;
+}
+
+/* a domain that is open (its driver loaded) */
+Domain *
+SocketFindDomain(const char *name)
+{
+    Domain *d = SocketFindDomainLow(name);
+
+    return d && d->state == OCS_OPEN ? d : NULL;
+}
+
+Domain *
+SocketCreateDomain(const char *name)
+{
+    Domain *d, **pp;
+    word len = strlen(name);
+
+    d = SocketAlloc(sizeof(Domain) + len);
+    if (!d)
+	return NULL;
+    d->id = SG.nextID++;
+    d->state = OCS_STANDBY;
+    d->nameSize = len;
+    d->openMutex = ThreadAllocSem(1);
+    HandleModifyOwner(d->openMutex, OWNER());
+    d->closeMutex = ThreadAllocSem(1);
+    HandleModifyOwner(d->closeMutex, OWNER());
+    strcpy(d->name, name);
+    for (pp = &SG.domains; *pp; pp = &(*pp)->next)
+	;
+    *pp = d;
+    return d;
+}
+
+void
+SocketFreeDomain(Domain *d)
+{
+    Domain **pp;
+
+    for (pp = &SG.domains; *pp; pp = &(*pp)->next)
+	if (*pp == d) {
+	    *pp = d->next;
+	    break;
+	}
+    ThreadFreeSem(d->openMutex);
+    ThreadFreeSem(d->closeMutex);
+    while (d->links) {
+	Link *l = d->links;
+
+	d->links = l->next;
+	SocketFree(l->address);
+	SocketFree(l);
+    }
+    while (d->conns) {
+	Conn *c = d->conns;
+
+	d->conns = c->next;
+	SocketFree(c);
+    }
+    SocketFree(d);
+}
+
+void
+SocketResetDomain(Domain *d)
+{
+    d->state = OCS_STANDBY;
+    d->driver = 0;
+    d->client = 0;
+    d->entry = NULL;
+    d->driverType = d->seqHeaderSize = d->dgramHeaderSize = 0;
+}
+
+/* call a driver's strategy with the control lock released */
+Boolean
+SocketCallDriver(Domain *d, word function, DriverRegs *r)
+{
+    DriverStrategy *entry = d->entry;
+    Boolean err;
+
+    SocketControlEnd();
+    err = entry(function, r);
+    SocketControlStart();
+    return err;
+}
+
+/* the close timer is stopped: a user of the domain is there */
+static void
+SocketStopDomainTimer(Domain *d)
+{
+    if (d->closeGen & 1)
+	d->closeGen++;
+}
+
+void
+SocketGrabMiscLock(Domain *d)
+{
+    d->miscCount++;
+    SocketStopDomainTimer(d);
+}
+
+/* the driver is unregistered and freed; the lock is not held */
+static void
+CloseDomainDriver(Domain *d)
+{
+    DriverRegs r;
+    GeodeHandle driver = d->driver;
+    DriverStrategy *entry = d->entry;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = d->client;
+    entry(DR_SOCKET_UNREGISTER, &r);
+    GeodeFreeDriver(driver);
+}
+
+/* the thread of a domain with no use: wait, then close its driver */
+static word
+RemoveDomainThread(word id)
+{
+    Domain *d;
+
+    TimerSleep(SG.driverCloseDelay);
+    ThreadPSem(SG.driverSem);
+    SocketControlStart();
+    for (d = SG.domains; d && d->id != id; d = d->next)
+	;
+    if (d && (d->closeGen & 1)) {
+	d->closeGen++;
+	if (d->state == OCS_OPEN && !d->miscCount && !d->links && !d->conns) {
+	    d->state = OCS_CLOSING;
+	    SocketControlEnd();
+	    CloseDomainDriver(d);
+	    SocketControlStart();
+	    SocketResetDomain(d);
+	}
+    }
+    SocketControlEnd();
+    ThreadVSem(SG.driverSem);
+    return 0;
+}
+
+/* nothing uses the domain any more: close its driver after the delay */
+void
+SocketRemoveDomain(Domain *d)
+{
+    if (d->state != OCS_OPEN || (d->closeGen & 1))
+	return;
+    d->closeGen++;
+    if (!ThreadCreate(PRIORITY_STANDARD, d->id, RemoveDomainThread,
+		      DRIVER_CLOSE_STACK, OWNER()))
+	d->closeGen++;
+}
+
+void
+SocketReleaseMiscLock(Domain *d)
+{
+    if (d->miscCount)
+	d->miscCount--;
+    if (!d->miscCount && !d->links && !d->conns)
+	SocketRemoveDomain(d);
+}
+
+/* a driver adds its domain itself (SocketRegister, SCO_ADD_DOMAIN) */
+word
+SocketAddDomain(const char *name, word client, DriverStrategy *entry,
+		word hdrSizes, word type, GeodeHandle driver)
+{
+    Domain *d;
+    word e = SE_NORMAL;
+
+    ThreadPSem(SG.driverSem);
+    SocketControlStart();
+    d = SocketFindDomainLow(name);
+    if (!d)
+	d = SocketCreateDomain(name);
+    if (!d)
+	e = SE_OUT_OF_MEMORY;
+    else if (d->state == OCS_STANDBY) {
+	d->state = OCS_OPEN;
+	d->driver = driver;
+	d->driverType = (byte) type;
+	d->flags = DF_SELF_LOAD;
+	d->client = client;
+	d->seqHeaderSize = hdrSizes >> 8;
+	d->dgramHeaderSize = (byte) hdrSizes;
+	d->entry = entry;
+    }
+    SocketControlEnd();
+    ThreadVSem(SG.driverSem);
+    return e;
+}
+
+/*
+ * Load the driver of a domain by [<domain>] driver and driverType (a link
+ * driver when there is no type), register with it, and open the domain.
+ * The control lock is held on entry and on return.  An open domain is
+ * its own result; a domain that is opening is not waited for (the driver
+ * lock serializes: the second caller finds it open).
+ */
+word
+SocketLoadDriver(const char *name, Domain **result)
+{
+    Domain *d;
+    char driverName[64];
+    word size = 0, type, e = SE_NORMAL, ok;
+    GeodeHandle driver = 0;
+    GeodeLoadError le;
+    DriverInfoStruct *dis;
+    DriverRegs r;
+    DriverStrategy *entry;
+    Boolean failed;
+
+    SocketControlEnd();
+    ThreadPSem(SG.driverSem);
+    SocketControlStart();
+    d = SocketFindDomainLow(name);
+    if (d) {
+	if (d->state != OCS_STANDBY) {
+	    *result = d;
+	    e = SE_NORMAL;
+	    goto done;
+	}
+    } else {
+	d = SocketCreateDomain(name);
+	if (!d) {
+	    e = SE_OUT_OF_MEMORY;
+	    goto done;
+	}
+    }
+    d->state = OCS_OPENING;
+    SocketControlEnd();
+
+    if (InitFileReadStringBuffer(name, "driver", driverName,
+				 IFCC_INTACT | sizeof(driverName), &size)) {
+	e = SE_UNKNOWN_DOMAIN;
+	goto error;
+    }
+    if (InitFileReadInteger(name, "driverType", &type))
+	type = SDT_LINK;
+    if (type != SDT_DATA && type != SDT_LINK)
+	type = SDT_LINK;
+    FilePushDir();
+    ok = FileSetCurrentPath(SP_SYSTEM, "socket") != 0;
+    if (ok)
+	driver = GeodeUseDriver(driverName, SOCKET_PROTO_MAJOR,
+				SOCKET_PROTO_MINOR, &le);
+    FilePopDir();
+    if (!ok || !driver) {
+	e = SE_CANT_LOAD_DRIVER;
+	goto error;
+    }
+    dis = GeodeInfoDriver(driver);
+    entry = DriverStrategyOf(dis);
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = d->id;
+    r.DR_dsSi = (void *) name;
+    r.DR_farPtr = type == SDT_DATA ? (void *) SocketDataStrategy :
+	(void *) SocketLinkStrategy;
+    r.DR_cx = type;
+    failed = entry(DR_SOCKET_REGISTER, &r);
+    if (failed) {
+	GeodeFreeDriver(driver);
+	e = r.DR_ax == SDE_MEDIUM_BUSY ? SE_MEDIUM_BUSY : SE_CANT_LOAD_DRIVER;
+	goto error;
+    }
+    SocketControlStart();
+    d->client = (word) r.DR_bx;
+    d->seqHeaderSize = (byte) (r.DR_cx >> 8);
+    d->dgramHeaderSize = (byte) r.DR_cx;
+    if (d->seqHeaderSize < sizeof(SequencedHeader))
+	d->seqHeaderSize = sizeof(SequencedHeader);
+    if (d->dgramHeaderSize < sizeof(DatagramHeader))
+	d->dgramHeaderSize = sizeof(DatagramHeader);
+    d->entry = entry;
+    d->driver = driver;
+    d->driverType = (byte) type;
+    d->state = OCS_OPEN;
+    *result = d;
+    e = SE_NORMAL;
+    goto done;
+error:
+    SocketControlStart();
+    SocketFreeDomain(d);
+done:
+    ThreadVSem(SG.driverSem);
+    return e;
+}
+
+/*
+ * The domain of an address, its driver loaded if needed; its misc lock
+ * is taken (the domain stays loaded until SocketReleaseMiscLock).
+ */
+word
+SocketAddressToDomain(SocketAddress *addr, Domain **result)
+{
+    Domain *d = SocketFindDomain(addr->SA_domain);
+    word e;
+
+    if (!d) {
+	e = SocketLoadDriver(addr->SA_domain, &d);
+	if (e != SE_NORMAL)
+	    return e;
+    }
+    SocketGrabMiscLock(d);
+    *result = d;
+    return SE_NORMAL;
+}
+
+/*
+ * The links of a link driver (LinkInfo) and the connections of a data
+ * driver (ConnectionInfo).  A link is found by the handle the driver
+ * gave it (only an open one) or by its address; it counts the sockets
+ * that use it and is closed (DR_SOCKET_DISCONNECT_REQUEST, in a thread
+ * of its own) when the last one is gone.  The domain is kept loaded as
+ * long as it has a link or a connection.
+ */
+Domain *
+SocketFindDomainById(word id)
+{
+    Domain *d;
+
+    for (d = SG.domains; d && d->id != id; d = d->next)
+	;
+    return d;
+}
+
+Link *
+SocketFindLinkByHandle(Domain *d, word handle)
+{
+    Link *l;
+
+    for (l = d->links; l; l = l->next)
+	if (l->handle == handle && l->state == OCS_OPEN)
+	    return l;
+    return NULL;
+}
+
+Link *
+SocketFindLinkById(Domain *d, word id)
+{
+    Link *l;
+
+    for (l = d->links; l && l->id != id; l = l->next)
+	;
+    return l;
+}
+
+/* an open link to the address; a link that is opening or closing is
+ * not found (the caller then waits for it with the domain's mutexes) */
+Link *
+SocketFindLink(Domain *d, const byte *addr, word size)
+{
+    Link *l;
+
+    for (l = d->links; l; l = l->next)
+	if (l->addrSize == size && !memcmp(l->address, addr, size))
+	    return l->state == OCS_OPEN ? l : NULL;
+    return NULL;
+}
+
+Link *
+SocketAddLink(Domain *d, word handle, const byte *addr, word size)
+{
+    Link *l = SocketAlloc(sizeof(Link)), **pp;
+
+    if (!l)
+	return NULL;
+    l->address = SocketAlloc(size ? size : 1);
+    if (!l->address) {
+	SocketFree(l);
+	return NULL;
+    }
+    memcpy(l->address, addr, size);
+    l->state = OCS_OPEN;
+    l->handle = handle;
+    l->addrSize = size;
+    l->id = SG.nextID++;
+    for (pp = &d->links; *pp; pp = &(*pp)->next)
+	;
+    *pp = l;
+    SocketStopDomainTimer(d);
+    return l;
+}
+
+static void
+SocketDeleteLink(Domain *d, Link *l)
+{
+    Link **pp;
+
+    for (pp = &d->links; *pp; pp = &(*pp)->next)
+	if (*pp == l) {
+	    *pp = l->next;
+	    break;
+	}
+    SocketFree(l->address);
+    SocketFree(l);
+}
+
+Conn *
+SocketFindConn(Domain *d, word handle)
+{
+    Conn *c;
+
+    for (c = d->conns; c && c->handle != handle; c = c->next)
+	;
+    return c;
+}
+
+/* the connection of a data driver that a socket is connecting */
+Conn *
+SocketAddConn(Domain *d, word handle)
+{
+    Conn *c = SocketAlloc(sizeof(Conn)), **pp;
+
+    if (!c)
+	return NULL;
+    c->handle = handle;
+    for (pp = &d->conns; *pp; pp = &(*pp)->next)
+	;
+    *pp = c;
+    SocketStopDomainTimer(d);
+    return c;
+}
+
+void
+SocketDeleteConn(Domain *d, Conn *c)
+{
+    Conn **pp;
+
+    for (pp = &d->conns; *pp; pp = &(*pp)->next)
+	if (*pp == c) {
+	    *pp = c->next;
+	    break;
+	}
+    SocketFree(c);
+}
+
+void
+LinkIncRefCount(Domain *d, word handle)
+{
+    Link *l = SocketFindLinkByHandle(d, handle);
+
+    if (l)
+	l->refCount++;
+}
+
+void
+LinkDecRefCountNoClose(Domain *d, word handle)
+{
+    Link *l;
+
+    if (d->driverType == SDT_DATA)
+	return;
+    l = SocketFindLinkByHandle(d, handle);
+    if (l && l->refCount)
+	l->refCount--;
+}
+
+/* a link with no use any more is closed in a thread of its own */
+static word
+CloseLinkThread(word did)
+{
+    Domain *d;
+    Link *l;
+
+    SocketControlStart();
+    d = SocketFindDomainById(did);
+    if (d) {
+	for (l = d->links; l && l->state != OCS_CLOSING; l = l->next)
+	    ;
+	if (l && !l->refCount) {
+	    DriverRegs r;
+	    word id = l->id;
+
+	    memset(&r, 0, sizeof(r));
+	    r.DR_bx = l->handle;
+	    r.DR_ax = SCT_FULL;
+	    SocketCallDriver(d, DR_SOCKET_DISCONNECT_REQUEST, &r);
+	    l = SocketFindLinkById(d, id);
+	    if (l)
+		SocketDeleteLink(d, l);
+	} else if (l)
+	    l->state = OCS_OPEN;
+	ThreadVSem(d->closeMutex);
+	SocketRemoveDomain(d);
+    }
+    SocketControlEnd();
+    return 0;
+}
+
+static void
+SocketCloseLink(Domain *d, Link *l)
+{
+    word id = l->id, did = d->id;
+
+    SocketControlEnd();
+    ThreadPSem(d->closeMutex);
+    SocketControlStart();
+    l = SocketFindLinkById(d, id);
+    if (!l || l->refCount) {
+	ThreadVSem(d->closeMutex);
+	return;
+    }
+    l->state = OCS_CLOSING;
+    if (!ThreadCreate(PRIORITY_STANDARD, did, CloseLinkThread,
+		      DRIVER_CLOSE_STACK, OWNER())) {
+	l->state = OCS_OPEN;
+	ThreadVSem(d->closeMutex);
+    }
+}
+
+void
+LinkDecRefCount(Domain *d, word handle)
+{
+    Link *l;
+
+    if (d->driverType == SDT_DATA)
+	return;
+    l = SocketFindLinkByHandle(d, handle);
+    if (!l)
+	return;
+    if (l->refCount)
+	l->refCount--;
+    if (!l->refCount)
+	SocketCloseLink(d, l);
+}
+
+/* the sockets of a link that is gone have failed */
+static void
+FindFailedSockets(Domain *d, word handle)
+{
+    Port *p;
+    Sock *s;
+
+    for (p = SG.ports; p; p = p->next)
+	for (s = p->socks; s; s = s->portNext)
+	    if (s->state == ISS_CONNECTED && s->connection.domain == d &&
+		s->connection.link == handle) {
+		s->flags |= SF_FAILED;
+		s->flags &= ~(SF_SEND_ENABLE | SF_RECV_ENABLE);
+		s->connection.link = 0;
+		WakeUpForClose(s);
+	    }
+}
+
+/* SCO_LINK_OPENED: a link that the driver opened (an incoming one) */
+void
+SocketLinkOpened(Domain *d, const byte *addr, word size, word handle)
+{
+    if (!SocketFindLink(d, addr, size))
+	SocketAddLink(d, handle, addr, size);
+}
+
+/* SCO_LINK_CLOSED: the driver closed a link */
+void
+SocketLinkClosed(Domain *d, word handle)
+{
+    Link *l;
+
+    SocketControlEnd();
+    ThreadPSem(d->closeMutex);
+    SocketControlStart();
+    l = SocketFindLinkByHandle(d, handle);
+    if (l) {
+	if (l->refCount)
+	    FindFailedSockets(d, handle);
+	SocketDeleteLink(d, l);
+	SocketRemoveDomain(d);
+    }
+    ThreadVSem(d->closeMutex);
+}
+
+static const byte connectErrorMap[] = {
+    SE_INTERNAL_ERROR, SE_CONNECTION_REFUSED, SE_TIMED_OUT, SE_MEDIUM_BUSY,
+    SE_OUT_OF_MEMORY, SE_INTERNAL_ERROR, SE_INTERNAL_ERROR,
+    SE_NON_UNIQUE_CONNECTION, SE_LINK_FAILED, SE_CANT_LOAD_DRIVER,
+    SE_DESTINATION_UNREACHABLE, SE_CONNECTION_RESET, SE_CONNECTION_RESET,
+    SE_INTERNAL_ERROR, SE_INTERNAL_ERROR, SE_INTERNAL_ERROR,
+    SE_INTERNAL_ERROR, SE_INTERNAL_ERROR, SE_INTERRUPT
+};
+
+/* a driver's error as a socket error (the driver's own in the high byte
+ * where there is no better one) */
+word
+SocketMapConnectError(word dr)
+{
+    word e;
+
+    dr &= 0xff;
+    if (dr >= sizeof(connectErrorMap))
+	return SE_CONNECTION_ERROR | (dr << 8);
+    e = connectErrorMap[dr];
+    return e == SE_INTERNAL_ERROR ? (e | (dr << 8)) : e;
+}
+
+/*
+ * SCO_CONNECTION_CLOSED (full) of a data driver: the connection is gone;
+ * a socket of it has failed when the driver says why (err), and a socket
+ * that is closing is freed.
+ */
+void
+SocketRemoveConnection(Domain *d, word handle, word err)
+{
+    Conn *c = SocketFindConn(d, handle);
+    Sock *s;
+
+    if (!c)
+	return;
+    s = c->socket;
+    if (s) {
+	s->flags &= ~(SF_RECV_ENABLE | SF_SEND_ENABLE);
+	if (err) {
+	    word e = SocketMapConnectError(err);
+
+	    if ((e & 0xff) == SE_TIMED_OUT && s->state != ISS_CONNECTING)
+		e = SE_CONNECTION_FAILED;
+	    s->error = e;
+	    s->flags |= SF_FAILED;
+	}
+	s->connection.link = 0;
+	WakeUpForClose(s);
+	if (s->state == ISS_CLOSING) {
+	    RemoveSocketFromPort(s);
+	    SocketFreeLow(s);
+	}
+    }
+    SocketDeleteConn(d, c);
+    SocketRemoveDomain(d);
+}
+
+/*
+ * The domain of an address with a link to it: a link driver's link is
+ * found or created (the driver is asked to connect, the control lock is
+ * released meanwhile), a data driver's connection is made for the
+ * socket to fill.
+ */
+static word
+SocketCreateLink(Domain *d, SocketAddress *addr, SocketTimeout *t,
+		 Link **result)
+{
+    Link *l;
+    DriverRegs r;
+    word id, ticks;
+    Boolean failed;
+
+    SocketControlEnd();
+    if (SocketPTimedSem(d->openMutex, t) != SE_NORMAL) {
+	SocketControlStart();
+	return SE_TIMED_OUT;
+    }
+    if (SocketPTimedSem(d->closeMutex, t) != SE_NORMAL) {
+	ThreadVSem(d->openMutex);
+	SocketControlStart();
+	return SE_TIMED_OUT;
+    }
+    SocketControlStart();
+    l = SocketFindLink(d, (byte *) (addr + 1), addr->SA_addressSize);
+    if (l) {
+	ThreadVSem(d->openMutex);
+	ThreadVSem(d->closeMutex);
+	*result = l;
+	return SE_NORMAL;
+    }
+    ThreadVSem(d->closeMutex);
+    l = SocketAddLink(d, 0, (byte *) (addr + 1), addr->SA_addressSize);
+    if (!l) {
+	ThreadVSem(d->openMutex);
+	return SE_OUT_OF_MEMORY;
+    }
+    l->state = OCS_OPENING;
+    id = l->id;
+    ticks = SocketGetTimeout(t);
+    failed = ticks == (word) -1;
+    if (!failed) {
+	memset(&r, 0, sizeof(r));
+	r.DR_cx = ticks;
+	r.DR_bx = d->client;
+	r.DR_dsSi = addr + 1;
+	r.DR_ax = addr->SA_addressSize;
+	failed = SocketCallDriver(d, DR_SOCKET_LINK_CONNECT_REQUEST, &r);
+    }
+    l = SocketFindLinkById(d, id);
+    if (failed) {
+	if (l)
+	    SocketDeleteLink(d, l);
+	SocketRemoveDomain(d);
+	ThreadVSem(d->openMutex);
+	return SE_TIMED_OUT;
+    }
+    l->handle = (word) r.DR_ax;
+    l->state = OCS_OPEN;
+    ThreadVSem(d->openMutex);
+    *result = l;
+    return SE_NORMAL;
+}
+
+word
+SocketAddressToLink(SocketAddress *addr, SocketTimeout *t, Domain **result,
+		    Link **link, Conn **conn)
+{
+    Domain *d = SocketFindDomain(addr->SA_domain);
+    word e;
+
+    *link = NULL;
+    *conn = NULL;
+    if (!d) {
+	e = SocketLoadDriver(addr->SA_domain, &d);
+	if (e != SE_NORMAL)
+	    return e;
+    }
+    *result = d;
+    if (d->driverType == SDT_DATA) {
+	*conn = SocketAddConn(d, 0);
+	return *conn ? SE_NORMAL : SE_OUT_OF_MEMORY;
+    }
+    return SocketCreateLink(d, addr, t, link);
+}

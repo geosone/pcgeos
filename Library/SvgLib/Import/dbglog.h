@@ -31,7 +31,11 @@ void _pascal SvgLogStrSegment(SvgImportContext *contextP, const char *label,
 #define LOG_DWORD(c,l,v) SvgLogValue(c,l,(sdword)(dword)(v),FALSE,FALSE)
 #define LOG_SDWORD(c,l,v) SvgLogValue(c,l,(sdword)(v),TRUE,FALSE)
 #define LOG_BOOL(c,l,v) SvgLogStr(c,l,(v) ? "TRUE" : "FALSE")
+#ifdef GEOS_PORT32
+#define LOG_PTR(c,l,v) SvgLogValue(c,l,(sdword)(dword)(unsigned long)(v),FALSE,TRUE)
+#else
 #define LOG_PTR(c,l,v) SvgLogValue(c,l,(sdword)(dword)(v),FALSE,TRUE)
+#endif
 #define LOG_CHUNK(c,l,v) SvgLogValue(c,l,(sdword)(word)(v),FALSE,TRUE)
 #define LOG_MEM(c,l,v) SvgLogValue(c,l,(sdword)(word)(v),FALSE,TRUE)
 #define LOG_FILE(c,l,v) SvgLogValue(c,l,(sdword)(word)(v),FALSE,TRUE)

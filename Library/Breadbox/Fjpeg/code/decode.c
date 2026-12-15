@@ -201,10 +201,18 @@ Boolean fill_input_buffer_a (j_decompress_ptr cinfo)
 
   if (cinfo->src.loadProgressDataP) {
       /* get data */
+#ifdef GEOS_PORT32
+      /* Port32: the callback is a plain function pointer */
+      nbytes = ((proc_LoadProgressCallback *)
+		cinfo->src.loadProgressDataP->LPD_callback)(
+	  cinfo->src.loadProgressDataP, cinfo->global_state == DSTATE_INHEADER ? LPCT_PRE_READ : LPCT_READ,
+	  cinfo->src.buffer, INPUT_BUF_SIZE);
+#else
       nbytes = ((pcfm_LoadProgressCallback *)ProcCallFixedOrMovable_pascal)(
 	  cinfo->src.loadProgressDataP, cinfo->global_state == DSTATE_INHEADER ? LPCT_PRE_READ : LPCT_READ,
 	  cinfo->src.buffer, INPUT_BUF_SIZE,
 	  cinfo->src.loadProgressDataP->LPD_callback);
+#endif
 
   } else {
 
@@ -1003,7 +1011,7 @@ int decompress_onepass_a (j_decompress_ptr cinfo, JSAMPIMAGE output_buf)
     for (MCU_col_num = cinfo->coef.MCU_ctr; MCU_col_num <= last_MCU_col;
 	 MCU_col_num++) {
       /* Try to fetch an MCU.  Entropy decoder expects buffer to be zeroed. */
-      jzero_far((void far *) cinfo->coef.MCU_buffer[0],
+      jzero_far((void FJ_FAR *) cinfo->coef.MCU_buffer[0],
 		(size_t) (cinfo->blocks_in_MCU * sizeof(JBLOCK)));
       decode_mcu_a(cinfo, cinfo->coef.MCU_buffer);
       /* may never return FALSE (suspend condition) */

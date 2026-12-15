@@ -1166,7 +1166,7 @@ extern int ZEXPORT UnzGetLocalExtrafield (MemHandle mh,
 		MemUnlock(mh);
 		return UNZ_PARAMERROR;
 		}
-
+	pfile_in_zip_read_info = MemLock(ri_handle);	/* (the 16-bit source never did: the pointer was not set) */
 
 	size_to_read = (pfile_in_zip_read_info->size_local_extrafield -
 				pfile_in_zip_read_info->pos_local_extrafield);
@@ -1192,8 +1192,8 @@ extern int ZEXPORT UnzGetLocalExtrafield (MemHandle mh,
 	      pfile_in_zip_read_info->offset_local_extrafield +
 	      pfile_in_zip_read_info->pos_local_extrafield,FILE_POS_START);
 
-	if (FileRead(pfile_in_zip_read_info->fileHandle,buf,size_to_read,
-				FALSE) != size_to_read) {
+	if (FileRead(pfile_in_zip_read_info->fileHandle,buf,read_now,
+				FALSE) != read_now) {
 				MemUnlock(mh);
 				MemUnlock(ri_handle);
 				return UNZ_ERRNO;

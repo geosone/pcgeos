@@ -1,0 +1,351 @@
+/*
+ * queue.goc -- after queue.asm: queues of fixed-size elements in a chunk of
+ * an LMem block (QueueStruct and its ring buffer in the chunk), for the
+ * packets of the network drivers.  Three semaphores: the sync semaphore
+ * (one thread works on the queue), the enqueue semaphore (counts the free
+ * places) and the dequeue semaphore (counts the queued elements).  A queue
+ * made with a maximum length grows (RESIZE_QUEUE: the enqueuer finds it
+ * full) by doubling and shrinks again when the dequeuer finds it a quarter
+ * full.  The asm's EC checks (queueEC.asm) are not ported.
+ */
+#include "netutils32.h"
+#include <geode.h>
+#include <string.h>
+#include <stddef.h>
+
+typedef struct {
+    word	QS_totalSize;		/* of the chunk */
+    word	QS_initLength;
+    word	QS_curLength;
+    word	QS_maxLength;
+    word	QS_eltSize;
+    word	QS_front;		/* offsets in the chunk */
+    word	QS_end;
+    word	QS_numEnqueued;
+    word	QS_state;
+    SemaphoreHandle QS_syncSem;
+    SemaphoreHandle QS_enqueueSem;
+    SemaphoreHandle QS_dequeueSem;
+    byte	QS_buffer[1];
+} QueueStruct;
+
+#define QS_HEADER	offsetof(QueueStruct, QS_buffer)
+#define CQS_ALIVE	0
+#define CQS_DEAD	1
+#define OWNER()		GeodeGetCodeProcessHandle()
+
+#define QS(q)		((QueueStruct *) LMemDeref(q))
+
+ChunkHandle _pascal
+QueueLMemCreate(MemHandle block, word eltSize, byte initLength, word maxLength)
+{
+    ChunkHandle ch;
+    QueueStruct *q;
+    word total;
+
+    if (!initLength) {
+	initLength = 2;
+	maxLength += 2;
+    }
+    total = (word) (QS_HEADER + eltSize * initLength);
+    MemLockExcl(block);
+    ch = LMemAlloc(block, total);
+    if (ch) {
+	q = QS(ConstructOptr(block, ch));
+	memset(q, 0, total);
+	q->QS_totalSize = total;
+	q->QS_initLength = q->QS_curLength = initLength;
+	q->QS_maxLength = maxLength;
+	q->QS_eltSize = eltSize;
+	q->QS_front = q->QS_end = QS_HEADER;
+	q->QS_state = CQS_ALIVE;
+	q->QS_syncSem = ThreadAllocSem(1);
+	HandleModifyOwner(q->QS_syncSem, OWNER());
+	q->QS_enqueueSem = ThreadAllocSem(initLength);
+	HandleModifyOwner(q->QS_enqueueSem, OWNER());
+	q->QS_dequeueSem = ThreadAllocSem(0);
+	HandleModifyOwner(q->QS_dequeueSem, OWNER());
+    }
+    MemUnlockShared(block);
+    return ch;
+}
+
+void _pascal
+QueueLMemDestroy(optr queue)
+{
+    MemHandle block = OptrToHandle(queue);
+    QueueStruct *q;
+
+    MemLockExcl(block);
+    q = QS(queue);
+    ThreadFreeSem(q->QS_syncSem);
+    ThreadFreeSem(q->QS_enqueueSem);
+    ThreadFreeSem(q->QS_dequeueSem);
+    LMemFree(queue);
+    MemUnlockShared(block);
+}
+
+/* those who wait wake up and find the queue dead */
+void _pascal
+QueueMarkAsDead(optr queue)
+{
+    MemHandle block = OptrToHandle(queue);
+    QueueStruct *q;
+
+    MemLockShared(block);
+    q = QS(queue);
+    ThreadPSem(q->QS_syncSem);
+    q->QS_state = CQS_DEAD;
+    ThreadVSem(q->QS_syncSem);
+    ThreadVSem(q->QS_enqueueSem);
+    ThreadVSem(q->QS_dequeueSem);
+    MemUnlockShared(block);
+}
+
+/*
+ * QueueStretchQueue: twice the length, the part before the front moved
+ * behind the old end (the queue is full when this is called).  The sync
+ * semaphore is held for the time.  TRUE: it can not grow.
+ */
+static Boolean
+StretchQueue(optr queue)
+{
+    QueueStruct *q = QS(queue);
+    Boolean failed = TRUE;
+
+    ThreadPSem(q->QS_syncSem);
+    if (q->QS_curLength <= q->QS_numEnqueued &&
+	(word) (q->QS_curLength << 1) <= q->QS_maxLength) {
+	word oldTotal = q->QS_totalSize;
+	word newTotal = (word) ((oldTotal << 1) - QS_HEADER);
+
+	if (!LMemReAlloc(queue, newTotal)) {	/* (TRUE: an error) */
+	    word i, before;
+
+	    q = QS(queue);
+	    before = (word) (q->QS_front - QS_HEADER);
+	    memcpy((byte *) q + oldTotal, (byte *) q + QS_HEADER, before);
+	    q->QS_end = (word) (oldTotal + before);
+	    for (i = 0; i < q->QS_curLength; i++)
+		ThreadVSem(q->QS_enqueueSem);
+	    q->QS_curLength <<= 1;
+	    q->QS_totalSize = newTotal;
+	    failed = FALSE;
+	}
+    }
+    ThreadVSem(q->QS_syncSem);
+    return failed;
+}
+
+void * _pascal
+QueueEnqueueLock(optr queue, word timeout, word *error)
+{
+    MemHandle block = OptrToHandle(queue);
+    QueueStruct *q;
+
+    MemLockShared(block);
+    for (;;) {			/* waitForDequeue */
+	SemaphoreHandle sem;
+	SemaphoreError r;
+
+	q = QS(queue);
+	sem = q->QS_enqueueSem;
+	MemUnlockShared(block);
+	r = ThreadPTimedSem(sem, timeout);
+	MemLockShared(block);
+	q = QS(queue);
+	if (r == SE_TIMEOUT) {
+	    if (timeout == FOREVER_WAIT)
+		continue;
+	    if (timeout == RESIZE_QUEUE) {
+		Boolean failed;
+
+		MemUpgradeSharedLock(block);
+		failed = StretchQueue(queue);
+		MemDowngradeExclLock(block);
+		if (!failed)
+		    continue;
+		*error = QE_TOO_BIG;
+	    } else
+		*error = QE_TIMEOUT;
+	    MemUnlockShared(block);
+	    return NULL;
+	}
+	ThreadPSem(q->QS_syncSem);
+	if (q->QS_state == CQS_DEAD) {
+	    ThreadVSem(q->QS_syncSem);
+	    ThreadVSem(q->QS_enqueueSem);
+	    *error = QE_DEAD;
+	    MemUnlockShared(block);
+	    return NULL;
+	}
+	return (byte *) q + q->QS_end;
+    }
+}
+
+void _pascal
+QueueEnqueueUnlock(optr queue)
+{
+    QueueStruct *q = QS(queue);
+    word end = (word) (q->QS_end + q->QS_eltSize);
+
+    if (end >= q->QS_totalSize)
+	end = QS_HEADER;
+    q->QS_end = end;
+    q->QS_numEnqueued++;
+    ThreadVSem(q->QS_syncSem);
+    ThreadVSem(q->QS_dequeueSem);
+    MemUnlockShared(OptrToHandle(queue));
+}
+
+void _pascal
+QueueAbortEnqueue(optr queue)
+{
+    QueueStruct *q = QS(queue);
+
+    ThreadVSem(q->QS_enqueueSem);
+    ThreadVSem(q->QS_syncSem);
+    MemUnlockShared(OptrToHandle(queue));
+}
+
+/*
+ * QueueShrinkQueue: half the length, the elements moved together (the
+ * dequeuer found the queue a quarter full).
+ */
+static void
+ShrinkQueue(optr queue)
+{
+    QueueStruct *q = QS(queue);
+    word newTotal, i, half;
+
+    newTotal = (word) (((q->QS_totalSize - QS_HEADER) >> 1) + QS_HEADER);
+    if (q->QS_end >= q->QS_front) {		/* in one piece */
+	word n = (word) (q->QS_end - q->QS_front);
+
+	memmove((byte *) q + QS_HEADER, (byte *) q + q->QS_front, n);
+	q->QS_end = (word) (QS_HEADER + n);
+	q->QS_front = QS_HEADER;
+    } else {				/* divided: the old part to the end */
+	word n = (word) (q->QS_totalSize - q->QS_front);
+	word to = (word) (newTotal - n);
+
+	memmove((byte *) q + to, (byte *) q + q->QS_front, n);
+	q->QS_front = to;
+    }
+    q->QS_totalSize = newTotal;
+    LMemReAlloc(queue, newTotal);
+    q = QS(queue);
+    half = q->QS_curLength >> 1;
+    q->QS_curLength = half;
+    for (i = 0; i < half; i++)
+	ThreadPSem(q->QS_enqueueSem);
+}
+
+void * _pascal
+QueueDequeueLock(optr queue, word timeout, word *error)
+{
+    MemHandle block = OptrToHandle(queue);
+    QueueStruct *q;
+    word quarter;
+
+    MemLockShared(block);
+    q = QS(queue);
+    quarter = q->QS_curLength >> 2;
+    if (quarter >= q->QS_numEnqueued && quarter >= q->QS_initLength)
+	ShrinkQueue(queue);
+    for (;;) {			/* waitForEnqueue */
+	SemaphoreHandle sem;
+	SemaphoreError r;
+
+	q = QS(queue);
+	sem = q->QS_dequeueSem;
+	MemUnlockShared(block);
+	r = ThreadPTimedSem(sem, timeout);
+	MemLockShared(block);
+	q = QS(queue);
+	if (r == SE_TIMEOUT) {
+	    if (timeout == FOREVER_WAIT)
+		continue;
+	    *error = QE_TIMEOUT;
+	    MemUnlockShared(block);
+	    return NULL;
+	}
+	ThreadPSem(q->QS_syncSem);
+	if (q->QS_state == CQS_DEAD) {
+	    ThreadVSem(q->QS_syncSem);
+	    ThreadVSem(q->QS_enqueueSem);
+	    *error = QE_DEAD;
+	    MemUnlockShared(block);
+	    return NULL;
+	}
+	return (byte *) q + q->QS_front;
+    }
+}
+
+void _pascal
+QueueDequeueUnlock(optr queue)
+{
+    QueueStruct *q = QS(queue);
+    word front = (word) (q->QS_front + q->QS_eltSize);
+
+    if (front >= q->QS_totalSize)
+	front = QS_HEADER;
+    q->QS_front = front;
+    q->QS_numEnqueued--;
+    ThreadVSem(q->QS_syncSem);
+    ThreadVSem(q->QS_enqueueSem);
+    MemUnlockShared(OptrToHandle(queue));
+}
+
+void _pascal
+QueueAbortDequeue(optr queue)
+{
+    QueueStruct *q = QS(queue);
+
+    ThreadVSem(q->QS_dequeueSem);
+    ThreadVSem(q->QS_syncSem);
+    MemUnlockShared(OptrToHandle(queue));
+}
+
+void _pascal
+QueueNumEnqueues(optr queue, word *enqueued, word *capacity)
+{
+    MemHandle block = OptrToHandle(queue);
+    QueueStruct *q;
+
+    MemLockShared(block);
+    q = QS(queue);
+    *enqueued = q->QS_numEnqueued;
+    *capacity = q->QS_curLength;
+    MemUnlockShared(block);
+}
+
+void _pascal
+QueueEnum(optr queue, Boolean (*callback)(void *element, word arg), word arg)
+{
+    MemHandle block = OptrToHandle(queue);
+    QueueStruct *q;
+    SemaphoreHandle sync;
+    word at;
+
+    MemLockShared(block);
+    q = QS(queue);
+    sync = q->QS_syncSem;
+    ThreadPSem(sync);
+    at = q->QS_front;
+    /* (a full queue has the end at the front, too) */
+    if (q->QS_curLength == q->QS_numEnqueued || at != q->QS_end) {
+	for (;;) {
+	    if (callback((byte *) q + at, arg))
+		break;
+	    q = QS(queue);
+	    at = (word) (at + q->QS_eltSize);
+	    if (at == q->QS_totalSize)
+		at = QS_HEADER;
+	    if (at == q->QS_end)
+		break;
+	}
+    }
+    ThreadVSem(sync);
+    MemUnlockShared(block);
+}

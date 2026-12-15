@@ -1,0 +1,242 @@
+/***********************************************************************
+ * mine.goc -- after mine.asm: Mine Sweeper (a clone of the Windows
+ * game, Insik Rhee 1992): the process (starting, with the level of the
+ * init file and the levels the display has room for; detaching), the
+ * application's options, the minefield's initializing and new game.
+ * Port32/ABI.md 13cs.
+ ***********************************************************************/
+@include "mineInt.goh"
+@include "mineObjs.goh"
+
+@classdecl MineProcessClass, neverSaved;
+@classdecl MineApplicationClass;
+@classdecl MineFieldClass;
+
+/* the methods of the other files (goc puts no entry in the class's table
+ * for a method outside the file with @classdecl, else) */
+/* input.goc */
+@extern method MineProcessClass, MSG_SHOW_HIGH_SCORES;
+@extern method MineFieldClass, MSG_MINE_SET_LEVEL;
+@extern method MineFieldClass, MSG_META_START_SELECT;
+@extern method MineFieldClass, MSG_META_START_MOVE_COPY;
+/* output.goc */
+@extern method MineFieldClass, MSG_MINE_CLOCK;
+@extern method MineFieldClass, MSG_VIS_DRAW;
+
+/* mine.asm's idata and udata */
+word TotTilesLeft = 381;
+word TilesLeft = 381;
+word MineArraySize = 480;
+byte GraphicsMode = VGA_COLOR;
+MemHandle MineArray;
+dword MineTime;
+word MineTimerID;
+MemHandle MineTimerHandle;
+MemHandle MineGameWonSound, MineHitSound, MineFlagSound;
+
+static const char mineCategoryString[] = "MineSweeper";
+static const char mineLevelString[] = "Level";
+static const char uiCategory[] = "ui";
+static const char soundString[] = "sound";
+
+/***********************************************************************
+ *		StartMineAppl
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GEN_PROCESS_OPEN_APPLICATION: the sounds, the level of
+ *		the init file, mono or color tiles by the display, the two
+ *		largest levels only on a display with room for them; the
+ *		level chosen and applied.
+ ***********************************************************************/
+@method MineProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    word level;
+    DisplayScheme ds;
+    UIInterfaceLevel ui;
+    word dtf;
+    Boolean tiny;
+
+    @callsuper();
+    MineSoundInit();
+    if (InitFileReadInteger(mineCategoryString, mineLevelString, &level))
+	level = 0;					/* none in the init file */
+    @call MineApp::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&ds);
+    if ((ds.DS_displayType & DT_DISP_CLASS) == DC_GRAY_1)
+	GraphicsMode = VGA_MONO;
+    /* the two largest levels need more than a tiny display */
+    tiny = ((ds.DS_displayType & DT_DISP_SIZE) ==
+	    (DS_TINY << DT_DISP_SIZE_OFFSET));
+    if (tiny) {
+	@send Level2::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@send Level3::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    } else {
+	@send Level2::MSG_GEN_SET_USABLE(VUM_NOW);
+	@send Level3::MSG_GEN_SET_USABLE(VUM_NOW);
+    }
+    /* the master level is only for a large display and above the
+     * introductory level */
+    ui = UserGetDefaultUILevel();
+    dtf = UserGetDisplayType();
+    if (ui != UIIL_INTRODUCTORY && (dtf & 0xff) &&
+	((dtf >> DTAF_DISPLAY_TYPE_OFFSET) & DT_DISP_SIZE) ==
+	(DS_LARGE << DT_DISP_SIZE_OFFSET)) {
+	@send Level3::MSG_GEN_SET_USABLE(VUM_NOW);
+    } else {
+	@send Level3::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	if (level == 3)
+	    level = 2;
+    }
+    @call DifficultyList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(level, 0);
+    @call DifficultyList::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+    @send DifficultyList::MSG_GEN_APPLY();
+}
+
+/***********************************************************************
+ *		EndMineAppl
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_DETACH: free the mine array, stop the timer and
+ *		the sounds.
+ ***********************************************************************/
+@method MineProcessClass, MSG_META_DETACH
+{
+    MemHandle mh;
+
+    @callsuper();
+    mh = MineArray;
+    MineArray = 0;
+    if (mh)
+	MemFree(mh);
+    mh = MineTimerHandle;
+    MineTimerHandle = 0;
+    if (mh)
+	TimerStop(mh, MineTimerID);
+    MineSoundStop();
+}
+
+/***********************************************************************
+ *		MineSoundInit, MineSoundStop
+ ***********************************************************************
+ * SYNOPSIS:	The three sounds of one voice each (input.goc's
+ *		buffers): made on starting, stopped and freed on detaching.
+ ***********************************************************************/
+extern const word MineGameWonSoundBuffer[], MineHitSoundBuffer[],
+    MineFlagSoundBuffer[];
+
+void MineSoundInit(void)
+{
+    SoundAllocMusic(MineGameWonSoundBuffer, 1, &MineGameWonSound);
+    SoundAllocMusic(MineHitSoundBuffer, 1, &MineHitSound);
+    SoundAllocMusic(MineFlagSoundBuffer, 1, &MineFlagSound);
+}
+
+void MineSoundStop(void)
+{
+    if (MineGameWonSound) {
+	SoundStopMusic(MineGameWonSound);
+	SoundFreeMusic(MineGameWonSound);
+	MineGameWonSound = 0;
+    }
+    if (MineHitSound) {
+	SoundStopMusic(MineHitSound);
+	SoundFreeMusic(MineHitSound);
+	MineHitSound = 0;
+    }
+    if (MineFlagSound) {
+	SoundStopMusic(MineFlagSound);
+	SoundFreeMusic(MineFlagSound);
+	MineFlagSound = 0;
+    }
+}
+
+/***********************************************************************
+ *		InitMineField
+ ***********************************************************************
+ * SYNOPSIS:	MSG_MINE_INITIALIZE: a new minefield: the timer of a game
+ *		on stopped, the clock to 0, the mines left to all of
+ *		them, the array cleared (made on the first time) and
+ *		the mines put at random places.
+ ***********************************************************************/
+@method MineFieldClass, MSG_MINE_INITIALIZE
+{
+    byte *a;
+    word n;
+
+    if ((pself->MF_GameState & GAME_ON) && MineTimerHandle) {
+	TimerStop(MineTimerHandle, MineTimerID);
+	MineTimerHandle = 0;
+    }
+    MineTime = (dword) -1;
+    @call oself::MSG_MINE_CLOCK();		/* resets the clock to 0 */
+    pself = ObjDerefVis(oself);
+    pself->MF_GameState = NEW_GAME;
+    pself->MF_MinesLeft = pself->MF_Mines;
+    UpdateMineDisplay(pself->MF_MinesLeft);
+    if (MineArray) {
+	MemReAlloc(MineArray, MineArraySize, HAF_LOCK);
+	a = (byte *) MemDeref(MineArray);
+	memset(a, 0, MineArraySize);
+    } else {
+	MineArray = MemAlloc(MineArraySize, HF_SWAPABLE,
+			     HAF_LOCK | HAF_ZERO_INIT);
+	a = (byte *) MemDeref(MineArray);
+    }
+    /* the mines at places that are not mines yet */
+    for (n = pself->MF_Mines; n; n--) {
+	word i;
+
+	do {
+	    i = GameRandom(MineArraySize);
+	} while (a[i] & MINE_ISAMINE);
+	a[i] = MINE_ISAMINE;
+    }
+    MemUnlock(MineArray);
+}
+
+/***********************************************************************
+ *		MineStartNewGame
+ ***********************************************************************
+ * SYNOPSIS:	MSG_MINE_START_NEW_GAME: initialize, then draw the new
+ *		minefield.
+ ***********************************************************************/
+@method MineFieldClass, MSG_MINE_START_NEW_GAME
+{
+    GStateHandle gs;
+
+    TilesLeft = TotTilesLeft;
+    @call oself::MSG_MINE_INITIALIZE();
+    gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    @call oself::MSG_VIS_DRAW(0, gs);
+    GrDestroyState(gs);
+}
+
+/***********************************************************************
+ *		MineSaveOptions
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_SAVE_OPTIONS: the level and the sound option.
+ ***********************************************************************/
+@method MineApplicationClass, MSG_META_SAVE_OPTIONS
+{
+    @send,forceQueue DifficultyList::MSG_META_SAVE_OPTIONS();
+    @send,forceQueue SoundInteraction::MSG_META_SAVE_OPTIONS();
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MineCheckIfSoundOn
+ ***********************************************************************
+ * SYNOPSIS:	Whether to play the sounds: the Sound option, or when it
+ *		is left to the system the [ui] sound key (on if it is not
+ *		there).
+ ***********************************************************************/
+Boolean MineCheckIfSoundOn(void)
+{
+    word sel = @call SoundList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    Boolean on;
+
+    if (sel == MS_SOUND_OFF)
+	return FALSE;
+    if (sel == MS_SOUND_ON)
+	return TRUE;
+    if (InitFileReadBoolean(uiCategory, soundString, &on))
+	return TRUE;			/* no key: on */
+    return on != 0;
+}

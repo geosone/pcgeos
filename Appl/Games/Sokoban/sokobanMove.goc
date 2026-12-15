@@ -1,0 +1,346 @@
+/***********************************************************************
+ * sokobanMove.goc -- after sokobanMove.asm: a step of the man, a push of
+ * a bag, the undo of a move, the drawing of the squares that changed.
+ * Port32/ABI.md 13cv.
+ ***********************************************************************/
+@include "sokobanInt.goh"
+@include "sokobanObjs.goh"
+
+/***********************************************************************
+ *		MapPlayerMove
+ ***********************************************************************/
+@extern method MapContentClass, MSG_MAP_PLAYER_MOVE
+{
+    MovePlayerCommon(dir);
+}
+
+#define SQ(col, row)	(currentMap.M_data[ConvertArrayCoordinates(col, row)])
+
+/***********************************************************************
+ *		ConvertPositionToPixels
+ ***********************************************************************/
+void
+ConvertPositionToPixels(word col, word row, word *x, word *y)
+{
+    *x = (byte) col * (byte) bitmapWidth;
+    *y = (byte) row * (byte) bitmapHeight;
+}
+
+void
+ToggleLegs(void)
+{
+    walkInfo ^= WS_LEGS;
+}
+
+/* WS_SAFE as the square the man will stand on */
+static void
+SetSafeFlag(word idx)
+{
+    byte sq = currentMap.M_data[idx];
+
+    if (sq == SST_SAFE || sq == SST_SAFE_PLAYER || sq == SST_SAFE_BAG)
+	walkInfo |= WS_SAFE;
+    else
+	walkInfo &= ~WS_SAFE;
+}
+
+/***********************************************************************
+ *		SetNextAndNextNextPositions
+ ***********************************************************************
+ * SYNOPSIS:	The squares one and two steps from the man in the
+ *		direction.
+ * RETURN:	TRUE if the first is a wall (the man bumps)
+ ***********************************************************************/
+static Boolean
+SetNextAndNextNextPositions(word dir, word *next, word *nextNext)
+{
+    sword col = currentMap.M_header.MH_position.P_x;
+    sword row = currentMap.M_header.MH_position.P_y;
+
+    switch (dir) {
+    case MD_UP: row--; break;
+    case MD_DOWN: row++; break;
+    case MD_LEFT: col--; break;
+    default: col++; break;
+    }
+    nextPosition.P_x = col;
+    nextPosition.P_y = row;
+    *next = ConvertArrayCoordinates(col, row);
+    if (currentMap.M_data[*next] <= SST_WALL_NSEW)
+	return TRUE;
+    switch (dir) {
+    case MD_UP: row--; break;
+    case MD_DOWN: row++; break;
+    case MD_LEFT: col--; break;
+    default: col++; break;
+    }
+    nextNextPosition.P_x = col;
+    nextNextPosition.P_y = row;
+    *nextNext = ConvertArrayCoordinates(col, row);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		DoScreenUpdate
+ ***********************************************************************
+ * SYNOPSIS:	The squares of the man, the next and the one after it
+ *		drawn again; the view follows.
+ ***********************************************************************/
+static void
+DrawSquare(sword col, sword row, word *x, word *y)
+{
+    const Bitmap *bm = GetCorrectBitmapFromCharacter(SQ(col, row), TRUE);
+
+    ConvertPositionToPixels(col, row, x, y);
+    if (bm)
+	GrDrawBitmap(useGState, *x, *y, bm, NULL);
+}
+
+void
+DoScreenUpdate(void)
+{
+    word x, y;
+
+    if (!useGState)
+	return;
+    DrawSquare(currentMap.M_header.MH_position.P_x,
+	       currentMap.M_header.MH_position.P_y, &x, &y);
+    DrawSquare(nextPosition.P_x, nextPosition.P_y, &x, &y);
+    DrawSquare(nextNextPosition.P_x, nextNextPosition.P_y, &x, &y);
+    CenterIcon(x, y);
+}
+
+/* the undo information of a push: the three squares as they were */
+static void
+SaveUndoStuff(void)
+{
+    undoInfo.US_moves = moves;
+    undoInfo.US_pos1 = currentMap.M_header.MH_position;
+    undoInfo.US_square1 = SQ(undoInfo.US_pos1.P_x, undoInfo.US_pos1.P_y);
+    undoInfo.US_pos2 = nextPosition;
+    undoInfo.US_square2 = SQ(nextPosition.P_x, nextPosition.P_y);
+    undoInfo.US_pos3 = nextNextPosition;
+    undoInfo.US_square3 = SQ(nextNextPosition.P_x, nextNextPosition.P_y);
+}
+
+/***********************************************************************
+ *		MoveBag
+ ***********************************************************************
+ * RETURN:	TRUE if the last bag is saved: the level is done
+ ***********************************************************************/
+static Boolean
+MoveBag(void)
+{
+    byte sq;
+    Boolean onSafe;
+
+    walkInfo |= WS_PUSH;
+    SaveUndoStuff();
+    gameState |= SGS_CAN_UNDO | SGS_MOVED_BAG;
+    gameState &= ~(SGS_SAVED_BAG | SGS_UNSAVED_BAG);
+    moves++;
+    pushes++;
+    UpdateMovesData();
+    UpdatePushesData();
+    EnableUndoTrigger(TRUE);
+    EnableRestoreTrigger(TRUE);
+
+    /* the man leaves his square */
+    sq = SQ(currentMap.M_header.MH_position.P_x,
+	    currentMap.M_header.MH_position.P_y);
+    SQ(currentMap.M_header.MH_position.P_x,
+       currentMap.M_header.MH_position.P_y) =
+				(sq == SST_SAFE_PLAYER) ? SST_SAFE : SST_GROUND;
+
+    /* the bag's square: the man stands there */
+    sq = SQ(nextPosition.P_x, nextPosition.P_y);
+    onSafe = (sq == SST_SAFE_BAG);
+    SQ(nextPosition.P_x, nextPosition.P_y) =
+				onSafe ? SST_SAFE_PLAYER : SST_PLAYER;
+
+    /* the square the bag goes to */
+    sq = SQ(nextNextPosition.P_x, nextNextPosition.P_y);
+    if (sq == SST_SAFE) {
+	if (!onSafe) {
+	    currentMap.M_header.MH_saved++;
+	    gameState |= SGS_SAVED_BAG;
+	    UpdateSavedData();
+	}
+	SQ(nextNextPosition.P_x, nextNextPosition.P_y) = SST_SAFE_BAG;
+    } else {
+	if (onSafe) {
+	    currentMap.M_header.MH_saved--;
+	    gameState |= SGS_UNSAVED_BAG;
+	    UpdateSavedData();
+	}
+	SQ(nextNextPosition.P_x, nextNextPosition.P_y) = SST_BAG;
+    }
+    DoScreenUpdate();
+    currentMap.M_header.MH_position = nextPosition;
+    return currentMap.M_header.MH_packets == currentMap.M_header.MH_saved;
+}
+
+/***********************************************************************
+ *		MovePlayer
+ ***********************************************************************
+ * SYNOPSIS:	A step to a free square.
+ ***********************************************************************/
+static void
+MovePlayer(void)
+{
+    byte sq;
+
+    walkInfo &= ~WS_PUSH;
+    gameState &= ~(SGS_MOVED_BAG | SGS_SAVED_BAG | SGS_UNSAVED_BAG);
+    moves++;
+    EnableRestoreTrigger(TRUE);
+    UpdateMovesData();
+    sq = SQ(currentMap.M_header.MH_position.P_x,
+	    currentMap.M_header.MH_position.P_y);
+    SQ(currentMap.M_header.MH_position.P_x,
+       currentMap.M_header.MH_position.P_y) =
+				(sq == SST_SAFE_PLAYER) ? SST_SAFE : SST_GROUND;
+    SQ(nextPosition.P_x, nextPosition.P_y) =
+	    (SQ(nextPosition.P_x, nextPosition.P_y) == SST_GROUND) ?
+						SST_PLAYER : SST_SAFE_PLAYER;
+    DoScreenUpdate();
+    currentMap.M_header.MH_position = nextPosition;
+}
+
+/***********************************************************************
+ *		MovePlayerCommon
+ ***********************************************************************
+ * SYNOPSIS:	The man moves a step in the direction: he walks, pushes a
+ *		bag, or stays at a wall or a bag that cannot move.  When
+ *		the last bag is saved the next level begins.
+ ***********************************************************************/
+Boolean
+MovePlayerCommon(word dir)
+{
+    word next, nextNext;
+    byte al, dl;
+    Boolean done = FALSE;
+
+    walkInfo &= ~WS_DIR;
+    walkInfo |= (byte) dir;
+    if (dir == MD_RIGHT)
+	walkInfo |= WS_FACE;
+    else if (dir == MD_LEFT)
+	walkInfo &= ~WS_FACE;
+    ToggleLegs();
+    if (SetNextAndNextNextPositions(dir, &next, &nextNext))
+	return FALSE;
+    SetSafeFlag(next);
+    al = currentMap.M_data[next];
+    dl = currentMap.M_data[nextNext];
+
+    if (al == SST_BAG || al == SST_SAFE_BAG) {
+	if (dl == SST_BAG || dl == SST_SAFE_BAG || dl <= SST_WALL_NSEW)
+	    return FALSE;
+	done = MoveBag();
+#if PLAY_SOUNDS
+	/* a bag onto a safe spot: a doodle, or a diddle if it finished the level */
+	if (al == SST_BAG && dl == SST_SAFE)
+	    SoundPlaySound(done ? SS_FINISH_LEVEL : SS_SAVE_BAG);
+#endif
+    } else
+	MovePlayer();
+    if (done)
+	@call process::MSG_SOKOBAN_ADVANCE_LEVEL();
+    return done;
+}
+
+/***********************************************************************
+ *		UpdateMan
+ ***********************************************************************
+ * SYNOPSIS:	The man drawn again, standing: legs together, and facing
+ *		away from a bag beside him.
+ ***********************************************************************/
+void
+UpdateMan(void)
+{
+    sword col = currentMap.M_header.MH_position.P_x;
+    sword row = currentMap.M_header.MH_position.P_y;
+    byte left = SQ(col - 1, row), right = SQ(col + 1, row);
+    const Bitmap *bm;
+    word x, y;
+
+    walkInfo &= ~WS_LEGS;
+    if (left == SST_BAG || left == SST_SAFE_BAG) {
+	if (walkInfo & WS_FACE) {
+	    walkInfo &= ~(WS_FACE | WS_DIR);
+	    walkInfo |= (byte) MD_LEFT;
+	}
+    } else if (right == SST_BAG || right == SST_SAFE_BAG) {
+	if (!(walkInfo & WS_FACE)) {
+	    walkInfo |= WS_FACE;
+	    walkInfo &= ~WS_DIR;
+	    walkInfo |= (byte) MD_RIGHT;
+	}
+    }
+    if (!useGState)
+	return;
+    bm = GetCorrectBitmapFromCharacter(
+	    (walkInfo & WS_SAFE) ? SST_SAFE_PLAYER : SST_PLAYER, TRUE);
+    ConvertPositionToPixels(col, row, &x, &y);
+    if (bm)
+	GrDrawBitmap(useGState, x, y, bm, NULL);
+}
+
+/***********************************************************************
+ *		MapUndoMove
+ ***********************************************************************
+ * SYNOPSIS:	MSG_MAP_UNDO_MOVE: the last push is taken back.
+ ***********************************************************************/
+@extern method MapContentClass, MSG_MAP_UNDO_MOVE
+{
+    byte sq;
+    word x, y;
+
+    if (!(gameState & SGS_CAN_UNDO))
+	return;
+    gameState &= ~SGS_CAN_UNDO;
+    EnableUndoTrigger(FALSE);
+
+    /* the man's square, as he leaves it */
+    sq = SQ(currentMap.M_header.MH_position.P_x,
+	    currentMap.M_header.MH_position.P_y);
+    sq = (sq == SST_PLAYER) ? SST_GROUND : SST_SAFE;
+    SQ(currentMap.M_header.MH_position.P_x,
+       currentMap.M_header.MH_position.P_y) = sq;
+    if (useGState) {
+	const Bitmap *bm = GetCorrectBitmapFromCharacter(sq, TRUE);
+
+	ConvertPositionToPixels(currentMap.M_header.MH_position.P_x,
+				currentMap.M_header.MH_position.P_y, &x, &y);
+	if (bm)
+	    GrDrawBitmap(useGState, x, y, bm, NULL);
+    }
+    /* the three squares as they were */
+    currentMap.M_header.MH_position = undoInfo.US_pos1;
+    SQ(undoInfo.US_pos1.P_x, undoInfo.US_pos1.P_y) = undoInfo.US_square1;
+    nextPosition = undoInfo.US_pos2;
+    SQ(nextPosition.P_x, nextPosition.P_y) = undoInfo.US_square2;
+    nextNextPosition = undoInfo.US_pos3;
+    SQ(nextNextPosition.P_x, nextNextPosition.P_y) = undoInfo.US_square3;
+    if (undoInfo.US_square1 == SST_PLAYER)
+	walkInfo &= ~WS_SAFE;
+    else
+	walkInfo |= WS_SAFE;
+    ToggleLegs();
+    DoScreenUpdate();
+    moves = undoInfo.US_moves;
+    UpdateMovesData();
+    if (gameState & SGS_MOVED_BAG) {
+	pushes--;
+	UpdatePushesData();
+    }
+    if (gameState & SGS_SAVED_BAG) {
+	currentMap.M_header.MH_saved--;
+	UpdateSavedData();
+    }
+    if (gameState & SGS_UNSAVED_BAG) {
+	currentMap.M_header.MH_saved++;
+	UpdateSavedData();
+    }
+}

@@ -25,7 +25,7 @@ int abs(int x)
 /*********************************************************************
     swap endianness
 *********************************************************************/
-unsigned long swapEndian(unsigned long val)
+dword swapEndian(dword val)
 {
     return ((val >> 24) & 0x000000FF) |
            ((val >> 8) & 0x0000FF00) |

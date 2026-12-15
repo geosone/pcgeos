@@ -1,0 +1,200 @@
+/*
+ * accpntList.goc -- after accpntList.asm: AccessPointSelectorClass, the
+ * dynamic list of the controller: the monikers of the items (the name of
+ * the access point, with a picture for telnet and terminal access points),
+ * and the messages to create, edit and delete.
+ */
+@include "accpntInt.goh"
+@include "accpntUI.goh"
+
+#define IDMAP(block)	CHILD(block, @AccessPointIDMap)
+
+/* a string of AccessPointStrings as the text of an item */
+static void
+ReplaceItemText(optr oself, word item, optr str)
+{
+    MemHandle h = OptrToHandle(str);
+
+    MemLock(h);
+    @call oself::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, LMemDeref(str));
+    MemUnlock(h);
+}
+
+/*
+ * SelectorCreateCompoundMoniker: a graphics string of the picture, then the
+ * text (the asm moved the text in its own block; here a new block): the
+ * block and its length (0, if there is no memory).
+ */
+static MemHandle
+CreateCompoundMoniker(optr bitmap, const char *text, word *length)
+{
+    word len = (word) strlen(text), pos;
+    MemHandle h, bh = OptrToHandle(bitmap);
+    byte *p;
+    OpDrawBitmapOptr *ob;
+    OpDrawText *ot;
+    Bitmap *b;
+
+    pos = sizeof(OpDrawBitmapOptr) + sizeof(OpDrawText);
+    h = MemAlloc(pos + len + sizeof(char) + 1, HF_DYNAMIC | HF_SWAPABLE,
+		 HAF_STANDARD_LOCK);
+    if (!h)
+	return 0;
+    p = MemDeref(h);
+    ob = (OpDrawBitmapOptr *) p;
+    ot = (OpDrawText *) (p + sizeof(OpDrawBitmapOptr));
+    ob->ODBOP_opcode = GR_DRAW_BITMAP_OPTR;
+    ob->ODBOP_x = 0;
+    ob->ODBOP_y = 0;
+    ob->ODBOP_bitmap = bitmap;
+    MemLock(bh);
+    b = LMemDeref(bitmap);
+    ot->ODT_x1 = b->B_width + ITEM_BITMAP_SPACING;
+    MemUnlock(bh);
+    ot->ODT_opcode = GR_DRAW_TEXT;
+    ot->ODT_y1 = 0;
+    ot->ODT_len = len;
+    memcpy(p + pos, text, len + 1);
+    p[pos + len + 1] = GR_END_GSTRING;
+    MemUnlock(h);
+    *length = pos + len + 1 + 1;
+    return h;
+}
+
+@extern method AccessPointSelectorClass, MSG_GEN_DYNAMIC_LIST_QUERY_ITEM_MONIKER
+{
+    MemHandle block = OptrToHandle(oself);
+    optr map = IDMAP(block);
+    word id, type;
+    MemHandle nameBlock = 0;
+    int len = 0;
+    char *name;
+
+    (void) pself; (void) list;
+    if (!ChunkArrayGetCount(map)) {
+	optr out = ObjBlockGetOutput(block);
+	word apt = @call out::MSG_ACCESS_POINT_CONTROL_GET_TYPE();
+
+	ReplaceItemText(oself, item,
+			apt == APT_CALLING_CARD ? @PhonePlaceholderString :
+						  @PlaceholderString);
+	return;
+    }
+    {
+	word *p = ChunkArrayElementToPtr(map, item, NULL);
+
+	id = *p;
+    }
+    if (AccessPointGetStringPropertyBlock(id, AP_STD(APSP_NAME), &nameBlock,
+					  &len)) {
+	ReplaceItemText(oself, item, @NullNameString);
+	return;
+    }
+    if (!len) {
+	MemFree(nameBlock);
+	ReplaceItemText(oself, item, @NullNameString);
+	return;
+    }
+    type = AccessPointGetType(id);
+    name = MemLock(nameBlock);
+    if (type == APT_TELNET || type == APT_TERMINAL) {
+	optr bitmap = type == APT_TELNET ? @TelnetItemMoniker :
+					   @TerminalItemMoniker;
+	word length;
+	MemHandle gs = CreateCompoundMoniker(bitmap, name, &length);
+
+	if (gs)
+	    @call oself::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_MONIKER(
+		    item, 0, 0, 0, length, VMDT_GSTRING, VMST_HPTR,
+		    ConstructOptr(gs, 0));
+	if (gs)
+	    MemFree(gs);
+    } else {
+	@call oself::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, name);
+    }
+    MemUnlock(nameBlock);
+    MemFree(nameBlock);
+}
+
+/* the application takes no input while the list changes */
+static void
+IgnoreInput(void)
+{
+    optr app = GeodeGetAppObject(0);
+
+    @call app::MSG_GEN_APPLICATION_IGNORE_INPUT();
+}
+
+/* ... and again after what is queued: the event goes through the output */
+static void
+AcceptInputLater(optr out)
+{
+    optr app = GeodeGetAppObject(0);
+    EventHandle ev = @record app::MSG_GEN_APPLICATION_ACCEPT_INPUT();
+
+    @send,forceQueue out::MSG_META_DISPATCH_EVENT(ev, MF_FORCE_QUEUE);
+}
+
+@extern method AccessPointSelectorClass, MSG_ACCESS_POINT_SELECTOR_DELETE
+{
+    MemHandle block = OptrToHandle(oself);
+    optr out;
+    word n;
+
+    (void) pself;
+    if (ChunkArrayGetCount(IDMAP(block)) <= 1)
+	return;
+    IgnoreInput();
+    out = ObjBlockGetOutput(block);
+    n = @call out::MSG_ACCESS_POINT_CONTROL_GET_NUM_SELECTIONS();
+    if (n == 1) {
+	word id = @call out::MSG_ACCESS_POINT_CONTROL_GET_SELECTION();
+
+	AccessPointDestroyEntry(id);
+    } else if (n > 1) {
+	MemHandle h = MemAlloc((n + 1) * sizeof(word),
+			       HF_DYNAMIC | HF_SHARABLE | HF_SWAPABLE,
+			       HAF_STANDARD_LOCK);
+	word *ids = MemDeref(h), i, got;
+
+	got = @call out::MSG_ACCESS_POINT_CONTROL_GET_MULTIPLE_SELECTIONS(
+							ids + 1, n);
+	for (i = 0; i < got; i++)
+	    ApDestroyEntryNoNotify(ids[1 + i]);
+	ApMultiDestroyDone(ids + 1, got);
+	MemFree(h);
+    }
+    AcceptInputLater(out);
+}
+
+@extern method AccessPointSelectorClass, MSG_ACCESS_POINT_SELECTOR_CREATE
+{
+    MemHandle block = OptrToHandle(oself);
+    optr out = ObjBlockGetOutput(block);
+    word apt, id;
+    EventHandle ev;
+
+    (void) pself;
+    IgnoreInput();
+    apt = @call out::MSG_ACCESS_POINT_CONTROL_GET_TYPE();
+    id = ApCreateEntry(0, apt);
+    if (id) {
+	@send,forceQueue out::MSG_ACCESS_POINT_CONTROL_SET_SELECTION(id);
+	@send,forceQueue out::MSG_ACCESS_POINT_CONTROL_SEND_EDIT_MSG(id);
+    }
+    AcceptInputLater(out);
+    ev = 0;
+    (void) ev;
+}
+
+@extern method AccessPointSelectorClass, MSG_ACCESS_POINT_SELECTOR_EDIT
+{
+    MemHandle block = OptrToHandle(oself);
+    optr out = ObjBlockGetOutput(block);
+    word id;
+
+    (void) pself;
+    id = @call out::MSG_ACCESS_POINT_CONTROL_GET_SELECTION();
+    if (id)
+	@call out::MSG_ACCESS_POINT_CONTROL_SEND_EDIT_MSG(id);
+}

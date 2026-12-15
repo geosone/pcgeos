@@ -1,0 +1,391 @@
+/*
+ * socketLoad.goc -- after socketLoad.asm: the applications that start on
+ * a message to a port ([socket] LoadOnMsg in the ini file;
+ * SocketAddLoadOnMsg*, SocketRemoveLoadOnMsg*, SocketActivateLoadOnMsg).
+ *
+ * A request is one string of the key: 24 hex digits of the header
+ * (port, domain size, disk size, path size, load type, each little
+ * endian as the 16-bit structure), the domain name, the hex digits of the
+ * saved disk handle and the path.  The memory form is the LoadRequest of
+ * the port (with its listen queue, so that connections wait for the
+ * program to listen).
+ */
+@include "socketInt.goh"
+#include <disk.h>
+#include <file.h>
+#include <geode.h>
+@include <ui.goh>
+
+#define HEADER_BYTES	12
+#define SOCKET_CAT	"socket"
+#define LOAD_KEY	"LoadOnMsg"
+
+static SemaphoreHandle deleteSem;
+
+/* ---- hex ---- */
+
+static void
+HexOut(char *dst, const byte *src, word n)
+{
+    static const char nib[] = "0123456789ABCDEF";
+
+    while (n--) {
+	*dst++ = nib[*src >> 4];
+	*dst++ = nib[*src++ & 15];
+    }
+}
+
+static int
+Nibble(char c)
+{
+    if (c >= '0' && c <= '9')
+	return c - '0';
+    if (c >= 'A' && c <= 'F')
+	return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f')
+	return c - 'a' + 10;
+    return -1;
+}
+
+/* n bytes from 2n digits: TRUE if one is no digit */
+static Boolean
+HexIn(const char *src, byte *dst, word n)
+{
+    while (n--) {
+	int hi = Nibble(src[0]), lo = hi < 0 ? -1 : Nibble(src[1]);
+
+	if (lo < 0)
+	    return TRUE;
+	*dst++ = (byte) (hi << 4 | lo);
+	src += 2;
+    }
+    return FALSE;
+}
+
+static void
+PutWord(byte *p, word v)
+{
+    p[0] = (byte) v;
+    p[1] = (byte) (v >> 8);
+}
+
+static word
+GetWord(const byte *p)
+{
+    return (word) (p[0] | p[1] << 8);
+}
+
+/* ---- the memory requests ---- */
+
+static LoadRequest *
+CreateLoadRequest(word type, word disk, const char *path)
+{
+    word n = (word) strlen(path);
+    LoadRequest *r = SocketAlloc((word) (sizeof(LoadRequest) + n + 1));
+
+    if (!r)
+	return NULL;
+    r->loadType = type;
+    r->disk = disk;
+    r->path = (char *) (r + 1);
+    memcpy(r->path, path, n + 1u);
+    return r;
+}
+
+/* add (or replace) the request for the port; the SocketError */
+static word
+AddLoadOnMsgMem(SocketPort port, const char *domain, word type, word disk,
+		const char *path)
+{
+    LoadRequest *r, *old;
+    Port *p;
+    word e;
+
+    SocketControlStart();
+    r = CreateLoadRequest(type, disk, path);
+    if (!r) {
+	SocketControlEnd();
+	return SE_OUT_OF_MEMORY;
+    }
+    e = SocketFindOrCreatePort(port, domain, &p);
+    if (e != SE_NORMAL) {
+	SocketFree(r);
+	SocketControlEnd();
+	return e == SE_OUT_OF_MEMORY ? e : SE_BIND_CONFLICT;
+    }
+    if (!p->listenQueue && !SocketCreateListenQueue(p, LOM_LISTEN_QUEUE_SIZE)) {
+	SocketFree(r);
+	SocketFreePort(p);
+	SocketControlEnd();
+	return SE_OUT_OF_MEMORY;
+    }
+    old = p->loadInfo;
+    p->loadInfo = r;
+    if (old)
+	SocketFree(old);
+    SocketControlEnd();
+    return SE_NORMAL;
+}
+
+static void
+RemoveLoadOnMsgMem(SocketPort port, const char *domain)
+{
+    Domain *d = NULL;
+    Port *p;
+
+    SocketControlStart();
+    if (domain) {
+	d = SocketFindDomainLow(domain);
+	if (!d)
+	    goto done;
+    }
+    p = SocketFindPort(port, d);
+    if (!p || p->restriction != d || !p->loadInfo)
+	goto done;
+    SocketFree(p->loadInfo);
+    p->loadInfo = NULL;
+    if (!p->listener)
+	FreePortListenQueue(p);
+    SocketFreePort(p);
+done:
+    SocketControlEnd();
+}
+
+/* ---- the ini file ---- */
+
+/* the string for the request: the caller frees it */
+static char *
+BuildLoadRequestString(SocketPort port, const char *domain, word type,
+		       word disk, const char *path)
+{
+    byte hdr[HEADER_BYTES], *dbuf;
+    word domSize = domain ? (word) strlen(domain) : 0;
+    word pathSize = (word) strlen(path), diskBytes = 0, total;
+    char *s;
+
+    byte probe[1];
+
+    DiskSave(disk, probe, &diskBytes);		/* the size it needs */
+    dbuf = SocketAlloc(diskBytes ? diskBytes : 1);
+    if (!dbuf)
+	return NULL;
+    if (diskBytes)
+	DiskSave(disk, dbuf, &diskBytes);
+    total = (word) (2 * HEADER_BYTES + domSize + 2 * diskBytes + pathSize + 1);
+    s = SocketAlloc(total);
+    if (!s) {
+	SocketFree(dbuf);
+	return NULL;
+    }
+    PutWord(hdr, port.SP_port);
+    PutWord(hdr + 2, port.SP_manuf);
+    PutWord(hdr + 4, domSize);
+    PutWord(hdr + 6, (word) (2 * diskBytes));
+    PutWord(hdr + 8, pathSize);
+    PutWord(hdr + 10, type);
+    HexOut(s, hdr, HEADER_BYTES);
+    memcpy(s + 2 * HEADER_BYTES, domain ? domain : "", domSize);
+    HexOut(s + 2 * HEADER_BYTES + domSize, dbuf, diskBytes);
+    memcpy(s + 2 * HEADER_BYTES + domSize + 2 * diskBytes, path,
+	   pathSize + 1u);
+    SocketFree(dbuf);
+    return s;
+}
+
+typedef struct {
+    char	key[12 + 1];		/* port and domain size, as digits */
+    const char	*domain;
+    word	domSize;
+    word	index;
+    Boolean	found;
+} DeleteData;
+
+static Boolean _pascal
+CompareLoadString(const char *s, word num, void *data)
+{
+    DeleteData *dd = data;
+
+    if (strlen(s) < 2u * HEADER_BYTES + dd->domSize)
+	return FALSE;
+    if (memcmp(s, dd->key, 12) != 0)
+	return FALSE;
+    if (dd->domSize && memcmp(s + 2 * HEADER_BYTES, dd->domain, dd->domSize))
+	return FALSE;
+    dd->index = num;
+    dd->found = TRUE;
+    return TRUE;
+}
+
+static void
+DeleteLoadRequestString(SocketPort port, const char *domain)
+{
+    DeleteData dd;
+    byte b[6];
+
+    PutWord(b, port.SP_port);
+    PutWord(b + 2, port.SP_manuf);
+    dd.domSize = domain ? (word) strlen(domain) : 0;
+    PutWord(b + 4, dd.domSize);
+    HexOut(dd.key, b, 6);
+    dd.key[12] = 0;
+    dd.domain = domain;
+    dd.found = FALSE;
+    ThreadPSem(deleteSem);
+    InitFileEnumStringSection(SOCKET_CAT, LOAD_KEY, 0, CompareLoadString,
+			      &dd);
+    if (dd.found)
+	InitFileDeleteStringSection(SOCKET_CAT, LOAD_KEY, dd.index);
+    ThreadVSem(deleteSem);
+}
+
+static void
+AddLoadOnMsgFile(SocketPort port, const char *domain, word type, word disk,
+		 const char *path)
+{
+    char *s = BuildLoadRequestString(port, domain, type, disk, path);
+
+    if (!s)
+	return;
+    DeleteLoadRequestString(port, domain);
+    InitFileWriteStringSection(SOCKET_CAT, LOAD_KEY, s);
+    InitFileCommit();
+    SocketFree(s);
+}
+
+/* a request of the ini file goes into memory; bad ones are ignored */
+static Boolean _pascal
+ParseLoadString(const char *s, word num, void *data)
+{
+    byte hdr[HEADER_BYTES];
+    word domSize, diskSize, pathSize, type, diskBytes, disk;
+    SocketPort port;
+    char *domain = NULL, *path = NULL;
+    byte *dbuf = NULL;
+    DiskHandle dh;
+    const char *p;
+
+    (void) num; (void) data;
+    if (strlen(s) < 2u * HEADER_BYTES || HexIn(s, hdr, HEADER_BYTES))
+	return FALSE;
+    port.SP_port = GetWord(hdr);
+    port.SP_manuf = GetWord(hdr + 2);
+    domSize = GetWord(hdr + 4);
+    diskSize = GetWord(hdr + 6);
+    pathSize = GetWord(hdr + 8);
+    type = GetWord(hdr + 10);
+    if ((dword) 2 * HEADER_BYTES + domSize + diskSize + pathSize >
+	(dword) strlen(s))
+	return FALSE;
+    diskBytes = diskSize / 2;
+    p = s + 2 * HEADER_BYTES;
+    if (domSize) {
+	domain = SocketAlloc((word) (domSize + 1));
+	if (!domain)
+	    return FALSE;
+	memcpy(domain, p, domSize);
+    }
+    p += domSize;
+    dbuf = SocketAlloc(diskBytes ? diskBytes : 1);
+    path = SocketAlloc((word) (pathSize + 1));
+    if (dbuf && path && !HexIn(p, dbuf, diskBytes) &&
+	!UserDiskRestore(dbuf, &dh)) {
+	disk = dh;
+	memcpy(path, p + diskSize, pathSize);
+	AddLoadOnMsgMem(port, domain, type, disk, path);
+    }
+    SocketFree(domain);
+    SocketFree(dbuf);
+    SocketFree(path);
+    return FALSE;
+}
+
+void
+LoadAttach(void)
+{
+    deleteSem = ThreadAllocSem(1);
+    HandleModifyOwner(deleteSem, GeodeGetCodeProcessHandle());
+    InitFileEnumStringSection(SOCKET_CAT, LOAD_KEY, IFRF_READ_ALL,
+			      ParseLoadString, NULL);
+}
+
+void
+LoadDetach(void)
+{
+    ThreadFreeSem(deleteSem);
+}
+
+/* ---- the API ---- */
+
+SocketError _pascal
+SocketAddLoadOnMsg(SocketPort p, SocketLoadType slt, word disk, TCHAR *path)
+{
+    word e = AddLoadOnMsgMem(p, NULL, slt, disk, path);
+
+    if (e == SE_NORMAL)
+	AddLoadOnMsgFile(p, NULL, slt, disk, path);
+    return e;
+}
+
+SocketError _pascal
+SocketAddLoadOnMsgInDomain(SocketPort p, SocketLoadType slt, word disk,
+			   TCHAR *path, TCHAR *domain)
+{
+    word e = AddLoadOnMsgMem(p, domain, slt, disk, path);
+
+    if (e == SE_NORMAL)
+	AddLoadOnMsgFile(p, domain, slt, disk, path);
+    return e;
+}
+
+SocketError _pascal
+SocketRemoveLoadOnMsg(SocketPort p)
+{
+    DeleteLoadRequestString(p, NULL);
+    RemoveLoadOnMsgMem(p, NULL);
+    return SE_NORMAL;
+}
+
+SocketError _pascal
+SocketRemoveLoadOnMsgInDomain(SocketPort p, TCHAR *domain)
+{
+    DeleteLoadRequestString(p, domain);
+    RemoveLoadOnMsgMem(p, domain);
+    return SE_NORMAL;
+}
+
+/*
+ * A connection came to a port nobody listens at: start what its request
+ * says.  The control lock is let go while the program loads.  TRUE if
+ * that fails (the queue is then freed by the caller).
+ */
+Boolean
+SocketActivateLoadOnMsg(Port *p)
+{
+    LoadRequest *copy, *r = p->loadInfo;
+    word type, disk;
+    GeodeLoadError err;
+    Boolean failed = FALSE;
+
+    if (!r)
+	return TRUE;
+    copy = CreateLoadRequest(r->loadType, r->disk, r->path);
+    if (!copy)
+	return TRUE;
+    type = copy->loadType;
+    disk = copy->disk;
+    SocketControlEnd();
+    if (type == SLT_GEODE_LOAD) {
+	FilePushDir();
+	if (!FileSetCurrentPath(disk, "\\"))
+	    failed = TRUE;
+	else
+	    failed = GeodeLoad(copy->path, 0, 0, PRIORITY_STANDARD, 0,
+			       &err) == 0;
+	FilePopDir();
+    } else
+	failed = UserLoadApplication(0, 0, 0, copy->path,
+				     (StandardPath) disk, &err) == 0;
+    SocketFree(copy);
+    SocketControlStart();
+    return failed;
+}

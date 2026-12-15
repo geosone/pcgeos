@@ -1,0 +1,450 @@
+/***********************************************************************
+ * pyramidGame.goc -- after pyramidGame.asm: PyramidClass, the game: the
+ * deal of the 28 cards of the pyramid, the choice of two cards that sum
+ * to 13 (or 14) or of a king, the cards removed ("nuked"), the click of
+ * the hand and the undo of both.  Port32/ABI.md 13cp.
+ ***********************************************************************/
+@include "pyramidInt.goh"
+@include "pyramidObjs.goh"
+
+/* the child n of the game (a deck), or 0 */
+static optr
+PyramidChild(optr oself, word n)
+{
+    return @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(n);
+}
+
+/* the rank of the top card of a deck (0 if it has none) */
+static word
+TopRank(optr deck)
+{
+    CardAttrs attrs = @call deck::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(0);
+
+    return (attrs & CA_RANK) >> CA_RANK_OFFSET;
+}
+
+/***********************************************************************
+ *		PyramidGameRestoreState
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GAME_RESTORE_STATE: the decks of a pyramid with both
+ *		sons gone become detectable, the cards left count what
+ *		has been removed.
+ ***********************************************************************/
+@extern method PyramidClass, MSG_GAME_RESTORE_STATE
+{
+    word seed = @callsuper();
+    word total = 0;
+    word i;
+
+    (void) memBlock;
+    for (i = FIRST_TABLEAU_ELEMENT;; i++) {
+	optr c = PyramidChild(oself, i);
+
+	if (!c)
+	    break;
+	total = @call c::MSG_PYRAMID_DECK_BECOME_DETECTABLE_IF_SONS_DEAD(total);
+    }
+    pself->PI_nNukes = (byte) (NUM_CARDS_NUKED_TO_WIN - total);
+    return seed;
+}
+
+/***********************************************************************
+ *		PyramidSetupGeometry
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GAME_SETUP_GEOMETRY: the 28 decks of the pyramid in
+ *		its seven rows, the hand, the top of the hand and the
+ *		talon under it.
+ ***********************************************************************/
+#define HORIZONTAL_SPACING	10
+
+@extern method PyramidClass, MSG_GAME_SETUP_GEOMETRY
+{
+    word cw, chh, upSpreadY;
+    word row, nth, i, x, y, step;
+
+    (void) cardWidth;
+    (void) cardHeight;
+
+    @callsuper();
+    cw = pself->GI_cardWidth;
+    chh = pself->GI_cardHeight;
+    upSpreadY = pself->GI_upSpreadY;
+    i = FIRST_TABLEAU_ELEMENT;
+    for (row = 0; row < 7; row++) {
+	for (nth = 0; nth <= row; nth++, i++) {
+	    optr deck = PyramidChild(oself, i);
+
+	    x = (word) (((nth * 2 - row + 6) *
+			 (HORIZONTAL_SPACING + cw)) & 0xffff) / 2
+		+ HORIZONTAL_SPACING;
+	    y = (word) (((row * 2 + 1) * upSpreadY) & 0xffff) / 2;
+	    @send deck::MSG_VIS_SET_POSITION(x, y);
+	}
+    }
+    y = (word) ((15 * upSpreadY) & 0xffff) / 2 + chh;
+    step = HORIZONTAL_SPACING + cw;
+    x = HORIZONTAL_SPACING + step * 2;
+    @send MyHand::MSG_VIS_SET_POSITION(x, y);
+    x += step;
+    @send TopOfMyHand::MSG_VIS_SET_POSITION(x, y);
+    x += step;
+    @send MyTalon::MSG_VIS_SET_POSITION(x, y);
+}
+
+/* no change of the decks' spreads, only the game's */
+@extern method PyramidClass, MSG_GAME_SET_UP_SPREADS
+{
+    pself->GI_upSpreadX = xSpread;
+    pself->GI_upSpreadY = ySpread;
+}
+
+/***********************************************************************
+ *		PyramidDeal
+ ***********************************************************************
+ * SYNOPSIS:	MSG_PYRAMID_DEAL: a card of the hand to each of the 28
+ *		decks (face up unless the covered cards are hidden; then
+ *		only the seventh row is turned up).
+ ***********************************************************************/
+@extern method PyramidClass, MSG_PYRAMID_DEAL
+{
+    word te;
+
+    (void) pself;
+    for (te = FIRST_TABLEAU_ELEMENT; te <= LAST_TABLEAU_ELEMENT; te++) {
+	optr card = @call MyHand::MSG_DECK_POP_CARD();
+	optr deck;
+
+	if (!card)
+	    break;
+	if (!@call oself::MSG_PYRAMID_QUERY_HIDE())
+	    @send card::MSG_CARD_TURN_FACE_UP();
+	deck = PyramidChild(oself, te);
+	@send deck::MSG_DECK_PUSH_CARD(card);
+    }
+    if (@call oself::MSG_PYRAMID_QUERY_HIDE()) {
+	@send DeckG1::MSG_CARD_FLIP_CARD();
+	@send DeckG2::MSG_CARD_FLIP_CARD();
+	@send DeckG3::MSG_CARD_FLIP_CARD();
+	@send DeckG4::MSG_CARD_FLIP_CARD();
+	@send DeckG5::MSG_CARD_FLIP_CARD();
+	@send DeckG6::MSG_CARD_FLIP_CARD();
+	@send DeckG7::MSG_CARD_FLIP_CARD();
+    }
+    @send RedealTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/***********************************************************************
+ *		PyramidNewGame
+ ***********************************************************************
+ * SYNOPSIS:	MSG_PYRAMID_NEW_GAME: the cards back in the hand, shuffled
+ *		and dealt (queued); the winner's card back if the last
+ *		game was won.
+ ***********************************************************************/
+@extern method PyramidClass, MSG_PYRAMID_NEW_GAME
+{
+    optr hand;
+    word i;
+
+    pself->GI_gameAttrs &= ~GA_USE_WIN_BACK;
+    if (pself->PI_nNukes == NUM_CARDS_NUKED_TO_WIN)
+	pself->GI_gameAttrs |= GA_USE_WIN_BACK;
+    pself->PI_nNukes = 0;
+    pself->PI_undoInfo.PUI_optr1 = 0;
+    pself->PI_undoInfo.PUI_optr2 = 0;
+    @send RedealTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    @send UndoTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    @send SumToInteraction::MSG_GEN_SET_ENABLED(VUM_NOW);
+    @call oself::MSG_PYRAMID_SET_SUM_TO(0, 0, 0);
+    @call oself::MSG_PYRAMID_CLEAR_CHOSEN();
+    @call oself::MSG_GAME_COLLECT_ALL_CARDS();
+    hand = pself->GI_hand;
+    @send hand::MSG_HAND_SHUFFLE();
+    @send,forceQueue oself::MSG_PYRAMID_DEAL();
+    for (i = FIRST_TABLEAU_ELEMENT;; i++) {
+	optr c = PyramidChild(oself, i);
+
+	if (!c)
+	    break;
+	@call c::MSG_PYRAMID_DECK_RESURRECT_SONS(PDF_LEFT_SON_DEAD |
+						 PDF_RIGHT_SON_DEAD);
+    }
+}
+
+/* the Options menu's Cycle Through Deck: the cards of the top of the
+ * hand and the talon back to the hand when it has run out */
+static void
+MaybeResetHand(void)
+{
+    word options = @call GameOptions::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+
+    if (!(options & PGO_CYCLE_THROUGH_DECK))
+	return;
+    @call TopOfMyHand::MSG_DECK_POP_ALL_CARDS(@MyHand);
+    @call MyTalon::MSG_DECK_POP_ALL_CARDS(@MyHand);
+    @call TopOfMyHand::MSG_PYRAMID_DECK_ENABLE_REDRAW();
+    @call MyTalon::MSG_PYRAMID_DECK_ENABLE_REDRAW();
+    @call MyHand::MSG_VIS_INVALIDATE();
+    @call UndoTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/***********************************************************************
+ *		PyramidHandSelected
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GAME_HAND_SELECTED: the card on the top of the hand to
+ *		the talon, the next card of the hand face up on it.
+ ***********************************************************************/
+@extern method PyramidClass, MSG_GAME_HAND_SELECTED
+{
+    optr card;
+    word n;
+
+    @call oself::MSG_PYRAMID_CLEAR_CHOSEN();
+    pself->PI_undoInfo.PUI_lastMove = PMT_CLICKED_HAND;
+    @send UndoTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+    n = @call MyHand::MSG_DECK_GET_N_CARDS();
+    if (n < 1) {
+	MaybeResetHand();
+	return;
+    }
+    if (n == 1)
+	@send MyHand::MSG_VIS_INVALIDATE();
+    card = @call TopOfMyHand::MSG_DECK_POP_CARD();
+    if (card)
+	@send MyTalon::MSG_DECK_PUSH_CARD(card);
+    card = @call MyHand::MSG_DECK_POP_CARD();
+    if (!card)
+	return;
+    @send card::MSG_CARD_TURN_FACE_UP();
+    @send TopOfMyHand::MSG_DECK_PUSH_CARD(card);
+}
+
+/***********************************************************************
+ *		PyramidDeckSelected
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GAME_DECK_SELECTED: a deck chosen.  Two cards whose
+ *		ranks sum to the number of the Options menu (or a king
+ *		alone, for 13) are removed; the first of two is shown
+ *		inverted until then.  The same deck chosen twice is
+ *		let go.
+ ***********************************************************************/
+@extern method PyramidClass, MSG_GAME_DECK_SELECTED
+{
+    optr chosen = pself->PI_chosenOne;
+    word rank;
+    optr old;
+
+    (void) cardNumber;
+    if (chosen) {
+	if (deck == chosen)
+	    goto clearChosen;
+	/* does the card go with the chosen one? */
+	if (TopRank(deck) + pself->PI_chosenRank == pself->PI_sumTo) {
+	    @call oself::MSG_PYRAMID_NUKE_UNDO_OPTRS();
+	    @call oself::MSG_PYRAMID_SEND_NUKE(deck);
+	    pself->PI_chosenRank = 0;
+	    chosen = pself->PI_chosenOne;
+	    pself->PI_chosenOne = 0;
+	    @call oself::MSG_PYRAMID_SEND_NUKE(chosen);
+	    return;
+	}
+    }
+    /* a new one chosen */
+    @send deck::MSG_DECK_INVERT();
+    rank = TopRank(deck);
+    if (rank == pself->PI_sumTo) {
+	/* a king: alone it is gone */
+	@call oself::MSG_PYRAMID_NUKE_UNDO_OPTRS();
+	@call oself::MSG_PYRAMID_SEND_NUKE(deck);
+clearChosen:
+	deck = 0;
+	rank = 0;
+    }
+    pself->PI_chosenRank = rank;
+    old = pself->PI_chosenOne;
+    pself->PI_chosenOne = deck;
+    if (old)
+	@send old::MSG_DECK_CLEAR_INVERTED();
+}
+
+@extern method PyramidClass, MSG_PYRAMID_CLEAR_CHOSEN
+{
+    optr old = pself->PI_chosenOne;
+
+    pself->PI_chosenRank = 0;
+    pself->PI_chosenOne = 0;
+    if (old)
+	@send old::MSG_DECK_CLEAR_INVERTED();
+}
+
+/* SumToList's apply (13 or 14): the list is read, not the arguments */
+@extern method PyramidClass, MSG_PYRAMID_SET_SUM_TO
+{
+    (void) selection;
+    (void) numSelections;
+    (void) stateFlags;
+    pself->PI_sumTo = @call SumToList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+}
+
+/* GameOptions' apply: the covered cards turned up or down, the options
+ * saved */
+@extern method PyramidClass, MSG_PYRAMID_SET_GAME_OPTIONS
+{
+    word i;
+
+    (void) pself;
+    (void) indeterminateBooleans;
+    (void) modifiedBooleans;
+    for (i = FIRST_TABLEAU_ELEMENT;; i++) {
+	optr c = PyramidChild(oself, i);
+
+	if (!c)
+	    break;
+	@call c::MSG_PYRAMID_DECK_CARD_FLIP_IF_COVERED(selectedBooleans);
+    }
+    @call process::MSG_META_SAVE_OPTIONS();
+}
+
+@extern method PyramidClass, MSG_PYRAMID_SEND_NUKE
+{
+    (void) pself;
+    @send SumToInteraction::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    @send deck::MSG_PYRAMID_DECK_NUKE();
+}
+
+/***********************************************************************
+ *		PyramidIncNukes
+ ***********************************************************************
+ * SYNOPSIS:	One more card nuked; the 28th wins the game.
+ ***********************************************************************/
+@extern method PyramidClass, MSG_PYRAMID_INC_NUKES
+{
+    pself->PI_nNukes++;
+    if (pself->PI_nNukes == NUM_CARDS_NUKED_TO_WIN) {
+	UserStandardDialogOptr(0, 0, 0, 0, @WinningString,
+			       ((CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) |
+				(GIT_NOTIFICATION <<
+				 CDBF_INTERACTION_TYPE_OFFSET)));
+	@call oself::MSG_PYRAMID_NEW_GAME();
+    }
+}
+
+@extern method PyramidClass, MSG_PYRAMID_DEC_NUKES
+{
+    if (pself->PI_nNukes)
+	pself->PI_nNukes--;
+}
+
+/* TRUE if the covered cards are hidden */
+@extern method PyramidClass, MSG_PYRAMID_QUERY_HIDE
+{
+    word options = @call GameOptions::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+
+    (void) pself;
+    return (options & PGO_HIDE_CARDS) != 0;
+}
+
+/***********************************************************************
+ *		undo
+ ***********************************************************************/
+/* the card back on the deck it was nuked from */
+static void
+PutCardBack(optr deck, optr card)
+{
+    @call deck::MSG_DECK_PUSH_CARD(card);
+    @call deck::MSG_PYRAMID_DECK_ENABLE_REDRAW();
+}
+
+/* one nuke less for a deck of the pyramid (not for the talon's) */
+static void
+DecNukesIfDeckInTree(optr oself, optr deck)
+{
+    byte flags = @call deck::MSG_PYRAMID_DECK_GET_FLAGS();
+
+    if (!(flags & PDF_DECK_NOT_IN_TREE))
+	@call oself::MSG_PYRAMID_DEC_NUKES();
+}
+
+/* the one or two cards nuked last back, and the pyramid above them */
+static void
+UndoCardNukage(PyramidInstance *pself, optr oself)
+{
+    PyramidUndoInfo info;
+    optr card, target;
+
+    card = @call MyDiscard::MSG_DECK_POP_CARD();
+    if (!card) {
+	@call UndoTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	return;
+    }
+    info = pself->PI_undoInfo;
+    target = info.PUI_optr2 ? info.PUI_optr2 : info.PUI_optr1;
+    PutCardBack(target, card);
+    if (info.PUI_optr2) {
+	card = @call MyDiscard::MSG_DECK_POP_CARD();
+	if (card)
+	    PutCardBack(info.PUI_optr1, card);
+    }
+    if (info.PUI_optr1)
+	@call info.PUI_optr1::MSG_PYRAMID_DECK_RESURRECT_PARENTS();
+    if (info.PUI_optr2)
+	@call info.PUI_optr2::MSG_PYRAMID_DECK_RESURRECT_PARENTS();
+    if (info.PUI_optr1)
+	DecNukesIfDeckInTree(oself, info.PUI_optr1);
+    if (info.PUI_optr2)
+	DecNukesIfDeckInTree(oself, info.PUI_optr2);
+    @call oself::MSG_PYRAMID_NUKE_UNDO_OPTRS();
+}
+
+/***********************************************************************
+ *		PyramidUndoMove
+ ***********************************************************************
+ * SYNOPSIS:	MSG_PYRAMID_UNDO_MOVE: the last move taken back (one
+ *		move: the cards nuked, or the click of the hand).
+ ***********************************************************************/
+@extern method PyramidClass, MSG_PYRAMID_UNDO_MOVE
+{
+    PyramidMoveType last;
+    optr card;
+
+    @send UndoTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    @call oself::MSG_PYRAMID_CLEAR_CHOSEN();
+    last = pself->PI_undoInfo.PUI_lastMove;
+    if (last == PMT_NUKED_CARDS) {
+	UndoCardNukage(pself, oself);
+    } else {
+	card = @call TopOfMyHand::MSG_DECK_POP_CARD();
+	if (card) {
+	    @call card::MSG_CARD_TURN_FACE_DOWN();
+	    @call MyHand::MSG_DECK_PUSH_CARD(card);
+	}
+	card = @call MyTalon::MSG_DECK_POP_CARD();
+	if (card)
+	    @call TopOfMyHand::MSG_DECK_PUSH_CARD(card);
+    }
+    @call MyHand::MSG_VIS_INVALIDATE();
+    @call TopOfMyHand::MSG_VIS_INVALIDATE();
+    @call MyTalon::MSG_PYRAMID_DECK_ENABLE_REDRAW();
+}
+
+/* the deck's nuke: the first of the two cards nuked for the undo, then
+ * the second (the input is ignored in between) */
+@extern method PyramidClass, MSG_PYRAMID_SET_UNDO_OPTR
+{
+    @call PyramidApp::MSG_GEN_APPLICATION_IGNORE_INPUT();
+    if (!pself->PI_undoInfo.PUI_optr1)
+	pself->PI_undoInfo.PUI_optr1 = deck;
+    else
+	pself->PI_undoInfo.PUI_optr2 = deck;
+    @call PyramidApp::MSG_GEN_APPLICATION_ACCEPT_INPUT();
+}
+
+@extern method PyramidClass, MSG_PYRAMID_SET_LAST_MOVE_TYPE
+{
+    pself->PI_undoInfo.PUI_lastMove = moveType;
+}
+
+@extern method PyramidClass, MSG_PYRAMID_NUKE_UNDO_OPTRS
+{
+    pself->PI_undoInfo.PUI_optr1 = 0;
+    pself->PI_undoInfo.PUI_optr2 = 0;
+}

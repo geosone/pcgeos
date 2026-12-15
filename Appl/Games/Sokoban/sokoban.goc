@@ -1,0 +1,794 @@
+/***********************************************************************
+ * sokoban.goc -- after sokoban.asm: the map content (keys, the mouse, the
+ * drawing), the map of a level, advancing a level, positions saved and
+ * restored.  The state of the game is C data (the asm's idata/udata).
+ * Port32/ABI.md 13cv.
+ ***********************************************************************/
+@include "sokobanInt.goh"
+@include "sokobanObjs.goh"
+
+/* the asm's idata and udata (sokoban.asm, sokobanMove.asm) */
+Map		currentMap, saveMap;
+word		level, internalLevel, moves, pushes, gameState;
+GStateHandle	useGState;
+Point		nextPosition, nextNextPosition;
+TempSaveStruct	tempSave;
+UndoStruct	undoInfo;
+word		colorOption, soundOption;
+word		bitmapWidth, bitmapHeight;
+word		videoMode;
+byte		walkInfo;
+
+/***********************************************************************
+ *		SeeIfPlayerMoved
+ ***********************************************************************
+ * SYNOPSIS:	A key that moves the man: h j k l and the cursor keys, with
+ *		shift or the numeric keypad: up to a bag, with control: up
+ *		to a wall or bag.
+ * RETURN:	TRUE if the key was one of those
+ ***********************************************************************/
+static Boolean
+SeeIfPlayerMoved(optr content, word character, word flags)
+{
+    byte cl = (byte) character, ch = (byte) (character >> 8);
+    byte state = (byte) (flags >> 8);
+    word dir;
+    int shift = 0;
+
+    if (ch == CS_CONTROL) {
+	if (cl == VC_RIGHT)
+	    dir = MD_RIGHT;
+	else if (cl == VC_LEFT)
+	    dir = MD_LEFT;
+	else if (cl == VC_UP)
+	    dir = MD_UP;
+	else if (cl == VC_DOWN)
+	    dir = MD_DOWN;
+	else if (cl >= VC_JOYSTICK_0 && cl <= VC_JOYSTICK_315) {
+	    if (cl == VC_JOYSTICK_0)
+		dir = MD_RIGHT;
+	    else if (cl == VC_JOYSTICK_180)
+		dir = MD_LEFT;
+	    else if (cl == VC_JOYSTICK_90)
+		dir = MD_UP;
+	    else if (cl == VC_JOYSTICK_270)
+		dir = MD_DOWN;
+	    else
+		return FALSE;
+	    if (state & SS_FIRE_BUTTON_1)
+		@call content::MSG_MAP_SHIFT_MOVE(dir);
+	    else if (state & SS_FIRE_BUTTON_2)
+		@call content::MSG_MAP_CONTROL_MOVE(dir);
+	    else
+		@call content::MSG_MAP_PLAYER_MOVE(dir);
+	    return TRUE;
+	} else if (cl == VC_NUMPAD_4) {
+	    dir = MD_LEFT; shift = 1;
+	} else if (cl == VC_NUMPAD_8) {
+	    dir = MD_UP; shift = 1;
+	} else if (cl == VC_NUMPAD_6) {
+	    dir = MD_RIGHT; shift = 1;
+	} else if (cl == VC_NUMPAD_2) {
+	    dir = MD_DOWN; shift = 1;
+	} else
+	    return FALSE;
+	if (!shift) {
+	    /* a cursor key: with control up to a wall, else one step */
+	    if (state & (SS_LCTRL | SS_RCTRL))
+		@call content::MSG_MAP_CONTROL_MOVE(dir);
+	    else
+		@call content::MSG_MAP_PLAYER_MOVE(dir);
+	    return TRUE;
+	}
+    } else {
+	switch (cl) {
+	case 'h': dir = MD_LEFT; break;
+	case 'j': dir = MD_DOWN; break;
+	case 'k': dir = MD_UP; break;
+	case 'l': dir = MD_RIGHT; break;
+	case 'H': dir = MD_LEFT; shift = 1; break;
+	case 'J': dir = MD_DOWN; shift = 1; break;
+	case 'K': dir = MD_UP; shift = 1; break;
+	case 'L': dir = MD_RIGHT; shift = 1; break;
+	default: return FALSE;
+	}
+	if (!shift) {
+	    if (state & (SS_LCTRL | SS_RCTRL))
+		@call content::MSG_MAP_CONTROL_MOVE(dir);
+	    else
+		@call content::MSG_MAP_PLAYER_MOVE(dir);
+	    return TRUE;
+	}
+    }
+    @call content::MSG_MAP_SHIFT_MOVE(dir);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		MapKbdChar
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_KBD_CHAR: the moves, and u (undo move), U (undo
+ *		level), s (save position), r (restore position).
+ ***********************************************************************/
+@extern method MapContentClass, MSG_META_KBD_CHAR
+{
+    if (!(flags & CF_RELEASE) && useGState) {
+	if (SeeIfPlayerMoved(oself, character, flags))
+	    return;
+	if ((character >> 8) == 0) {
+	    switch ((byte) character) {
+	    case 'u': @call oself::MSG_MAP_UNDO_MOVE(); return;
+	    case 'U': @call oself::MSG_MAP_UNDO_LEVEL(); return;
+	    case 's': @call oself::MSG_MAP_SAVE_POSITION(); return;
+	    case 'r': @call oself::MSG_MAP_RESTORE_POSITION(); return;
+	    }
+	}
+    }
+    (void) @call oself::MSG_META_FUP_KBD_CHAR(character, flags, state);
+}
+
+/***********************************************************************
+ *		MapShiftMove
+ ***********************************************************************
+ * SYNOPSIS:	MSG_MAP_SHIFT_MOVE: the man walks up to the first bag, or
+ *		the square before a wall.
+ ***********************************************************************/
+@extern method MapContentClass, MSG_MAP_SHIFT_MOVE
+{
+    sword col = currentMap.M_header.MH_position.P_x;
+    sword row = currentMap.M_header.MH_position.P_y;
+    word count = 0;
+    Boolean seenBag = FALSE;
+
+    for (;;) {
+	byte sq;
+
+	if (dir == MD_UP)
+	    row--;
+	else if (dir == MD_LEFT)
+	    col--;
+	else if (dir == MD_RIGHT)
+	    col++;
+	else
+	    row++;
+	sq = currentMap.M_data[ConvertArrayCoordinates(col, row)];
+	if (sq <= SST_WALL_NSEW)
+	    break;
+	if (sq == SST_BAG || sq == SST_SAFE_BAG) {
+	    if (seenBag)
+		break;
+	    seenBag = TRUE;
+	}
+	count++;
+    }
+    if (seenBag) {
+	if (!count)
+	    goto done;
+	count--;
+    }
+    while (count--)
+	MovePlayerCommon(dir);
+done:
+    UpdateMan();
+}
+
+/***********************************************************************
+ *		MapControlMove
+ ***********************************************************************
+ * SYNOPSIS:	MSG_MAP_CONTROL_MOVE: the man walks up to a wall or bag.
+ ***********************************************************************/
+@extern method MapContentClass, MSG_MAP_CONTROL_MOVE
+{
+    sword col = currentMap.M_header.MH_position.P_x;
+    sword row = currentMap.M_header.MH_position.P_y;
+    word count = 0;
+
+    for (;;) {
+	byte sq;
+
+	if (dir == MD_UP)
+	    row--;
+	else if (dir == MD_LEFT)
+	    col--;
+	else if (dir == MD_RIGHT)
+	    col++;
+	else
+	    row++;
+	sq = currentMap.M_data[ConvertArrayCoordinates(col, row)];
+	if (sq <= SST_WALL_NSEW || sq == SST_BAG || sq == SST_SAFE_BAG)
+	    break;
+	count++;
+    }
+    while (count--)
+	MovePlayerCommon(dir);
+    UpdateMan();
+}
+
+/***********************************************************************
+ *		MapSavePosition
+ ***********************************************************************/
+@extern method MapContentClass, MSG_MAP_SAVE_POSITION
+{
+    gameState |= SGS_SAVED_POS;
+    saveMap = currentMap;
+    tempSave.TSS_moves = moves;
+    tempSave.TSS_pushes = pushes;
+    @call RestorePositionTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/***********************************************************************
+ *		MapRestorePosition
+ ***********************************************************************/
+@extern method MapContentClass, MSG_MAP_RESTORE_POSITION
+{
+    EnableRestoreTrigger(FALSE);
+    EnableUndoTrigger(FALSE);
+    gameState &= ~SGS_CAN_UNDO;
+    currentMap = saveMap;
+    moves = tempSave.TSS_moves;
+    pushes = tempSave.TSS_pushes;
+    walkInfo &= ~(WS_DIR | WS_FACE | WS_LEGS | WS_PUSH);
+    if (currentMap.M_data[ConvertArrayCoordinates(
+		currentMap.M_header.MH_position.P_x,
+		currentMap.M_header.MH_position.P_y)] == SST_SAFE_PLAYER)
+	walkInfo |= WS_SAFE;
+    else
+	walkInfo &= ~WS_SAFE;
+    @call oself::MSG_VIS_INVALIDATE();
+    UpdateMovesData();
+    UpdatePushesData();
+    UpdateSavedData();
+}
+
+/***********************************************************************
+ *		MapUndoLevel
+ ***********************************************************************
+ * SYNOPSIS:	MSG_MAP_UNDO_LEVEL: the level once more from its start
+ *		(a saved position stays).
+ ***********************************************************************/
+@extern method MapContentClass, MSG_MAP_UNDO_LEVEL
+{
+    word state;
+
+    gameState &= ~SGS_CAN_UNDO;
+    EnableUndoTrigger(FALSE);
+    state = gameState;
+    level--;
+    @call process::MSG_SOKOBAN_ADVANCE_LEVEL();
+    if (state & SGS_SAVED_POS)
+	gameState |= SGS_SAVED_POS;
+    EnableRestoreTrigger(TRUE);
+    UpdateSavedData();
+    UpdateMovesData();
+    UpdatePushesData();
+}
+
+/***********************************************************************
+ *		CreateUsefulGState
+ ***********************************************************************
+ * SYNOPSIS:	A gstate of the map (the old one destroyed), kept in
+ *		useGState (the global) for the redrawing of single squares.
+ ***********************************************************************/
+GStateHandle
+CreateUsefulGState(void)
+{
+    if (useGState)
+	GrDestroyState(useGState);
+    useGState = @call TheMap::MSG_VIS_VUP_CREATE_GSTATE();
+    return useGState;
+}
+
+/***********************************************************************
+ *		MapContentVisDraw
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_DRAW: all the squares of the map.
+ ***********************************************************************/
+@extern method MapContentClass, MSG_VIS_DRAW
+{
+    (void) drawFlags;
+    word x = 0, y = 0, column = 0, i;
+    const byte *sq = currentMap.M_data;
+
+    CreateUsefulGState();
+    if (!sq[0])
+	return;
+    for (i = 0; i < MAX_ROWS * MAX_COLUMNS; i++) {
+	const Bitmap *bm = GetCorrectBitmapFromCharacter(sq[i], TRUE);
+
+	if (bm)
+	    GrDrawBitmap(gstate, x, y, bm, NULL);
+	if (++column >= MAX_COLUMNS) {
+	    column = 0;
+	    x = 0;
+	    y += bitmapHeight;
+	} else
+	    x += bitmapWidth;
+    }
+}
+
+/***********************************************************************
+ *		MapContentVisClose
+ ***********************************************************************/
+@extern method MapContentClass, MSG_VIS_CLOSE
+{
+    if (useGState) {
+	GrDestroyState(useGState);
+	useGState = 0;
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		The screens: ConvertTextMap, ReadMapCommon
+ ***********************************************************************
+ * The text of a level is a chunk of Screens1To15 ... Screens76To90 (the
+ * header, then MAX_COLUMNS characters for each row).
+ ***********************************************************************/
+static optr
+ScreenOptr(word n)		/* n: 0..MAX_LEVELS-1 */
+{
+    static optr table[MAX_LEVELS];
+
+    /* (optrs of a geode's resources are made at run time) */
+    if (!table[0]) {
+	table[0] = @Screen1;
+	table[1] = @Screen2;
+	table[2] = @Screen3;
+	table[3] = @Screen4;
+	table[4] = @Screen5;
+	table[5] = @Screen6;
+	table[6] = @Screen7;
+	table[7] = @Screen8;
+	table[8] = @Screen9;
+	table[9] = @Screen10;
+	table[10] = @Screen11;
+	table[11] = @Screen12;
+	table[12] = @Screen13;
+	table[13] = @Screen14;
+	table[14] = @Screen15;
+	table[15] = @Screen16;
+	table[16] = @Screen17;
+	table[17] = @Screen18;
+	table[18] = @Screen19;
+	table[19] = @Screen20;
+	table[20] = @Screen21;
+	table[21] = @Screen22;
+	table[22] = @Screen23;
+	table[23] = @Screen24;
+	table[24] = @Screen25;
+	table[25] = @Screen26;
+	table[26] = @Screen27;
+	table[27] = @Screen28;
+	table[28] = @Screen29;
+	table[29] = @Screen30;
+	table[30] = @Screen31;
+	table[31] = @Screen32;
+	table[32] = @Screen33;
+	table[33] = @Screen34;
+	table[34] = @Screen35;
+	table[35] = @Screen36;
+	table[36] = @Screen37;
+	table[37] = @Screen38;
+	table[38] = @Screen39;
+	table[39] = @Screen40;
+	table[40] = @Screen41;
+	table[41] = @Screen42;
+	table[42] = @Screen43;
+	table[43] = @Screen44;
+	table[44] = @Screen45;
+	table[45] = @Screen46;
+	table[46] = @Screen47;
+	table[47] = @Screen48;
+	table[48] = @Screen49;
+	table[49] = @Screen50;
+	table[50] = @Screen51;
+	table[51] = @Screen52;
+	table[52] = @Screen53;
+	table[53] = @Screen54;
+	table[54] = @Screen55;
+	table[55] = @Screen56;
+	table[56] = @Screen57;
+	table[57] = @Screen58;
+	table[58] = @Screen59;
+	table[59] = @Screen60;
+	table[60] = @Screen61;
+	table[61] = @Screen62;
+	table[62] = @Screen63;
+	table[63] = @Screen64;
+	table[64] = @Screen65;
+	table[65] = @Screen66;
+	table[66] = @Screen67;
+	table[67] = @Screen68;
+	table[68] = @Screen69;
+	table[69] = @Screen70;
+	table[70] = @Screen71;
+	table[71] = @Screen72;
+	table[72] = @Screen73;
+	table[73] = @Screen74;
+	table[74] = @Screen75;
+	table[75] = @Screen76;
+	table[76] = @Screen77;
+	table[77] = @Screen78;
+	table[78] = @Screen79;
+	table[79] = @Screen80;
+	table[80] = @Screen81;
+	table[81] = @Screen82;
+	table[82] = @Screen83;
+	table[83] = @Screen84;
+	table[84] = @Screen85;
+	table[85] = @Screen86;
+	table[86] = @Screen87;
+	table[87] = @Screen88;
+	table[88] = @Screen89;
+	table[89] = @Screen90;
+    }
+    return table[n];
+}
+
+/* The wall's picture by its neighbours (the walls east, west, south and
+ * north of it): SST_WALL is 0, the bits are EAST, WEST, SOUTH, NORTH. */
+static byte
+DetermineWallType(const byte *text, word col, word row)
+{
+    byte t = 0;
+
+    if (col && text[-1] == '#')
+	t |= WEST;
+    if (col != MAX_COLUMNS - 1 && text[1] == '#')
+	t |= EAST;
+    if (row && text[-MAX_COLUMNS] == '#')
+	t |= NORTH;
+    if (row != MAX_ROWS - 1 && text[MAX_COLUMNS] == '#')
+	t |= SOUTH;
+    return t;
+}
+
+/* The text of a map after its header: the squares of currentMap. */
+static void
+ReadMapCommon(const MapHeader *src, Map *dest)
+{
+    const byte *text = (const byte *) (src + 1);
+    byte *out = dest->M_data;
+    byte packets = 0, saved = 0;
+    sword px = -1, py = -1;
+    word col = 0, row = 0, bound, n;
+
+    dest->M_header = *src;
+    bound = (word) src->MH_rows * MAX_COLUMNS;
+    for (n = 0; n < bound; n++) {
+	byte c = text[n], sq;
+
+	switch (c) {
+	case '_': sq = SST_GRASS; break;
+	case ' ': sq = SST_GROUND; break;
+	case '#': sq = DetermineWallType(text + n, col, row); break;
+	case '$': packets++; sq = SST_BAG; break;
+	case '.': sq = SST_SAFE; break;
+	case '*': packets++; saved++; sq = SST_SAFE_BAG; break;
+	case '@': px = col; py = row; sq = SST_PLAYER; break;
+	case '&': px = col; py = row;
+	    /* (the asm leaves the loop here, the square not stored: its
+	     * label "continue" is missing; no screen has a '&') */
+	    goto done;
+	default:
+	    goto done;
+	}
+	*out++ = sq;
+	if (++col >= MAX_COLUMNS) {
+	    col = 0;
+	    row++;
+	}
+    }
+done:
+    dest->M_header.MH_packets = packets;
+    dest->M_header.MH_saved = saved;
+    dest->M_header.MH_position.P_x = px;
+    dest->M_header.MH_position.P_y = py;
+}
+
+/***********************************************************************
+ *		ConvertTextMap
+ ***********************************************************************
+ * SYNOPSIS:	The map of the level in currentMap.
+ ***********************************************************************/
+void
+ConvertTextMap(void)
+{
+    optr o;
+    MemHandle block;
+
+    if (level < 1 || level > MAX_LEVELS)
+	return;
+    o = ScreenOptr(level - 1);
+    block = OptrToHandle(o);
+    MemLock(block);
+    ReadMapCommon((const MapHeader *) LMemDeref(o), &currentMap);
+    MemUnlock(block);
+}
+
+/***********************************************************************
+ *		UpdateContentSize
+ ***********************************************************************
+ * SYNOPSIS:	The content as large as the map.
+ ***********************************************************************/
+void
+UpdateContentSize(void)
+{
+    @send TheMap::MSG_VIS_SET_SIZE(bitmapWidth * currentMap.M_header.MH_columns,
+				   bitmapHeight * currentMap.M_header.MH_rows);
+    @call TheMap::MSG_VIS_MARK_INVALID(VOF_GEOMETRY_INVALID, VUM_NOW);
+}
+
+/***********************************************************************
+ *		SokobanAdvanceLevel
+ ***********************************************************************
+ * SYNOPSIS:	MSG_SOKOBAN_ADVANCE_LEVEL: the next level (past the last:
+ *		the game is won and may be played again).
+ ***********************************************************************/
+@extern method SokobanProcessClass, MSG_SOKOBAN_ADVANCE_LEVEL
+{
+    level++;
+    if (level > MAX_LEVELS) {
+	gameState |= SGS_WON_GAME;
+	UserDoDialog(@WonGameDialog);
+	@call ReplayLevelDialog::MSG_GEN_SET_USABLE(VUM_NOW);
+	return;
+    }
+    ConvertTextMap();
+    moves = 0;
+    pushes = 0;
+    gameState &= ~(SGS_CAN_UNDO | SGS_MOVED_BAG | SGS_SAVED_BAG |
+		   SGS_UNSAVED_BAG | SGS_SAVED_POS);
+    gameState |= SGS_SAVED_POS;		/* (EnableRestoreTrigger wants it) */
+    EnableUndoTrigger(FALSE);
+    EnableRestoreTrigger(FALSE);
+    gameState &= ~SGS_SAVED_POS;
+    walkInfo &= ~(WS_DIR | WS_FACE | WS_LEGS | WS_PUSH | WS_SAFE);
+    UpdateContentSize();
+    UpdateMovesData();
+    UpdatePushesData();
+    UpdateLevelData();
+    UpdateBagsData();
+    UpdateSavedData();
+    @call TheMap::MSG_VIS_INVALIDATE();
+}
+
+/***********************************************************************
+ *		SokobanReplayLevel
+ ***********************************************************************
+ * SYNOPSIS:	MSG_SOKOBAN_REPLAY_LEVEL: after the game is won, the level
+ *		chosen in ReplayLevelDialog (a GenValue's apply: its value).
+ ***********************************************************************/
+@extern method SokobanProcessClass, MSG_SOKOBAN_REPLAY_LEVEL
+{
+    (void) numSelections; (void) stateFlags;
+    level = selection - 1;
+    @call process::MSG_SOKOBAN_ADVANCE_LEVEL();
+}
+
+/***********************************************************************
+ *		SokobanCloseApplication
+ ***********************************************************************
+ * SYNOPSIS:	The sounds stopped and freed, then the superclass.
+ ***********************************************************************/
+@extern method SokobanProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+#if PLAY_SOUNDS
+    SoundShutOffSounds();
+#endif
+    return @callsuper();
+}
+
+/***********************************************************************
+ *		MapStartSelect, MapEndSelect, MapPtr: the mouse
+ ***********************************************************************/
+static Boolean
+ConvertDocCoordsToMapIndices(sword x, sword y, word *col, word *row)
+{
+    word c, r;
+
+    if (x <= 0 || y <= 0)
+	return FALSE;
+    c = (word) x / bitmapWidth;
+    r = (word) y / bitmapHeight;
+    if (c >= MAX_COLUMNS || r >= MAX_ROWS)
+	return FALSE;
+    *col = c;
+    *row = r;
+    return TRUE;
+}
+
+/* a click on the square beside the man: the direction of the move */
+static Boolean
+CheckIfMovingBag(word col, word row, word *dir)
+{
+    sword px = currentMap.M_header.MH_position.P_x;
+    sword py = currentMap.M_header.MH_position.P_y;
+
+    if ((sword) col == px + 1 && (sword) row == py)
+	*dir = MD_RIGHT;
+    else if ((sword) col == px - 1 && (sword) row == py)
+	*dir = MD_LEFT;
+    else if ((sword) row == py - 1 && (sword) col == px)
+	*dir = MD_UP;
+    else if ((sword) row == py + 1 && (sword) col == px)
+	*dir = MD_DOWN;
+    else
+	return FALSE;
+    return TRUE;
+}
+
+@extern method MapContentClass, MSG_META_START_SELECT
+{
+    word col, row, dir;
+
+    (void) inputState;
+    retVal->flags = MRF_PROCESSED;
+    if (!ConvertDocCoordsToMapIndices(xPosition, yPosition, &col, &row))
+	return;
+    if (CheckIfMovingBag(col, row, &dir)) {
+	MovePlayerCommon(dir);
+	return;
+    }
+    if (col == (word) currentMap.M_header.MH_position.P_x &&
+	row == (word) currentMap.M_header.MH_position.P_y) {
+	gameState |= SGS_MOVING_MAN;
+	return;
+    }
+    @call application::MSG_GEN_APPLICATION_MARK_BUSY();
+    MoveMan(col, row);
+    @call application::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+    gameState |= SGS_MOVING_MAN;
+}
+
+@extern method MapContentClass, MSG_META_END_SELECT
+{
+    (void) xPosition; (void) yPosition; (void) inputState;
+    gameState &= ~SGS_MOVING_MAN;
+    retVal->flags = MRF_PROCESSED;
+}
+
+/* the player on a square: SST_PLAYER or SST_SAFE_PLAYER */
+static Boolean
+IsPlayerAt(sword col, sword row)
+{
+    byte sq;
+
+    if (col < 0 || row < 0 || col >= MAX_COLUMNS || row >= MAX_ROWS)
+	return FALSE;
+    sq = currentMap.M_data[ConvertArrayCoordinates(col, row)];
+    return sq == SST_PLAYER || sq == SST_SAFE_PLAYER;
+}
+
+@extern method MapContentClass, MSG_META_PTR
+{
+    word col, row;
+
+    retVal->flags = MRF_PROCESSED;
+    if (!(inputState & BI_B0_DOWN) || !(gameState & SGS_MOVING_MAN))
+	return;
+    if (!ConvertDocCoordsToMapIndices(xPosition, yPosition, &col, &row))
+	return;
+    if ((sword) col == currentMap.M_header.MH_position.P_x &&
+	(sword) row == currentMap.M_header.MH_position.P_y)
+	return;
+    /* the man beside the pointer: a step towards it, else all the way */
+    if (IsPlayerAt(col - 1, row))
+	MovePlayerCommon(MD_RIGHT);
+    else if (IsPlayerAt(col + 1, row))
+	MovePlayerCommon(MD_LEFT);
+    else if (IsPlayerAt(col, row - 1))
+	MovePlayerCommon(MD_DOWN);
+    else if (IsPlayerAt(col, row + 1))
+	MovePlayerCommon(MD_UP);
+    else {
+	@call application::MSG_GEN_APPLICATION_MARK_BUSY();
+	MoveMan(col, row);
+	@call application::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+    }
+}
+
+/***********************************************************************
+ *		CenterIcon, MapViewMaintainContext
+ ***********************************************************************
+ * SYNOPSIS:	The view scrolls so that the square at (x, y) (pixels) has
+ *		three squares around it visible when it is near the edge.
+ ***********************************************************************/
+void
+CenterIcon(word x, word y)
+{
+    @call TheView::MSG_MAP_VIEW_MAINTAIN_CONTEXT(x, y);
+}
+
+@extern method MapViewClass, MSG_MAP_VIEW_MAINTAIN_CONTEXT
+{
+    RectDWord visRect;
+    GenViewInstance *gv;
+    int right, bottom, xMargin, yMargin, di, bx;
+    Boolean scroll = FALSE;
+
+    @call oself::MSG_GEN_VIEW_GET_VISIBLE_RECT(&visRect);
+    gv = (GenViewInstance *) ObjDerefGen(oself);
+    right = (word) gv->GVI_docBounds.RD_right - 1;
+    bottom = (word) gv->GVI_docBounds.RD_bottom - 1;
+    xMargin = bitmapWidth * 3;
+    yMargin = bitmapHeight * 3;
+
+    /* the left edge: the square within three squares of the view's */
+    di = (int) left;
+    bx = (word) visRect.RD_left;
+    if (bx && di < bx + xMargin)
+	scroll = TRUE;
+    if (!scroll) {
+	/* the right edge */
+	di += bitmapWidth;
+	bx = (word) visRect.RD_right;
+	if (right > bx && bx - xMargin < di)
+	    scroll = TRUE;
+    }
+    if (!scroll) {
+	di = (int) top;
+	bx = (word) visRect.RD_top;
+	if (bx && di < bx + yMargin)
+	    scroll = TRUE;
+    }
+    if (!scroll) {
+	di = (int) top;
+	bx = (word) visRect.RD_bottom;
+	if (bottom > bx) {
+	    di += bitmapHeight;
+	    if (bx - yMargin < di)
+		scroll = TRUE;
+	}
+    }
+    if (scroll)
+	@call oself::MSG_GEN_VIEW_MAKE_RECT_VISIBLE(
+		MRVF_ALWAYS_SCROLL, MRVM_50_PERCENT,
+		MRVF_ALWAYS_SCROLL, MRVM_50_PERCENT,
+		top + bitmapHeight, left + bitmapWidth, top, left);
+}
+
+/***********************************************************************
+ *		SokobanOpenApplication
+ ***********************************************************************
+ * SYNOPSIS:	The game starts at level 1 (the asm's document control
+ *		makes the first game in a new file; a later stage).  The
+ *		view's size of a square follows the display.
+ ***********************************************************************/
+@extern method SokobanProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    DisplayScheme ds;
+    byte aspect, class;
+
+    @callsuper();
+    @call SokobanApp::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&ds);
+    aspect = (ds.DS_displayType & DT_DISP_ASPECT_RATIO) >>
+					    DT_DISP_ASPECT_RATIO_OFFSET;
+    class = (ds.DS_displayType & DT_DISP_CLASS) >> DT_DISP_CLASS_OFFSET;
+    walkInfo &= ~WS_MODE;
+    if (aspect == DAR_VERY_SQUISHED || aspect == DAR_SQUISHED) {
+	videoMode = SVM_CGA;
+	bitmapWidth = CGA_BITMAP_WIDTH;
+	bitmapHeight = CGA_BITMAP_HEIGHT;
+    } else if (class == DC_GRAY_1) {
+	videoMode = SVM_MONO;
+	bitmapWidth = VGA_BITMAP_WIDTH;
+	bitmapHeight = VGA_BITMAP_HEIGHT;
+    } else {
+	videoMode = SVM_VGA;
+	bitmapWidth = VGA_BITMAP_WIDTH;
+	bitmapHeight = VGA_BITMAP_HEIGHT;
+	walkInfo |= WS_MODE;
+    }
+    @call TheView::MSG_GEN_VIEW_SET_INCREMENT(bitmapHeight, bitmapWidth);
+#if PLAY_SOUNDS
+    @call SoundItemGroup::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(soundOption, FALSE);
+#endif
+    level = 0;
+    gameState &= SGS_EXTERNAL_LEVEL;
+    @call process::MSG_SOKOBAN_ADVANCE_LEVEL();
+#if PLAY_SOUNDS
+    SoundSetupSounds();
+    SoundPlaySound(SS_START_GAME);
+#endif
+}

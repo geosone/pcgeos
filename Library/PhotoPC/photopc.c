@@ -69,11 +69,11 @@ int init(eph_iob *iob)
 	if (eph_getint(iob, 1, &ret)) return -1;
 
 /*#if 0
-	/* jfh - Dave must have tried this IAW the protocol but found it
+	/ * jfh - Dave must have tried this IAW the protocol but found it
 		unnecessary
 	(void)eph_setint(iob,77,1L);
 	(void)eph_setint(iob,82,60L);
-/*#endif */
+/ *#endif */
 
    /* send null to camera reg 83 */
 	(void) eph_setnullint(iob, 83);

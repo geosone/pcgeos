@@ -49,6 +49,14 @@
 include_guard(GLOBAL)
 include(${CMAKE_CURRENT_LIST_DIR}/GeosGoc.cmake)
 
+# the warnings of old goc code of the 16-bit build (@call results unused,
+# message parameters unused, comparisons of unsigned values) that say
+# nothing about the port: the old applications and libraries use these
+set(GEOS_OLD_GOC_OPTIONS -Wno-unused-parameter -Wno-unused-value
+    -Wno-type-limits -Wno-unused-but-set-variable
+    -Wno-missing-field-initializers -Wno-missing-braces -Wno-dangling-else
+    -Wno-endif-labels -Wno-switch -Wno-enum-conversion -Wno-pointer-sign
+    -Wno-array-parameter)
 set(_geos_geode_cflags -ffreestanding -fno-stack-protector -fno-sanitize=all)
 # On AArch64 gcc calls libgcc's outline atomics, whose constructor reads
 # the CPU features with getauxval, a host import: geodes inline their
@@ -59,7 +67,7 @@ endif()
 
 function(geos_geode name)
   cmake_parse_arguments(PARSE_ARGV 1 ARG "" "GP;REV;PROTOCOL;TREE;FILE"
-                        "GOC;GOC_DEPENDS;INCLUDES;DEFINITIONS;OPTIONS")
+                        "GOC;GOC_DEPENDS;GOC_DEFINES;INCLUDES;DEFINITIONS;OPTIONS")
   set(sources ${ARG_UNPARSED_ARGUMENTS})
   # FILE: the file is <file name>.geo (two geodes of one name: the PDF
   # library in SYSTEM and the PDF printer driver in SYSTEM/PRINTER)
@@ -81,6 +89,7 @@ function(geos_geode name)
       list(APPEND gocs ${g})
     endforeach()
     geos_goc(wrappers ${gp} ${gocs} INCLUDES ${ARG_INCLUDES}
+             DEFINES ${ARG_GOC_DEFINES}
              DEPENDS ${ARG_GOC_DEPENDS})
     set(dir ${CMAKE_CURRENT_BINARY_DIR}/goc/${geode})
     set(module_c ${dir}/${geode}_module.c)

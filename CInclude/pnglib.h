@@ -24,7 +24,7 @@
 #define PNG_CHUNK_SIZE_OUT 4096     // 4096 8192
 
 // PNG signature
-const unsigned char PNG_SIGNATURE[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+static const unsigned char PNG_SIGNATURE[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
 
 // max palette entries
 #define PNG_MAX_PALETTE_ENTRIES 256
@@ -37,27 +37,33 @@ const unsigned char PNG_SIGNATURE[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A
 // 6144 = 6KB limit, equals 1536px width in RGBA and 768px in 16-bit RGBA.
 #define PNG_MAX_SCANLINE_SIZE 6144
 
-// Structure of IHDR - Chunk
+// Structure of IHDR - Chunk (13 bytes, as in the file)
+#ifdef GEOS_PORT32
+#pragma pack(push, 1)
+#endif
 typedef struct {
-    unsigned long width;
-    unsigned long height;
+    dword width;
+    dword height;
     unsigned char bitDepth;
     unsigned char colorType;
     unsigned char compressionMethod;
     unsigned char filterMethod;
     unsigned char interlaceMethod;
 } pngIHDRData;
+#ifdef GEOS_PORT32
+#pragma pack(pop)
+#endif
 
 // Structure of pngChunkHeader
 typedef struct {
-    unsigned long length;
-    unsigned long type;
+    dword length;
+    dword type;
 } pngChunkHeader;
 
 // IDAT Chunk entry
 typedef struct {
-    unsigned long length;
-    unsigned long chunkPos;
+    dword length;
+    dword chunkPos;
 } pngIDATChunkEntry;
 
 // IDAT parsing state struct
@@ -69,18 +75,18 @@ typedef struct {
     MemHandle outHan;
     unsigned char *out;
     word outOff;
-    unsigned long rowBufferOffset;
+    dword rowBufferOffset;
     MemHandle currentRowHan;
     unsigned char *currentRow;
     MemHandle previousRowHandle;
     unsigned char *previousRow;
-    unsigned long lineNo;
-    unsigned long rowBytes;
-    unsigned long bytesPerPixel;
-    unsigned long bytesToRead;
-    unsigned long length;
-    unsigned long have;
-    unsigned long outBufferPos;
+    dword lineNo;
+    dword rowBytes;
+    dword bytesPerPixel;
+    dword bytesToRead;
+    dword length;
+    dword have;
+    dword outBufferPos;
 
     MemHandle idatChunksHan;
     int idatNumChunks;
@@ -92,8 +98,8 @@ typedef struct {
 
 // PLTE Chunk entry
 typedef struct {
-    unsigned long length;
-    unsigned long chunkPos;
+    dword length;
+    dword chunkPos;
 } pngPLTEChunkEntry;
 
 // Filter types according to PNG specification
@@ -145,17 +151,17 @@ void            _pascal _export pngImportInitIDATProcessingState(pngIDATState* s
 int             _pascal _export pngImportGetNextIDATScanline(pngIDATState* state);
 void            _pascal _export pngImportIDATProcessingUnlockHandles(pngIDATState* state);
 void            _pascal _export pngImportApplyGEOSFormatTransformations(pngIDATState* state, pngAlphaTransformData* pngAlphaTransform);
-void            _pascal _export pngImportWriteScanlineToBitmap(VMFileHandle vmFile, VMBlockHandle bitmapHandle, unsigned long lineNo, unsigned char* rowData);
+void            _pascal _export pngImportWriteScanlineToBitmap(VMFileHandle vmFile, VMBlockHandle bitmapHandle, dword lineNo, unsigned char* rowData);
 void            _pascal _export pngImportIDATProcessingLockHandles(pngIDATState* state);
 void            _pascal _export pngImportCleanupIDATProcessingState(pngIDATState* state);
 
 /* In a way internal, but sometimes helpful to access from outside */
-unsigned long   _pascal _export pngCalcBytesPerRow(unsigned long width, unsigned char colorType, unsigned char bitDepth);
-unsigned long   _pascal _export pngCalcBytesPerPixel(unsigned char colorType, unsigned char bitDepth);
-unsigned long   _pascal _export pngCalcLineAllocSize(unsigned long width, unsigned char colorType, unsigned char bitDepth);
-void            _pascal _export pngAlphaChannelBlend(unsigned char *data, unsigned long width, int colorType, RGBValue blendColor);
-void            _pascal _export pngAlphaChannelToMask(unsigned char *data, unsigned long  width, int colorType, byte alphaThreshold);
-void            _pascal _export pngConvert16BitLineTo8Bit(unsigned char *line, unsigned long width, unsigned char colorType, unsigned char bitDepth);
+dword   _pascal _export pngCalcBytesPerRow(dword width, unsigned char colorType, unsigned char bitDepth);
+dword   _pascal _export pngCalcBytesPerPixel(unsigned char colorType, unsigned char bitDepth);
+dword   _pascal _export pngCalcLineAllocSize(dword width, unsigned char colorType, unsigned char bitDepth);
+void            _pascal _export pngAlphaChannelBlend(unsigned char *data, dword width, int colorType, RGBValue blendColor);
+void            _pascal _export pngAlphaChannelToMask(unsigned char *data, dword  width, int colorType, byte alphaThreshold);
+void            _pascal _export pngConvert16BitLineTo8Bit(unsigned char *line, dword width, unsigned char colorType, unsigned char bitDepth);
 void            _pascal _export pngPad1BitTo4Bit(unsigned char *input, unsigned int width, unsigned char colorType, unsigned char bitDepth);
 void            _pascal _export pngPad2BitTo4Bit(unsigned char *input, unsigned int width, unsigned char colorType, unsigned char bitDepth);
 

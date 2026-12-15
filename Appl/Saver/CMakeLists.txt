@@ -7,8 +7,8 @@ if(NOT GEOS_BUILD_GEODES)
   return()
 endif()
 
-foreach(s Blank Bobbin Circles Dribble Dust Fades Flame LastWords LWPref
-          Maze Melt Noodle Pieces Qix Sand Stars String Swarm Tickertape
+foreach(s Blank BlackHole Bobbin Circles Dribble Dust Eyes Fades Flame Hopalong LastWords Letter LWPref Logo
+          Maze Melt Noodle Palette Pieces Pith Qix Rotate Sand Spotlight Stars String Swarm Tickertape
           Tiles Worms)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${s}/CMakeLists.txt)
     add_subdirectory(${s})

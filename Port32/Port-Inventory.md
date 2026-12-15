@@ -24,7 +24,7 @@ Re-create the lists with the commands at the end of this file.
 | Applications (`Appl`) | 91 | 33 + 17 saver options modules | 58 |
 | Libraries (`Library`) | 128 | 48 (+ the C kernel) | 80 |
 | Drivers (`Driver`) | 73 | 46 | 27 |
-| Keyboard layouts | 28 | 2 (`kbd`, `kbde_gr`) | 26 |
+| Keyboard layouts | 28 | all but the 5 Toshiba DBCS maps | 5 |
 
 These are not all ported in Port32's sense. 22 C files still have
 "Port32: no …" stubs (list below). Missing also includes geodes that
@@ -36,13 +36,14 @@ are obsolete for Port32 by design (marked *obsolete*).
 
 | Geode | Source | Size | Host |
 |---|---|---|---|
-| socket | Library/Socket | 21086 | both |
+| socket | Library/Socket | 21086 | stage 2b C port (13cx): datagram + sequenced sockets, load-on-message, domain/medium queries, resolving; both |
+| loopback | Driver/Socket/Loopback | 1347 | stage 2b C port (13cx): datagrams, connections, info, resolve; UI controllers open; both |
 | tcpip | Driver/Socket/TCPIP | 17496 / 9526 C | dos32 (packet driver); linux uses the host sockets |
 | hsttcpip | Driver/Socket/HstTCPIP | 7035 | linux model for host sockets (GHAL-Concept §5) |
 | resolver | Library/Resolver | 11620 | both |
-| accpnt | Library/AccPnt | 8297 | both |
+| accpnt | Library/AccPnt | 8297 | C port (13cv), both |
 | net | Library/Net | 6027 | both |
-| netutils | Library/NetUtils | 4832 | both |
+| netutils | Library/NetUtils | 4832 | C port (13cw), both |
 | ppp | Driver/Socket/PPP | 12658 / 21997 C | dos32 |
 | modem | Driver/Modem | 5320 | dos32 (serial) |
 | modemc | Library/ModemC | 1046 | both |
@@ -100,7 +101,7 @@ are obsolete for Port32 by design (marked *obsolete*).
 | bmptools, rsftool, icmtool | Library/RabeSoft, IcmTool | 0 / 19611 C | |
 | basicdb, treplib, extui, gsol, sstor, n2txt, wmlib, ps2pdf | Library/Breadbox/* | 176 / 13728 C | dependencies of the apps below |
 
-## Drivers (27 missing, plus 26 keyboard layouts)
+## Drivers (27 missing, plus the 5 Toshiba DBCS keyboard layouts)
 
 | Geode | Source | Size | Host / note |
 |---|---|---|---|
@@ -108,7 +109,7 @@ are obsolete for Port32 by design (marked *obsolete*).
 | logibus, msbus | Driver/Mouse/* | 1141 | dos32 bus mice |
 | absgen, kbmouse, gdipoint | Driver/Mouse/* | 3714 | absgen: digitizers; kbmouse: keyboard mouse; gdipoint: GDI pointer (check) |
 | t1000 | Driver/Keyboard/Tandy1000 | 1130 | dos32, Tandy 1000 keyboard |
-| 26 keyboard layouts | `kmap*.def` | – | `Tools/kmapgen` makes all 28 maps; only US and German are built |
+| 5 Toshiba keyboard layouts | `Driver/Keyboard/Toshiba/*/kmap*.def` | – | DBCS (Japanese): not built; every other `kmap*.def` has its `geos_keyboard` entry |
 | emm, xms, extmem, disk | Driver/Swap/* | 6785 | *obsolete* (no swapping) |
 | taskmax, bnf, nonts | Driver/Task/* | 7553 | *obsolete* (task switchers) |
 | networking drivers | see Libraries | | |
@@ -130,8 +131,8 @@ are obsolete for Port32 by design (marked *obsolete*).
 | soli | Appl/Games/Solitaire | 7730 | cards, wav |
 | bjack | Appl/Games/BJack | 7073 | game, cards, wav |
 | uki | Appl/Games/Uki | 6496 | sound |
-| pyramid | Appl/Games/Pyramid | 3469 | cards |
-| msweep | Appl/Games/Mine | 2442 | game |
+| pyramid | Appl/Games/Pyramid | 3469 (done, 13cp) | cards |
+| msweep | Appl/Games/Mine | 2442 (done, 13cs) | game |
 | geoladde | Appl/Games/GeoLadder | 0 / 9596 C | sound |
 | launcher | Appl/Launcher | 2332 | the DOS program launcher (GeoManager "no DOS launchers yet"); dos32 |
 | sclock, trayapps | Appl/SysTray/* | 972 / 1852 C | |
@@ -297,7 +298,7 @@ Ratings for them:
     `Appl/EduApps/Oliner-OLD`, `Appl/Installers/hainstorig` (backup
     copies), `Library/Trans/Text/TextSetUp/Template`.
 - **E, samples:** `Appl/SDK_C` (97 not built), `Appl/SDK_Asm` (44, asm
-  samples with no C counterpart) and `Library/SDK_C`. 41 SDK_C samples
+  samples with no C counterpart) and `Library/SDK_C`. 81 SDK_C samples
   are built already (`Port32/Tests/Geode/goc_sdk.txt`). `goc -cg`
   translates 102 of the 137 other `.goc` files in the directories above;
   the rest fail only on a missing header (`small.goh`, `oliner.goh`,
@@ -321,7 +322,7 @@ build". Per group (asm and C lines, from the table above):
 | `Appl/Saver` | 13 | 11k asm | mostly the `*Pref` directories (counted as ported by name elsewhere) and `Album`, `Letter` |
 | `Library/Pref` | 10 | 13k asm | `Prefbrow`, `Prefpag`, `Prefint`, `PrefPM`, `HPrefCN`, fax; need their libraries first |
 | `Library/Breadbox` | 9 | 2k asm, 7k C | `Impex/Xjpeg`, `NViewLib`, `X10DRVR`, HTML/JPEG pieces |
-| `Driver/Keyboard` | 6 | 9.6k asm | `kmapgen` layouts: the 5 Toshiba DBCS maps and 1 more |
+| `Driver/Keyboard` | 5 | – | only the 5 Toshiba DBCS maps (`Toshiba101J`, `101M`, `101US`, `106J`, `84J`) |
 | `Appl/Tools` | 5 | 55k asm | not yet looked at one by one |
 | `Driver/Video` | 4 | 7.7k asm | `Cyber16` (D), `Simp2Bit`, `Simp4Bit`, `Simp2or4` (small, but no device uses them) |
 | `Driver/IFS` | 4 | 35k asm | IFS/DOS family: decided not to port |
@@ -364,8 +365,8 @@ Single libraries and apps among the 201, by size:
 7. `Appl/Calc` and the Calendar `CDPlayer` (small asm, `cdaudio` built).
 8. The goc-clean SDK samples: add the 102 translated files to `goc_sdk.txt`
    in groups; they are a regression test of `goc` and `uic`.
-9. `Library/Pref/Prefsndn`, `Prefbrow`, `Prefpag`, `Prefint` (small).
-10. `Appl/Saver` remainder and the 6 keyboard layouts.
+9. (Prefsndn, Prefbrow, Prefint and Prefpag are done: `library.pref.*`.)
+10. `Appl/Saver` remainder (the 5 Toshiba DBCS layouts are the only keyboards left).
 
 The large asm items (`Library/Mailbox`, `Bindery`, `Calendar`'s other
 modules, `ArabicWP`, `Irlmp`, `PCCom`) stay behind the networking and
@@ -392,3 +393,202 @@ grep -r -m1 '^GEODE' Installed --include=Makefile              # name -> source 
 find build-amd64 build-djgpp -name '*.geo' -not -path '*/Tests/*'  # built
 grep -r 'Port32: no' --include=*.c --include=*.goc Library Driver Appl
 ```
+
+## External libs (J5, 2026-12-15)
+
+No download was needed: the sources of ijgjpeg, zlib, minizip, svglib, fjpeg, xjpeg, pnglib and the Breadbox Impex libs are in the tree.
+Built and tested on amd64 (ctest): jpeg translator (library.jpeg, also djgpp), zlib (library.zlib), minizip (library.minizip).
+svglib: import and export tested (library.svglib).
+Open: see the J5 rounds below (the later rounds ported all of these).
+
+J5 (cont.): pnglib (Library/PngLib) and the PNG translator (Library/Breadbox/Impex/PNG, png.geo) are built and tested on amd64, i686, arm64 and djgpp (library.pnglib, library.png).
+Fixes in shared sources (under GEOS_PORT32 or neutral): `unsigned long` -> `dword` in pnglib; IHDR struct packed to 13 bytes; the IDAT zlib stream is now finished with Z_FINISH (the original only sync-flushed: strict decoders such as ImageMagick rejected the files).
+(Later rounds ported the Breadbox GIF translator as `bbgif`, fjpeg, xjpeg, PicAlbum, IconEd and CDex.)
+
+### 2026-12-15 (J5, continued)
+
+- **CDex** (`Appl/CDex`, goc only, never in the 16-bit build): built from
+  its own goc, with the warnings of old goc code only
+  (`GEOS_OLD_GOC_OPTIONS`); `app.cdex` (Port32/Tests/Appl/test_cdex.c) drives
+  the card, New/Previous/Next, the both view, save, close, reopen and the
+  release in the file.  CDex's export/import methods
+  (`Impex/Export.goc`, `Import.goc`) are asm in comments (never ported by
+  the authors), so they are not tested.
+- **Libraries:** `icmtool`, `bmptools`, `rsftool` (RabeSoft), `photopc`,
+  `fjpeg` (the far pointers are `FJ_FAR`, empty on Port32; the DGROUP
+  switch `PUSHDS`/`GeodeLoadDGroup` is a no-op there) and the translator
+  `xjpeg` (`library.xjpeg`, on hand-made cjpeg files).  rsftool's
+  "char* or optr" parameters are `FileToolPtrOrOptr` (64 bit on Port32:
+  an optr does not fit a pointer of a 32-bit host).
+- **Applications:** `iconed` (smoke test `app.iconed`: the application, its
+  primary and a window; loads spline, bitmap, grobj, impex, bmptools,
+  rsftool, icmtool) and `picalbum` (smoke test `app.picalbum`, with
+  extgraph, streamc and photopc loaded).
+- **`streamc`** (`Library/StreamC`, `streamc32.gp`): the C stream library of
+  `streamC.h` (`StreamOpen`, `SerialOpen`, `ParallelOpen` ...), one C file
+  to each asm file.  The calls go through the driver's strategy routine
+  with a `DriverRegs`; a notification routine is called by the driver
+  itself, so the asm's callback list (`SCD`, semaphore) has no C
+  counterpart.  `32.gp` has no `export X as Y`: the `SerialRead` ...
+  names that `streamC.h` makes macros of `StreamRead` ... have no entry of
+  their own (the entry numbers after them differ from `streamc.gp`).
+  `library.streamc` (a pty as COM1, the test at its far end) calls the
+  library through its entries: device map, open/format/modem, read, write,
+  data notifier, `DriverCallEntryPoint`, linger close.
+- **Direct tests of the four libraries:** `library.rabesoft` (icmtool HSV
+  both ways; rsftool path and protocol/release comparison; bmptools
+  offscreen 8-bit bitmap, flips, 180 degree rotation, clip),
+  `library.photopc` (a pty as COM1 and a thread as the camera: signature,
+  speed command, register reads for `PPCCount`/`PPCQuery`, close).
+- **photopc on Port32:** its debug `printf`, `strerror`, `init`, `running`,
+  `storing`, `CLOSE` and `WRITE` are renamed in `config.h` (a DXE3 cannot
+  export the libc's names: the geode died silently at load on dos32), and
+  `WRITE` waits for the output buffer to empty before its flush (the flush
+  drops what the driver has not sent yet).
+
+## EduApps, ExtUI and the small tools (status)
+
+- **Ported, each with a geode and an `app.<name>` test** (amd64 and djgpp):
+  Flash, hangman, laserl, mflash, numbers, pvault, Thinker, TTkr, wsm,
+  WSPlay, XWPlay, XWM, OLiner, Ttype, TGen, Fontmgck (with the library
+  `gsol`, test `library.gsol`), TAide, Oliner-OLD (the older Outliner on
+  the library `extui`), and Bounce, CWrite, BkRt, TicTac, FFinder, CTEdit,
+  WavPlay, FirstRun.  `Appl/EduApps/Oliner-OLD` is therefore not
+  "never built" any more (see the list of dead variants above).
+- **ExtUI:** `Library/Breadbox/ExtUI` (with `CInclude/ExtUI/*.goh`) exists
+  in the tree and is in the git history since the first import; it is
+  built as `extui` (status bar, hidden button, table, tree, titled
+  moniker, `ExtUIUtilsDrawTextLimited`).  The library has an `extui32.gp`
+  that exports the C routine under its C name (the 16-bit gp has it
+  uppercased).  Oliner-OLD's `<ExtUI/tree.goh>` was only a case problem
+  (the file is `Tree.goh`).  No test of its own yet; `app.oliner_old`
+  loads and realizes the tree class.
+- **TAide, deliberate behaviour change:** the sort callback for the
+  subject column in `SNT_MTDS.goc` declared `char *string1, string2;`
+  (so `string2` was a one-byte `char`) and compared `&string1`/`&string2`,
+  the addresses of the pointers, not the strings.  Ported as `char *string1,
+  *string2;` comparing the strings themselves, which is what the code was
+  meant to do; on 16-bit the buggy form compared garbage (or the 2-byte
+  near pointers).  Sort order of the subject column can therefore differ
+  from the DOS build.  `StuDefaultsCallBack` (FNCTNS.goc) was renamed
+  `StuDefaultsCallback` (16-bit pascal names are case-insensitive).
+- **TLounge:** blocked on `Library/Socket` and `Library/AccPnt` (asm only,
+  not ported); waits for the network stack.
+
+## Preferences modules, savers, keyboards (status)
+
+- **Done, with `library.pref.<module>` tests** (module loaded, dialog brought up and
+  closed): Prefsndn (new sound module, goc), Prefbrow, Prefint (with the
+  modem dialog).  The tests do not yet check setting values.
+- **Done savers** (each `library.saver.<name>`, amd64 and djgpp): Logo (`logosavr`), Rotate, BlackHole (`blackhol`, options module `blackpf`), Hopalong (`hopalong`, options `hopapf`), Palette (`palette`, `paletpf`; a "still" saver: it changes the video driver's palette, not pixels; the driver call through `WinGetInfo(WIT_STRATEGY)` and `DR_VID_GET_PALETTE`/`DR_VID_SET_PALETTE`), Letter (`letter`, options `ltrpref` with the font control and its font-change notification), Pith & Moan (`pith`, options `pithpf`; the text object's paragraph attribute chunk comes from `pithUIClasses.goh` through `CHUNKS`, the test tree has a `USERDATA/GAME/MESSAGES.TXT`; the asm's lost last character of the file and off-by-one chunk growth are not kept), Eyes (`eyes`, `eyespf`; the 16-bit tree has no `eyes.gp`, `eyes32.gp` is new, the bare `ret` of `MSG_SAVER_APP_GET_WIN_COLOR` is the superclass's colour), Spotlight (`spotligh` -- the geode name is the gp name cut to 8 characters --, options `spotpf`; the screen grabbed into a huge bitmap of the clipboard file; the asm leaks the spotlight bitmap's gstate on unset, here it is destroyed).
+- **Pref modules done:** Prefsndn, Prefbrow, Prefint, Prefpag (`library.pref.prefpag`: load, dialog realised and closed; the add/remove path and the IACP messages to the Pager Watcher are not driven by the generic test, and the watcher itself is not in the tree: `CInclude/pagerwatcher.goh` has only its message numbers). Prefpag needed `UserAddAutoExec`/`UserRemoveAutoExec` in `Library/User/User/userUtils.goc` (+ `ui32.gp`), which the C `ui.geo` did not have.
+- **Blocked:** `Album` is a library-style (v1) saver: its `AlbumStart/Stop` entry points, `options.def` UI (`OptInteraction`, `METHOD_SAVER_CALL_SPECIFIC`) have no host in the C `saver.geo` and there is no `options` library source in the tree (only `Include/options.def`/`.uih`); it needs that library and a library-saver host first. `Appl/Calendar/CDPlayer` needs `Library/CDRom` (MSCDEX through `ghal_dos_int`, no CD primitive in GHAL/GAPI yet), which is class B above.
+- **Keyboards:** every `kmap*.def` but the 5 Toshiba DBCS ones has a
+  `geos_keyboard` entry.
+
+### 2026-12-15 (J5, GIF / CGadget / HotSpot / goc_sdk)
+
+- **Breadbox GIF translator** (`Library/Breadbox/Impex/GIF`): ported as geode
+  `bbgif` (`bbgif.lib`, "Gif Translator"; the stock `gif` translator keeps its
+  name). New `API/gifMain.goc` replaces apiManager.asm/manager.ui; export UI
+  (GifExpBit1/4/8) and options as in the original. Exports take a graphics
+  string chain; giflib writes no `;` trailer (as the 16-bit original).
+  Test `library.bbgif` (amd64, i686, arm64, armhf, djgpp).
+- **CGadget** (`Library/CGadget`: DateInput, TimeInput, RepeatTrigger): builds
+  warning-free. The static const control-info tables hold optrs, so
+  `MSG_GEN_CONTROL_GET_INFO` fills them at run time. Fixes: `&timeBuf`,
+  missing `return` in RptTrig.goc. Test `app.cgtest` (Geode/cgtest.goc:
+  objects built by the specific UI, set/get date, time, increment).
+- **HotSpot** (`Library/HotSpot`): `GrObjBodyProcessSelectedGrObjsCommonPassFlag`
+  calls take the Port32 parameter-structure form (helpers in headbody.goc),
+  optr/handle types, `CMessageDispatchP`. Test `app.hstest` (a HotSpotText
+  object duplicated, text set and its size read back).
+- **goc_sdk.txt**: now 97 entries (nested directories get `sdk_<a>_<b>`
+  names, Benoit is built from its sub directories, `GCNComm/Server` under
+  the permanent name `gcnsrv` because `server` is IACP/Server's). The 15
+  samples that did not compile as C on 64-bit were fixed (NULL used as a
+  handle or optr, `PtrToSegment`/`PtrToOffset`, inline `push ds`,
+  `word clientHandle` for a 32-bit `ClientHandle`, pointer types). Built on
+  all five configs. Not added: `no_go/*`.
+- **Small Breadbox libs** (all new geodes with C-name `*32.gp`, each tested on
+  amd64, i686, arm64, armhf and djgpp):
+  `n2txt`, `impdoc`, `ps2pdf` (only loaded: runs a DOS batch file), `arabtool`
+  (loaded) -> `library.bbsmall`; `sbarutil` -> `app.sbutest`; `sstor` (OLE2
+  compound files; test builds one by hand) -> `library.sstor`; `dirlist`
+  (index arrays, icon types; `IndexArrayBlockHeader` packed to its 16-bit
+  layout; the original `IndexArrayAppendFile` called itself forever, now it
+  calls the `Ex` variant) -> `library.dirlist`; `thumbdb` (item structs
+  packed to the 16-bit layout so the bitmap data follows at `sizeof`; fixed
+  an interior pointer given to `HugeArrayDirty` and `ThreadFreeSem` on a
+  thread lock) -> `library.thumbdb`; `ibms` -> `library.ibms`; `easyarr` and
+  `plugcol` (Meyer K.; `easyarr` no longer writes a terminator behind its
+  element) -> `app.mktest` (needs the UI's clipboard file).
+- **Kernel fix found on the way:** `GrGetGStringBounds` returned TRUE on a
+  coordinate overflow; the C entry of the asm returns TRUE when the bounds
+  fit (FALSE on overflow). Kernel and the five callers written for the
+  wrong sense (bitmap, bitmapTransfer, bodyImpex, bodyTransfer, ttHigh) and
+  two tests were turned round; LastWords and ThumbDB, the original callers,
+  were right all along.
+- **Not ported (and why):** `radiolib` (FM radio chip over ISA ports,
+  `FMOutportByte`), `CDAudio` (MSCDEX interrupts and 110 lines of asm),
+  `X10DRVR`/`CDADOS` (asm only). Still open, the big ones: flllib, ftplib,
+  INetMsg, Meta, UrlDrv, Html4Par, NViewLib, Impex/RTF, sitelist, ImpGraph,
+  VCImpex (ftplib, INetMsg and UrlDrv wait for the socket stack).
+- **WFWLib and WinWord8** (Library/Breadbox/Impex): `wfwlib.geo` reads a
+  Word 97 document (OLE2 docfile through sstor) into a VisText;
+  `winword8.geo` is its translator (Manager.asm is `winword8Main.goc`:
+  format table, TransImport, TransGetFormat; no export). `long` became
+  `sdword`/`dword`, the file structures (structs.h) are packed, `uint` stays
+  16 bits, `ptr++` casts and the `_asm push ds` are gone. Test `app.wwtest`
+  (Geode/wwtest.goc, fixture Geode/wwdata.h): format of the file, import
+  into a transfer VM file, exact text (paragraphs, numbered list), a non-Word
+  file is not recognised; all five configs. The fixture is a LibreOffice
+  document whose character run table ended two bytes early (the library, like
+  the 16-bit one, rejects that), so the table entry and its FKP are patched
+  by hand to cover the last paragraph mark.
+- **Html4Par** is prepared but not built (`html4par32.gp`, the `_asm rol`
+  and `EC_PurgeES` fixes); it is not in the CMake lists.
+
+## Third-party Breadbox applications (Appl/Breadbox, `geos_bb_app`)
+
+Built by `Appl/Breadbox/BreadboxApps.cmake` as they are (the .goc files and
+C files of the 16-bit tree, lower-case symlinks for the DOS upper-case
+names, `-Wno-int-conversion` for `NULL` assigned to a char).  Smoke test
+per app in `Port32/Tests/Appl` (`_apps_bb`), amd64 and djgpp.
+
+| App | State |
+| --- | --- |
+| gpcbase | built, `app.gpcbase` passes (amd64, djgpp). Source fixes: FloatNum arithmetic through the Float* stack (SRT_MTDS, RPT_MTDS), TextStyle byte (`0xff`), `return @callsuper()`, `ChunkOf()` for GPDD_exitString |
+| bbgrmt (Gourmet) | built, `app.bbgrmt` passes (amd64, djgpp) |
+| frotz (GeoFrotz) | built (C files Highlev/Lowlev/Geos with `__GEOS__`, `far=`; opcode calls direct instead of ProcCallFixedOrMovable_cdecl), `app.frotz` passes (amd64, djgpp). No story file in the tree, so no interpreter run |
+| gpcbnkr | NOT built: library bnkrdraw (Library/TDraw, GIF art) is not in the tree, and about 55 FloatNum operator uses (Act/Fnctns/Imp/Mlt/Rcn/Rpt/Trn) need the Float* routines (Bnkr30 is the same code). Notes in GPCBnkr/CMakeLists.txt |
+| dose | NOT built: needs library gadgets (Library/Gadgets, 14,600 lines asm/.ui, not ported). Notes in Dose/CMakeLists.txt |
+| gadgets (Library/Gadgets) | stages 1-3 of the C port: mainVisMonikerUtil, uiRepeatTrigger (RepeatTriggerClass), uiCommon (child block, dates and times, strings, GCN, output action) and uiStrings.ui (uic), uiTimeInputParse (the time parser), uiTimeInputText (TimeInputTextClass: keys, empty text, paste size, the filter; the date input's key maps and KeyToMsg) and only the class record of uiTimeInput built as gadgets.geo; the date/time/string helpers are exported for the test, `app.gadgtest` passes (amd64, djgpp); the rest (uiTimeInput's methods, DateSelector, DateInput, Stopwatch, Timer, BatteryIndicator, the .ui files, about 14,000 asm lines) still to do; gadgets.goh got `word repeats` for MSG_REPEAT_TRIGGER_GET_REPEAT_RATE. Library/CGadget is the Breadbox C morph (cgadget.goh) of the same classes |
+| bnkrdraw (Library/TDraw) | source not in the tree or its git history (only CInclude/bnkrdraw.h): not portable, so gpcbnkr/Bnkr30 cannot load |
+| arabicwp | NOT built: a fork of the asm GeoWrite (about 20 files differ: right-to-left on the master page, ini category "arabicwp", no spell/thesaurus controls, font 0x1FCC, .ui changes); a port needs the C GeoWrite with these deltas as defines or copies |
+
+Tool changes for this: gpres/gpscan find `@include` files case-insensitively
+on Unix; "@start x, data" makes a plain LMem resource even if the .gp says
+`data object`.  `CInclude/BNKRDRAW.H` renamed to lower case.
+
+## Calc (Appl/Calc), CDRom/CDPlayer, Album — state at the I5 checkpoint
+
+- Calc: ported in C beside the asm (calcMath.c, calcEngine.goc,
+  calcDisplay.goc, calcProcess.goc, calcTrigger.goc, calcManager.goc,
+  calc32.gp, CMakeLists.txt); builds on amd64 and djgpp without warnings.
+  `calcMath.c` (the 32.32 arithmetic, quirks kept: negative product that
+  rounds to 0 is an overflow, "-0" and "-" are no numbers, ten decimals)
+  is tested alone by `app.calcmath` (amd64 and djgpp pass).
+  NOT enabled: `add_subdirectory(Calc)` in Appl/CMakeLists.txt is commented
+  out because `app.calc` (smoke test, entry `calc:calc:` for the `_apps`
+  list) still fails: the application attaches but its primary is never
+  realized.  To do: find why, then enable both and add a UI driver test.
+  The asm uses the old 2.0 API (GenTextEdit, MSG_KBD_CHAR ...), so it was
+  never in the 16-bit build; the ported .ui files use the modern classes.
+  `Calculator/mkrCalculator.ui` (the moniker art) is not in the tree nor in
+  git history: CALC_NO_ART takes the text moniker "Calculator".  The GCM
+  variant (calcgcm.gp) is not ported.  uic -g: kbdAccelerator fields of
+  classes other than Gen now output as the KeyboardShortcut word.
+- CDRom, CDPlayer: not started.  Album: the `options` library source was
+  not found in the tree or git history (only Include/options.def/.uih);
+  skipped.

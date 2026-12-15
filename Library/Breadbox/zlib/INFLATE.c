@@ -56,7 +56,12 @@ struct inf_internal_state {
 
 };
 
+#ifdef GEOS_PORT32
+/* an lvalue (gcc does not take a cast as one) */
+#define Z_STATE (*(struct inf_internal_state **) &(z->state))
+#else
 #define Z_STATE ((struct inf_internal_state *)(z->state))
+#endif
 
 int ZEXPORT inflateReset(z)
 z_streamp z;

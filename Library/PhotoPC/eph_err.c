@@ -72,7 +72,7 @@ eph_error (eph_iob *iob,int err,char *fmt,...)
 #ifdef DEBUG
 	printf("\r\n!!! %s\r\n",msgbuf);
 #endif
-	((pcfm_errorcb *)ProcCallFixedOrMovable_cdecl)(iob->errorcb,err,msgbuf);
+EPH_ERRORCB(iob,err,msgbuf);
 }
 
 #endif /* EPH_ERROR */

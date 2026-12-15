@@ -189,7 +189,7 @@ PAP *InputGetPap(void)
 Boolean InputSeekClx(byte clxt, word idx)
 {
     byte clxtRead;
-    long lcbInClx = 0;
+    sdword lcbInClx = 0;
 
     /* Skip past any grpprls to the plcfpcd. */
     SEEKA(hInputTableStream, sInputClx.fc);
@@ -367,12 +367,12 @@ Boolean InputInit(FileHandle fh)
         /* Get fcClx and lcbClx from fib.rgcflcb. */
         SEEKA(hInputDocStream, sizeof(fib) + sizeof(csw) + csw * sizeof(short));
         READV(hInputDocStream, clw);
-        SEEKR(hInputDocStream, clw * sizeof(long) + offsetof(FIB_RGFCLCB, fcClx));
+        SEEKR(hInputDocStream, clw * sizeof(sdword) + offsetof(FIB_RGFCLCB, fcClx));
         READV(hInputDocStream, sInputClx);
     }
     if (sInputClx.lcb)
     {
-        long lcb;
+        sdword lcb;
 
         if (!InputSeekClx(clxtPlcfpcd, 0))
             return FALSE;
@@ -411,7 +411,7 @@ Boolean InputInit(FileHandle fh)
     if (IsWord8)
     {
         SEEKA(hInputDocStream, sizeof(fib) + sizeof(csw) + csw * sizeof(short)
-          + sizeof(clw) + clw * sizeof(long)
+          + sizeof(clw) + clw * sizeof(sdword)
           + offsetof(FIB_RGFCLCB, fcPlcfbteChpx));
         READV(hInputDocStream, plcfbteChpx);
     }
@@ -425,7 +425,7 @@ Boolean InputInit(FileHandle fh)
     if (IsWord8)
     {
         SEEKA(hInputDocStream, sizeof(fib) + sizeof(csw) + csw * sizeof(short)
-          + sizeof(clw) + clw * sizeof(long)
+          + sizeof(clw) + clw * sizeof(sdword)
           + offsetof(FIB_RGFCLCB, fcPlcfbtePapx));
         READV(hInputDocStream, plcfbtePapx);
     }
@@ -439,7 +439,7 @@ Boolean InputInit(FileHandle fh)
     if (IsWord8)
     {
         SEEKA(hInputDocStream, sizeof(fib) + sizeof(csw) + csw * sizeof(short)
-          + sizeof(clw) + clw * sizeof(long)
+          + sizeof(clw) + clw * sizeof(sdword)
           + offsetof(FIB_RGFCLCB, fcStshf));
         READV(hInputDocStream, stshf);
     }
@@ -454,7 +454,7 @@ Boolean InputInit(FileHandle fh)
     if (IsWord8)
     {
         SEEKA(hInputDocStream, sizeof(fib) + sizeof(csw) + csw * sizeof(short)
-          + sizeof(clw) + clw * sizeof(long)
+          + sizeof(clw) + clw * sizeof(sdword)
           + offsetof(FIB_RGFCLCB, fcPlcfLst));
         READV(hInputDocStream, plcfLst);
         READV(hInputDocStream, plfLfo);
@@ -466,7 +466,7 @@ Boolean InputInit(FileHandle fh)
     if (IsWord8)
     {
         SEEKA(hInputDocStream, sizeof(fib) + sizeof(csw) + csw * sizeof(short)
-          + sizeof(clw) + clw * sizeof(long)
+          + sizeof(clw) + clw * sizeof(sdword)
           + offsetof(FIB_RGFCLCB, fcSttbfffn));
         READV(hInputDocStream, sttbfffn);
     }
@@ -478,7 +478,7 @@ Boolean InputInit(FileHandle fh)
     {
         /* Get fcPlcfsed and lcbPlcfsed from fib.rgcflcb. */
         SEEKA(hInputDocStream, sizeof(fib) + sizeof(csw) + csw * sizeof(short)
-          + sizeof(clw) + clw * sizeof(long)
+          + sizeof(clw) + clw * sizeof(sdword)
           + offsetof(FIB_RGFCLCB, fcPlcfsed));
         READV(hInputDocStream, sInputPlcfsed);
     }
@@ -491,7 +491,7 @@ Boolean InputInit(FileHandle fh)
         
         /* Get fib.fcDop. */
         SEEKA(hInputDocStream, sizeof(fib) + sizeof(csw) + csw * sizeof(short)
-          + sizeof(clw) + clw * sizeof(long)
+          + sizeof(clw) + clw * sizeof(sdword)
           + offsetof(FIB_RGFCLCB, fcDop));
         READV(hInputDocStream, fcDop);
         SEEKA(hInputTableStream, fcDop);
@@ -593,12 +593,12 @@ Boolean InputStorePrm(MemHandle *pph, PRM *prm)
     pGrpprl = MemDeref(*pph);
 
     /* Fill the memblock. */
-    *(((word *)pGrpprl)++) = cb;    // length of the grpprl
+    *(((word *)(pGrpprl += sizeof(word))) - 1) = cb;    // length of the grpprl
 
     if (!prm->prm_1.fComplex)
     {
         /* Expand the compressed SPRM. */
-        *(((word *)pGrpprl)++) = sprm;
+        *(((word *)(pGrpprl += sizeof(word))) - 1) = sprm;
         if (cb > sizeof(sprm))
         {                           // sprm has an operand
             int i;
@@ -1109,7 +1109,9 @@ Boolean InputApplyPapx(byte *rgbx)
     return TRUE;
 }
 
+#ifndef GEOS_PORT32
 #pragma warn -par
+#endif
 Boolean InputScanPapxFkp(FC fcTest, FC fcPcdEnd, CP cpPcdStart,
   CP cpPcdEnd, Boolean *bFound)
 {
@@ -1180,7 +1182,9 @@ Boolean InputScanPapxFkp(FC fcTest, FC fcPcdEnd, CP cpPcdStart,
     }
     return TRUE;
 }
+#ifndef GEOS_PORT32
 #pragma warn +par
+#endif
 
 typedef Boolean InputSPTFunc(FC fcPcdStart, FC fcPcdEnd, CP cpPcdStart,
     CP cpPcdEnd, Boolean *bFound);
@@ -1217,7 +1221,7 @@ Boolean InputScanPieceTable(PLCF *plcf, PCD *pcd, CP *cpPcdStart,
         }
         if (pFunc != NULL)
         {
-            if (!ProcCallFixedOrMovable_cdecl(pFunc, pcd->fc,
+            if (!(*pFunc)(pcd->fc,
               fcPcdEnd, *cpPcdStart, *cpPcdEnd, &bFound))
                 return FALSE;
         }
@@ -1363,12 +1367,14 @@ Boolean InputApplyList(void)
     InputAppendChp();
 
     /* Clear the flags set by the CHP routines. */
-    bInputRedoChp = bInputNewChp = bInputNewChp = FALSE;
+    bInputRedoChp = bInputNewChp = FALSE;
 
     return TRUE;
 }
 
+#ifndef GEOS_PORT32
 #pragma warn -par
+#endif
 Boolean InputTestSepx(FC fcPcdStart, FC fcPcdEnd, CP cpPcdStart,
     CP cpPcdEnd, Boolean *bFound)
 {
@@ -1376,7 +1382,9 @@ Boolean InputTestSepx(FC fcPcdStart, FC fcPcdEnd, CP cpPcdStart,
         *bFound = TRUE;
     return TRUE;
 }
+#ifndef GEOS_PORT32
 #pragma warn +par
+#endif
 
 Boolean InputNextSepx(void)
 {

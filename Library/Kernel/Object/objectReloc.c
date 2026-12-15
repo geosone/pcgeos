@@ -330,6 +330,11 @@ static void RelocBlock(MemHandle mh, word frame, KernelFatalError err,
     h->OLMBH_output = ConstructOptr(out, OptrToChunk(h->OLMBH_output));
     n = h->OLMBH_header.LMBH_nHandles;
     table = h->OLMBH_header.LMBH_offset;
+    /* a resource the .gp file calls an object block that holds only data
+     * (monikers, strings: goc @start <name>, data) has no chunk flags,
+     * and no objects */
+    if (!(h->OLMBH_header.LMBH_flags & LMF_HAS_FLAGS))
+	n = 1;
     for (i = 1; i < n; i++) {
 	ChunkHandle ch = (ChunkHandle) (table + 2 * i);
 	word e = *(word *) ((byte *) MemDeref(mh) + ch);
@@ -392,14 +397,22 @@ void ObjUnRelocateObjBlock(MemHandle mh, word vmRelocType)
 static void RelocChunkPart(MemHandle mh, byte *dst, const byte *data,
 			   const byte *shadow, dword size)
 {
-    dword j;
+    dword j, k;
     Handle h;
 
     if (!shadow)
 	return;
     for (j = 0; j < size; j++) {
-	if (data[j] == shadow[j] ||
-	    (j + 1 < size && data[j + 1] != shadow[j + 1]))
+	if (data[j] == shadow[j])
+	    continue;
+	/* the top byte is the last one that differs: the handle half is
+	 * a resource number below 0x8000 (two bytes, the second of them
+	 * 0 for a number below 256) with GOCR_UNRELOCATED above, so a
+	 * differing byte within the next 3 is the handle's own */
+	for (k = j + 1; k < size && k <= j + 3; k++)
+	    if (data[k] != shadow[k])
+		break;
+	if (k < size && k <= j + 3)
 	    continue;
 	if (j < 3)
 	    KernelFatal(CANNOT_RELOCATE);

@@ -4638,8 +4638,17 @@ extent in page coordinates goes into the bounds:
 
 The result goes back through the transformation at the start, with the
 corners when it is rotated, and is rounded. An empty string gives
-zeros, and `GrGetGStringBounds` returns TRUE when a bound does not fit
-a word.
+zeros, and `GrGetGStringBounds` returns FALSE when a bound does not fit
+a word.  Return convention, checked against the asm: the routine
+`GrGetGStringBounds` (graphicsString.asm) returns the carry set on any
+overflow; its C entry (graphicsGStringC.asm, `GRGETGSTRINGBOUNDS`) turns
+that into `ax = TRUE` for the carry clear (the bounds are in `*bounds`)
+and `FALSE` for the carry set (`*bounds` is then not meaningful).  So
+`if (!GrGetGStringBounds(...))` means overflow, as in the original
+LastWords and ThumbDB; `GrGetGStringBoundsDWord` has no result.  An
+earlier version of the port returned the sense of the carry (TRUE on
+overflow); the ported callers (Bitmap, GrObj body, TextTrans) and the
+tests were written for that and were turned round with the kernel.
 
 Two deviations from the asm:
 - The asm's `GrGetTextBounds` used character metrics; here text is
@@ -13552,6 +13561,92 @@ return `GHAL_ERR_UNSUPPORTED` (`ghal_dos_ptr`: `NULL`).
   VESA frame buffer of QEMU's VGA mapped, the PCI host bridge's IDs by
   32-bit port I/O; on the other hosts the stubs.
 
+## 13cs. Mine Sweeper (`Appl/Games/Mine`)
+
+- `msweep.geo` (`msweep.gp` in the 16-bit build, `mine32.gp` here) in C
+  beside the asm, one `.goc` per asm file: `mine.goc` (the process, the
+  application's options, the field's initializing and new game, the
+  sounds' allocation), `input.goc` (the levels, the mouse, the sound
+  buffers), `output.goc` (the clock, the mine count, the drawing),
+  `vgabmp.goc` and `monobmp.goc` (the tiles). The tiles and the tables
+  by a tile's byte are made from the asm's `db` lines by
+  `Port32/tools/asmbitmaps.awk` and checked in (no Python or asm in
+  the build). The UI is `mine.ui` as it is (uic -g); the classes of
+  `mine.asm` are in `mineInt.goh`.
+- A tile's byte is the asm's: `MINE_EXPOSED` 0x20, `MINE_FLAGGED` 0x10,
+  `MINE_ISAMINE` 0x0e, plus the count of mines around it once
+  uncovered. The click's recursion (the asm's recursive
+  `MSG_META_START_SELECT` with `ThreadBorrowStackSpace`) is a C
+  function (`MineTile`) with the same order: the tile uncovered, its
+  neighbors counted, the tiles around a tile with none, then the
+  tiles-left count (post-order, so the win is the outermost call's),
+  then the tile drawn.
+- Differences from the asm: the sounds are made with `SoundAllocMusic`
+  from word arrays (as `Appl/Breadbox`'s games) and freed on detaching;
+  `UserStandardSound` gets tempo 1 (the asm's `dx` there was a tile
+  row); a click outside the field is ignored (the asm would index out
+  of the array); the timer handle is cleared when the timer is stopped
+  by a new game (the asm stopped it twice).
+- Methods of `MineFieldClass` outside `mine.goc` are declared there
+  with `@extern method` (goc puts no entry in the class's table
+  otherwise: the level list's apply message was lost).
+- The game exports its state (`MineArray`, `MineArraySize`,
+  `TilesLeft`, `MineTime`, `MineTimerHandle`) for the test.
+- Test `app.msweep` (`Port32/Tests/Appl/test_msweep.c`, driver
+  `Geode/mntest.goc`): started by the UI; flags on and off; the first
+  click against a model of the game written in the driver (a queue
+  flood fill, the counts); the clock running and stopping; a mine
+  ending the game; a new game; every safe tile winning it, with the
+  high score's name box dismissed by the driver (the game's thread
+  waits in `UserDoDialog`); the levels (sizes, mines, the field's
+  bounds); the expert's field; quit. `MINE_SHOT` writes PPM shots.
+  Passes on amd64, i686, arm64, armhf and djgpp. The mono tiles are
+  built but not run (the test display is color).
+
+### 13cp. Pyramid (`Appl/Games/Pyramid`)
+
+- `pyramid.app` in C beside the asm: `pyramid.goc` (`pyramid.asm`: the
+  process, opening with the table's color, the game's cards and the
+  options of the init file, closing, saving the options),
+  `pyramidGame.goc` (`pyramidGame.asm`: PyramidClass, the game: deal,
+  geometry, the choice of cards, nuking, the hand, undo),
+  `pyramidDeck.goc` (`pyramidDeck.asm`: PyramidDeckClass). The classes of
+  `pyramid.def` are in `pyramidInt.goh`; the UI is `pyramid.ui` as it is
+  (uic -g, with `cards.uih`). `pyramid32.gp` has the parameters
+  (`library cards`); the 16-bit build keeps `pyramid.gp`.
+- The asm's walks over the game's children (`ObjCompProcessChildren`
+  with registers kept from child to child) are loops with
+  `MSG_VIS_FIND_CHILD_AT_POSITION` from the 5th child (the tableau);
+  the running card count of `RESTORE_STATE` is the message's argument
+  and result. The 28 decks' positions come from a loop over the rows
+  (the asm's `deckPositionTable` with the row and the place in it), the
+  same numbers. `NotifyParentsOfResurrection` read another deck's
+  instance data through its handle; it is a message of the deck,
+  `MSG_PYRAMID_DECK_RESURRECT_PARENTS` (new, internal).
+- `PyramidClass` and `PyramidDeckClass` are subclasses of master
+  classes: `pself` has the instance data of `GameClass`/`DeckClass` as
+  well (`pself->GI_cardWidth`), as in `Appl/Breadbox/Cards`.
+- The two apply messages (`MSG_PYRAMID_SET_SUM_TO`,
+  `MSG_PYRAMID_SET_GAME_OPTIONS`) are declared with
+  `GEN_ITEM_GROUP_APPLY_MSG` / `GEN_BOOLEAN_GROUP_APPLY_MSG` as the
+  lists send them; the first reads the list, the second passes the
+  selected booleans on to the decks as the asm's `cx` did.
+- Methods outside `pyramid.goc` are declared there with `@extern method`.
+- Test `app.pyramid` (`Port32/Tests/Appl/test_pyramid.c`, driver
+  `Geode/pyrtest.goc`, with the cards library and its default deck):
+  started by the UI; the deal (28 cards face up, 24 in the hand, the
+  pyramid as a model written in the driver says: a deck can be chosen
+  when both decks below it have no card); the geometry; the hand
+  clicked and undone; a pair that sums to 13 found among the decks the
+  user could click, clicked through the card's select (the first
+  inverted and chosen, both nuked, undone); two that do not go
+  together; Hide Covered Cards (the covered cards face down, the
+  uncovered turned up, the undo turning them down again, a new game
+  with it); Sum to 14; the hand run through and Cycle Through Deck; the
+  28 cards nuked, the dialog of the win answered by the driver, the new
+  game with the winner's back; quit. `PYR_SHOT` writes PPM shots.
+  Passes on amd64, i686, arm64, armhf and djgpp (no warnings).
+
 ## 14. Open
 
 1. **Loading geodes in the kernel** (`GeodeLoad` on `ghal_module`, §7.1).
@@ -13630,3 +13725,280 @@ return `GHAL_ERR_UNSUPPORTED` (`ghal_dos_ptr`: `NULL`).
 3. **The DBCS string functions.** GEOS's `stdio.h`, `string.h` and
    `stdlib.h` are `ansic.geo` (section 13bf) and `math.geo` (13bg), not
    the host's C library. Open: the DBCS entries of `ansic.gp`.
+
+## 13ct. GeoLadder and the Breadbox games (`Appl/Games/GeoLadder`, `Appl/Breadbox/{Arcade,FunPak,EntPak,Cards}`)
+
+The games that are C (goc) already are built as they are, the 16-bit
+sources shared; `Appl/Breadbox/CMakeLists.txt` has `geos_c_game()`.
+17 games: noid, paddle, munch, vacman (Arcade), battle, column, follow,
+maze, mine, treas (FunPak), blkbox, hiho, magic, row4, scode (EntPak),
+frcell, spider (Cards), and GeoLadder (`geoladder32.gp` exports `g` for
+its test driver).
+
+- **gpres** (`Tools/gpres/gpscan.c`) follows `@include <...>` of local
+  files too (the art `.goh` files that start `ICON`, `SONG_*`, ... are
+  included with angle brackets) and skips `@if 0 ... @endif`.
+- **Kernel**: `RelocChunkPart` finds the top byte of an unrelocated
+  handle as the last differing byte (a resource number below 256 has a
+  zero second byte); a resource that the .gp calls an object block but
+  that only holds data has no chunk flags and nothing to relocate;
+  `InitFileReadDataBuffer` takes a size of 0 as the 16-bit kernel did.
+- **ansic** exports the `ctype.h` routines (`Library/AnsiC/ctype.c`);
+  the 16-bit C compilers linked their own table.
+- **hostvid** reports a large display (`DS_LARGE`, as the 16-bit SVGA
+  drivers) at 800x600 and more; Spider refuses a standard display.
+- A static table of optrs (`optr Pictures[] = {@A, ...}`) holds
+  unrelocated optrs (section 6): where the optr is used as an argument
+  or its handle is read, `GOCR_RESOLVE(...)` (Row4, BlkBox, SCode).
+- Source fixes: `&array` for pointers to arrays, `NULL` for a message or
+  handle (`0`), optr arguments `NullOptr`, `= IC_APPLY` for scalar
+  attributes.
+- Tests: `app.ladder` (own driver `ladtest`: menu, difficulty, help, a
+  game played, ranking list file of 114 bytes) and `app.breadbox.<game>`
+  (one program `test_bbgames`, driver `bbgtest`: application and primary
+  on the screen, a key, quit; Spider on an 800x600 display, the card
+  games with the cards library and its deck). They pass on amd64 and
+  djgpp. Not played: the games' own rules (only GeoLadder).
+- Open: game rules tests of the Breadbox games (Taipei has its own, 13cu),
+  i686/arm64/armhf (no geode builds there).
+
+## 13cu. Taipei Mahjongg (`Appl/Games/Taipei`)
+
+Taipei (`taipei.app`, Jason Ho 1995) in C beside the asm, one `.goc` per
+asm file: `taipeiManager.goc` (the process class), `taipei.goc` (the
+tile: a Vis object with a type, an index and a place; it draws its
+shape and its picture, is selected, hidden, unhidden, flashes for a
+hint), `taipeiContent.goc` (the board: it makes the 144 tiles as
+children, finds the tile under a click, pairs, undo, cheat, hint, the
+clock), `taipeiInit.goc` (open and close, the application class, the
+shuffle of the types) and `util.goc` (the seconds as a time in a text
+object).  `taipei32.gp` has the parameters (the 16-bit build keeps
+`tiles.gp`); `taipeiInt.goh` has the classes and constants of
+`taipei.def`.  `taipei.ui` goes through `uic -g` with the board and
+the 42 tile bitmaps of `taipeiBitmap.ui`.
+
+- **BoardInfo** (`taipeiConfig.ui`: a chunk array of 144
+  `BoardConfigBlock`s in `DataResource`) is C data: `taipeiBoard.goh`,
+  made once by `Port32/tools/taipeiboard.awk` and handed to uic as a chunk
+  of its own (`CHUNKS BoardInfo`).  `TaipeiRandomizeIndexArray` shuffles the
+  types in the resource, as the asm did.
+- **Bitmaps**: the chunks of `BitmapResource` come out of uic as bytes
+  (a `Bitmap` header and the PackBits data).  The type-to-bitmap table is
+  made at the call (the optrs of a static table would hold unrelocated
+  handles, section 6).
+- **Children**: `ObjCompProcessChildren` with a callback in C finds the last
+  child under the point (the tile on top); the tiles are made with
+  `ObjInstantiate` in the content's block and added `CCO_FIRST` as in the
+  asm, the last index first.  `VisSendToChildren`, `VisFindParent` take the
+  place of `VisSendToChildren` and `VisCallParent` of the asm.
+- **Messages with registers**: `MSG_TAIPEI_TILE_SET_INFO` took a
+  `BoardConfigBlock` on the stack and takes its fields as parameters;
+  `MSG_TAIPEI_CONTENT_ONE_TILE_SELECTED` takes the tile's chunk handle
+  and type (`cx`, `dx`).
+- **Test**: `app.taipei` (`test_taipei.c`, own driver `taitest`): it plays
+  the game and compares it with a model of its own (the board and the
+  places of the tiles, the types, which tiles are free, the tile on top
+  at a click, a pair also of two seasons or two flowers, undo with a
+  tile selected, the hint's flash and its revert, the clock, no-cheat and
+  cheat, the same game and a new one, a game won by cheating, the box
+  and its New Game).  The deal is random: the test deals again until it
+  has free tiles that make a pair and free tiles that do not.
+- **Munch**: its levels (`MUNCHDAT.000/LEVEL_DA.000`) are installed as
+  `USERDATA/MunchData/Level.dat`, where the game opens them
+  (`FileSetCurrentPath(SP_USER_DATA, "MunchData")`); `app.breadbox.munch`
+  has them in its run tree.
+
+## 13cv. Access point library (`Library/AccPnt`)
+
+- **Files**: one `.goc` per `.asm` (`accpntUtils`, `accpntApi`,
+  `accpntCApi`, `accpntControl`, `accpntList`, `accpntManager`),
+  `accpntInt.goh`, `accpnt.ui` unchanged through `uic -g`
+  (`accpntUIClasses.goh`), `accpnt32.gp` with the entry numbers of
+  `accpnt.gp` (register-only asm entries are `skip`, the C stubs
+  `ACCESSPOINTX` aliases).  The edit triggers of the asm (`_EDIT_ENABLE`
+  is FALSE there) are not ported.
+- **Database**: the init file, as in the 16-bit library: category
+  `accpnt` (`contents`: one section `IIIITTTT` per entry, id and type;
+  `prevID`; `contents.disabled`; `active<type>`; the dialing options) and
+  `accessPointIIII` per entry.  Changes are announced on GCN list
+  `GCNSLT_ACCESS_POINT_CHANGE` (`GWNT_ACCESS_POINT_CHANGE`).
+- **Standard properties** are small integers passed as the property
+  "pointer" (`APSP_*`, plus `APSP_AUTOMATIC`).  A real string may lie
+  below 64K on dos32 (DJGPP programs load low), so only values below
+  0x100 (and 0x4000..0x40ff) count as standard.
+- **Return values**: `Boolean` is a byte; callers that declare an `int`
+  return see garbage in the upper bits on i386 (the test types them
+  `unsigned char`).
+- **Controller**: `AccessPointControlClass` (a GenControl with the list
+  `AccessList`, an ID map chunk array `AccessPointIDMap`; selection kept
+  in `ATTR_ACCESS_POINT_CONTROL_SELECTION`) follows the change notices;
+  `MSG_ACCESS_POINT_CONTROL_UPDATE_SELECTION` takes the selection count
+  in `bp` (added to `CInclude/accpnt.goh`).
+- **Tests**: `library.accpnt` (database, API, locks, dialing options,
+  phone strings, persistence) and `library.accpnt.ui` (the controller in
+  an application: type, selecting, new and deleted points); green on
+  amd64, i686, arm64, armhf and djgpp.
+
+## 13cw. Network utilities library (`Library/NetUtils`)
+
+- **Files**: `hugelmem.goc`, `queue.goc`, `random.goc`, `address.goc`,
+  `netutilsManager.goc`, `netutils32.h` (the C interface for the socket
+  library and the network drivers), `hugelmemInt.h`, `netutils32.gp`
+  with the entry numbers of `netutils.gp`.  The register entries of
+  `hugelmemC.asm` and the EC checks (`hugelmemEC.asm`, `queueEC.asm`) are
+  not needed in C; the native entries and the upper-case C stubs are the
+  same C functions.  The queue routines have no C stubs in the asm: their
+  C form (optr of the queue, `NULL` plus a `QueueErrors` value instead of
+  the carry flag) is defined by `netutils32.h`.
+- **HugeLMem**: as the asm (map block with the table of data blocks, a
+  data block is skipped while it is locked, the map is `MemPLock`ed,
+  waiting for free space with a timeout, the callbacks when half of the
+  empty blocks go back, destroying with chunks left marks it and the last
+  `HugeLMemFree` destroys it).  `HugeLMemWaitFreeSpace` takes a C
+  function pointer.
+- **Queues**: ring buffer in a chunk, doubling with `RESIZE_QUEUE` up to
+  the maximum length, halving while a quarter is at least the initial
+  length.
+- **Random**: the 16-bit generator of the asm bit for bit (a seed of 0
+  would stay 0: the seed is made 1).
+- **Test**: `library.netutils` (green on amd64, i686, arm64, armhf,
+  djgpp).
+
+## 13cx. Socket library and loopback driver (`Library/Socket`, `Driver/Socket/Loopback`)
+
+Stage 1 of the network stack: datagram sockets over the loopback driver.
+
+- **Files**: one C file for each asm file of the library
+  (`socketManager`, `socketMisc`, `socketControl`, `socketLink`,
+  `socketLoad`, `socketPacket`, `socketStrategy`, `socketConnection`,
+  `socketApi`, `socketCApi`, `socketError`, all `.goc`), `socketInt.goh`
+  (what they share), `socket32.gp` with the entry numbers of `socket.gp`
+  (the register-only entries `SocketGetSocketOption`,
+  `SocketSetSocketOption`, `DomainNameToIniCat`, `DomainNameDone` are
+  skipped; the C stubs are the C routines under their upper-case entries).
+  The driver: `loopback.c`, `loopbackUtil.c`, `loopbackManager.c`,
+  `loopbackInt.h`, `loopback32.gp` (protocol 7.2).
+- **State**: C structures instead of the asm's LMem chunk arrays (no file
+  has that layout): a table of sockets (a `Socket` is the index), lists of
+  ports and domains; the flows, the locking and the driver interface are
+  those of the asm.  The packets are HugeLMem chunks of `netutils` with
+  the headers of the asm (`CInclude/Internal/socketDr.h`, now packed to
+  the DOS16 sizes: `MbufHeader` 8, `DatagramHeader` 14).  The control
+  lock is one binary semaphore, released before every call into a driver
+  and every wait, as the asm releases its reader/writer lock.
+- **Driver interface** (`CInclude/Internal/socketDr.h`): a socket driver
+  is a C driver (`Boolean strategy(word, DriverRegs *)`, ABI 7.2) with
+  the register use of `socketDr.def`: `DR_SOCKET_*` and `SCO_*` have the
+  numbers of the `.def` files; the client strategy the library hands the
+  driver is in `DR_farPtr`, packets are an handle in `DR_dx` and a chunk
+  in `DR_bp` (`SCO_RECEIVE_PACKET`: `DR_cx` and `DR_dx`); a packet that
+  no socket takes is freed by the library and the sender gets no error.
+  `SocketDriverInfoStruct` is the driver table.
+- **Loading**: `[socket] domains`, `[<domain>] driver` (a file in
+  `SP_SYSTEM/socket`) and `driverType` (0 data, 1 link, default link); a
+  domain with no user is closed after `[socket] driverCloseDelay`
+  seconds by a thread (`RemoveDomainThread`) and loaded again on the next
+  use.
+- **Datagrams**: bind (a port in use, bound twice, in a domain, implicit
+  ports from `[socket] minImplicitPort`/`maxImplicitPort`), send with an
+  address or to the connected address, receive with the sender's address,
+  timeouts in ticks, truncation, peek, interrupt from another thread,
+  close; both driver types (a link driver's packets carry a
+  `LinkDataPacket`).
+- **Sequenced sockets (stage 2a)**: streams and sequenced packets over a
+  link driver (connection control packets `CCO_OPEN/ACCEPT/BEGIN/REFUSE/
+  CLOSE/CANCEL` in `LPT_CONNECTION_CONTROL` link packets, link reference
+  counts, `SocketCloseLink` on a thread) and over a data driver
+  (`ALLOC_CONNECTION`, `DATA_CONNECT_REQUEST`, `SCO_CONNECT_*`,
+  `DISCONNECT_REQUEST`, attach/reject): listen, check listen, accept,
+  connect (from any thread), names, send, receive (a stream joins, a
+  packet does not), peek, options, check ready, close send, close
+  (linger), reset, interrupt.  Urgent data is coded but cannot be tested
+  with the loopback driver (it never issues `SCO_RECEIVE_URGENT_DATA`).
+- **Load on message (stage 2b)**: `SocketAddLoadOnMsg[InDomain]` /
+  `SocketRemoveLoadOnMsg[InDomain]` keep a `LoadRequest` at the port (with
+  its listen queue) and the string of the DOS16 format under `[socket]
+  LoadOnMsg` (24 hex digits: port, domain size, disk size, path size, load
+  type, each little endian; the domain; the hex of `DiskSave`; the path);
+  the library reads the key when it starts (`UserDiskRestore`).  A
+  connection to a port nobody listens at starts the program
+  (`GeodeLoad` below `\` of the disk, or `UserLoadApplication`) with the
+  control lock let go; a link driver's connection is refused when that
+  fails, a data driver's waits in the queue.
+- **Domain and medium queries (stage 2b)**: `SocketGetDomains`
+  (`[socket] domains`), `GetDomainMedia`, `GetAddressMedium`,
+  `CheckMediumConnection`, `GetMediumAddress`, `GetAddressController`,
+  `GetAddressSize`, `Resolve`, `CreateResolvedAddress`, `OpenDomainMedium`,
+  `CloseDomainMedium`, `SetMediumBusy`, `InterruptResolve`,
+  `ResolveLinkLevelAddress`, through `DR_SOCKET_GET_INFO` and the other
+  driver functions of `socketDr.def` (registers as in `socketApi.goc`; the
+  size of a resolved address is in `DR_cx`, the buffer size in `DR_ax`).
+  The loopback's `DR_SOCKET_RESOLVE_ADDR` now returns the address size (the
+  asm's `rep movsb` left 0 there, so a resolved address was 0 bytes long).
+- **Interim stubs** (`SE_NOT_IMPLEMENTED`, "Port32: no X yet"): the
+  loopback address and preference controllers (stage 2c: a driver with
+  GenControl classes needs the UI of a driver geode; the asm never
+  offered the address controller (`if 0`), the preference controller is a
+  glyph "There is no preference for loopback driver"; `SGIT_PREF_CTRL`
+  returns NULL, the preferences application is not ported yet).
+- **Deviations (stage 2a)**: closing sockets and links are freed when
+  both directions are closed (the asm leaked them); the loopback data
+  path works (`ALLOC_CONNECTION` supported, remote handles set,
+  `SCO_CONNECT_CONFIRMED` sent, `RESET_REQUEST` tells the peer, a half
+  close that finds the other direction closed tells both ends) where the
+  asm never got that far; `SocketCheckReady`/`CheckListen`/`Accept` return
+  0 with `ThreadSetError` on errors as the asm's C stubs; name queries on
+  datagram sockets give `SE_SOCKET_NOT_CONNECTED`.  Library memory uses
+  `_Malloc`/`_Free` with the library's own geode (a driver thread frees
+  blocks of sockets; `free()` would use the current process).
+- **Deviations**: no `GeodeRequestSpace` for the queues (nothing swaps),
+  no reference of the library for each driver; a datagram socket bound
+  implicitly does not count as an active socket of its port (the asm
+  leaked the port).
+- **Test**: `library.socket` (green on amd64, i686, arm64, armhf, djgpp):
+  datagrams, streams and sequenced packets, refused/reset connections with
+  the data driver, then after the close delay the same with the link driver.
+
+Timers: the ID of a continual timer is always 0, as in the 16-bit kernel
+(`TimerStart` returns 0 in `*id`, `TimerStop(h, 0)` finds it).  Taipei's
+clock once never stopped (the port gave every timer a unique ID), and fired
+into unloaded code after the quit: a triple fault on dos32, depending on timing.
+
+## 13cy. Sokoban, stage 1 (`Appl/Games/Sokoban`)
+
+C port beside the asm (`sokoban*.goc`, `sokobanInt.goh`, `sokoban32.gp`,
+uic of the unchanged `sokoban.ui`).  Stage 1 is the game itself: the 90
+levels (screen chunks read through run-time optr tables), the man's steps
+and pushes with the walking animation, shift/control long moves, mouse
+walk-to (a BFS in place of the asm's recursive `FindTarget`, same step
+map), undo, save/restore position, level advance and replay, the video
+modes by DisplayScheme, the background colour and sound options (saved in
+the ini file).  `sokoban.ui` got `#ifndef` around its feature `#define`s so
+the port can switch features off from CMake; the port builds without
+`LEVEL_EDITOR`, `EXTERNAL_LEVELS`, `HIGH_SCORES`, `PLAY_SOUNDS`,
+`DOCUMENT_CONTROL`.  The 96 bitmaps come from `sokobanBitmap.asm` through
+`Port32/tools/sokobitmaps.awk`.
+
+Not yet ported (later stages, asm untouched): `sokobanDocument.asm`
+(saved games, document control), `sokobanEditor.asm`, `sokobanScores.asm`,
+`sokobanSounds.asm`, `sokobanLevels.asm` (external levels).
+
+Test `app.sokoban` (`Port32/Tests/Appl/test_sokoban.c`, driver
+`Geode/sokotest.goc`): level 1 against the text of its screen, 300 random
+steps, a push and its undo, position save/restore, the keys, long moves,
+the mouse, a level finished and the next one begun, quit; a model of the
+game of its own.  Green on amd64 and djgpp.
+
+Sokoban stage 2, the sounds (`sokobanSounds.goc`, `PLAY_SOUNDS=1`): the
+songs of `sokobanSounds.asm` as note buffers (`SoundAllocMusic`, one voice;
+the duration macros of `sound.h` are not parenthesised, so every duration is),
+played at the start, for a saved bag and for a finished level, the option
+Sound On/Off/Use System Default (Use System Default reads `[ui] sound`).  The
+features are one list in `CMakeLists.txt` (`sokoFeatures`) that goes to uic
+and goc; `sokobanInt.goh` defaults them to 1 for builds that give none.
+`app.sokoban` step 9 checks that the selector shows the game's option and
+that Off and On applied reach it (`GEOS_AUDIO=null`).  The high-score song
+is under `HIGH_SCORES`.  Order of the rest: the scores need the user name
+from the game file's VM map block, so the document stage (`OpenAndInitGameFile`,
+`SaveGameToFile`, document control) comes first, then scores, editor,
+external levels.

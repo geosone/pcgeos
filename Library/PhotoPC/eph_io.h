@@ -31,6 +31,15 @@
 typedef void pcfm_errorcb(cbt_errorcb *,int errcode,char *errstr);
 typedef void pcfm_runcb(cbt_runcb *,dword count);
 
+/* the callbacks of the caller: Port32 has flat code, a plain call */
+#ifdef GEOS_PORT32
+#define EPH_RUNCB(iob,n)	((iob)->runcb(n))
+#define EPH_ERRORCB(iob,e,s)	((iob)->errorcb((e),(s)))
+#else
+#define EPH_RUNCB(iob,n)	((pcfm_runcb *)ProcCallFixedOrMovable_cdecl)((iob)->runcb,(n))
+#define EPH_ERRORCB(iob,e,s)	((pcfm_errorcb *)ProcCallFixedOrMovable_cdecl)((iob)->errorcb,(e),(s))
+#endif
+
 typedef struct _eph_iob {
 	cbt_errorcb *errorcb;
 	cbt_runcb *runcb;

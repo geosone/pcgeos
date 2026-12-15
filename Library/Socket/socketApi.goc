@@ -1,0 +1,1114 @@
+/*
+ * socketApi.goc -- after socketApi.asm: the routines of the API
+ * (CInclude/socket.goh).  The asm's register routines and C stubs are one
+ * C routine each (the C stubs of socketCApi.goc differ only where the
+ * result is the thread's error: SocketCreate, SocketRecv).  The control
+ * lock is held over the work of a routine and released around every wait
+ * and every call into a driver (the sockets are looked up again then).
+ * The load-on-message requests, the domain and medium queries and
+ * resolving follow below.
+ */
+@include "socketInt.goh"
+#include <chunkarr.h>
+#include <medium.h>
+
+word
+SocketApiCreate(byte delivery, Socket *result)
+{
+    Sock *s;
+
+    *result = 0;
+    if (delivery > SDT_STREAM)
+	return SE_INTERNAL_ERROR;
+    SocketControlStart();
+    s = SocketCreateLow(delivery);
+    SocketControlEnd();
+    if (!s)
+	return SE_OUT_OF_MEMORY;
+    *result = s->handle;
+    return SE_NORMAL;
+}
+
+SocketError _pascal
+SocketBind(Socket h, SocketPort p, SocketBindFlags flags)
+{
+    Sock *s;
+    word e;
+
+    SocketControlStart();
+    s = SOCK(h);
+    e = s ? SocketBindLow(s, p, flags, NULL) : SE_INTERNAL_ERROR;
+    SocketControlEnd();
+    return e;
+}
+
+SocketError _pascal
+SocketBindInDomain(Socket h, SocketPort p, SocketBindFlags flags,
+		   TCHAR *domain)
+{
+    Sock *s;
+    word e;
+
+    SocketControlStart();
+    s = SOCK(h);
+    e = s ? SocketBindLow(s, p, flags, domain) : SE_INTERNAL_ERROR;
+    SocketControlEnd();
+    return e;
+}
+
+SocketError _pascal
+SocketListen(Socket h, int qSize)
+{
+    Sock *s;
+    word e;
+
+    SocketControlStart();
+    s = SOCK(h);
+    e = s ? SocketListenLow(s, qSize) : SE_INTERNAL_ERROR;
+    SocketControlEnd();
+    return e;
+}
+
+/* a link that was found or made for a connect and that nothing uses
+ * (the connect failed before a socket took it) is closed */
+static void
+ReleaseUnusedLink(Domain *d, Link *l, Conn *c)
+{
+    if (c) {
+	SocketDeleteConn(d, c);
+	SocketRemoveDomain(d);
+    } else if (l && !l->refCount) {
+	LinkIncRefCount(d, l->handle);
+	LinkDecRefCount(d, l->handle);
+    }
+}
+
+/* connect a sequenced socket: through a link driver the library asks the
+ * other side to open the connection (CCO_OPEN) and waits for its
+ * answer; through a data driver the driver connects */
+static word
+ConnectSequenced(Sock *s, SocketAddress *addr, int timeout)
+{
+    SocketTimeout t;
+    Domain *d;
+    Link *l;
+    Conn *c;
+    word e, h = s->handle;
+
+    SocketSetupTimeout(&t, timeout);
+    e = SocketCheckConnectInterrupt(s);
+    if (e)
+	return e;
+    e = SocketAddressToLink(addr, &t, &d, &l, &c);
+    if (e != SE_NORMAL)
+	return e;
+    s = SOCK(h);
+    if (!s) {
+	ReleaseUnusedLink(d, l, c);
+	return SE_INTERNAL_ERROR;
+    }
+    e = SocketImplicitBind(s, d);
+    if (e == SE_NORMAL)
+	e = SocketRegisterConnection(s, d, addr->SA_port, l, c);
+    if (e != SE_NORMAL) {
+	ReleaseUnusedLink(d, l, c);
+	return e;
+    }
+    if (d->driverType == SDT_DATA)
+	return SocketDataConnect(s, d, c, addr, &t);
+    {
+	PacketInfo info;
+
+	SetupPacketInfo(s, &info);
+	SocketControlEnd();
+	SendConnectionControl(&info, CCO_OPEN);
+	SocketPTimedSem(s->waitSem, &t);
+	SocketControlStart();
+	s = SOCK(h);
+	if (!s)
+	    return SE_INTERNAL_ERROR;
+	SocketClearSemaphore(s);
+	e = SocketCheckOpenState(s);
+	if (e != SE_NORMAL)
+	    SocketClearConnection(s);
+	return e;
+    }
+}
+
+SocketError _pascal
+SocketConnect(Socket h, SocketAddress *addr, int timeout)
+{
+    Sock *s;
+    word e;
+
+    SocketControlStart();
+    s = SOCK(h);
+    if (!s)
+	e = SE_INTERNAL_ERROR;
+    else if (s->delivery == SDT_DATAGRAM)
+	e = SocketConnectDatagram(s, addr);
+    else
+	e = ConnectSequenced(s, addr, timeout);
+    SocketControlEnd();
+    return e;
+}
+
+/* the size of the domain name of the first request in the listen queue
+ * of the port; the name is copied to the buffer */
+int _pascal
+SocketCheckListen(SocketPort p, TCHAR *domain, int bufsize)
+{
+    ListenQueue *q;
+    word e, n;
+    Domain *d;
+
+    SocketControlStart();
+    e = SocketFindFirstQueuedListen(p, &q);
+    if (e == SE_NORMAL) {
+	d = q->head->domain;
+	n = d->nameSize;
+	if (n > (word) bufsize)
+	    n = bufsize;
+	if (n)
+	    memcpy(domain, d->name, n);
+	n = d->nameSize;
+    }
+    SocketControlEnd();
+    if (e != SE_NORMAL) {
+	ThreadSetError(e);
+	return 0;
+    }
+    return n;
+}
+
+static word
+AcceptSocket(Socket h, int timeout, Socket *result)
+{
+    Sock *s, *n;
+    SocketTimeout t;
+    word e;
+
+    SocketSetupTimeout(&t, timeout);
+    *result = 0;
+    for (;;) {
+	s = SOCK(h);
+	if (!s)
+	    return SE_INTERNAL_ERROR;
+	e = SocketPreAccept(s, &t, &n);
+	if (e != SE_NORMAL)
+	    return e;
+	if (n->connection.domain->driverType == SDT_DATA) {
+	    SocketClearSemaphore(n);
+	    e = SocketPostDataAccept(n, &t);
+	    if (e == SE_RETRY)
+		continue;
+	} else {
+	    PacketInfo info;
+	    word nh = n->handle;
+
+	    SetupPacketInfo(n, &info);
+	    SocketControlEnd();
+	    SendConnectionControl(&info, CCO_ACCEPT);
+	    ThreadPSem(n->waitSem);
+	    SocketControlStart();
+	    n = SOCK(nh);
+	    if (!n)
+		return SE_INTERNAL_ERROR;
+	    SocketClearSemaphore(n);
+	    e = SocketPostLinkAccept(n);
+	    if (e == SE_CONNECTION_CANCELED)
+		continue;
+	}
+	if (e == SE_NORMAL)
+	    *result = n->handle;
+	return e;
+    }
+}
+
+Socket _pascal
+SocketAccept(Socket h, int timeout)
+{
+    Socket result;
+    word e;
+
+    SocketControlStart();
+    e = AcceptSocket(h, timeout, &result);
+    SocketControlEnd();
+    if (e != SE_NORMAL) {
+	ThreadSetError(e);
+	return 0;
+    }
+    return result;
+}
+
+SocketError _pascal
+SocketCloseSend(Socket h)
+{
+    Sock *s;
+    word e;
+
+    SocketControlStart();
+    s = SOCK(h);
+    if (!s || s->state != ISS_CONNECTED)
+	e = SE_SOCKET_NOT_CONNECTED;
+    else if (!(s->flags & SF_SEND_ENABLE))
+	e = SE_SOCKET_ALREADY_CLOSED;
+    else
+	e = SocketSendClose(s);
+    SocketControlEnd();
+    return e;
+}
+
+SocketError _pascal
+SocketSend(Socket h, void *buffer, int bufSize, SocketSendFlags flags,
+	   SocketAddress *addr)
+{
+    Sock *s;
+    Domain *d = NULL;
+    SocketAddress *a = addr, *copy = NULL;
+    PacketInfo info;
+    word e;
+    word link;
+
+    SocketControlStart();
+    s = SOCK(h);
+    if (!s) {
+	SocketControlEnd();
+	return SE_INTERNAL_ERROR;
+    }
+    e = SocketSetSendFlag(s);
+    if (e != SE_NORMAL) {
+	SocketControlEnd();
+	return e;
+    }
+    if (s->delivery != SDT_DATAGRAM) {
+	e = SocketGetLink(s, &d, &link);
+	if (e == SE_NORMAL) {
+	    SetupPacketInfo(s, &info);
+	    SocketControlEnd();
+	    if (info.driverType == SDT_DATA)
+		e = SocketSendSequencedData(&info, buffer, bufSize, flags);
+	    else
+		e = SocketSendSequencedLink(&info, buffer, bufSize);
+	    SocketControlStart();
+	}
+	goto cleanup;
+    }
+    if (flags & SSF_ADDRESS) {
+	e = SocketAddressToDomain(addr, &d);
+	if (e != SE_NORMAL)
+	    goto cleanup;
+    } else {
+	if (s->state != ISS_CONNECTED) {
+	    e = SE_SOCKET_NOT_CONNECTED;
+	    goto cleanup;
+	}
+	d = s->domain;
+	copy = SocketAlloc(sizeof(SocketAddress) + s->addrSize);
+	if (!copy) {
+	    e = SE_OUT_OF_MEMORY;
+	    goto cleanup;
+	}
+	copy->SA_port = s->dport;
+	copy->SA_addressSize = s->addrSize;
+	memcpy(copy + 1, s->address, s->addrSize);
+	a = copy;
+    }
+    e = SocketImplicitBind(s, d);
+    if (e == SE_NORMAL) {
+	SetupDatagramInfo(s, d, &info);
+	SocketControlEnd();
+	e = SocketSendDatagram(&info, buffer, bufSize, flags, a);
+	SocketControlStart();
+    }
+    if (flags & SSF_ADDRESS)
+	SocketReleaseMiscLock(d);
+    SocketFree(copy);
+cleanup:
+    s = SOCK(h);
+    if (s)
+	s->flags &= ~SF_SENDING;
+    SocketControlEnd();
+    return e;
+}
+
+word
+SocketApiRecv(Socket h, void *buffer, word bufSize, sword timeout, word flags,
+	      SocketAddress *addr, word *received)
+{
+    Sock *s;
+    SocketTimeout t;
+    word e;
+
+    *received = 0;
+    SocketSetupTimeout(&t, timeout);
+    SocketControlStart();
+    s = SOCK(h);
+    e = s ? SocketRecvLow(s, buffer, bufSize, &t, flags, addr, received) :
+	SE_INTERNAL_ERROR;
+    SocketControlEnd();
+    return e;
+}
+
+/*
+ * Close: an unconnected socket and one with an error are freed, a
+ * listening one gives up its queue.  A connected one closes its sending
+ * side; with the option SO_LINGER it waits for the other side to close
+ * as well, otherwise it stays (closing) until the other side has.
+ */
+static word
+CloseSequenced(Sock *s)
+{
+    word h = s->handle;
+
+    switch (s->state) {
+    case ISS_UNCONNECTED:
+    case ISS_ERROR:
+	SocketFreeLow(s);
+	return SE_NORMAL;
+    case ISS_LISTENING:
+	FreePortListenQueue(s->port);
+	s = SOCK(h);
+	if (s)
+	    SocketFreeLow(s);
+	return SE_NORMAL;
+    case ISS_CONNECTED:
+	break;
+    default:
+	return SE_SOCKET_BUSY;
+    }
+    s->flags &= ~SF_INTERRUPTIBLE;
+    s->flags |= SF_DISCARD;
+    if (s->flags & SF_SEND_ENABLE) {
+	word e = SocketSendClose(s);
+
+	if (e != SE_NORMAL)
+	    return e;
+	s = SOCK(h);
+	if (!s)
+	    return SE_NORMAL;
+    }
+    for (;;) {
+	if (s->flags & SF_LINGER) {
+	    if (!(s->flags & SF_RECV_ENABLE))
+		break;
+	    s->waitSem = ThreadAllocSem(0);
+	    HandleModifyOwner(s->waitSem, GeodeGetCodeProcessHandle());
+	    SocketControlEnd();
+	    ThreadPSem(s->waitSem);
+	    SocketControlStart();
+	    s = SOCK(h);
+	    if (!s)
+		return SE_NORMAL;
+	    SocketClearSemaphore(s);
+	    continue;
+	}
+	if (s->connection.link) {
+	    s->state = ISS_CLOSING;
+	    return SE_NORMAL;
+	}
+	break;
+    }
+    RemoveSocketFromPort(s);
+    SocketFreeLow(s);
+    return SE_NORMAL;
+}
+
+SocketError _pascal
+SocketClose(Socket h)
+{
+    Sock *s;
+    word e = SE_NORMAL;
+
+    SocketControlStart();
+    s = SOCK(h);
+    if (s) {
+	if (s->waitSem)
+	    e = SE_SOCKET_BUSY;
+	else if (s->delivery == SDT_DATAGRAM)
+	    SocketFreeLow(s);
+	else
+	    e = CloseSequenced(s);
+    }
+    SocketControlEnd();
+    return e;
+}
+
+SocketError _pascal
+SocketReset(Socket h)
+{
+    Sock *s;
+    word e;
+
+    SocketControlStart();
+    s = SOCK(h);
+    if (!s || s->state != ISS_CONNECTED)
+	e = SE_SOCKET_NOT_CONNECTED;
+    else if (!(s->flags & (SF_SEND_ENABLE | SF_RECV_ENABLE)))
+	e = SE_SOCKET_ALREADY_CLOSED;
+    else
+	e = SocketResetLow(s);
+    SocketControlEnd();
+    return e;
+}
+
+int _pascal
+SocketCheckReady(SocketCheckRequest *requests, int numRequests, int timeout)
+{
+    SocketTimeout t;
+    word e;
+    int idx;
+
+    SocketSetupTimeout(&t, timeout);
+    SocketControlStart();
+    idx = SocketCheckReadyLow(requests, numRequests, &t, &e);
+    SocketControlEnd();
+    if (e != SE_NORMAL) {
+	ThreadSetError(e);
+	return 0;
+    }
+    return idx;
+}
+
+/* wake a thread waiting in receive or connect; the sender is interrupted too */
+SocketError _pascal
+SocketInterrupt(Socket h)
+{
+    Sock *s;
+    word e = SE_NORMAL;
+
+    SocketControlStart();
+    s = SOCK(h);
+    if (!s || !(s->flags & SF_INTERRUPTIBLE))
+	e = SE_SOCKET_NOT_INTERRUPTIBLE;
+    else if (s->state == ISS_CONNECTING)
+	SocketInterruptConnect(s);
+    else {
+	s->flags |= SF_INTERRUPT | SF_SINTERRUPT;
+	if (s->exceptSem)
+	    WakeUpExceptLow(s);
+	else
+	    WakeUpSocketLow(s);
+	if (s->flags & SF_SENDING) {
+	    s->flags &= ~SF_SINTERRUPT;
+	    SocketInterruptSend(s);
+	}
+    }
+    SocketControlEnd();
+    return e;
+}
+
+/* ------------------------------------------------------------------ */
+/* the names of a connection                                           */
+
+/* the domain name into the caller's buffer, the size it needs back */
+static void
+GetDomainName(Sock *s, SocketAddress *addr)
+{
+    Domain *d = s->connection.domain;
+    word n = addr->SA_domainSize;
+
+    if (n) {
+	n--;
+	if (n > d->nameSize)
+	    n = d->nameSize;
+	memcpy(addr->SA_domain, d->name, n + 1);
+    }
+    addr->SA_domainSize = d->nameSize + 1;
+}
+
+/* the address of an end of the connection, asked of its driver */
+static word
+QueryAddress(Sock *s, SocketAddress *addr, word type)
+{
+    Domain *d;
+    DriverRegs r;
+    Boolean failed;
+    word room = addr->SA_addressSize, h = s->handle;
+
+    if (s->state != ISS_CONNECTED)
+	return SE_SOCKET_NOT_CONNECTED;
+    if (!(s->flags & SF_SEND_ENABLE))
+	return SE_SOCKET_CLOSED;
+    d = s->connection.domain;
+    memset(&r, 0, sizeof(r));
+    r.DR_cx = s->connection.link;
+    r.DR_ax = type;
+    r.DR_farPtr = addr + 1;
+    r.DR_dx = room;
+    SocketGrabMiscLock(d);
+    failed = SocketCallDriver(d, DR_SOCKET_GET_INFO, &r);
+    SocketReleaseMiscLock(d);
+    (void) h;
+    if (failed)
+	return SE_INFO_NOT_AVAILABLE;
+    addr->SA_addressSize = (word) r.DR_ax;
+    return room < (word) r.DR_ax ? SE_BUFFER_TOO_SMALL : SE_NORMAL;
+}
+
+static word
+GetName(Socket h, SocketAddress *addr, Boolean peer)
+{
+    Sock *s;
+    word e;
+
+    SocketControlStart();
+    s = SOCK(h);
+    if (!s || s->state != ISS_CONNECTED || s->delivery == SDT_DATAGRAM)
+	e = SE_SOCKET_NOT_CONNECTED;
+    else {
+	GetDomainName(s, addr);
+	addr->SA_port = peer ? s->connection.port : s->port->number;
+	e = QueryAddress(s, addr, peer ? SGIT_REMOTE_ADDR : SGIT_LOCAL_ADDR);
+    }
+    SocketControlEnd();
+    return e;
+}
+
+SocketError _pascal
+SocketGetPeerName(Socket h, SocketAddress *addr)
+{
+    return GetName(h, addr, TRUE);
+}
+
+SocketError _pascal
+SocketGetSocketName(Socket h, SocketAddress *addr)
+{
+    return GetName(h, addr, FALSE);
+}
+
+/* ------------------------------------------------------------------ */
+/* the options                                                         */
+
+int _pascal
+SocketGetIntSocketOption(Socket skt, SocketOption opt)
+{
+    Sock *s;
+    int v = 0;
+
+    SocketControlStart();
+    s = SOCK(skt);
+    if (s)
+	switch (opt) {
+	case SO_RECV_BUF:	v = (word) s->maxQueueSize; break;
+	case SO_SEND_BUF:	v = s->maxSendSize; break;
+	case SO_INLINE:		v = (s->flags & SF_INLINE) != 0; break;
+	case SO_NODELAY:	v = (s->flags & SF_NODELAY) != 0; break;
+	case SO_OWNER:		v = (word) s->owner; break;
+	case SO_LINGER:		v = (s->flags & SF_LINGER) != 0; break;
+	default:		break;
+	case SO_CONNECTION_HDL:	v = s->connection.link; break;
+	}
+    SocketControlEnd();
+    return v;
+}
+
+/* the options of the receive and send buffers, inline and nodelay are the
+ * driver's too */
+static void
+PassOption(Sock *s, word type, word value)
+{
+    Domain *d = s->connection.domain;
+    DriverRegs r;
+
+    if (s->state != ISS_CONNECTED || !d || d->driverType != SDT_DATA)
+	return;
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = type;
+    r.DR_bx = s->connection.link;
+    r.DR_cx = value;
+    SocketGrabMiscLock(d);
+    SocketCallDriver(d, DR_SOCKET_SET_OPTION, &r);
+    SocketReleaseMiscLock(d);
+}
+
+void _pascal
+SocketSetIntSocketOption(Socket skt, SocketOption opt, int newval)
+{
+    Sock *s;
+    word v = (word) newval;
+
+    SocketControlStart();
+    s = SOCK(skt);
+    if (s)
+	switch (opt) {
+	case SO_LINGER:
+	    s->flags = (s->flags & ~SF_LINGER) | (v ? SF_LINGER : 0);
+	    break;
+	case SO_OWNER:
+	    s->owner = v;
+	    break;
+	case SO_RECV_BUF:
+	    s->maxQueueSize = v == 0xffff ? 0xffffffffUL : v;
+	    PassOption(s, SOT_RECV_BUF, v);
+	    break;
+	case SO_SEND_BUF:
+	    s->maxSendSize = v;
+	    PassOption(s, SOT_SEND_BUF, v);
+	    break;
+	case SO_INLINE:
+	    s->flags = (s->flags & ~SF_INLINE) | (v ? SF_INLINE : 0);
+	    PassOption(s, SOT_INLINE, v);
+	    break;
+	case SO_NODELAY:
+	    s->flags = (s->flags & ~SF_NODELAY) | (v ? SF_NODELAY : 0);
+	    PassOption(s, SOT_NODELAY, v);
+	    break;
+	default:
+	    break;
+	}
+    SocketControlEnd();
+}
+
+/* ------------------------------------------------------------------ */
+/* domains and media                                                   */
+
+/* the domain of a name, its driver loaded if it is not, kept (a misc
+ * lock) until ReleaseDomain; the control lock is held */
+static word
+GrabDomain(const char *name, Domain **dp)
+{
+    Domain *d = SocketFindDomain(name);
+    word e;
+
+    if (!d) {
+	e = SocketLoadDriver(name, &d);
+	if (e != SE_NORMAL)
+	    return e;
+    }
+    SocketGrabMiscLock(d);
+    *dp = d;
+    return SE_NORMAL;
+}
+
+/* the SocketError of the driver's error code of a call */
+static word
+ResolveError(word dr)
+{
+    switch (dr & 0xff) {
+    case SDE_DESTINATION_UNREACHABLE:	return SE_DESTINATION_UNREACHABLE;
+    case SDE_INTERRUPTED:		return SE_INTERRUPT;
+    case SDE_LINK_OPEN_FAILED:		return SE_LINK_FAILED;
+    }
+    return SE_TEMPORARY_ERROR;
+}
+
+static Boolean _pascal
+DomainsCallback(const char *section, word num, void *data)
+{
+    optr arr = *(optr *) data;
+    word n = (word) strlen(section) + 1;
+    char *p = ChunkArrayAppend(arr, n);
+
+    (void) num;
+    if (!p)
+	return TRUE;
+    memcpy(p, section, n);
+    return FALSE;
+}
+
+/* the domains of the ini file ([socket] domains) in a new chunk array
+ * (elements are the names) of the block of domainList */
+ChunkHandle _pascal
+SocketGetDomains(optr domainList)
+{
+    MemHandle mh = OptrToHandle(domainList);
+    ChunkHandle ch;
+    optr arr;
+
+    MemLock(mh);
+    ch = ChunkArrayCreate(mh, 0, 0, 0);
+    if (!ch) {
+	MemUnlock(mh);
+	ThreadSetError(SE_OUT_OF_MEMORY);
+	return 0;
+    }
+    arr = ConstructOptr(mh, ch);
+    if (InitFileEnumStringSection("socket", "domains", 0, DomainsCallback,
+				  &arr)) {
+	MemUnlock(mh);
+	ThreadSetError(SE_OUT_OF_MEMORY);
+	return 0;
+    }
+    MemUnlock(mh);
+    return ch;
+}
+
+/* the media (an array of MediumType) of the domain, in the block of
+ * mediaList */
+ChunkHandle _pascal
+SocketGetDomainMedia(char *domain, optr mediaList)
+{
+    MemHandle mh = OptrToHandle(mediaList);
+    Domain *d;
+    ChunkHandle ch;
+    DriverRegs r;
+    word e;
+    Boolean failed;
+
+    SocketControlStart();
+    e = GrabDomain(domain, &d);
+    if (e != SE_NORMAL) {
+	SocketControlEnd();
+	ThreadSetError(e);
+	return 0;
+    }
+    MemLock(mh);
+    ch = ChunkArrayCreate(mh, sizeof(MediumType), 0, 0);
+    if (!ch) {
+	e = SE_OUT_OF_MEMORY;
+	failed = TRUE;
+    } else {
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = SGIT_MEDIA_LIST;
+	r.DR_dx = mh;
+	r.DR_si = ch;
+	failed = SocketCallDriver(d, DR_SOCKET_GET_INFO, &r);
+	e = SE_INFO_NOT_AVAILABLE;
+    }
+    MemUnlock(mh);
+    SocketReleaseMiscLock(d);
+    SocketControlEnd();
+    if (failed) {
+	ThreadSetError(e);
+	return 0;
+    }
+    return ch;
+}
+
+/* the medium that would carry a connection to the address */
+SocketError _pascal
+SocketGetAddressMedium(SocketAddress *sa, MediumAndUnit *mau)
+{
+    Domain *d;
+    DriverRegs r;
+    word e;
+    Boolean failed;
+
+    SocketControlStart();
+    e = SocketAddressToDomain(sa, &d);
+    if (e != SE_NORMAL) {
+	SocketControlEnd();
+	return e;
+    }
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = SGIT_MEDIUM_AND_UNIT;
+    r.DR_dsSi = sa + 1;
+    r.DR_dx = sa->SA_addressSize;
+    failed = SocketCallDriver(d, DR_SOCKET_GET_INFO, &r);
+    SocketReleaseMiscLock(d);
+    SocketControlEnd();
+    if (failed)
+	return SE_INFO_NOT_AVAILABLE;
+    mau->MU_medium.MET_manuf = (ManufacturerID) r.DR_cx;
+    mau->MU_medium.MET_id = (word) r.DR_dx;
+    mau->MU_unitType = (MediumUnitType) (r.DR_bx & 0xff);
+    mau->MU_unit = (word) r.DR_bp;
+    return SE_NORMAL;
+}
+
+/* the address of the medium's connection or this machine's on it (the
+ * domain has to be loaded) */
+static SocketError
+QueryMediumAddress(char *domain, byte *buffer, int *bufsize,
+		   MediumAndUnit *mau, word type)
+{
+    Domain *d;
+    DriverRegs r;
+    Boolean failed;
+
+    SocketControlStart();
+    d = SocketFindDomain(domain);
+    if (!d) {
+	SocketControlEnd();
+	return SE_CONNECTION_ERROR;
+    }
+    SocketGrabMiscLock(d);
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = type;
+    r.DR_dsSi = buffer;
+    r.DR_cx = (word) *bufsize;
+    r.DR_farPtr = mau;
+    failed = SocketCallDriver(d, DR_SOCKET_GET_INFO, &r);
+    SocketReleaseMiscLock(d);
+    SocketControlEnd();
+    if (failed)
+	return SE_CONNECTION_ERROR;
+    *bufsize = (word) r.DR_cx;
+    return SE_NORMAL;
+}
+
+SocketError _pascal
+SocketCheckMediumConnection(char *domain, byte *buffer, int *bufsize,
+			    MediumAndUnit *mau)
+{
+    return QueryMediumAddress(domain, buffer, bufsize, mau,
+			      SGIT_MEDIUM_CONNECTION);
+}
+
+SocketError _pascal
+SocketGetMediumAddress(char *domain, byte *buffer, int *bufsize,
+		       MediumAndUnit *mau)
+{
+    return QueryMediumAddress(domain, buffer, bufsize, mau,
+			      SGIT_MEDIUM_LOCAL_ADDR);
+}
+
+/* one value of the driver's info of a domain: TRUE if it has none */
+static Boolean
+DomainInfo(char *domain, word type, DriverRegs *r, word *error)
+{
+    Domain *d;
+    word e;
+    Boolean failed;
+
+    SocketControlStart();
+    e = GrabDomain(domain, &d);
+    if (e != SE_NORMAL) {
+	SocketControlEnd();
+	*error = e;
+	return TRUE;
+    }
+    memset(r, 0, sizeof(*r));
+    r->DR_ax = type;
+    failed = SocketCallDriver(d, DR_SOCKET_GET_INFO, r);
+    SocketReleaseMiscLock(d);
+    SocketControlEnd();
+    *error = SE_INFO_NOT_AVAILABLE;
+    return failed;
+}
+
+ClassStruct * _pascal
+SocketGetAddressController(char *domain)
+{
+    DriverRegs r;
+    word e;
+
+    if (DomainInfo(domain, SGIT_ADDR_CTRL, &r, &e)) {
+	ThreadSetError(e);
+	return NULL;
+    }
+    return r.DR_farPtr;
+}
+
+int _pascal
+SocketGetAddressSize(char *domain)
+{
+    DriverRegs r;
+    word e;
+
+    if (DomainInfo(domain, SGIT_ADDR_SIZE, &r, &e)) {
+	ThreadSetError(e);
+	return -1;
+    }
+    return (word) r.DR_ax;
+}
+
+/*
+ * Resolve an address of the domain to the form its driver wants.  Returns
+ * the size of the result (also when the buffer is too small, with
+ * SE_BUFFER_TOO_SMALL in the thread's error); 0 and the error otherwise.
+ */
+static word
+ResolveLow(TCHAR *domainName, byte *rawAddr, int addrSize, byte *result,
+	   int resultBuffSize, word *size)
+{
+    Domain *d;
+    DriverRegs r;
+    word e;
+
+    SocketControlStart();
+    e = GrabDomain(domainName, &d);
+    if (e != SE_NORMAL) {
+	SocketControlEnd();
+	return SE_CANT_LOAD_DRIVER;
+    }
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = (word) resultBuffSize;
+    r.DR_cx = (word) addrSize;
+    r.DR_dsSi = rawAddr;
+    r.DR_esDi = result;
+    if (SocketCallDriver(d, DR_SOCKET_RESOLVE_ADDR, &r))
+	e = ResolveError((word) r.DR_ax);
+    else {
+	*size = (word) r.DR_cx;
+	e = (word) resultBuffSize < *size ? SE_BUFFER_TOO_SMALL : SE_NORMAL;
+    }
+    SocketReleaseMiscLock(d);
+    SocketControlEnd();
+    return e;
+}
+
+int _pascal
+SocketResolve(TCHAR *domainName, byte *rawAddr, int addrSize, byte *result,
+	      int resultBuffSize)
+{
+    word size = 0, e = ResolveLow(domainName, rawAddr, addrSize, result,
+				  resultBuffSize, &size);
+
+    if (e != SE_NORMAL && e != SE_BUFFER_TOO_SMALL) {
+	ThreadSetError(e);
+	return 0;
+    }
+    return size;
+}
+
+/* the resolved address as a complete SocketAddress in a block of its own */
+MemHandle _pascal
+SocketCreateResolvedAddress(const TCHAR *domainName, byte *rawAddr,
+			    int addrSize)
+{
+    word size = 0, e;
+    MemHandle mh;
+    SocketAddress *sa;
+    byte probe[1];
+
+    e = ResolveLow((TCHAR *) domainName, rawAddr, addrSize, probe, 0, &size);
+    if (e != SE_NORMAL && e != SE_BUFFER_TOO_SMALL)
+	goto error;
+    mh = MemAlloc((word) (sizeof(SocketAddress) + size), HF_SWAPABLE,
+		  HAF_ZERO_INIT | HAF_LOCK);
+    if (!mh) {
+	e = SE_OUT_OF_MEMORY;
+	goto error;
+    }
+    sa = MemDeref(mh);
+    sa->SA_domain = (TCHAR *) domainName;
+    sa->SA_domainSize = (word) (strlen(domainName) + 1);
+    sa->SA_addressSize = size;
+    e = ResolveLow((TCHAR *) domainName, rawAddr, addrSize, (byte *) (sa + 1),
+		   size, &size);
+    if (e != SE_NORMAL) {
+	MemFree(mh);
+	goto error;
+    }
+    MemUnlock(mh);
+    return mh;
+error:
+    ThreadSetError(e);
+    return 0;
+}
+
+/* ask the domain's driver to connect the medium of the address */
+SocketError _pascal
+SocketOpenDomainMedium(SocketAddress *addr, int timeout)
+{
+    Domain *d;
+    DriverRegs r;
+    word e;
+    Boolean failed;
+
+    SocketControlStart();
+    e = SocketAddressToDomain(addr, &d);
+    if (e != SE_NORMAL) {
+	SocketControlEnd();
+	return e;
+    }
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = d->client;
+    r.DR_cx = (word) timeout;
+    r.DR_ax = addr->SA_addressSize;
+    r.DR_dsSi = addr + 1;
+    failed = SocketCallDriver(d, DR_SOCKET_MEDIUM_CONNECT_REQUEST, &r);
+    SocketReleaseMiscLock(d);
+    SocketControlEnd();
+    return failed ? SocketMapConnectError((word) r.DR_ax) : SE_NORMAL;
+}
+
+/* 0, or -1 if there is no such domain or the driver can not */
+int _pascal
+SocketCloseDomainMedium(char *domain, MediumAndUnit *mau, Boolean force)
+{
+    Domain *d;
+    DriverRegs r;
+    Boolean failed;
+
+    SocketControlStart();
+    d = SocketFindDomain(domain);
+    if (!d) {
+	SocketControlEnd();
+	return -1;
+    }
+    SocketGrabMiscLock(d);
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = force;
+    r.DR_farPtr = mau;
+    failed = SocketCallDriver(d, DR_SOCKET_CLOSE_MEDIUM, &r);
+    SocketReleaseMiscLock(d);
+    SocketControlEnd();
+    return failed ? -1 : 0;
+}
+
+SocketError _pascal
+SocketInterruptResolve(TCHAR *domain, byte *address, int addrSize)
+{
+    Domain *d;
+    DriverRegs r;
+
+    SocketControlStart();
+    d = SocketFindDomain(domain);
+    if (d) {
+	SocketGrabMiscLock(d);
+	memset(&r, 0, sizeof(r));
+	r.DR_dsSi = address;
+	r.DR_cx = (word) addrSize;
+	SocketCallDriver(d, DR_SOCKET_STOP_RESOLVE, &r);
+	SocketReleaseMiscLock(d);
+    }
+    SocketControlEnd();
+    return SE_NORMAL;
+}
+
+/* TRUE: done; FALSE: no such domain or the driver can not (the asm gave
+ * back what it was called with) */
+Boolean _pascal
+SocketSetMediumBusy(char *domain, MediumAndUnit *mau, Boolean busy)
+{
+    Domain *d;
+    DriverRegs r;
+    Boolean failed;
+
+    SocketControlStart();
+    d = SocketFindDomain(domain);
+    if (!d) {
+	SocketControlEnd();
+	return FALSE;
+    }
+    SocketGrabMiscLock(d);
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = MOT_ALWAYS_BUSY;
+    r.DR_cx = busy;
+    r.DR_dsSi = mau;
+    failed = SocketCallDriver(d, DR_SOCKET_SET_MEDIUM_OPTION, &r);
+    SocketReleaseMiscLock(d);
+    SocketControlEnd();
+    return !failed;
+}
+
+/* the address the link driver delivers the address to (an ethernet
+ * address for an IP address) */
+SocketError _pascal
+SocketResolveLinkLevelAddress(SocketAddress *saddr, byte *buffer,
+			      word *bufSize)
+{
+    Domain *d;
+    DriverRegs r;
+    word e;
+
+    SocketControlStart();
+    e = SocketAddressToDomain(saddr, &d);
+    if (e != SE_NORMAL) {
+	SocketControlEnd();
+	return e;
+    }
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = SE_NOT_IMPLEMENTED;
+    r.DR_dsSi = saddr;
+    r.DR_farPtr = buffer;
+    r.DR_bx = *bufSize;
+    SocketCallDriver(d, DR_SOCKET_RESOLVE_LINK_LEVEL_ADDRESS, &r);
+    SocketReleaseMiscLock(d);
+    SocketControlEnd();
+    *bufSize = (word) r.DR_bx;
+    return (word) r.DR_ax;
+}

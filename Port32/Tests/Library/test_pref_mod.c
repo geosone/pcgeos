@@ -31,7 +31,7 @@
 #define PM_FILES(X) \
     X(stream) X(serial) X(parallel) X(prefcomp) X(prefvid) X(prefmous) \
     X(prefbg) X(preflo) X(saver) X(svtest) X(sand) X(sandpref) X(hostmse) \
-    X(msser)
+    X(msser) X(prefsndn) X(sound) X(prefbrow) X(prefint) X(prefpag)
 #define PM_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 PM_EMBEDDED(PM_DECL)

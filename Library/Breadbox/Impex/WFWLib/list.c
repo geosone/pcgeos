@@ -33,7 +33,11 @@
 #include "rtfdefs.h"
 #include "debug.h"
 
+#ifndef GEOS_PORT32
+#ifndef GEOS_PORT32
 #pragma warn -pia
+#endif
+#endif
 
 static Boolean _Read(StgStream s, void *p, word c)
 {
@@ -80,23 +84,23 @@ ChunkHandle cListLST = NullChunk;
 optr oListCurList = NullOptr;
 short ListCurIlfo = 0;
 uchar ListCurIlvl = NIL_LVL;
-long ListCurNum[LIST_MAX_LVL_COUNT];
+sdword ListCurNum[LIST_MAX_LVL_COUNT];
 
 typedef struct {
-    long    LFOE_lfoLsid;           // List ID of corresp. LSTF
+    sdword    LFOE_lfoLsid;           // List ID of corresp. LSTF
     uchar   LFOE_lfoClfolvl;        // Count of LFOLVLs
     FC      LFOE_fcLfolvl[LIST_MAX_LVL_COUNT];  // FCs of each LFOLVL
 } LFOElement;
 
-#define LFO_BASE_SIZE   ( sizeof(long) + sizeof(uchar) )
+#define LFO_BASE_SIZE   ( sizeof(sdword) + sizeof(uchar) )
 
 typedef struct {
     FC      LSTV_fc;                // FCs of the LVL
-    long    LSTV_num;               // Current number for the LVL
+    sdword    LSTV_num;               // Current number for the LVL
 } LSTVar;
 
 typedef struct {
-    long    LSTE_lstfLsid;          // Unique List ID
+    sdword    LSTE_lstfLsid;          // Unique List ID
     uchar   LSTE_clvl;              // Count of LVLs
     uchar   LSTE_curlvl;            // Current level
     LSTVar  LSTE_lvl[LIST_MAX_LVL_COUNT];
@@ -107,25 +111,25 @@ typedef struct {
 
 typedef struct {
     ChunkArrayHeader CLH_meta;
-    long    CLH_lsid;               // Unique List ID
+    sdword    CLH_lsid;               // Unique List ID
     uchar   CLH_clvl;               // Count of levels
     uchar   CLH_clfolvl;            // Count of LFOLVLs
     LFOLVL  CLH_lfolvl[LIST_MAX_LVL_COUNT];
 } CurListHeader;
 
 typedef struct {
-//  long    CLE_num;
+//  sdword    CLE_num;
     LVLF    CLE_lvlf;
 } CurListElement;
 
-static Boolean ListSkipLVL(long *pNum)
+static Boolean ListSkipLVL(sdword *pNum)
 {
     Boolean retval = TRUE;
     byte cbGC, cbGP;
     word cxch;
 
-    if (((pNum) ? READVT(*pNum) : SEEKRT(sizeof(long)))
-      && SEEKRT(offsetof(LVLF, cbGrpprlChpx) - sizeof(long))
+    if (((pNum) ? READVT(*pNum) : SEEKRT(sizeof(sdword)))
+      && SEEKRT(offsetof(LVLF, cbGrpprlChpx) - sizeof(sdword))
       && READVT(cbGC)
       && READVT(cbGP)
       && SEEKRT(sizeof(LVLF) - offsetof(LVLF, wRsv26)
@@ -214,7 +218,7 @@ Boolean ListRead(FIBFCLCB plcfLst, FIBFCLCB plfLfo)
     if (plfLfo.lcb)
     {
         LFOElement *plfo;
-        long clfo;
+        sdword clfo;
 
         // Get the number of LFO elements
         SEEKAT(plfLfo.fc);
@@ -280,7 +284,7 @@ Boolean ListRead(FIBFCLCB plcfLst, FIBFCLCB plfLfo)
     return retval;
 }
 
-static LSTElement *ListFindLST(long lsid)
+static LSTElement *ListFindLST(sdword lsid)
 {
     // NOTE: hLists MUST be locked!
 
@@ -452,7 +456,7 @@ static Boolean ListLoad(short ilfo)
         for (i = 0; retval && i < clvl; i++)
         {
             uchar ilfolvl = ListFindLFOLVL(clh, i);
-            long num = plst->LSTE_lvl[i].LSTV_num;
+            sdword num = plst->LSTE_lvl[i].LSTV_num;
 
             // Determine which LVL to read
             // If LFOLVL.fFormatting, read the LFOLVL LVL
@@ -556,7 +560,7 @@ static Boolean ListLoad(short ilfo)
     return retval;
 }
 
-static void ListATArabic(long num, Boolean bZero)
+static void ListATArabic(sdword num, Boolean bZero)
 {
     char buffer[UHTA_NULL_TERM_BUFFER_SIZE], *pc;
 
@@ -590,13 +594,13 @@ static void ListATRSub(int num, char *pc)
         TextBufferAddChar(pc[0]);
 }
 
-static void ListATRoman(long num, Boolean bUpper)
+static void ListATRoman(sdword num, Boolean bUpper)
 {
     /* M = 1000, D = 500, C = 100, L = 50, X = 10, V = 5, I = 1 */
     static const char uchars[] = "MDCLXVI";
     static const char lchars[] = "mdclxvi";
     const char *pc = (bUpper) ? uchars : lchars;
-    long thousands;
+    sdword thousands;
     int hundreds, tens, ones;
 
     thousands = num / 1000;
@@ -616,7 +620,7 @@ static void ListATRoman(long num, Boolean bUpper)
         ListATRSub(ones, &pc[4]);
 }
 
-static void ListATLetter(long num, Boolean bUpper)
+static void ListATLetter(sdword num, Boolean bUpper)
 {
     int rep = ((num - 1) / 26) + 1;
     char c = ((bUpper) ? 'A' : 'a') + ((num - 1) % 26);
@@ -625,7 +629,7 @@ static void ListATLetter(long num, Boolean bUpper)
         TextBufferAddChar(c);
 }
 
-static void ListATOrdinalPost(long num)
+static void ListATOrdinalPost(sdword num)
 {
     static const char posts[][3] = { "st", "nd", "rd" };
     int tens, ones;
@@ -695,9 +699,9 @@ static void ListATONWSub(char *buffer, int num, Boolean bTh)
     strcat(buffer, " ");
 }
 
-static void ListATOrdinalNumWord(long num, Boolean bTh)
+static void ListATOrdinalNumWord(sdword num, Boolean bTh)
 {
-    long thousands;
+    sdword thousands;
     int hundreds, teens;
     char buffer[100];
 
@@ -758,7 +762,7 @@ static void ListAppendText(CurListElement *cle)
             CurListElement *plvl = ChunkArrayElementToPtr(
               oListCurList, *pxch, &dummy);
             byte nfc = plvl->CLE_lvlf.nfc;
-            long num = ListCurNum[*pxch];
+            sdword num = ListCurNum[*pxch];
 
             if (num <= 0)
                 num = 1;

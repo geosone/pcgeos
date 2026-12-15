@@ -1,0 +1,492 @@
+/***********************************************************************
+ * prefpag.goc -- the pager module of Preferences ("Pager Module",
+ * SYSTEM/PREF) in C, beside prefpag.asm: the list of the installed pagers
+ * ("[pager] devices", one category each with its application and port), a
+ * dialog to add one (a pager driver of SP_PAGER_DRIVERS, an application,
+ * a port), the notification options, and messages to the Pager Watcher
+ * (IACP) when a pager was added or removed.
+ *
+ * The lists keep their items in a chunk array of null-terminated names
+ * (PPDLI_array).
+ ***********************************************************************/
+@include "prefpagInt.goh"
+@include "prefpagObjs.goh"
+
+static const char pagerCategoryString[] = "pager";
+static const char appListKeyString[] = "appList";
+static const char devicesKeyString[] = "devices";
+static const char applicationKeyString[] = "application";
+static const char portKeyString[] = "port";
+static const char driverKeyString[] = "driver";
+static const char watcherName[] = "Pager Watcher";
+
+/* PrefPagGetPrefUITree: the root of the module's UI */
+optr _pascal PrefPagGetPrefUITree(void)
+{
+    return @PrefPagRoot;
+}
+
+/* PrefPagGetModuleInfo: user, all levels, "PFPG" */
+void _pascal PrefPagGetModuleInfo(PrefModuleInfo *info)
+{
+    info->PMI_requiredFeatures = PMF_USER;
+    info->PMI_prohibitedFeatures = 0;
+    info->PMI_minLevel = 0;
+    info->PMI_maxLevel = UIIL_MAX_LEVEL;
+    info->PMI_monikerList = @PrefPagMonikerList;
+    info->PMI_monikerToken.GT_chars[0] = 'P';
+    info->PMI_monikerToken.GT_chars[1] = 'F';
+    info->PMI_monikerToken.GT_chars[2] = 'P';
+    info->PMI_monikerToken.GT_chars[3] = 'G';
+    info->PMI_monikerToken.GT_manufID = MANUFACTURER_ID_APP_LOCAL;
+}
+
+/*
+ * SendToWatcher: a message to the Pager Watcher (token "PWAT"), started
+ * if it is not running (IACP_SimpleConnectAndSend); nothing if it
+ * cannot be had.
+ */
+static void SendToWatcher(EventHandle event)
+{
+    GeodeToken token;
+    word numServers;
+    MemHandle alb = IACPCreateDefaultLaunchBlock(MSG_GEN_PROCESS_OPEN_APPLICATION);
+    IACPConnection c;
+
+    token.GT_chars[0] = 'P';
+    token.GT_chars[1] = 'W';
+    token.GT_chars[2] = 'A';
+    token.GT_chars[3] = 'T';
+    token.GT_manufID = MANUFACTURER_ID_GEOWORKS;
+    c = IACPConnect(&token, IACPCF_FIRST_ONLY | IACPSM_NOT_USER_INTERACTIBLE,
+		    alb, 0, &numServers);
+    if (c == IACP_NO_CONNECTION) {
+	ObjFreeMessage(event);
+	return;
+    }
+    (void) IACPSendMessage(c, event, TO_PROCESS, 0, IACPS_CLIENT);
+    IACPShutdown(c, NullOptr);
+}
+
+/* the data of BuildArrayCallBack: the array being made */
+typedef struct {
+    MemHandle	BA_block;
+    ChunkHandle	BA_array;
+} BuildArrayData;
+
+/* BuildArrayCallBack: one string section of the key, an element */
+static Boolean _pascal BuildArrayCallBack(const char *section, word num,
+					  void *data)
+{
+    BuildArrayData *d = data;
+    word len = (word) strlen(section) + 1;
+    char *elem = ChunkArrayAppend(ConstructOptr(d->BA_block, d->BA_array),
+				  len);
+
+    (void) num;
+    if (elem)
+	memcpy(elem, section, len);
+    return FALSE;
+}
+
+/* BuildArray: the chunk array of the string sections of "[pager] key" */
+static ChunkHandle BuildArray(MemHandle block, const char *key, word *count)
+{
+    BuildArrayData d;
+
+    d.BA_block = block;
+    d.BA_array = ChunkArrayCreate(block, 0, 0, 0);
+    (void) InitFileEnumStringSection(pagerCategoryString, key,
+				     (InitFileReadFlags) (IFCC_INTACT <<
+							  IFRF_CHAR_CONVERT_OFFSET),
+				     BuildArrayCallBack, &d);
+    *count = ChunkArrayGetCount(ConstructOptr(block, d.BA_array));
+    return d.BA_array;
+}
+
+/* ListArrayItem: the element n of the list's array, copied (at most
+ * `size' bytes, terminated) */
+static void ListArrayItem(MemHandle block, ChunkHandle array, word n,
+			  char *buf, word size)
+{
+    word elemSize;
+    const char *elem = ChunkArrayElementToPtr(ConstructOptr(block, array), n,
+					      &elemSize);
+
+    buf[0] = 0;
+    if (!elem)
+	return;
+    strncpy(buf, elem, size - 1);
+    buf[size - 1] = 0;
+}
+
+/*
+ * FindPort: the item of the port list named by the port string (LPT1-3,
+ * COM1-4); NullOptr if it is none.
+ */
+static optr FindPort(optr oself, const char *port)
+{
+    ChunkHandle ch = 0;
+
+    if (!strncmp(port, "LPT1", 4))      ch = OptrToChunk(@Lpt1Item);
+    else if (!strncmp(port, "LPT2", 4)) ch = OptrToChunk(@Lpt2Item);
+    else if (!strncmp(port, "LPT3", 4)) ch = OptrToChunk(@Lpt3Item);
+    else if (!strncmp(port, "COM1", 4)) ch = OptrToChunk(@Com1Item);
+    else if (!strncmp(port, "COM2", 4)) ch = OptrToChunk(@Com2Item);
+    else if (!strncmp(port, "COM3", 4)) ch = OptrToChunk(@Com3Item);
+    else if (!strncmp(port, "COM4", 4)) ch = OptrToChunk(@Com4Item);
+    return ch ? ConstructOptr(OptrToHandle(oself), ch) : NullOptr;
+}
+
+/* PagerPort: the "[pager name] port" string, or "" */
+static void PagerPort(const char *pager, char *port)
+{
+    word size = 0;
+
+    port[0] = 0;
+    (void) InitFileReadStringBuffer(pager, portKeyString, port,
+				    (InitFileReadFlags) ((IFCC_INTACT <<
+							  IFRF_CHAR_CONVERT_OFFSET) |
+							 PORT_NAME_LENGTH),
+				    &size);
+}
+
+/* ResetUsedPort: the port of a pager enabled again in the port list */
+static void ResetUsedPort(optr oself, const char *pager)
+{
+    char port[PORT_NAME_LENGTH];
+    optr item;
+
+    PagerPort(pager, port);
+    item = FindPort(oself, port);
+    if (item)
+	@call item::MSG_GEN_SET_ENABLED(VUM_MANUAL);
+}
+
+/* SetUsedPorts: the ports of the installed pagers disabled in the list */
+static void SetUsedPorts(optr oself)
+{
+    optr list = MOBJ(@PrefPagInstalledList);
+    ChunkHandle array = @call list::MSG_PREF_PAG_DYNAMIC_LIST_GET_ARRAY();
+    word count = ChunkArrayGetCount(ConstructOptr(OptrToHandle(oself), array));
+    word i;
+
+    for (i = 0; i < count; i++) {
+	char pager[PAGER_NAME_LENGTH], port[PORT_NAME_LENGTH];
+	optr item;
+
+	ListArrayItem(OptrToHandle(oself), array, i, pager, sizeof(pager));
+	PagerPort(pager, port);
+	item = FindPort(oself, port);
+	if (item)
+	    @call item::MSG_GEN_SET_NOT_ENABLED(VUM_MANUAL);
+    }
+}
+
+/* NotifyPagerWatcherPagerRemoved: no pager left, the watcher is no
+ * longer started with the system; then the watcher is told */
+static void NotifyPagerWatcherPagerRemoved(optr oself)
+{
+    optr list = MOBJ(@PrefPagInstalledList);
+    ChunkHandle array = @call list::MSG_PREF_PAG_DYNAMIC_LIST_GET_ARRAY();
+
+    if (!ChunkArrayGetCount(ConstructOptr(OptrToHandle(oself), array)))
+	UserRemoveAutoExec(watcherName);
+    SendToWatcher(@record null::MSG_PAGER_WATCHER_DEVICE_REMOVED());
+}
+
+/* NotifyPagerWatcherPagerAdded: the first pager, the watcher is started
+ * with the system; then the watcher is told the position */
+static void NotifyPagerWatcherPagerAdded(optr oself)
+{
+    optr list = MOBJ(@PrefPagInstalledList);
+    ChunkHandle array = @call list::MSG_PREF_PAG_DYNAMIC_LIST_GET_ARRAY();
+    word count = ChunkArrayGetCount(ConstructOptr(OptrToHandle(oself), array));
+
+    if (count == 1)
+	UserAddAutoExec(watcherName);
+    SendToWatcher(@record null::MSG_PAGER_WATCHER_DEVICE_ADDED(count - 1));
+}
+
+/* MSG_VIS_OPEN: the lists built, the used ports disabled */
+@extern method PrefPagDialogClass, MSG_VIS_OPEN
+{
+    (void) pself;
+    @callsuper();
+    @call MOBJ(@PrefPagInstalledList)::MSG_PREF_PAG_INSTALLED_LIST_BUILD_ARRAY();
+    @call MOBJ(@PrefPagAppList)::MSG_PREF_PAG_APP_LIST_BUILD_ARRAY();
+    SetUsedPorts(oself);
+}
+
+/* MSG_VIS_CLOSE: the configuration shut down; the watcher updates its
+ * notification if there are pagers */
+@extern method PrefPagDialogClass, MSG_VIS_CLOSE
+{
+    ChunkHandle array;
+
+    (void) pself;
+    @callsuper();
+    @call MOBJ(@PrefPagConfigContainer)::MSG_PREF_NOTIFY_DIALOG_CHANGE(
+	    PDCT_SHUTDOWN);
+    @call MOBJ(@PrefPagChangeInteraction)::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    array = @call MOBJ(@PrefPagInstalledList)::MSG_PREF_PAG_DYNAMIC_LIST_GET_ARRAY();
+    if (ChunkArrayGetCount(ConstructOptr(OptrToHandle(oself), array)))
+	SendToWatcher(@record null::MSG_PAGER_WATCHER_UPDATE_NOTIFICATION());
+}
+
+/* MSG_PREF_PAG_REMOVE_PAGER: the selected pager out of the ini file and
+ * the list; the watcher is told */
+@extern method PrefPagDialogClass, MSG_PREF_PAG_REMOVE_PAGER
+{
+    word sel;
+    char pager[PAGER_NAME_LENGTH];
+    optr list = MOBJ(@PrefPagInstalledList);
+
+    (void) pself;
+    sel = @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (sel == GIGS_NONE) {
+	@call MOBJ(@PrefPagRemoveErrorBox)::MSG_GEN_INTERACTION_INITIATE();
+	return;
+    }
+    strncpy(pager, (char *) @call list::MSG_PREF_PAG_DYNAMIC_LIST_GET_ITEM(sel),
+	    sizeof(pager) - 1);
+    pager[sizeof(pager) - 1] = 0;
+    ResetUsedPort(oself, pager);
+    InitFileDeleteCategory(pager);
+    InitFileDeleteStringSection(pagerCategoryString, devicesKeyString, sel);
+    @call list::MSG_PREF_PAG_DYNAMIC_LIST_DELETE_ITEM(sel);
+    NotifyPagerWatcherPagerRemoved(oself);
+}
+
+/* MSG_PREF_PAG_ADD_PAGER: the selected pager driver, application and
+ * port into the ini file and the list; the watcher is told */
+@extern method PrefPagDialogClass, MSG_PREF_PAG_ADD_PAGER
+{
+    char pagerName[PAGER_NAME_LENGTH];
+    char appName[APPLICATION_NAME_LENGTH];
+    char portName[PORT_NAME_LENGTH];
+    optr deviceList = MOBJ(@PrefPagDeviceList);
+    optr appList = MOBJ(@PrefPagAppList);
+    optr portList = MOBJ(@PrefPagPortList);
+    word sel;
+
+    (void) pself;
+    sel = @call deviceList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (sel == GIGS_NONE)
+	goto badSelection;
+    (void) @call deviceList::MSG_PREF_ITEM_GROUP_GET_SELECTED_ITEM_TEXT(
+	    pagerName, PAGER_NAME_LENGTH);
+    sel = @call appList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (sel == GIGS_NONE)
+	goto badSelection;
+    strncpy(appName, (char *) @call appList::MSG_PREF_PAG_DYNAMIC_LIST_GET_ITEM(sel),
+	    sizeof(appName) - 1);
+    appName[sizeof(appName) - 1] = 0;
+    sel = @call portList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (sel == GIGS_NONE)
+	goto badSelection;
+    /* (the port items' identifiers are their chunks) */
+    @call ConstructOptr(OptrToHandle(oself), sel)::MSG_GEN_SET_NOT_ENABLED(
+	    VUM_MANUAL);
+    (void) @call portList::MSG_PREF_ITEM_GROUP_GET_SELECTED_ITEM_TEXT(
+	    portName, PORT_NAME_LENGTH);
+    @call portList::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+    InitFileWriteStringSection(pagerCategoryString, devicesKeyString,
+			       pagerName);
+    InitFileWriteString(pagerName, applicationKeyString, appName);
+    InitFileWriteString(pagerName, portKeyString, portName);
+    @call deviceList::MSG_PREF_SET_INIT_FILE_CATEGORY(pagerName);
+    @call deviceList::MSG_META_SAVE_OPTIONS();
+    @call MOBJ(@PrefPagInstalledList)::MSG_PREF_PAG_DYNAMIC_LIST_ADD_ITEM(
+	    pagerName);
+    NotifyPagerWatcherPagerAdded(oself);
+    return;
+
+badSelection:
+    @call MOBJ(@PrefPagErrorBox)::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* MSG_PREF_PAG_INSTALLED_LIST_BUILD_ARRAY: the installed pagers */
+@extern method PrefPagDynamicListClass, MSG_PREF_PAG_INSTALLED_LIST_BUILD_ARRAY
+{
+    word count;
+    MemHandle blk = OptrToHandle(oself);
+
+    if (pself->PPDLI_array)
+	LMemFree(ConstructOptr(blk, pself->PPDLI_array));
+    {
+	ChunkHandle a = BuildArray(blk, devicesKeyString, &count);
+
+	pself = ObjDerefGen(oself);
+	pself->PPDLI_array = a;
+    }
+    @call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(count);
+}
+
+/* MSG_PREF_PAG_APP_LIST_BUILD_ARRAY: the applications the watcher can
+ * notify ("[pager] appList") */
+@extern method PrefPagDynamicListClass, MSG_PREF_PAG_APP_LIST_BUILD_ARRAY
+{
+    word count;
+    MemHandle blk = OptrToHandle(oself);
+
+    if (pself->PPDLI_array)
+	LMemFree(ConstructOptr(blk, pself->PPDLI_array));
+    {
+	ChunkHandle a = BuildArray(blk, appListKeyString, &count);
+
+	pself = ObjDerefGen(oself);
+	pself->PPDLI_array = a;
+    }
+    @call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(count);
+}
+
+/* MSG_PREF_PAG_GET_INSTALLED_LIST_MONIKER: "name on PORT to Application" */
+@extern method PrefPagDynamicListClass, MSG_PREF_PAG_GET_INSTALLED_LIST_MONIKER
+{
+    (void) list;
+    char moniker[MONIKER_STRING_LENGTH];
+    char name[PAGER_NAME_LENGTH], port[PORT_NAME_LENGTH];
+    char app[APPLICATION_NAME_LENGTH];
+    word size = 0;
+
+    ListArrayItem(OptrToHandle(oself), pself->PPDLI_array, item, name,
+		  sizeof(name));
+    PagerPort(name, port);
+    app[0] = 0;
+    (void) InitFileReadStringBuffer(name, applicationKeyString, app,
+				    (InitFileReadFlags) ((IFCC_INTACT <<
+							  IFRF_CHAR_CONVERT_OFFSET) |
+							 APPLICATION_NAME_LENGTH),
+				    &size);
+    strcpy(moniker, name);
+    strcat(moniker, " on ");
+    strcat(moniker, port);
+    strcat(moniker, " to ");
+    strcat(moniker, app);
+    @call oself::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, moniker);
+}
+
+/* MSG_PREF_PAG_GET_APP_LIST_MONIKER: the application's name */
+@extern method PrefPagDynamicListClass, MSG_PREF_PAG_GET_APP_LIST_MONIKER
+{
+    (void) list;
+    char app[APPLICATION_NAME_LENGTH];
+
+    ListArrayItem(OptrToHandle(oself), pself->PPDLI_array, item, app,
+		  sizeof(app));
+    @call MOBJ(@PrefPagAppList)::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, app);
+}
+
+/*
+ * MSG_PREF_PAG_INSTALLED_DEVICE_SELECTED: the Configure dialog of the
+ * selected pager's driver: its "driver" key (without a leading "EC "), the
+ * file of SP_PAGER_DRIVERS whose notice is that, its path the path of the
+ * configure container; no driver or file, no Configure.
+ */
+@extern method PrefPagDynamicListClass, MSG_PREF_PAG_INSTALLED_DEVICE_SELECTED
+{
+    (void) numSelections;
+    (void) stateFlags;
+    char name[PAGER_NAME_LENGTH];
+    char driverName[FILE_LONGNAME_BUFFER_SIZE];
+    FileExtAttrDesc match[2];
+    FileEnumParams fep;
+    MemHandle buf = NullHandle;
+    word numNoFit, size = 0;
+    optr change = MOBJ(@PrefPagChangeInteraction);
+    Boolean ok = FALSE;
+
+    if (selection == GIGS_NONE) {
+	@call change::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	return;
+    }
+    ListArrayItem(OptrToHandle(oself), pself->PPDLI_array, selection, name,
+		  sizeof(name));
+    driverName[0] = 0;
+    if (InitFileReadStringBuffer(name, driverKeyString, driverName,
+				 (InitFileReadFlags) ((IFCC_INTACT <<
+						      IFRF_CHAR_CONVERT_OFFSET) |
+						     FILE_LONGNAME_BUFFER_SIZE),
+				 &size))
+	return;			/* (no driver: as the asm, no change) */
+    if (!strncmp(driverName, "EC ", 3))
+	memmove(driverName, driverName + 3, sizeof(driverName) - 3);
+    FilePushDir();
+    FileSetStandardPath(SP_PAGER_DRIVERS);
+    match[0].FEAD_attr = FEA_NOTICE;
+    match[0].FEAD_value = driverName;
+    match[0].FEAD_size = sizeof(driverName);
+    match[1].FEAD_attr = FEA_END_OF_LIST;
+    memset(&fep, 0, sizeof(fep));
+    fep.FEP_searchFlags = FESF_GEOS_NON_EXECS | FESF_GEOS_EXECS;
+    fep.FEP_returnAttrs = (void *) FESRT_NAME;
+    fep.FEP_returnSize = sizeof(FileLongName);
+    fep.FEP_matchAttrs = match;
+    fep.FEP_bufSize = 1;
+    fep.FEP_skipCount = 0;
+    numNoFit = 0;
+    {
+	word found = FileEnum(&fep, &buf, &numNoFit);
+
+	FilePopDir();
+	if (found && buf) {
+	    char path[PATH_BUFFER_SIZE], *p = path;
+	    DiskHandle disk;
+	    const char *fname = MemLock(buf);
+
+	    disk = FileConstructFullPath(&p, sizeof(path), SP_PAGER_DRIVERS,
+					 fname, FALSE);
+	    MemUnlock(buf);
+	    if (disk) {
+		if (!@call MOBJ(@PrefPagConfigContainer)::MSG_GEN_PATH_SET(path,
+									    disk)) {
+		    @call change::MSG_GEN_SET_ENABLED(VUM_NOW);
+		    ok = TRUE;
+		}
+	    }
+	}
+	if (buf)
+	    MemFree(buf);
+    }
+    if (!ok)
+	@call change::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/* MSG_PREF_PAG_DYNAMIC_LIST_GET_ARRAY: the chunk array of the items */
+@extern method PrefPagDynamicListClass, MSG_PREF_PAG_DYNAMIC_LIST_GET_ARRAY
+{
+    return pself->PPDLI_array;
+}
+
+/* MSG_PREF_PAG_DYNAMIC_LIST_GET_ITEM: the null-terminated name of an item */
+@extern method PrefPagDynamicListClass, MSG_PREF_PAG_DYNAMIC_LIST_GET_ITEM
+{
+    word size;
+
+    return (char *) ChunkArrayElementToPtr(
+		ConstructOptr(OptrToHandle(oself), pself->PPDLI_array), item,
+		&size);
+}
+
+/* MSG_PREF_PAG_DYNAMIC_LIST_DELETE_ITEM: an item out of the array and
+ * the list */
+@extern method PrefPagDynamicListClass, MSG_PREF_PAG_DYNAMIC_LIST_DELETE_ITEM
+{
+    ChunkArrayDeleteRange(ConstructOptr(OptrToHandle(oself), pself->PPDLI_array),
+			  item, 1);
+    @call oself::MSG_GEN_DYNAMIC_LIST_REMOVE_ITEMS(item, 1);
+}
+
+/* MSG_PREF_PAG_DYNAMIC_LIST_ADD_ITEM: a string at the end of the array
+ * and the list */
+@extern method PrefPagDynamicListClass, MSG_PREF_PAG_DYNAMIC_LIST_ADD_ITEM
+{
+    word len = (word) strlen(string) + 1;
+    char *elem = ChunkArrayAppend(
+		ConstructOptr(OptrToHandle(oself), pself->PPDLI_array), len);
+
+    if (elem)
+	memcpy(elem, string, len);
+    @call oself::MSG_GEN_DYNAMIC_LIST_ADD_ITEMS(GDLP_LAST, 1);
+}

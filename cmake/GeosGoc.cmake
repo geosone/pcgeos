@@ -1,6 +1,6 @@
 # GeosGoc.cmake -- run goc -cg (the Port32 backend of goc) in CMake builds.
 #
-#   geos_goc(<out-var> <geode.gp> <file.goc>... [INCLUDES dir...]
+#   geos_goc(<out-var> <geode.gp> <file.goc>... [INCLUDES dir...] [DEFINES def...]
 #            [DEPENDS file...])
 #
 # Translates the .goc files of one geode with goc -cg and numbers its
@@ -18,7 +18,7 @@ include_guard(GLOBAL)
 include(${CMAKE_CURRENT_LIST_DIR}/GeosHostTools.cmake)
 
 function(geos_goc out_var gp_file)
-  cmake_parse_arguments(PARSE_ARGV 2 ARG "" "" "INCLUDES;DEPENDS")
+  cmake_parse_arguments(PARSE_ARGV 2 ARG "" "" "INCLUDES;DEPENDS;DEFINES")
   get_filename_component(gp_file ${gp_file} ABSOLUTE)
   get_filename_component(geode ${gp_file} NAME_WE)
   set(dir ${CMAKE_CURRENT_BINARY_DIR}/goc/${geode})
@@ -50,6 +50,9 @@ function(geos_goc out_var gp_file)
       list(APPEND includes -I${inc})
     endforeach()
     list(APPEND includes -I${PROJECT_SOURCE_DIR}/CInclude)
+    foreach(def IN LISTS ARG_DEFINES)
+      list(APPEND includes -D${def})
+    endforeach()
     add_custom_command(OUTPUT ${out_c} ${xh}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${dir}
       COMMAND ${GEOS_GOC} -cg -D__GEOS__ ${includes} -o ${out_c} -x ${xh}

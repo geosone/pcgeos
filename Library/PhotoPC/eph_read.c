@@ -70,7 +70,6 @@ size_t eph_readt(eph_iob *iob, byte *buf, size_t length, long timeout_usec, int 
  dword	start;
  word		err = 0;
 // Boolean	keepWaiting;
- byte		dataByte;
 
 	/* bad input */
 	if (length == 0)
@@ -102,9 +101,9 @@ size_t eph_readt(eph_iob *iob, byte *buf, size_t length, long timeout_usec, int 
 			lastBytes = 0;
 			while (keepWaiting) {
 				SerialQuery (iob->driver, iob->fd, STREAM_ROLES_READER, &bytesAvail);
-/*#ifdef DEBUG
+/ *#ifdef DEBUG
 	printf(" SerialQuery() says %d bytes avaliable.\r\n", bytesAvail);
-/*#endif
+/ *#endif
 				if (bytesAvail == lastBytes) keepWaiting = FALSE;
 				lastBytes = bytesAvail;
 				TimerSleep(2);

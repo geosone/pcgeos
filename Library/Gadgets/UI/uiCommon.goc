@@ -1,0 +1,450 @@
+/***********************************************************************
+ *
+ * FILE:	uiCommon.goc (uiCommon.asm in C)
+ *
+ * DESCRIPTION:
+ *	Routines shared by the classes of the Interface Gadgets library:
+ *	the controller's child block, the date and time structures, string
+ *	copying, the time separator, the GCN lists, the output action and
+ *	the library's strings, the increment and decrement of times and
+ *	dates.  The asm took registers and *ds:si (see gadgetsCommon.h).
+ *
+ * (Copyright (c) Geoworks 1994 -- All Rights Reserved.)
+ *
+ ***********************************************************************/
+@include <stdapp.goh>
+@include <Objects/gadgets.goh>
+@include <Objects/gCtrlC.goh>
+#include <localize.h>
+#include <timedate.h>
+#include <Ansi/string.h>
+#include "gadgetsConst.goh"
+#include "gadgetsCommon.h"
+@include "gadgetsStrings.goh"
+
+/***********************************************************************
+ *	the controller's child block
+ ***********************************************************************/
+
+/* the handle of the block of the controller's children (0: none) */
+MemHandle
+GetChildBlock(optr self)
+{
+    TempGenControlInstance *t = ObjVarFindData(self, TEMP_GEN_CONTROL_INSTANCE);
+
+    return t->TGCI_childBlock;
+}
+
+/* the same and the features the controller was built with */
+word
+GetChildBlockAndFeatures(optr self, MemHandle *block)
+{
+    TempGenControlInstance *t = ObjVarFindData(self, TEMP_GEN_CONTROL_INSTANCE);
+
+    *block = t->TGCI_childBlock;
+    return t->TGCI_features;
+}
+
+void *
+ObjCallControlChild(optr self, ChunkHandle child, Message msg,
+		    const void *params, dword paramSize, void *reply,
+		    dword replySize)
+{
+    MemHandle bh = GetChildBlock(self);
+
+    if (bh == 0) {
+	return NULL;
+    }
+    return CObjMessageP(MF_CALL, ConstructOptr(bh, child), msg, params,
+			paramSize, reply, replySize);
+}
+
+/***********************************************************************
+ *	dates
+ ***********************************************************************/
+
+void
+SetDate(DateStruct *d, word year, byte month, byte day, byte weekday)
+{
+    d->DT_year = year;
+    d->DT_month = month;
+    d->DT_day = day;
+    d->DT_weekday = weekday;
+}
+
+void
+GetDate(const DateStruct *d, word *year, byte *month, byte *day,
+	byte *weekday)
+{
+    *year = d->DT_year;
+    *month = d->DT_month;
+    *day = d->DT_day;
+    *weekday = d->DT_weekday;
+}
+
+/***********************************************************************
+ *	strings
+ ***********************************************************************/
+
+/*
+ * Copies count bytes; count 0: the source string up to and with its NULL.
+ */
+void
+StrCopy(char *dest, const char *src, word count)
+{
+    if (count == 0) {
+	count = LocalStringSize(src) + 1;
+    }
+    memcpy(dest, src, count);
+}
+
+/*
+ * Adds count bytes of src to the string dest (count 0: all of the source
+ * string) and ends it with a NULL.
+ */
+void
+StrCat(char *dest, const char *src, word count)
+{
+    dest += LocalStringSize(dest);
+    if (count == 0) {
+	count = LocalStringSize(src);
+    }
+    memcpy(dest, src, count);
+    dest[count] = C_NULL;
+}
+
+/*
+ * The time separator of the system's short time: the character after
+ * the hour of a formatted 0:00.
+ */
+char
+GetSystemTimeSeparator(void)
+{
+    TimerDateAndTime	zero;
+    DateTimeBuffer	buf;
+
+    memset(&zero, 0, sizeof(zero));
+    LocalFormatDateTime(buf, DTF_HM_24HOUR, &zero);
+    return buf[1];
+}
+
+/***********************************************************************
+ *	GCN lists, output
+ ***********************************************************************/
+
+/* the date/time format change GCN list */
+void
+AddSelfToDateTimeGCNLists(optr self)
+{
+    GCNListAdd(self, MANUFACTURER_ID_GEOWORKS, GCNSLT_NOTIFY_INIT_FILE_CHANGE);
+}
+
+void
+RemoveSelfFromDateTimeGCNLists(optr self)
+{
+    GCNListRemove(self, MANUFACTURER_ID_GEOWORKS,
+		  GCNSLT_NOTIFY_INIT_FILE_CHANGE);
+}
+
+void
+GadgetOutputActionRegs(optr self, Message msg, const void *params,
+		       word paramSize)
+{
+    GenCallParent(self, MSG_GEN_MAKE_APPLYABLE, NULL, 0, NULL, 0);
+    GenControlSendToOutput(self, msg, params, paramSize, NULL);
+}
+
+/***********************************************************************
+ *	the strings of the library
+ ***********************************************************************/
+
+static MemHandle stringBlock;
+
+const char *
+LockStringResource(ChunkHandle chunk)
+{
+    stringBlock = OptrToHandle(@JS_Week);
+    MemLock(stringBlock);
+    return LMemDeref(ConstructOptr(stringBlock, chunk));
+}
+
+void
+UnlockStringResource(void)
+{
+    MemUnlock(stringBlock);
+}
+
+/***********************************************************************
+ *	times
+ ***********************************************************************/
+
+/* bumps minutes (to hours, to 0 at 24) */
+void
+IncrementTime(TimeStruct *t, byte minutes)
+{
+    t->T_minutes = (sbyte) (t->T_minutes + minutes);
+    if (t->T_minutes >= 60) {
+	t->T_minutes -= 60;
+	t->T_hours++;
+	if (t->T_hours == 24) {
+	    t->T_hours = 0;
+	}
+    }
+}
+
+/* takes minutes off (to hours, to 23 below 0) */
+void
+DecrementTime(TimeStruct *t, byte minutes)
+{
+    t->T_minutes = (sbyte) (t->T_minutes - minutes);
+    if (t->T_minutes <= -1) {
+	t->T_minutes = (sbyte) (60 + t->T_minutes);
+	t->T_hours--;
+	if (t->T_hours <= -1) {
+	    t->T_hours = 23;
+	}
+    }
+}
+
+/*
+ * Adds the signed increment (minutes) to the signed hours and minutes of
+ * an offset time; the total wraps at +-24 hours (48 hours added or taken
+ * off); hours and minutes are the signed quotient and remainder by 60.
+ */
+void
+IncrementOffsetTime(TimeStruct *t, byte minutes)
+{
+    int total = (sbyte) t->T_hours * 60 + (sbyte) t->T_minutes +
+		(sbyte) minutes;
+
+    if (total >= 24 * 60) {
+	total -= 48 * 60;
+    } else if (total < -24 * 60) {
+	total += 48 * 60;
+    }
+    t->T_hours = (sbyte) (total / 60);
+    t->T_minutes = (sbyte) (total % 60);
+}
+
+void
+DecrementOffsetTime(TimeStruct *t, byte minutes)
+{
+    IncrementOffsetTime(t, (byte) -(sbyte) minutes);
+}
+
+/***********************************************************************
+ *	dates
+ ***********************************************************************/
+
+/* days in the months (the leap year is dealt with by the callers) */
+static const byte daysPerMonth[12] = {
+    31,	    /* January */
+    28,	    /* February */
+    31, 30, 31, 30, 31, 31, 30, 31, 30, 31
+};
+
+#define IS_LEAP(year)	(((year) & 3) == 0)
+
+void
+DecrementDate(DateStruct *d)
+{
+    byte    old;
+
+    /* is the destination date in range? */
+    if (d->DT_year < MIN_YEAR) {
+	return;
+    }
+    if (d->DT_year == MIN_YEAR && d->DT_month <= 1 && d->DT_day <= 1) {
+	return;
+    }
+    /* the day of the week */
+    d->DT_weekday--;
+    if (d->DT_weekday == 0xff) {
+	d->DT_weekday = 6;
+    }
+    old = d->DT_day;
+    d->DT_day--;
+    if (old > 1) {
+	return;
+    }
+    /* to the last day of the month before */
+    d->DT_month--;
+    if (d->DT_month == 2 && IS_LEAP(d->DT_year)) {
+	d->DT_day = 29;
+	return;
+    }
+    if (d->DT_month == 0) {
+	d->DT_month = 12;
+	d->DT_year--;
+    }
+    d->DT_day = daysPerMonth[d->DT_month - 1];
+}
+
+void
+IncrementDate(DateStruct *d)
+{
+    byte    old;
+
+    if (d->DT_year > MAX_YEAR) {
+	return;
+    }
+    if (d->DT_year == MAX_YEAR && d->DT_month >= 12 && d->DT_day >= 31) {
+	return;
+    }
+    d->DT_weekday++;
+    if (d->DT_weekday == 7) {
+	d->DT_weekday = 0;
+    }
+    old = d->DT_day;
+    d->DT_day++;
+    if (d->DT_month == 2 && IS_LEAP(d->DT_year)) {
+	old--;		/* LEAP YEAR!!! Do it right!!! */
+    }
+    if (old < daysPerMonth[d->DT_month - 1]) {
+	return;
+    }
+    /* days wrap to 1 */
+    d->DT_day = 1;
+    d->DT_month++;
+    if (d->DT_month == 13) {
+	d->DT_month = 1;
+	d->DT_year++;
+    }
+}
+
+void
+IncrementWeek(DateStruct *d)
+{
+    int	    over;
+    byte    days;
+
+    if (d->DT_year > MAX_YEAR) {
+	return;
+    }
+    if (d->DT_year == MAX_YEAR && d->DT_month >= 12 && d->DT_day >= 25) {
+	return;
+    }
+    d->DT_day += 7;
+    days = daysPerMonth[d->DT_month - 1];
+    if (d->DT_month == 2 && IS_LEAP(d->DT_year)) {
+	days++;		/* Leap Feb has 29 days */
+    }
+    over = (sbyte) d->DT_day - (sbyte) days;
+    if (over <= 0) {
+	return;
+    }
+    /* overshot the end of the month */
+    d->DT_day = (byte) over;
+    d->DT_month++;
+    if (d->DT_month == 13) {
+	d->DT_month = 1;
+	d->DT_year++;
+    }
+}
+
+void
+DecrementWeek(DateStruct *d)
+{
+    sbyte   day;
+
+    if (d->DT_year < MIN_YEAR) {
+	return;
+    }
+    if (d->DT_year == MIN_YEAR && d->DT_month <= 1 && d->DT_day <= 7) {
+	return;
+    }
+    d->DT_day -= 7;
+    day = (sbyte) d->DT_day;
+    if (day >= 1) {
+	return;
+    }
+    /* at the beginning of a month: the month before */
+    d->DT_month--;
+    if (d->DT_month == 0) {
+	d->DT_month = 12;
+	d->DT_year--;
+    }
+    d->DT_day = (byte) (daysPerMonth[d->DT_month - 1] + day);
+    if (d->DT_month == 2 && IS_LEAP(d->DT_year)) {
+	d->DT_day++;	/* LEAP YEAR!!! Do it right!!! */
+    }
+}
+
+/* to the first of the next month */
+void
+IncrementMonth(DateStruct *d)
+{
+    if (d->DT_year > MAX_YEAR) {
+	return;
+    }
+    if (d->DT_year == MAX_YEAR && d->DT_month >= 12) {
+	return;
+    }
+    d->DT_day = 1;
+    d->DT_month++;
+    if (d->DT_month == 13) {
+	d->DT_month = 1;
+	d->DT_year++;
+    }
+}
+
+/* to the first of the month before */
+void
+DecrementMonth(DateStruct *d)
+{
+    if (d->DT_year < MIN_YEAR) {
+	return;
+    }
+    if (d->DT_year == MIN_YEAR && d->DT_month <= 1) {
+	return;
+    }
+    d->DT_day = 1;
+    d->DT_month--;
+    if (d->DT_month == 0) {
+	d->DT_month = 12;
+	d->DT_year--;
+    }
+}
+
+/* to 1/1 of the year before */
+void
+DecrementYear(DateStruct *d)
+{
+    if (d->DT_year <= MIN_YEAR) {
+	return;
+    }
+    d->DT_day = 1;
+    d->DT_month = 1;
+    d->DT_year--;
+}
+
+/* to 1/1 of the year after */
+void
+IncrementYear(DateStruct *d)
+{
+    if (d->DT_year >= MAX_YEAR) {
+	return;
+    }
+    d->DT_day = 1;
+    d->DT_month = 1;
+    d->DT_year++;
+}
+
+/* the week of the year of a date: the days of the months before and the
+ * day (1-based), by 7, plus one */
+word
+GetWeekNumber(word year, byte month, byte day)
+{
+    word    days = 0;
+    word    m;
+
+    for (m = 1; m < month; m++) {
+	days += daysPerMonth[m - 1];
+	if (m == 2 && IS_LEAP(year)) {
+	    days++;
+	}
+    }
+    days += day;
+    days--;
+    return days / 7 + 1;
+}

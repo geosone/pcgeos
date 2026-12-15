@@ -285,6 +285,7 @@ export IACPProcessMessage
 export IACPLostConnection
 export IACPShutdownConnection
 export UserStoreDocFileName
+export UserGetRecentDocFileName
 export UserCreateIconTextMoniker
 export UserEncryptPassword
 # the floating keyboard (genAppMisc.goc, genAppCommonIACP.goc)
@@ -303,6 +304,8 @@ export IACPUnbindToken
 export EMObjectManagerClass
 export EMTriggerClass
 export UserStopStandardSound
+export UserAddAutoExec
+export UserRemoveAutoExec
 export VisConvertCoordsToRatio
 export VisSetNotRealized
 export VisSendSpecBuild

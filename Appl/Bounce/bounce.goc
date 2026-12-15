@@ -1,0 +1,316 @@
+/***********************************************************************
+ *
+ *	Copyright (c) GeoWorks 1990 -- All Rights Reserved
+ *
+ * PROJECT:	PC/GEOS
+ * MODULE:	Bounce (Bouncing balls demo)
+ * FILE:	bounce.goc (bounce.asm in C)
+ *
+ * DESCRIPTION:
+ *	Bounce's process: the balls and the state saved with the
+ *	application.  The state is the same data as bounce.asm's
+ *	StartStateData to EndStateData, in C's layout (a state file of the
+ *	16-bit build is not read: Port32/ABI.md).
+ *
+ ***********************************************************************/
+@include "bounceInt.goh"
+@include "bounceObjs.goh"
+#include <string.h>
+
+/* a ball: its position and color */
+typedef struct {
+    Point	B_pos;
+    Color	B_color;
+} Ball;
+
+/* the application state data, saved to the application's state file */
+typedef struct {
+    byte	BS_onOffState;
+    word	BS_drawType;
+    sword	BS_xChange;
+    sword	BS_yChange;
+    Ball	BS_balls[NUM_BALLS];
+    Ball	BS_curBallValues;
+    word	BS_nextBall;		/* the index of the next ball
+					 * (the asm: its offset) */
+} BounceState;
+
+static BounceState bounce = {
+    FALSE, BDT_SQUARE, BALL_MOVE_X, BALL_MOVE_Y
+};
+
+static WindowHandle bounceWindow;		/* the window in the GenView */
+static Color backColor;			/* the background of the view */
+
+@classdecl BounceProcessClass, neverSaved;
+
+/* the circle ball: a region (bounds, then a row at a time) */
+static const word circleBall[] = {
+    0, 0, BALL_WIDTH, BALL_HEIGHT,		/* bounds */
+    (word) -1, EOREGREC,			/* from infinity to here */
+    0,  9, 15, EOREGREC,
+    1,  7, 17, EOREGREC,
+    2,  5, 19, EOREGREC,
+    3,  4, 20, EOREGREC,
+    4,  3, 21, EOREGREC,
+    6,  2, 22, EOREGREC,
+    8,  1, 23, EOREGREC,
+    15, 0, 24, EOREGREC,
+    17, 1, 23, EOREGREC,
+    19, 2, 22, EOREGREC,
+    20, 3, 21, EOREGREC,
+    21, 4, 20, EOREGREC,
+    22, 5, 19, EOREGREC,
+    23, 7, 17, EOREGREC,
+    24, 9, 15, EOREGREC,
+    EOREGREC
+};
+
+/***********************************************************************
+ *		BounceInitUIComponents
+ ***********************************************************************
+ * SYNOPSIS:	Initialize the UI components according to the current
+ *		state: the on/off and draw type selections and the
+ *		background color of the view.
+ ***********************************************************************/
+static void BounceInitUIComponents(void)
+{
+    dword color;
+
+    @call OnOffItemGroup::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+		bounce.BS_onOffState ? TRUE : FALSE, 0);
+    @call DrawTypeItemGroup::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+		bounce.BS_drawType, 0);
+    /* the background color of the view (assume indexed color) */
+    color = @call BounceView::MSG_GEN_VIEW_GET_COLOR();
+    backColor = (Color) (color & 0xff);
+}
+
+/***********************************************************************
+ *		MSG_GEN_PROCESS_OPEN_APPLICATION
+ ***********************************************************************
+ * SYNOPSIS:	Restore the state (if any), call the superclass, then set
+ *		up the UI from the state.
+ ***********************************************************************/
+@method BounceProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    if (extraState) {
+	memcpy(&bounce, MemLock(extraState), sizeof(bounce));
+	MemUnlock(extraState);
+    }
+    @callsuper();
+    BounceInitUIComponents();
+}
+
+/***********************************************************************
+ *		MSG_GEN_PROCESS_CLOSE_APPLICATION
+ ***********************************************************************
+ * SYNOPSIS:	Return the state in a block.
+ ***********************************************************************/
+@method BounceProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    MemHandle block;
+
+    block = MemAlloc(sizeof(bounce), HF_DYNAMIC | HF_SHARABLE, HAF_LOCK);
+    if (!block)
+	return 0;
+    memcpy(MemDeref(block), &bounce, sizeof(bounce));
+    MemUnlock(block);
+    return block;
+}
+
+/***********************************************************************
+ *		MSG_META_ATTACH
+ ***********************************************************************
+ * SYNOPSIS:	Get started through the UI; if on, begin bouncing.
+ ***********************************************************************/
+@method BounceProcessClass, MSG_META_ATTACH
+{
+    @callsuper();
+    if (bounce.BS_onOffState)
+	@send self::MSG_DO_NEXT();
+}
+
+/***********************************************************************
+ *		MSG_META_CONTENT_VIEW_WIN_CLOSED
+ ***********************************************************************
+ * SYNOPSIS:	The view's window is closing (the application exits or is
+ *		iconified): forget it if it is ours.
+ ***********************************************************************/
+@method BounceProcessClass, MSG_META_CONTENT_VIEW_WIN_CLOSED
+{
+    if (bounceWindow == viewWindow)
+	bounceWindow = 0;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_BOUNCE_SET_ON_OFF_STATE
+ ***********************************************************************
+ * SYNOPSIS:	The user changed the On/Off group; start the loop when
+ *		it is now on.
+ ***********************************************************************/
+@method BounceProcessClass, MSG_BOUNCE_SET_ON_OFF_STATE
+{
+    bounce.BS_onOffState = (byte) state;	/* the lower byte */
+    if (state & 0xff) {
+	bounce.BS_onOffState = 1;
+	@send self::MSG_DO_NEXT();
+    }
+}
+
+/***********************************************************************
+ *		MSG_BOUNCE_SET_DRAW_TYPE
+ ***********************************************************************
+ * SYNOPSIS:	Store the draw type and invalidate the window to draw
+ *		again.
+ ***********************************************************************/
+@method BounceProcessClass, MSG_BOUNCE_SET_DRAW_TYPE
+{
+    GStateHandle gstate;
+    Rectangle bounds;
+
+    bounce.BS_drawType = type;
+    if (!bounceWindow)
+	return;
+    gstate = GrCreateState(bounceWindow);
+    GrGetWinBounds(gstate, &bounds);
+    GrInvalRect(gstate, bounds.R_left, bounds.R_top, bounds.R_right,
+		bounds.R_bottom);
+    GrDestroyState(gstate);
+}
+
+/***********************************************************************
+ *		DrawBall / EraseBall
+ ***********************************************************************
+ * SYNOPSIS:	Draw the ball i in a color (its own, or the background's
+ *		to erase it) as a square or a circle.
+ ***********************************************************************/
+static void DrawBallColored(GStateHandle gstate, const Ball *ball,
+			    Color color)
+{
+    sword x = ball->B_pos.P_x, y = ball->B_pos.P_y;
+
+    GrSetAreaColor(gstate, CF_INDEX, color, 0, 0);
+    if (bounce.BS_drawType == BDT_CIRCLE)
+	GrDrawRegion(gstate, x, y, (const Region *) circleBall, 0, 0);
+    else
+	GrFillRect(gstate, x, y, x + BALL_WIDTH, y + BALL_HEIGHT);
+}
+
+static void DrawBall(GStateHandle gstate, const Ball *ball)
+{
+    DrawBallColored(gstate, ball, ball->B_color);
+}
+
+static void EraseBall(GStateHandle gstate, const Ball *ball)
+{
+    DrawBallColored(gstate, ball, BACKGROUND_COLOR);
+}
+
+/***********************************************************************
+ *		GetNextBallValues
+ ***********************************************************************
+ * SYNOPSIS:	The next position and color of the current ball: moving
+ *		by (xChange, yChange), turning around at the walls, the
+ *		next color but the background's.
+ ***********************************************************************/
+static void GetNextBallValues(GStateHandle gstate)
+{
+    Rectangle win;
+    sword maxX, maxY, x, y;
+    byte color;
+
+    GrGetWinBounds(gstate, &win);
+    maxX = win.R_right - BALL_WIDTH;	/* the maximum positions */
+    maxY = win.R_bottom - BALL_HEIGHT;
+
+    x = bounce.BS_curBallValues.B_pos.P_x + bounce.BS_xChange;
+    if (x < 0) {			/* hit the left wall */
+	x = 0;
+	bounce.BS_xChange = -bounce.BS_xChange;
+    } else if (x >= maxX) {		/* past the right edge */
+	x = maxX;
+	bounce.BS_xChange = -bounce.BS_xChange;
+    }
+    bounce.BS_curBallValues.B_pos.P_x = x;
+
+    y = bounce.BS_curBallValues.B_pos.P_y + bounce.BS_yChange;
+    if (y < 0) {			/* hit the top wall */
+	y = 0;
+	bounce.BS_yChange = -bounce.BS_yChange;
+    } else if (y >= maxY) {		/* past the bottom edge */
+	y = maxY;
+	bounce.BS_yChange = -bounce.BS_yChange;
+    }
+    bounce.BS_curBallValues.B_pos.P_y = y;
+
+    color = bounce.BS_curBallValues.B_color;
+    do {
+	color = (color + 1) & 15;
+    } while (color == backColor);	/* not the background's */
+    bounce.BS_curBallValues.B_color = color;
+}
+
+/***********************************************************************
+ *		NextBall
+ ***********************************************************************
+ * SYNOPSIS:	Erase the ball that is to be replaced, get the next
+ *		values and draw the ball with them.
+ ***********************************************************************/
+static void NextBall(GStateHandle gstate)
+{
+    Ball *ball = &bounce.BS_balls[bounce.BS_nextBall];
+
+    EraseBall(gstate, ball);
+    GetNextBallValues(gstate);
+    *ball = bounce.BS_curBallValues;
+    DrawBall(gstate, ball);
+    if (++bounce.BS_nextBall == NUM_BALLS)
+	bounce.BS_nextBall = 0;
+}
+
+/***********************************************************************
+ *		MSG_META_EXPOSED
+ ***********************************************************************
+ * SYNOPSIS:	The view's window appeared (or was opened from the
+ *		iconified state): remember it, continue bouncing if on,
+ *		and draw all the balls.
+ ***********************************************************************/
+@method BounceProcessClass, MSG_META_EXPOSED
+{
+    GStateHandle gstate;
+    word i;
+
+    if (!bounceWindow) {
+	bounceWindow = win;
+	if (bounce.BS_onOffState)
+	    @send self::MSG_DO_NEXT();
+    }
+    gstate = GrCreateState(bounceWindow);
+    GrBeginUpdate(gstate);
+    for (i = 0; i < NUM_BALLS; i++)
+	DrawBall(gstate, &bounce.BS_balls[i]);
+    GrEndUpdate(gstate);
+    GrDestroyState(gstate);
+}
+
+/***********************************************************************
+ *		MSG_DO_NEXT
+ ***********************************************************************
+ * SYNOPSIS:	The next ball; then, if on, ask for the next time.
+ ***********************************************************************/
+@method BounceProcessClass, MSG_DO_NEXT
+{
+    GStateHandle gstate;
+
+    if (!bounceWindow)
+	return;
+    gstate = GrCreateState(bounceWindow);
+    NextBall(gstate);
+    GrDestroyState(gstate);
+    /* this decides the CPU load: without it, Bounce takes all of it */
+    TimerSleep(1);
+    if (bounce.BS_onOffState)
+	@send self::MSG_DO_NEXT();
+}

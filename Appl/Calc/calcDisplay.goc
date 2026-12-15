@@ -1,0 +1,449 @@
+/***********************************************************************
+ * calcDisplay.goc -- the display of the Calculator (calcDisplay.asm)
+ * in C: a text object that holds a number, converts it from and to
+ * a 32.32 number for the engine, filters what is typed or pasted, and
+ * takes the keys of the buttons.
+ *
+ * The messages of the old text object that the assembly code handled
+ * are the ones of the text object of today: MSG_META_KBD_CHAR,
+ * MSG_META_CLIPBOARD_PASTE and, for the filters of the key and of the
+ * paste, MSG_VIS_TEXT_FILTER_VIA_REPLACE_PARAMS (one message for both:
+ * a replacement of one character is a key).  The display's instance
+ * can move when a chunk of its block grows (the engine's registers),
+ * so it is found again (CD) after a message to the engine.
+ ***********************************************************************/
+@include "calcInt.goh"
+@include "calcObjs.goh"
+#include <string.h>
+
+@classdecl CalcDisplayClass;
+
+#define CD(o)	((CalcDisplayInstance *) ObjDerefGen(o))
+#define VT(o)	((VisTextInstance *) ObjDerefVis(o))
+
+/* MSG_CD_KBD_CHAR sends its key to the text object by way of
+ * MSG_META_KBD_CHAR, without the shortcuts (and the reset count) */
+static Boolean directKey;
+
+/* CDCheckClearPending: the number of a result is replaced by the next
+ * key: the pending number goes onto the registers, the display is
+ * cleared */
+static void CheckClearPending(optr oself)
+{
+    optr engine;
+
+    if (!CD(oself)->CD_clearPending)
+	return;
+    engine = CD(oself)->CD_engine;
+    @call engine::MSG_CE_CLEARING();
+    CD(oself)->CD_resetCount = CD_RESET_START;
+    @call oself::MSG_CD_CLEAR();
+    CD(oself)->CD_resetCount = CD_RESET_START;
+}
+
+/* the keys of the displays and their triggers (the shortcut chunks of
+ * the .ui of the assembly code, whose trigger optrs became the numbers
+ * of the switch of a function) */
+static const CDShortcut InfixShortCuts[] = {
+    { CALC_KEY(CS_BSW, '+'), 0 },
+    { CALC_KEY(CS_BSW, '*'), 1 },
+    { CALC_KEY(CS_BSW, '/'), 2 },
+    { CALC_KEY(CS_BSW, '-'), 3 },
+    { CALC_KEY(CS_BSW, '='), 4 },
+    { CALC_KEY(CS_BSW, '('), 5 },
+    { CALC_KEY(CS_BSW, ')'), 6 },
+    { CALC_KEY(CS_CONTROL, VC_NUMPAD_PLUS), 0 },
+    { CALC_KEY(CS_CONTROL, VC_NUMPAD_MULT), 1 },
+    { CALC_KEY(CS_CONTROL, VC_NUMPAD_DIV), 2 },
+    { CALC_KEY(CS_CONTROL, VC_NUMPAD_MINUS), 3 },
+    { CALC_KEY(CS_CONTROL, VC_PRINTSCREEN), 1 },
+    { CALC_KEY(CS_BSW, '%'), 7 },
+    { CALC_KEY(CS_BSW, 'x'), 1 },
+    { CALC_KEY(CS_BSW, 'X'), 1 },
+    { CALC_KEY(CS_BSW, '0'), 8 },
+    { CALC_KEY(CS_BSW, '1'), 9 },
+    { CALC_KEY(CS_BSW, '2'), 10 },
+    { CALC_KEY(CS_BSW, '3'), 11 },
+    { CALC_KEY(CS_BSW, '4'), 12 },
+    { CALC_KEY(CS_BSW, '5'), 13 },
+    { CALC_KEY(CS_BSW, '6'), 14 },
+    { CALC_KEY(CS_BSW, '7'), 15 },
+    { CALC_KEY(CS_BSW, '8'), 16 },
+    { CALC_KEY(CS_BSW, '9'), 17 },
+    { CALC_KEY(CS_CONTROL, '0'), 8 },
+    { CALC_KEY(CS_CONTROL, '1'), 9 },
+    { CALC_KEY(CS_CONTROL, '2'), 10 },
+    { CALC_KEY(CS_CONTROL, '3'), 11 },
+    { CALC_KEY(CS_CONTROL, '4'), 12 },
+    { CALC_KEY(CS_CONTROL, '5'), 13 },
+    { CALC_KEY(CS_CONTROL, '6'), 14 },
+    { CALC_KEY(CS_CONTROL, '7'), 15 },
+    { CALC_KEY(CS_CONTROL, '8'), 16 },
+    { CALC_KEY(CS_CONTROL, '9'), 17 },
+    { CALC_KEY(CS_BSW, 'c'), 18 },
+    { CALC_KEY(CS_BSW, 'C'), 18 },
+    { CALC_KEY(CS_BSW, 's'), 19 },
+    { CALC_KEY(CS_BSW, 'S'), 19 },
+    { CALC_KEY(CS_BSW, 'r'), 20 },
+    { CALC_KEY(CS_BSW, 'R'), 20 },
+    { CALC_KEY(CS_BSW, 't'), 21 },
+    { CALC_KEY(CS_BSW, 'T'), 21 },
+    { CALC_KEY(CS_BSW, 'p'), 21 },
+    { CALC_KEY(CS_BSW, 'P'), 21 },
+    { CALC_KEY(CS_BSW, 'n'), 22 },
+    { CALC_KEY(CS_BSW, 'N'), 22 },
+    { CALC_KEY(CS_BSW, '.'), 23 },
+    { CALC_KEY(CS_CONTROL, '.'), 23 },
+};
+
+static optr InfixTrigger(word id)
+{
+    switch (id) {
+    case 0: return @InfixPlus;
+    case 1: return @InfixMult;
+    case 2: return @InfixDivide;
+    case 3: return @InfixMinus;
+    case 4: return @InfixEqual;
+    case 5: return @InfixOpenParen;
+    case 6: return @InfixCloseParen;
+    case 7: return @InfixPercent;
+    case 8: return @Infix0;
+    case 9: return @Infix1;
+    case 10: return @Infix2;
+    case 11: return @Infix3;
+    case 12: return @Infix4;
+    case 13: return @Infix5;
+    case 14: return @Infix6;
+    case 15: return @Infix7;
+    case 16: return @Infix8;
+    case 17: return @Infix9;
+    case 18: return @InfixCE;
+    case 19: return @InfixStore;
+    case 20: return @InfixRecall;
+    case 21: return @InfixStorePlus;
+    case 22: return @InfixChs;
+    case 23: return @InfixDot;
+    }
+    return 0;
+}
+
+static const CDShortcut RPNShortCuts[] = {
+    { CALC_KEY(CS_BSW, '+'), 0 },
+    { CALC_KEY(CS_BSW, '*'), 1 },
+    { CALC_KEY(CS_BSW, '/'), 2 },
+    { CALC_KEY(CS_BSW, '-'), 3 },
+    { CALC_KEY(CS_CONTROL, VC_NUMPAD_PLUS), 0 },
+    { CALC_KEY(CS_CONTROL, VC_NUMPAD_MULT), 1 },
+    { CALC_KEY(CS_CONTROL, VC_NUMPAD_DIV), 2 },
+    { CALC_KEY(CS_CONTROL, VC_NUMPAD_MINUS), 3 },
+    { CALC_KEY(CS_CONTROL, VC_PRINTSCREEN), 1 },
+    { CALC_KEY(CS_BSW, 'x'), 1 },
+    { CALC_KEY(CS_BSW, 'X'), 1 },
+    { CALC_KEY(CS_BSW, '0'), 4 },
+    { CALC_KEY(CS_BSW, '1'), 5 },
+    { CALC_KEY(CS_BSW, '2'), 6 },
+    { CALC_KEY(CS_BSW, '3'), 7 },
+    { CALC_KEY(CS_BSW, '4'), 8 },
+    { CALC_KEY(CS_BSW, '5'), 9 },
+    { CALC_KEY(CS_BSW, '6'), 10 },
+    { CALC_KEY(CS_BSW, '7'), 11 },
+    { CALC_KEY(CS_BSW, '8'), 12 },
+    { CALC_KEY(CS_BSW, '9'), 13 },
+    { CALC_KEY(CS_CONTROL, '0'), 4 },
+    { CALC_KEY(CS_CONTROL, '1'), 5 },
+    { CALC_KEY(CS_CONTROL, '2'), 6 },
+    { CALC_KEY(CS_CONTROL, '3'), 7 },
+    { CALC_KEY(CS_CONTROL, '4'), 8 },
+    { CALC_KEY(CS_CONTROL, '5'), 9 },
+    { CALC_KEY(CS_CONTROL, '6'), 10 },
+    { CALC_KEY(CS_CONTROL, '7'), 11 },
+    { CALC_KEY(CS_CONTROL, '8'), 12 },
+    { CALC_KEY(CS_CONTROL, '9'), 13 },
+    { CALC_KEY(CS_BSW, 'c'), 14 },
+    { CALC_KEY(CS_BSW, 'C'), 14 },
+    { CALC_KEY(CS_BSW, 's'), 15 },
+    { CALC_KEY(CS_BSW, 'S'), 15 },
+    { CALC_KEY(CS_BSW, 'r'), 16 },
+    { CALC_KEY(CS_BSW, 'R'), 16 },
+    { CALC_KEY(CS_BSW, 't'), 17 },
+    { CALC_KEY(CS_BSW, 'T'), 17 },
+    { CALC_KEY(CS_BSW, 'p'), 17 },
+    { CALC_KEY(CS_BSW, 'P'), 17 },
+    { CALC_KEY(CS_BSW, 'n'), 18 },
+    { CALC_KEY(CS_BSW, 'N'), 18 },
+    { CALC_KEY(CS_BSW, '.'), 19 },
+    { CALC_KEY(CS_CONTROL, '.'), 19 },
+};
+
+static optr RPNTrigger(word id)
+{
+    switch (id) {
+    case 0: return @RPNPlus;
+    case 1: return @RPNMult;
+    case 2: return @RPNDivide;
+    case 3: return @RPNMinus;
+    case 4: return @RPN0;
+    case 5: return @RPN1;
+    case 6: return @RPN2;
+    case 7: return @RPN3;
+    case 8: return @RPN4;
+    case 9: return @RPN5;
+    case 10: return @RPN6;
+    case 11: return @RPN7;
+    case 12: return @RPN8;
+    case 13: return @RPN9;
+    case 14: return @RPNCE;
+    case 15: return @RPNStore;
+    case 16: return @RPNRecall;
+    case 17: return @RPNStorePlus;
+    case 18: return @RPNChs;
+    case 19: return @RPNDot;
+    }
+    return 0;
+}
+
+/* CalcDisplayScanShortcuts: a key of the table of the display presses
+ * its trigger; TRUE: it was one */
+static Boolean ScanShortcuts(optr oself, word character, word flags)
+{
+    const CDShortcut *s;
+    word n;
+
+    switch (CD(oself)->CD_shortcuts) {
+    case CD_SHORTCUTS_INFIX:
+	s = InfixShortCuts;
+	n = sizeof(InfixShortCuts) / sizeof(CDShortcut);
+	break;
+    case CD_SHORTCUTS_RPN:
+	s = RPNShortCuts;
+	n = sizeof(RPNShortCuts) / sizeof(CDShortcut);
+	break;
+    default:
+	return FALSE;
+    }
+    for (; n; n--, s++) {
+	if (s->CDS_char == character) {
+	    if (!(flags & CF_RELEASE)) {
+		optr trigger = CD(oself)->CD_shortcuts == CD_SHORTCUTS_INFIX ?
+		    InfixTrigger(s->CDS_trigger) : RPNTrigger(s->CDS_trigger);
+
+		@call trigger::MSG_GEN_ACTIVATE();
+	    }
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		MSG_CD_KBD_CHAR, MSG_META_KBD_CHAR
+ ***********************************************************************/
+@method CalcDisplayClass, MSG_CD_KBD_CHAR
+{
+    if (!(flags & CF_RELEASE))
+	CheckClearPending(oself);
+    if (character == ((CS_BSW << 8) | '.'))
+	character = (character & 0xff00) | (byte) decimalPoint;
+    directKey = TRUE;
+    @call oself::MSG_META_KBD_CHAR(character, flags, state);
+}
+
+@method CalcDisplayClass, MSG_META_KBD_CHAR
+{
+    if (directKey) {
+	directKey = FALSE;
+	@callsuper();
+	return;
+    }
+    if (ScanShortcuts(oself, character, flags))
+	return;
+    if ((character >> 8) != CS_UI_FUNCS)
+	CD(oself)->CD_resetCount = CD_RESET_START;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_VIS_TEXT_FILTER_VIA_REPLACE_PARAMS
+ ***********************************************************************
+ * What is typed or pasted: the digits and one decimal character, a '-'
+ * only as the first character (a pasted one; the key is the +/- button),
+ * and not longer than the display holds.  TRUE: refused.
+ ***********************************************************************/
+/* CDCheckMaxLength: the text with n more characters and without the
+ * selection is too long (it counts a place for the '-' if there is
+ * none) */
+static Boolean TooLong(const char *text, dword selLen, word n, word maxLength)
+{
+    dword length = strlen(text);
+
+    length = length - selLen + n;
+    if (text[0] != '-')
+	length++;
+    return maxLength < length;
+}
+
+/* an existing decimal character is only allowed in the selection */
+static Boolean DecimalRefused(const char *text, dword start, dword end)
+{
+    const char *d = strchr(text, decimalPoint);
+
+    return d && ((dword) (d - text) < start || (dword) (d - text) >= end);
+}
+
+@method CalcDisplayClass, MSG_VIS_TEXT_FILTER_VIA_REPLACE_PARAMS
+{
+    const char *text, *s;
+    dword start = params->VTRP_range.VTR_start;
+    dword end = params->VTRP_range.VTR_end;
+    dword n = params->VTRP_insCount, length, i;
+    word maxLength = VT(oself)->VTI_maxLength;
+    Boolean seenDecimal = FALSE;
+
+    if (!n || params->VTRP_textReference.TR_type != TRT_POINTER)
+	return FALSE;
+    s = params->VTRP_textReference.TR_ref.TRU_pointer.TRP_pointer;
+    text = LMemDerefHandles(OptrToHandle(oself), VT(oself)->VTI_text);
+    length = strlen(text);
+    if (end > length)
+	end = length;
+    if (start > end)
+	start = end;
+
+    if (n == 1) {
+	/* a key */
+	char c = s[0];
+
+	if (c == '-')
+	    return TRUE;
+	if ((byte) c < ' ')
+	    return FALSE;
+	if (TooLong(text, end - start, 1, maxLength))
+	    return TRUE;
+	/* (not before the sign) */
+	if (start == 0 && end == 0 && text[0] == '-')
+	    return TRUE;
+	if (c == decimalPoint && DecimalRefused(text, start, end))
+	    return TRUE;
+	return FALSE;
+    }
+
+    /* a paste */
+    if (TooLong(text, end - start, (word) n, maxLength))
+	return TRUE;
+    i = 0;
+    if (s[0] == '-') {
+	if (start != 0)
+	    return TRUE;
+	if (text[0] == '-' && end < 1)
+	    return TRUE;
+	i = 1;
+    }
+    for (; i < n; i++) {
+	char c = s[i];
+
+	if (c >= '0' && c <= '9')
+	    continue;
+	if (c >= '0' || c != decimalPoint || seenDecimal)
+	    return TRUE;
+	seenDecimal = TRUE;
+	if (DecimalRefused(text, start, end))
+	    return TRUE;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		MSG_CD_CLEAR_PENDING, MSG_CD_CLEAR
+ ***********************************************************************/
+@method CalcDisplayClass, MSG_CD_CLEAR_PENDING
+{
+    pself->CD_clearPending = TRUE;
+    pself->CD_resetCount = CD_RESET_START;
+}
+
+/* the C/CE key: the display; the second press in a row the engine too */
+@method CalcDisplayClass, MSG_CD_CLEAR
+{
+    optr engine = pself->CD_engine;
+
+    pself->CD_clearPending = FALSE;
+    if (--pself->CD_resetCount == 0) {
+	pself->CD_resetCount = CD_RESET_START;
+	@call engine::MSG_CE_RESET();
+    }
+    @call oself::MSG_VIS_TEXT_DELETE_ALL();
+}
+
+/***********************************************************************
+ *		MSG_CD_READ, MSG_CD_WRITE
+ ***********************************************************************/
+@method CalcDisplayClass, MSG_CD_READ
+{
+    char text[64];
+    word length;
+
+    if (setClearPending) {
+	pself->CD_clearPending = TRUE;
+	pself->CD_resetCount = CD_RESET_START;
+    }
+    length = @call oself::MSG_VIS_TEXT_GET_ALL_PTR(text);
+    text[length < sizeof(text) ? length : sizeof(text) - 1] = '\0';
+    /* (an overflow, or only a sign, is no number) */
+    return !CalcAToF(decimalPoint, text, value);
+}
+
+@method CalcDisplayClass, MSG_CD_WRITE
+{
+    char text[MAX_NUM_LENGTH + 10];
+
+    CalcFToA(decimalPoint, pself->CD_precision, value, text);
+    @call oself::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+}
+
+@method CalcDisplayClass, MSG_CD_SET_PRECISION
+{
+    pself->CD_precision = precision;
+    pself->CD_resetCount = CD_RESET_START;
+}
+
+/***********************************************************************
+ *		MSG_CD_CHANGE_SIGN
+ ***********************************************************************
+ * The +/- key: a '-' put before the number or taken off, except for an
+ * empty display, "Error" and a lone "0".
+ ***********************************************************************/
+@method CalcDisplayClass, MSG_CD_CHANGE_SIGN
+{
+    static const char minusSign[] = "-";
+    char text[64];
+    word length;
+    VisTextReplaceParameters params;
+
+    length = @call oself::MSG_VIS_TEXT_GET_ALL_PTR(text);
+    if (length == 0 || length >= sizeof(text))
+	return;
+    text[length] = '\0';
+    if (text[0] == 'E')
+	return;
+    if (text[0] == '0' && length == 1)
+	return;
+    memset(&params, 0, sizeof(params));
+    params.VTRP_textReference.TR_type = TRT_POINTER;
+    params.VTRP_textReference.TR_ref.TRU_pointer.TRP_pointer = (void *) minusSign;
+    if (text[0] == '-') {
+	/* the sign is replaced by nothing */
+	params.VTRP_range.VTR_end = 1;
+    } else {
+	params.VTRP_insCount = 1;
+    }
+    @call oself::MSG_VIS_TEXT_REPLACE_TEXT(&params);
+}
+
+/***********************************************************************
+ *		MSG_META_CLIPBOARD_PASTE
+ ***********************************************************************/
+@method CalcDisplayClass, MSG_META_CLIPBOARD_PASTE
+{
+    CheckClearPending(oself);
+    @callsuper();
+}

@@ -12,6 +12,12 @@
 
 #include "gpscan.h"
 
+#if defined(__unix__) || defined(__APPLE__)
+#include <dirent.h>
+#include <strings.h>
+#define GP_CASE_SEARCH 1
+#endif
+
 #if defined(__unix__) || defined(__APPLE__) || defined(__DJGPP__)
 #include <unistd.h>
 #else
@@ -298,6 +304,36 @@ FileExists(const char *path)
     return 1;
 }
 
+#ifdef GP_CASE_SEARCH
+/*
+ * The file in a directory whose name is NAME up to the case (the sources
+ * of DOS have upper case file names and include lower case ones): its
+ * path, or NULL.
+ */
+static char *
+FindCaseInsensitive(const char *dir, const char *name)
+{
+    DIR		    *d = opendir(dir);
+    struct dirent   *e;
+    char	    *p = NULL;
+
+    if (d == NULL) {
+	return NULL;
+    }
+    while (p == NULL && (e = readdir(d)) != NULL) {
+	if (strcasecmp(e->d_name, name) == 0) {
+	    size_t n = strlen(dir);
+
+	    p = (char *) GpAlloc(n + strlen(e->d_name) + 2);
+	    sprintf(p, "%s%s%s", dir, n > 0 && IsSep(dir[n - 1]) ? "" : "/",
+		    e->d_name);
+	}
+    }
+    closedir(d);
+    return p;
+}
+#endif
+
 /*
  * A file a goc file includes with @include "...", if it is beside the
  * goc file or in one of the two directories above (the art .goh files
@@ -320,6 +356,13 @@ LocalInclude(const char *path, const char *name)
 	    return p;
 	}
 	free(p);
+#ifdef GP_CASE_SEARCH
+	p = FindCaseInsensitive(dir, name);
+	if (p != NULL) {
+	    free(dir);
+	    return p;
+	}
+#endif
 	/* one up */
 	while (n > 0 && !IsSep(dir[n - 1])) {
 	    n--;
@@ -362,6 +405,7 @@ static void
 GocStarts(const char *path, GpStarts *starts, GpList *seen)
 {
     char    *text, *p, *out;
+    int     skip;
 
     if (GpListFind(seen, path) >= 0) {
 	return;
@@ -382,20 +426,44 @@ GocStarts(const char *path, GpStarts *starts, GpList *seen)
     }
     *out = '\0';
     /* the lines that begin with @include "file" or @start name */
+    skip = 0;
     for (p = text; *p != '\0'; ) {
 	char *q = p;
 
 	while (isspace((unsigned char) *q)) {
 	    q++;
 	}
-	if (strncmp(q, "@include", 8) == 0 &&
+	/* (@if 0 ... @endif: not compiled, its resources are none) */
+	if (strncmp(q, "@if", 3) == 0) {
+	    if (skip) {
+		skip++;
+	    } else if (strncmp(q, "@if", 3) == 0 && q[3] != 'd' &&
+		       q[3] != 'n') {
+		char *z = q + 3;
+
+		while (*z == ' ' || *z == '\t') {
+		    z++;
+		}
+		if (*z == '0' && !IsWord((unsigned char) z[1])) {
+		    skip = 1;
+		}
+	    }
+	} else if (skip && strncmp(q, "@endif", 6) == 0) {
+	    skip--;
+	} else if (skip == 1 && strncmp(q, "@else", 5) == 0) {
+	    skip = 0;
+	} else if (skip) {
+	    /* nothing */
+	} else	if (strncmp(q, "@include", 8) == 0 &&
 	    isspace((unsigned char) q[8])) {
 	    q += 8;
 	    while (isspace((unsigned char) *q)) {
 		q++;
 	    }
-	    if (*q == '"') {
-		char *e = strchr(q + 1, '"');
+	    if (*q == '"' || *q == '<') {
+		/* (<...> too: a file beside the goc file or above it is the
+		 * program's own, whatever the brackets) */
+		char *e = strchr(q + 1, *q == '"' ? '"' : '>');
 
 		if (e != NULL && e > q + 1) {
 		    char *name = GpStrNDup(q + 1, e - q - 1);

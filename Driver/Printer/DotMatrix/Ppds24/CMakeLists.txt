@@ -19,3 +19,4 @@ geos_dotmatrix_driver(ppds24 GP ppds2432.gp REV ppds24.rev
     Graphics/Rotate/rotate2pass24.c
     printcomIBMPPDS24Styles.c
   SOURCES ppds24ControlCodes.c)
+add_subdirectory(Zoomer)

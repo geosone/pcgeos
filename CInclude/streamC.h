@@ -175,6 +175,25 @@ typedef	ByteFlags StreamNotifyType;
 /*
  * DriverPassParams is used to pass arguments into DriverCallEntryPoint.
  */
+#ifdef GEOS_PORT32
+/* Port32: the registers are the DriverRegs' (geosdriver.h): the ds:si and
+ * es:di pairs are pointers, a far pointer in two other registers is farPtr */
+typedef struct
+{
+	dword	ax, bx, cx, dx, si, bp;
+	void	*dsSi;
+	void	*esDi;
+	void	*farPtr;
+} DriverPassParams;
+
+typedef struct
+{
+	word	ax, bx, cx, dx, si, di, bp;
+	void	*dsSi;
+	void	*esDi;
+	CPUFlags	flags;
+} DriverReturnParams;
+#else
 typedef	struct
 {
 	word	ax;
@@ -203,6 +222,7 @@ typedef	struct
 	word	es;
 	CPUFlags	flags;
 } DriverReturnParams;
+#endif
 
 
 /*%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%

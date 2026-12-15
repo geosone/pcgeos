@@ -37,9 +37,10 @@
 
 extern const unsigned char stream_geode[], serial_geode[];
 extern const unsigned long stream_geode_size, serial_geode_size;
-extern const unsigned char msser_geode[], logiser_geode[], msys_geode[];
+extern const unsigned char msser_geode[], logiser_geode[], msys_geode[],
+    gazelle_geode[], scripen_geode[];
 extern const unsigned long msser_geode_size, logiser_geode_size,
-    msys_geode_size;
+    msys_geode_size, gazelle_geode_size, scripen_geode_size;
 
 static int fails;
 #define CHECK(c) \
@@ -221,6 +222,8 @@ int main(int argc, char **argv)
     Put("SYSTEM/MOUSE/msser.geo", msser_geode, msser_geode_size);
     Put("SYSTEM/MOUSE/logiser.geo", logiser_geode, logiser_geode_size);
     Put("SYSTEM/MOUSE/msys.geo", msys_geode, msys_geode_size);
+    Put("SYSTEM/MOUSE/gazelle.geo", gazelle_geode, gazelle_geode_size);
+    Put("SYSTEM/MOUSE/scripen.geo", scripen_geode, scripen_geode_size);
     Put("geos.ini", ini, strlen(ini));
     CHECK(KernelBoot(top, "", &e) == 0 && e == GLE_OK);
     q = GeodeAllocQueue();
@@ -314,6 +317,60 @@ int main(int argc, char **argv)
 	Send(p, sizeof(p));
 	CHECK(None());
     }
+
+    /* gazelle: 5-byte packets, sync+near+tip, X lo/hi, Y lo/hi of 7 bits;
+     * the pad is rotated and calibrated by the defaults of geos.ini
+     * (offsets 672, 752; scales 7.125, 7.4) */
+    (void) Received(buf, sizeof(buf));
+    drv = Load("gazelle.geo", &present);
+    if (!drv)
+	return 1;
+    CHECK(present == DP_PRESENT);
+    CHECK(((MouseDriverInfo *) dis)->MDI_numButtons == 2);
+    {
+	static const byte p1[] = { 0x01, 0xc1, 0x62, 0x08, 0x69, 0x0a };
+	static const byte p2[] = { 0xc0, 0x62, 0x08, 0x69, 0x0a };
+	Send(p1, sizeof(p1));		/* a byte out of step, then the pen
+					 * down at digitizer (1122, 1385) */
+	CHECK(Motion(155, 269));
+	CHECK(Btn(0, TRUE));
+	Send(p2, sizeof(p2));		/* near, no tip: the pen up */
+	CHECK(Btn(0, FALSE));
+    }
+    GeodeFreeDriver(drv);
+
+    /* scripen: "LF xxxxx , yyyyy , b" in ASCII; y scaled by 0.616; the
+     * digitizer set up with its commands, the rate with "R1=n" */
+    (void) Received(buf, sizeof(buf));
+    drv = Load("scripen.geo", &present);
+    if (!drv)
+	return 1;
+    CHECK(present == DP_PRESENT);
+    CHECK(((MouseDriverInfo *) dis)->MDI_numButtons == 1);
+    {
+	char junk[200];
+
+	(void) Received((byte *) junk, sizeof(junk));	/* initBlock */
+    }
+    {
+	static const byte p1[] = "xx\n00123,00456,1";
+	static const byte p2[] = "\n00123,00456,0";
+	static const byte p3[] = "\n00123,00456,0\n00x";
+	Send(p1, sizeof(p1) - 1);
+	CHECK(Motion(123, 280));
+	CHECK(Btn(0, TRUE));
+	Send(p2, sizeof(p2) - 1);
+	CHECK(Btn(0, FALSE));
+	Send(p3, sizeof(p3) - 1);	/* up again: nothing; a bad digit */
+	CHECK(None());
+    }
+    memset(&r, 0, sizeof(r));
+    CHECK(!DriverCall(dis, DR_MOUSE_GET_RATES, &r) && r.DR_cx == 8);
+    memset(&r, 0, sizeof(r));
+    r.DR_cx = 60;
+    CHECK(!DriverCall(dis, DR_MOUSE_SET_RATE, &r) && r.DR_cx == 75);
+    CHECK(Received(buf, 6) == 6 && memcmp(buf, "R1=5\r\n", 6) == 0);
+    GeodeFreeDriver(drv);
 
     printf("%s\n", fails ? "FAILED" : "ok");
     return fails != 0;

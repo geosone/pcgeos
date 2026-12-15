@@ -26,7 +26,9 @@
 #include "sprm.h"
 #include "warnings.h"
 
+#ifndef GEOS_PORT32
 #pragma warn -pia
+#endif
 
 static Boolean _Read(StgStream s, void *p, word c)
 {
@@ -254,7 +256,7 @@ Boolean StyleExpand(ushort istd, ushort istdBase, ushort sgc)
             if (bBase && cbb)
             {
                 // Read a sprm from the base style.
-                sobase = WORD_TO_SPRM(*(((word *)pBase)++));
+                sobase = WORD_TO_SPRM(*(((word *)(pBase += sizeof(word))) - 1));
                 cbBase = SprmGetCount(SPRM_TO_WORD(sobase));
                 if (!cbBase)
                 {
@@ -278,7 +280,7 @@ Boolean StyleExpand(ushort istd, ushort istdBase, ushort sgc)
             if (!cbb || (cbb && cbGrpprl && sodoc.ispmd <= sobase.ispmd))
             {
                 // Copy sprm from the UPX.
-                *(((word *)pNew)++) = SPRM_TO_WORD(sodoc);
+                *(((word *)(pNew += sizeof(word))) - 1) = SPRM_TO_WORD(sodoc);
                 if (sodoc.spra == SPRA_VAR)
                 {
                     *(pNew++) = cbDoc;
@@ -300,7 +302,7 @@ Boolean StyleExpand(ushort istd, ushort istdBase, ushort sgc)
             else if (!cbGrpprl || (cbb && cbGrpprl && sodoc.ispmd >= sobase.ispmd))
             {
                 // Copy sprm from the base.
-                *(((word *)pNew)++) = SPRM_TO_WORD(sobase);
+                *(((word *)(pNew += sizeof(word))) - 1) = SPRM_TO_WORD(sobase);
                 if (sobase.spra == SPRA_VAR)
                 {
                     *(pNew++) = cbBase;

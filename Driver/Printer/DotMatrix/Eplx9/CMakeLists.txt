@@ -16,3 +16,4 @@ geos_dotmatrix_driver(eplx9 GP eplx932.gp REV eplx9.rev
     Text/textLoadEpsonSymbolSet.c
     printcomEpsonStyles.c
   SOURCES eplx9ControlCodes.c)
+add_subdirectory(Zoomer)

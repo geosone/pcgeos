@@ -91,3 +91,19 @@ export	fscanf	as _fscanf
 # incminor: the second skip of ansic.gp is the DBCS one
 skip 19
 skip 21
+
+# incminor: ctype.h (the 16-bit C compilers linked their own table; a
+# geode of the port imports these like any other routine)
+export	isalnum
+export	isalpha
+export	iscntrl
+export	isdigit
+export	isgraph
+export	islower
+export	isprint
+export	ispunct
+export	isspace
+export	isupper
+export	isxdigit
+export	toupper
+export	tolower

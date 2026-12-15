@@ -14,7 +14,9 @@
 #define _Z_UTIL_H
 
 #include "zlib.h"
+#ifndef GEOS_PORT32
 #include <resource.h>
+#endif
 
 #ifdef STDC
 #  include <stddef.h>
@@ -225,16 +227,30 @@ typedef void   (*pcfm_free_func)
 voidpf zcalloc OF((voidpf opaque, unsigned items, unsigned size));
 void   zcfree  OF((voidpf opaque, voidpf ptr));
 
+#ifdef GEOS_PORT32
+/* Port32: the functions are called as they are (the 16-bit build goes through
+   ProcCallFixedOrMovable, as they may be in movable resources) */
+#define ZALLOC(strm, items, size) \
+  (*((strm)->zalloc))((strm)->opaque, (items), (size))
+#define ZFREE(strm, addr) \
+  (*((strm)->zfree))((strm)->opaque, (voidpf)(addr))
+#else
 #define ZALLOC(strm, items, size) \
   ((pcfm_alloc_func)ProcCallFixedOrMovable_cdecl)((strm)->zalloc, (strm)->opaque, (items), (size))
 #define ZFREE(strm, addr) \
   ((pcfm_free_func)ProcCallFixedOrMovable_cdecl)((strm)->zfree, (strm)->opaque, (voidpf)(addr))
+#endif
 #define TRY_FREE(s, p) {if (p) ZFREE(s, p);}
 
 typedef uLong ZEXPORT (*pcfm_check_func)
   OF((uLong check, const Bytef *buf, uInt len, voidpf));
 
+#ifdef GEOS_PORT32
+#define CHECK(_s, _c, _q, _n) \
+  ((_s)->checkfn)(_c, _q, _n)
+#else
 #define CHECK(_s, _c, _q, _n) \
   ((pcfm_check_func)ProcCallFixedOrMovable_pascal)(_c, _q, _n, (_s)->checkfn)
+#endif
 
 #endif /* _Z_UTIL_H */

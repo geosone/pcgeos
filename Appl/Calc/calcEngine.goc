@@ -1,0 +1,437 @@
+/***********************************************************************
+ * calcEngine.goc -- the engine of the Calculator (calcEngine.asm) in C:
+ * the stack of registers (32.32 numbers in a chunk), the operator stack
+ * of the infix mode, and the operations on the display's number.
+ *
+ * A carry flag that the assembly returned or took is a Boolean: for
+ * the operations (MSG_CE_ADD ...) TRUE is an overflow, for MSG_CE_ENTER
+ * TRUE is "the display held a number".  The engine's chunk can move
+ * when a register chunk grows, so it is found again (CE) after a call.
+ ***********************************************************************/
+@include "calcInt.goh"
+
+@classdecl CalcEngineClass;
+
+#define CE(o)	((CalcEngineInstance *) ObjDeref((o), 0))
+
+/* the operators' precedences, by CALC_OP_x / 2 */
+static const word precTable[8] = { 3, 3, 2, 2, 0, 0, 1, 4 };
+
+static const char overflowString[] = "Error";
+
+/* CalcEngineExpandIfNecessary: the chunk at least this big */
+static void ExpandIfNecessary(optr o, ChunkHandle chunk, word size)
+{
+    MemHandle mh = OptrToHandle(o);
+
+    if (LMemGetChunkSizeHandles(mh, chunk) < size) {
+	LMemReAllocHandles(mh, chunk, size);
+	ObjMarkDirtyHandles(mh, chunk);
+    }
+}
+
+/* the register at this offset of the chunk */
+static DDFixed *RegAt(optr o, word offset)
+{
+    return (DDFixed *) ((byte *) LMemDerefHandles(OptrToHandle(o),
+						  CE(o)->CE_registers) +
+			offset);
+}
+
+/* CalcEnginePush: a register more */
+static void Push(optr o, const DDFixed *value)
+{
+    word top = CE(o)->CE_regTop + sizeof(DDFixed);
+
+    CE(o)->CE_regTop = top;
+    ExpandIfNecessary(o, CE(o)->CE_registers, top);
+    *RegAt(o, top - sizeof(DDFixed)) = *value;
+}
+
+/* CalcEngineError */
+static void Error(optr o)
+{
+    optr display = CE(o)->CE_display;
+
+    @call display::MSG_VIS_TEXT_REPLACE_ALL_PTR(overflowString,
+						sizeof(overflowString) - 1);
+}
+
+/* CalcEngineDisplayDSBX: a number on the display */
+static void DisplayNumber(optr o, const DDFixed *value)
+{
+    DDFixed v = *value;
+    optr display = CE(o)->CE_display;
+
+    @call display::MSG_CD_WRITE(&v);
+}
+
+/* CalcEngineDisplayX: the top register on the display, or with
+ * overflow "Error" and both stacks empty; TRUE: overflow */
+static Boolean DisplayX(optr o, Boolean overflow)
+{
+    DDFixed top;
+
+    if (overflow) {
+	CE(o)->CE_opTop = 0;
+	CE(o)->CE_regTop = 0;
+	Error(o);
+	return TRUE;
+    }
+    top = *RegAt(o, CE(o)->CE_regTop - sizeof(DDFixed));
+    DisplayNumber(o, &top);
+    return FALSE;
+}
+
+/* CalcEngineFetch: the display's number; TRUE: it was one */
+static Boolean Fetch(optr o, word setClearPending, DDFixed *value)
+{
+    optr display = CE(o)->CE_display;
+
+    return @call display::MSG_CD_READ(setClearPending, value);
+}
+
+/* the operation of a message (the table of CalcEngineMethods) */
+static Boolean DoOperation(optr o, word msg)
+{
+    switch (msg) {
+    case MSG_CE_DIVIDE:
+	return @call o::MSG_CE_DIVIDE();
+    case MSG_CE_MULTIPLY:
+	return @call o::MSG_CE_MULTIPLY();
+    case MSG_CE_SUBTRACT:
+	return @call o::MSG_CE_SUBTRACT();
+    case MSG_CE_ADD:
+	return @call o::MSG_CE_ADD();
+    }
+    /* (MSG_DUMMY: nothing, no overflow) */
+    return FALSE;
+}
+
+/* CalcEnginePrepareBinary: the top register is taken off and kept as
+ * the last operand; TRUE: there were two registers.  *second is it,
+ * the first one stays in place, at *offset. */
+static Boolean PrepareBinary(optr o, word opcode, DDFixed *second,
+			     word *offset)
+{
+    word top = CE(o)->CE_regTop;
+
+    CE(o)->CE_lastOpcode = opcode;
+    if (top <= sizeof(DDFixed))
+	return FALSE;
+    top -= sizeof(DDFixed);
+    CE(o)->CE_regTop = top;
+    *second = *RegAt(o, top);
+    CE(o)->CE_lastOperand = *second;
+    *offset = top - sizeof(DDFixed);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		MSG_CE_INFIX_OP
+ ***********************************************************************
+ * The operator of the infix mode: the display's number goes onto the
+ * registers (unless an operator was entered just before, which is
+ * replaced), the operators of a precedence not lower are done, then
+ * the operator waits on the operator stack.
+ ***********************************************************************/
+@method CalcEngineClass, MSG_CE_INFIX_OP
+{
+    word prec = precTable[op / 2], *stack, top;
+    sword di;
+    MemHandle mh = OptrToHandle(oself);
+    Boolean replaced = FALSE;
+
+    if (CE(oself)->CE_flags & CEF_REPLACE_OP) {
+	stack = LMemDerefHandles(mh, CE(oself)->CE_opStack);
+	top = *(word *) ((byte *) stack + CE(oself)->CE_opTop);
+	if (top != CALC_OP_OPEN && top != CALC_OP_START) {
+	    CE(oself)->CE_opTop -= 2;
+	    replaced = TRUE;
+	}
+    }
+    if (!replaced) {
+	/* the number onto the registers (not a number: "Error") */
+	if (!@call oself::MSG_CE_ENTER())
+	    return DisplayX(oself, TRUE);
+    }
+    di = CE(oself)->CE_opTop;
+    for (;;) {
+	stack = LMemDerefHandles(mh, CE(oself)->CE_opStack);
+	top = *(word *) ((byte *) stack + di);
+	if ((sword) prec > (sword) precTable[top / 2])
+	    break;
+	if (DoOperation(oself, top == CALC_OP_DIVIDE ? MSG_CE_DIVIDE :
+			       top == CALC_OP_MULTIPLY ? MSG_CE_MULTIPLY :
+			       top == CALC_OP_SUBTRACT ? MSG_CE_SUBTRACT :
+			       top == CALC_OP_ADD ? MSG_CE_ADD : 0))
+	    return DisplayX(oself, TRUE);
+	di -= 2;
+	if (di < 0)
+	    break;
+    }
+    if (op == CALC_OP_CLOSE) {
+	/* the open parenthesis is taken off with the operators above it */
+	stack = LMemDerefHandles(mh, CE(oself)->CE_opStack);
+	if (di >= 0 && *(word *) ((byte *) stack + di) == CALC_OP_OPEN)
+	    di -= 2;
+	CE(oself)->CE_opTop = di;
+	goto displayAndPop;
+    }
+    if (op == CALC_OP_PERCENT) {
+	/* x% is x / 100 */
+	DDFixed hundred;
+	Boolean overflow;
+
+	hundred.DDF_frac = 0;
+	hundred.DDF_int = 100;
+	Push(oself, &hundred);
+	overflow = @call oself::MSG_CE_DIVIDE();
+	if (DisplayX(oself, overflow))
+	    return TRUE;
+	CE(oself)->CE_regTop -= sizeof(DDFixed);
+	return FALSE;
+    }
+    /* the operator waits, to be replaced by the next if no number comes */
+    di += 2;
+    CE(oself)->CE_flags |= CEF_REPLACE_OP;
+    CE(oself)->CE_opTop = di;
+    ExpandIfNecessary(oself, CE(oself)->CE_opStack, di + 2);
+    stack = LMemDerefHandles(mh, CE(oself)->CE_opStack);
+    *(word *) ((byte *) stack + di) = op;
+    return DisplayX(oself, FALSE);
+
+displayAndPop:
+    if (DisplayX(oself, FALSE))
+	return TRUE;
+    CE(oself)->CE_regTop -= sizeof(DDFixed);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		MSG_CE_OPEN_PAREN
+ ***********************************************************************/
+@method CalcEngineClass, MSG_CE_OPEN_PAREN
+{
+    word top;
+    word *stack;
+
+    CE(oself)->CE_flags &= ~CEF_REPLACE_OP;
+    top = CE(oself)->CE_opTop + 2;
+    CE(oself)->CE_opTop = top;
+    ExpandIfNecessary(oself, CE(oself)->CE_opStack, top + 2);
+    stack = LMemDerefHandles(OptrToHandle(oself), CE(oself)->CE_opStack);
+    *(word *) ((byte *) stack + top) = CALC_OP_OPEN;
+}
+
+/***********************************************************************
+ *		MSG_CE_FINISH_INFIX
+ ***********************************************************************
+ * The "=" key: the pending operators are done; with none pending the
+ * last operation is repeated with its last operand.
+ ***********************************************************************/
+@method CalcEngineClass, MSG_CE_FINISH_INFIX
+{
+    CE(oself)->CE_flags &= ~CEF_REPLACE_OP;
+    if (CE(oself)->CE_opTop != 0) {
+	(void) @call oself::MSG_CE_INFIX_OP(CALC_OP_START);
+    } else {
+	DDFixed operand;
+	word opcode;
+
+	if (CE(oself)->CE_lastOpcode == 0)
+	    return;
+	if (!@call oself::MSG_CE_ENTER())
+	    return;
+	operand = CE(oself)->CE_lastOperand;
+	opcode = CE(oself)->CE_lastOpcode;
+	Push(oself, &operand);
+	if (DisplayX(oself, DoOperation(oself, opcode)))
+	    return;
+    }
+    CE(oself)->CE_regTop = 0;
+}
+
+/***********************************************************************
+ *		MSG_CE_EXECUTE_OP
+ ***********************************************************************
+ * An operation of the RPN mode: the display's number onto the
+ * registers, then the operation of the message.
+ ***********************************************************************/
+@method CalcEngineClass, MSG_CE_EXECUTE_OP
+{
+    Boolean overflow;
+
+    (void) op;
+    if (!@call oself::MSG_CE_ENTER())
+	overflow = TRUE;
+    else
+	overflow = DoOperation(oself, opMsg);
+    if (DisplayX(oself, overflow))
+	return TRUE;
+    CE(oself)->CE_regTop -= sizeof(DDFixed);
+    CE(oself)->CE_flags |= CEF_ENTER_PENDING;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		MSG_CE_ENTER
+ ***********************************************************************/
+@method CalcEngineClass, MSG_CE_ENTER
+{
+    DDFixed value;
+
+    if (!Fetch(oself, TRUE, &value))
+	return FALSE;
+    Push(oself, &value);
+    ObjMarkDirty(oself);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		MSG_CE_DIVIDE, MSG_CE_MULTIPLY, MSG_CE_SUBTRACT, MSG_CE_ADD
+ ***********************************************************************/
+@method CalcEngineClass, MSG_CE_DIVIDE
+{
+    DDFixed second;
+    word first;
+
+    if (!PrepareBinary(oself, MSG_CE_DIVIDE, &second, &first))
+	return FALSE;
+    return CalcDivide(RegAt(oself, first), &second);
+}
+
+@method CalcEngineClass, MSG_CE_MULTIPLY
+{
+    DDFixed second;
+    word first;
+
+    if (!PrepareBinary(oself, MSG_CE_MULTIPLY, &second, &first))
+	return FALSE;
+    return CalcMultiply(RegAt(oself, first), &second);
+}
+
+@method CalcEngineClass, MSG_CE_SUBTRACT
+{
+    DDFixed second;
+    word first;
+
+    if (!PrepareBinary(oself, MSG_CE_SUBTRACT, &second, &first))
+	return FALSE;
+    return CalcSubtract(RegAt(oself, first), &second);
+}
+
+@method CalcEngineClass, MSG_CE_ADD
+{
+    DDFixed second;
+    word first;
+
+    if (!PrepareBinary(oself, MSG_CE_ADD, &second, &first))
+	return FALSE;
+    return CalcAdd(RegAt(oself, first), &second);
+}
+
+/***********************************************************************
+ *		MSG_CE_STORE, MSG_CE_RECALL, MSG_CE_RECALL_AND_ENTER,
+ *		MSG_CE_STORE_PLUS
+ ***********************************************************************/
+@method CalcEngineClass, MSG_CE_STORE
+{
+    DDFixed value;
+
+    if (Fetch(oself, TRUE, &value))
+	CE(oself)->CE_memory = value;
+}
+
+@method CalcEngineClass, MSG_CE_RECALL
+{
+    DDFixed memory;
+
+    @call oself::MSG_CE_CLEARING();
+    CE(oself)->CE_flags &= ~CEF_REPLACE_OP;
+    memory = CE(oself)->CE_memory;
+    DisplayNumber(oself, &memory);
+}
+
+@method CalcEngineClass, MSG_CE_RECALL_AND_ENTER
+{
+    optr display;
+
+    @call oself::MSG_CE_RECALL();
+    CE(oself)->CE_flags |= CEF_ENTER_PENDING;
+    display = CE(oself)->CE_display;
+    @call display::MSG_CD_CLEAR_PENDING();
+}
+
+@method CalcEngineClass, MSG_CE_STORE_PLUS
+{
+    DDFixed value;
+
+    /* (a display that is not a number or a sum that overflows clears the
+     * memory and says "Error") */
+    if (Fetch(oself, TRUE, &value)) {
+	DDFixed sum = CE(oself)->CE_memory;
+
+	if (!CalcAdd(&sum, &value)) {
+	    CE(oself)->CE_memory = sum;
+	    return;
+	}
+    }
+    CE(oself)->CE_memory.DDF_frac = 0;
+    CE(oself)->CE_memory.DDF_int = 0;
+    Error(oself);
+}
+
+/***********************************************************************
+ *		MSG_CE_RESET, MSG_CE_CLEARING
+ ***********************************************************************/
+@method CalcEngineClass, MSG_CE_RESET
+{
+    CE(oself)->CE_regTop = 0;
+    CE(oself)->CE_opTop = 0;
+    CE(oself)->CE_flags &= ~(CEF_ENTER_PENDING | CEF_REPLACE_OP);
+    CE(oself)->CE_lastOpcode = 0;
+}
+
+/* a key after an operation: the pending number onto the registers (the
+ * display shows a result that the registers do not hold), or the operator
+ * is no more to be replaced */
+@method CalcEngineClass, MSG_CE_CLEARING
+{
+    if (CE(oself)->CE_flags & CEF_ENTER_PENDING) {
+	CE(oself)->CE_flags &= ~CEF_ENTER_PENDING;
+	(void) @call oself::MSG_CE_ENTER();
+    } else {
+	CE(oself)->CE_flags &= ~CEF_REPLACE_OP;
+    }
+}
+
+/***********************************************************************
+ *		MSG_CE_EXCHANGE
+ ***********************************************************************
+ * x<>y: the display's number is pushed, the register below it is
+ * shown, the display's number replaces it.  With less than two
+ * registers 0 is shown.
+ ***********************************************************************/
+@method CalcEngineClass, MSG_CE_EXCHANGE
+{
+    DDFixed y, shown;
+    word first;
+    optr display;
+
+    (void) @call oself::MSG_CE_ENTER();
+    /* (the assembly left what was in ax as the last opcode; nothing
+     * reads it in the RPN mode, so none) */
+    if (PrepareBinary(oself, 0, &y, &first)) {
+	DDFixed *x = RegAt(oself, first);
+
+	shown = *x;
+	*x = y;
+    } else {
+	shown.DDF_frac = 0;
+	shown.DDF_int = 0;
+    }
+    CE(oself)->CE_flags |= CEF_ENTER_PENDING;
+    display = CE(oself)->CE_display;
+    @call display::MSG_CD_WRITE(&shown);
+}

@@ -213,11 +213,11 @@ typedef enum {
 #define VIEWER_HORIZONTAL_CHILD_SPACING 15
 #define VIEWER_VERTICAL_CHILD_SPACING   10
 
-#define	VIEWER_VIEW_FIXED_WIDTH	\	/* three standard icons plus margins plus room for scollbar */
+#define	VIEWER_VIEW_FIXED_WIDTH	/* three standard icons plus margins plus room for scollbar */ \
 	(3*VIS_ISET_MINIMUM_WIDTH + 2*VIEWER_HORIZONTAL_CHILD_SPACING \
 	 + 2*VIEWER_MARGIN + SPACE_FOR_SCROLLERS)
 
-#define	VIEWER_VIEW_FIXED_BIG_WIDTH	\	/* five standard icons plus margins plus room for scollbar */
+#define	VIEWER_VIEW_FIXED_BIG_WIDTH	/* five standard icons plus margins plus room for scollbar */ \
 	(5*VIS_ISET_MINIMUM_WIDTH + 4*VIEWER_HORIZONTAL_CHILD_SPACING \
 	 + 2*VIEWER_MARGIN + SPACE_FOR_SCROLLERS)
 

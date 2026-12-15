@@ -15,3 +15,5 @@ geos_dotmatrix_driver(grpr9 GP grpr932.gp REV grpr9.rev
     Text/textPrintStyleRun.c
     Text/textLoadNoISOSymbolSet.c
   SOURCES grpr9ControlCodes.c grpr9Styles.c)
+add_subdirectory(Zoomer)
+add_subdirectory(JEDI)

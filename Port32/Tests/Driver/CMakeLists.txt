@@ -22,12 +22,16 @@ if(GEOS_HOST STREQUAL "dos32")
   # the INT 33h drivers (GenMouse, ctm, ctmabs) on dosrun's MOUSE.EXE
   geos_test_program(test_int33mouse EMBED genmouse ctm ctmabs)
   geos_add_test(driver.mouse.int33 test_int33mouse)
+  # the pen digitizer drivers (Pqpen, GridPen, CandTPen, CasioPen, AlpsPen):
+  # loading, tables, the Alps calibration; their hardware is not there
+  geos_test_program(test_penmouse EMBED pqpen gridpen candtpen casiopen alpspen)
+  geos_add_test(driver.mouse.pens test_penmouse)
 endif()
 
 # the serial mouse drivers (Driver/Mouse/MSSer, LogiSer, MSys) on the C
 # serial driver, COM1 a pseudo terminal of the host, the test the mouse
 if(GEOS_HOST STREQUAL "linux")
-  geos_test_program(test_sermouse EMBED stream serial msser logiser msys
+  geos_test_program(test_sermouse EMBED stream serial msser logiser msys gazelle scripen
     LIBS geos_kernel util pthread)
   geos_add_test(driver.mouse.serial test_sermouse)
 endif()
@@ -119,6 +123,18 @@ geos_test_program(test_pscript EMBED eps pscript
                   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
 geos_add_test(driver.pscript test_pscript)
 # (the other printer drivers print through the spooler: ../Library)
+
+# the printer drivers of the Zoomer, JEDI and Pizza devices (the code of the
+# desktop drivers, their own devices): their device tables and info
+if(TARGET geode_pscriptz AND TARGET geode_pcl4z AND TARGET geode_epson24p)
+  geos_test_program(test_printvariants
+    EMBED spool ui canon48j canon48z eplx9z epshi24p epshi24z epson24j epson24p
+          epson24z epson48j epson48p epson48z epson9j epson9z grpr9j grpr9z
+          nec24z ppds24z prop9z propx24j propx24z deskjetj deskjetz dj500cp
+          lbpz pcl4j pcl4z pscriptj pscriptz
+    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(driver.printvariants test_printvariants)
+endif()
 
 # the host sound driver (Driver/Sound/Host) under the sound library,
 # heard through the tap of ghal_audio "null"

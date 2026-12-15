@@ -57,6 +57,20 @@ int WRITE(eph_iob *iob, void *buf, int length)
  StreamError	err;
 
 
+#ifdef GEOS_PORT32
+	/* Port32: the flush also drops the output the driver has not sent yet
+	 * (the 16-bit driver's UART had sent the previous chunk by now): wait
+	 * until the output buffer (128 bytes, PPCOpen) is empty */
+	{
+		word room = 0;
+		int n = 0;
+
+		while (n++ < 200 &&
+		       SerialQuery(iob->driver, iob->fd, STREAM_ROLES_WRITER, &room) ==
+			   STREAM_NO_ERROR && room < 128)
+			TimerSleep(1);
+	}
+#endif
 	/* try this flush */
 	SerialFlush (iob->driver, iob->fd, STREAM_ROLES_BOTH);
 
@@ -101,7 +115,7 @@ int eph_writepkt(eph_iob *iob, int typ, int seq, byte *data, size_t length)
 	buf[i++] = seq;
 	buf[i++] = length & 0xff;
 	buf[i++] = length >> 8;
-	for (j = 0; j < length; j++) {
+	for (j = 0; j < (int) length; j++) {
 		crc += (byte)data[j];
 		buf[i++] = data[j];
 		}
@@ -356,7 +370,7 @@ int eph_readpkt(eph_iob *iob, eph_pkthdr *pkthdr, byte *buffer,
 		}
 
 	/* calculate crc of what we received */
-	for (i = 0; i < length; i++) {
+	for (i = 0; i < (int) length; i++) {
 		crc1 += (byte)buffer[i];
 		}
 
@@ -397,7 +411,7 @@ int eph_readpkt(eph_iob *iob, eph_pkthdr *pkthdr, byte *buffer,
 		/* in hex */
 		printf("< %d,%d (%d)\r\n", pkthdr->typ, pkthdr->seq, length);
 		k = 4;
-		/*if (iob->debug > 2) */for (j=0; j<length; j++) {
+		/*if (iob->debug > 2) */for (j=0; j<(int)length; j++) {
 			printf(" %02x", (byte)buffer[j]);
          /* let's make lines of 16 bytes */
 			k++;

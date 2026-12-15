@@ -20,3 +20,4 @@ geos_dotmatrix_driver(dj500c GP dj500c32.gp REV dj500c.rev
     Graphics/graphicsCommon.c Graphics/graphicsPrintSwathPCLCMY.c
     Graphics/graphicsPCLTIFF.c
   SOURCES dj500cControlCodes.c)
+add_subdirectory(Pizza)

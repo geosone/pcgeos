@@ -7,3 +7,5 @@ geos_dotmatrix_driver(epshi24 GP epshi2432.gp REV epshi24.rev
     ${DOTMATRIX_LQ2_COMMON}
     ${DOTMATRIX_LQ2_GRAPHICS}
   SOURCES epshi24ControlCodes.c)
+add_subdirectory(Zoomer)
+add_subdirectory(Pizza)

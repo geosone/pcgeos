@@ -626,6 +626,39 @@ PngError _pascal writeIDATChunk(FileHandle file, VMFileHandle srcfile, VMBlockHa
         }
     }
 
+    /* Finish the zlib stream (the scanlines were only sync-flushed): without
+       its last block and checksum strict decoders reject the image */
+    if (stat == PE_NO_ERROR) {
+        MemHandle finMem = MemAlloc(PNG_CHUNK_SIZE_OUT, HF_SWAPABLE, 0);
+        byte *fin = finMem ? (byte *)MemLock(finMem) : NULL;
+        int fret = Z_OK;
+
+        while (fin && fret == Z_OK) {
+            dword got;
+
+            zstrm.next_in = NULL;
+            zstrm.avail_in = 0;
+            zstrm.next_out = fin;
+            zstrm.avail_out = PNG_CHUNK_SIZE_OUT;
+            fret = deflate(&zstrm, Z_FINISH);
+            got = PNG_CHUNK_SIZE_OUT - zstrm.avail_out;
+            if (got && !FILE_WRITE_CHECKED(file, fin, got)) {
+                stat = PE_WRITE_PROBLEM;
+                break;
+            }
+            crc = crc32(crc, fin, got);
+            idatChunkSize += got;
+            if (fret == Z_STREAM_END)
+                break;
+            if (fret != Z_OK && fret != Z_BUF_ERROR)
+                break;
+            if (fret == Z_BUF_ERROR && !got)
+                break;
+            fret = Z_OK;
+        }
+        if (finMem) MemFree(finMem);
+    }
+
     /* Update IDAT chunk length */
     idatHeader.length = swapEndian(idatChunkSize);
     FilePos(file, idatChunkPos, FILE_POS_START);

@@ -398,7 +398,13 @@ JDIMENSION _pascal jpeg_read_scanlines_a (j_decompress_ptr cinfo, JSAMPARRAY sca
 /*
  * Macros to use Libary dgroup.
  */
-#ifdef __HIGHC__
+#ifdef GEOS_PORT32
+/* (flat code and data: the library has no data segment of its own to
+ * switch to) */
+#define PUSHDS
+#define POPDS
+#define FJ_LOAD_DGROUP()
+#elif defined(__HIGHC__)
 
 #ifndef PUSHDS
 #define PUSHDS	_inline(0x1e)	/* push	ds */
@@ -420,6 +426,10 @@ JDIMENSION _pascal jpeg_read_scanlines_a (j_decompress_ptr cinfo, JSAMPARRAY sca
 #define POPDS   asm{pop  ds}
 #endif
 
+#endif
+
+#ifndef FJ_LOAD_DGROUP
+#define FJ_LOAD_DGROUP()	GeodeLoadDGroup(GeodeGetCodeProcessHandle())
 #endif
 
 #ifdef __WATCOMC__

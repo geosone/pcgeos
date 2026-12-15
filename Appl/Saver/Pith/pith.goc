@@ -1,0 +1,194 @@
+/***********************************************************************
+ * pith.goc -- the Pith & Moan screen saver in C, beside pith.asm: a
+ * random message of USERDATA\GAME\MESSAGES.TXT (pithMessage.goc) in a
+ * random color, in a text object (MessageTextObject of pith.ui) at a
+ * random or the centered place of the screen, `duration' seconds long,
+ * then the screen black and the next one.  Options "[pith] duration,
+ * position, border".
+ ***********************************************************************/
+@include "pithInt.goh"
+@include "pithObjs.goh"
+#include <Objects/Text/tCommon.h>
+#include <string.h>
+
+extern MemHandle PithInitMessages(word *numMessages);
+extern ChunkHandle PithMessageChunk(word n);
+extern void PithFreeMessages(MemHandle blk);
+
+@classdecl PithProcessClass, neverSaved;
+@classdecl PithApplicationClass;
+
+/* the options of "[pith]" */
+static const struct {
+    SAOptionTable	t;
+    SAOptionDesc	d[3];
+} pithOptions = {
+    {(char *) "pith", 3},
+    {
+	{(char *) "duration", sizeof(word),
+	 word_offsetof(PithApplicationInstance, PAI_duration)},
+	{(char *) "position", sizeof(byte),
+	 word_offsetof(PithApplicationInstance, PAI_position)},
+	{(char *) "border", sizeof(word),
+	 word_offsetof(PithApplicationInstance, PAI_border)},
+    }
+};
+
+/* MSG_META_LOAD_OPTIONS: our options from the ini file */
+@method PithApplicationClass, MSG_META_LOAD_OPTIONS
+{
+    (void) pself;
+    SaverApplicationGetOptions((SAOptionTable *) &pithOptions, oself);
+    @callsuper();
+}
+
+/* PithRandom: 0 .. n-1 */
+static word PithRandom(PithApplicationInstance *pself, word n)
+{
+    return SaverRandom(n, pself->PAI_random);
+}
+
+/* PithSetTimer: message `msg' in `secs' seconds */
+static void PithSetTimer(optr oself, word secs, Message msg)
+{
+    PithApplicationInstance *pself = ObjDerefGen(oself);
+
+    pself->PAI_timerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, (word) (60 * secs), msg, 0,
+		   &pself->PAI_timerID);
+}
+
+/* PithInitText: the border of the text object (all of it), its width and
+ * spacing */
+static void PithInitText(PithApplicationInstance *pself)
+{
+    @call MessageTextObject::MSG_VIS_TEXT_SET_BORDER_BITS(
+	    (VisTextParaBorderFlags) (VTPBF_LEFT | VTPBF_TOP | VTPBF_RIGHT |
+				      VTPBF_BOTTOM | VTPBF_DOUBLE |
+				      VTPBF_DRAW_INNER_LINES | VTPBF_SHADOW |
+				      VTPBF_ANCHOR),
+	    (VisTextParaBorderFlags) pself->PAI_border,
+	    TEXT_ADDRESS_PAST_END, 0);
+    @call MessageTextObject::MSG_VIS_TEXT_SET_BORDER_SHADOW(
+	    PITH_BORDER_WIDTH * 8, TEXT_ADDRESS_PAST_END, 0);
+    @call MessageTextObject::MSG_VIS_TEXT_SET_BORDER_SPACING(
+	    PITH_BORDER_SPACING * 8, TEXT_ADDRESS_PAST_END, 0);
+}
+
+/* MSG_SAVER_APP_SET_WIN: the generator, the text object's border, the
+ * messages, the first one at once */
+@method PithApplicationClass, MSG_SAVER_APP_SET_WIN
+{
+    MemHandle blk;
+    word n;
+
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->PAI_random = SaverSeedRandom(TimerGetCount(), 0);
+    PithInitText(pself);
+    blk = PithInitMessages(&n);
+    pself = ObjDerefGen(oself);
+    pself->PAI_messageBuffer = blk;
+    pself->PAI_numMessages = n;
+    PithSetTimer(oself, 0, MSG_PITH_APP_DRAW);
+}
+
+/* MSG_SAVER_APP_UNSET_WIN: the timer, the messages, the generator gone */
+@method PithApplicationClass, MSG_SAVER_APP_UNSET_WIN
+{
+    TimerHandle t = pself->PAI_timerHandle;
+    MemHandle blk = pself->PAI_messageBuffer;
+    RandomToken r = pself->PAI_random;
+
+    pself->PAI_timerHandle = 0;
+    pself->PAI_messageBuffer = 0;
+    pself->PAI_random = 0;
+    TimerStop(t, pself->PAI_timerID);
+    PithFreeMessages(blk);
+    SaverEndRandom(r);
+    return @callsuper();
+}
+
+/* PithSetTextColor: a random color (1 .. 15) for the text and its border */
+static void PithSetTextColor(PithApplicationInstance *pself)
+{
+    ColorQuad c;
+
+    memset(&c, 0, sizeof(c));
+    c.CQ_redOrIndex = (byte) (PithRandom(pself, 15) + 1);
+    c.CQ_info = CF_INDEX;
+    @call MessageTextObject::MSG_VIS_TEXT_SET_COLOR(c, TEXT_ADDRESS_PAST_END, 0);
+    @call MessageTextObject::MSG_VIS_TEXT_SET_BORDER_COLOR(c,
+						TEXT_ADDRESS_PAST_END, 0);
+}
+
+/* PithSetText: a random message into the text object (without any the
+ * text object keeps its error message) */
+static void PithSetText(PithApplicationInstance *pself)
+{
+    word n = pself->PAI_numMessages, i;
+
+    if (!n)
+	return;
+    i = PithRandom(pself, n);
+    @call MessageTextObject::MSG_VIS_TEXT_REPLACE_ALL_OPTR(
+	    ConstructOptr(pself->PAI_messageBuffer, PithMessageChunk(i)), 0);
+}
+
+/* PithSetTextPosSize: half the screen wide, as high as the text needs,
+ * at a random or the centered place */
+static void PithSetTextPosSize(PithApplicationInstance *pself)
+{
+    word width = (word) ((pself->SAI_bounds.R_right -
+			  pself->SAI_bounds.R_left) >> 1);
+    word height, left, top, room;
+
+    height = @call MessageTextObject::MSG_VIS_TEXT_CALC_HEIGHT(width, TRUE);
+    room = (word) (pself->SAI_bounds.R_bottom - pself->SAI_bounds.R_top);
+    if (pself->PAI_position == PITH_POSITION_CENTERED) {
+	left = (word) (width >> 1);
+	top = 0;
+	if (room > height)
+	    top = (word) (((room - height) >> 1) + pself->SAI_bounds.R_top);
+    } else {
+	left = (word) (PithRandom(pself, width) + pself->SAI_bounds.R_left);
+	top = 0;
+	if (room > height)
+	    top = (word) (PithRandom(pself, (word) (room - height)) +
+			  pself->SAI_bounds.R_top);
+    }
+    @call MessageTextObject::MSG_VIS_SET_POSITION(left, top);
+    @call MessageTextObject::MSG_VIS_SET_SIZE(width, height);
+    @call MessageTextObject::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+}
+
+/*
+ * MSG_PITH_APP_DRAW: a message drawn, the erase `duration' seconds later.
+ * (The gstate can be gone: a timer message queued before the saver
+ * stopped.)
+ */
+@method PithApplicationClass, MSG_PITH_APP_DRAW
+{
+    if (!pself->SAI_curGState)
+	return;
+    PithSetTextColor(pself);
+    PithSetText(pself);
+    PithSetTextPosSize(pself);
+    @call MessageTextObject::MSG_VIS_DRAW(DF_EXPOSED | DF_PRINT,
+					   pself->SAI_curGState);
+    pself = ObjDerefGen(oself);
+    PithSetTimer(oself, pself->PAI_duration, MSG_PITH_APP_ERASE);
+}
+
+/* MSG_PITH_APP_ERASE: the screen black, the next message at once */
+@method PithApplicationClass, MSG_PITH_APP_ERASE
+{
+    GStateHandle gs = pself->SAI_curGState;
+
+    if (!gs)
+	return;
+    GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    GrFillRect(gs, pself->SAI_bounds.R_left, pself->SAI_bounds.R_top,
+	       pself->SAI_bounds.R_right, pself->SAI_bounds.R_bottom);
+    PithSetTimer(oself, 0, MSG_PITH_APP_DRAW);
+}

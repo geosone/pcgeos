@@ -1,0 +1,548 @@
+/*
+ * mntest.goc -- the driver of the app.msweep test
+ * (Port32/Tests/Appl/test_mine.c): a process of its own that sends Mine
+ * Sweeper's objects (Appl/Games/Mine) what the user would: the levels,
+ * flags, the select button on tiles, and reads the mine array back (the
+ * game's exports) to compare it with the result of its own model of the
+ * game: the tiles uncovered, flooding where no mine is around, the
+ * number of mines around a tile, a mine ending the game, the last safe
+ * tile winning it.  The checks count in mntState, the test prints them.
+ */
+@include <stdapp.goh>
+@include "mineInt.goh"
+@include <Objects/gCtrlC.goh>
+#include "mine32_res.h"
+#include "mine32_objs.h"
+/* the name box of the high scores: GetNameBox of the Game library's
+ * gameUI (game32_objs.h has GAME_GETNAMEBOX_CH as this; the file also
+ * has the names of the game's trigger objects, which are the game's) */
+#define GAME_GETNAMEBOX_CH	GOCR_CHUNK_HANDLE(ObjLMemBlockHeader, 1)
+#include <string.h>
+#include <stdlib.h>
+
+typedef struct {
+    GeodeHandle	MNTS_process;
+    word	MNTS_attached;
+    word	MNTS_checks, MNTS_fails, MNTS_failLine;
+    word	MNTS_failLines[32];
+    word	MNTS_vals[16];		/* of the last step, to print */
+} MNTState;
+
+MNTState mntState;
+
+#define CHECK(c) \
+    do { mntState.MNTS_checks++; if (!(c)) { \
+	if (mntState.MNTS_fails < 32) \
+	    mntState.MNTS_failLines[mntState.MNTS_fails] = __LINE__; \
+	mntState.MNTS_fails++; \
+	if (!mntState.MNTS_failLine) mntState.MNTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(mntState.MNTS_vals[i] = (word) (v))
+
+@class MNTProcessClass, GenProcessClass;
+    @message void MSG_MNT_STEP(word step);
+@endc
+@classdecl MNTProcessClass, neverSaved;
+
+/* Mine Sweeper's geode and what it exports (mine32.gp's order, after
+ * the two classes) */
+static GeodeHandle mn;
+#define EXPORT(n, type)	(*(type *) ProcGetLibraryEntry(mn, n))
+#define MARRAY		EXPORT(2, MemHandle)
+#define MARRAYSIZE	EXPORT(3, word)
+#define TILESLEFT	EXPORT(4, word)
+#define MTIME		EXPORT(5, dword)
+#define MTIMER		EXPORT(6, MemHandle)
+
+/* an object of Mine Sweeper's by its name in mine.ui */
+#define MN(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(mn, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method MNTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    mntState.MNTS_process = GeodeGetProcessHandle();
+    mntState.MNTS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the queues of the application (the UI thread) and the process worked off */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call MN(MineApp)::MSG_GEN_APPLICATION_GET_STATE();
+	@call ConstructOptr(mn, 0)::MSG_META_DUMMY();
+	TimerSleep(2);
+    }
+}
+
+typedef struct {
+    byte	w, h, mines, minesLeft, state;
+} Field;
+
+static void GetField(Field *f)
+{
+    optr o = MN(TheMineField);
+    MineFieldInstance *mf;
+
+    ObjLockObjBlock(OptrToHandle(o));
+    mf = (MineFieldInstance *) ObjDerefVis(o);
+    f->w = mf->MF_Width;
+    f->h = mf->MF_Height;
+    f->mines = mf->MF_Mines;
+    f->minesLeft = mf->MF_MinesLeft;
+    f->state = mf->MF_GameState;
+    MemUnlock(OptrToHandle(o));
+}
+
+/* the mine array: copied (up to 800 bytes) */
+static byte arr[800];
+
+static word GetArray(void)
+{
+    word n = MARRAYSIZE;
+    const byte *a;
+
+    if (!MARRAY)
+	return 0;				/* not made yet */
+    a = (const byte *) MemLock(MARRAY);
+
+    if (n > sizeof(arr))
+	n = sizeof(arr);
+    memcpy(arr, a, n);
+    MemUnlock(MARRAY);
+    return n;
+}
+
+static word CountMines(const byte *a, word n)
+{
+    word i, c = 0;
+
+    for (i = 0; i < n; i++)
+	if ((a[i] & MINE_ISAMINE) == MINE_ISAMINE)
+	    c++;
+    return c;
+}
+
+static Boolean IsMine(byte b)
+{
+    return (b & MINE_ISAMINE) == MINE_ISAMINE;
+}
+
+/* the user clicks the tile (x, y): the select (left) or the move/copy
+ * (right) button; the position is in the tile */
+static void Click(word x, word y, Boolean right)
+{
+    MouseReturnParams mr;
+
+    if (right)
+	@call MN(TheMineField)::MSG_META_START_MOVE_COPY(
+						&mr, x * 16 + 7, y * 16 + 5, 0);
+    else
+	@call MN(TheMineField)::MSG_META_START_SELECT(
+						&mr, x * 16 + 7, y * 16 + 5, 0);
+    Sync();
+}
+
+/* the child block of a controller (made on its first use) */
+static MemHandle ChildBlock(optr ctrl)
+{
+    TempGenControlInstance *t;
+    MemHandle b = 0;
+
+    ObjLockObjBlock(OptrToHandle(ctrl));
+    t = ObjVarFindData(ctrl, TEMP_GEN_CONTROL_INSTANCE);
+    if (t)
+	b = t->TGCI_childBlock;
+    MemUnlock(OptrToHandle(ctrl));
+    return b;
+}
+
+/* the level list: the user picks level */
+static void PickLevel(word level)
+{
+    @call MN(DifficultyList)::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(level, 0);
+    @call MN(DifficultyList)::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+    @send MN(DifficultyList)::MSG_GEN_APPLY();
+    Sync();
+    Sync();
+}
+
+/* the model: the tiles of m uncovered by a click on (x, y) without a
+ * mine there: the tile, with the number of mines around it, and from a
+ * tile with none the tiles around it, again and again (a queue);
+ * flagged tiles stay.  Returns the number of tiles uncovered. */
+static word Model(byte *m, word w, word h, word x, word y)
+{
+    static word queue[800];
+    word head = 0, tail = 0, count = 0;
+
+    if (m[x + w * y] & (MINE_EXPOSED | MINE_FLAGGED))
+	return 0;
+    queue[tail++] = x + w * y;
+    m[x + w * y] |= MINE_EXPOSED;	/* queued = exposed */
+    while (head < tail) {
+	word i = queue[head++], cx = i % w, cy = i / w, c = 0;
+	sword dx, dy;
+
+	for (dy = -1; dy <= 1; dy++)
+	    for (dx = -1; dx <= 1; dx++) {
+		sword nx = (sword) cx + dx, ny = (sword) cy + dy;
+
+		if (nx < 0 || ny < 0 || nx >= (sword) w || ny >= (sword) h)
+		    continue;
+		if (IsMine(m[nx + w * ny]))
+		    c++;
+	    }
+	m[i] += c;
+	count++;
+	if (c)
+	    continue;
+	for (dy = -1; dy <= 1; dy++)
+	    for (dx = -1; dx <= 1; dx++) {
+		sword nx = (sword) cx + dx, ny = (sword) cy + dy;
+		word ni;
+
+		if (nx < 0 || ny < 0 || nx >= (sword) w || ny >= (sword) h)
+		    continue;
+		ni = nx + w * ny;
+		if (m[ni] & (MINE_EXPOSED | MINE_FLAGGED))
+		    continue;
+		m[ni] |= MINE_EXPOSED;
+		queue[tail++] = ni;
+	    }
+    }
+    return count;
+}
+
+/* the first tile with no mine and none around it; or any safe tile */
+static word FirstSafe(const byte *a, word w, word h, Boolean open)
+{
+    word i;
+
+    for (i = 0; i < w * h; i++) {
+	sword dx, dy;
+	word c = 0;
+
+	if (IsMine(a[i]))
+	    continue;
+	if (!open)
+	    return i;
+	for (dy = -1; dy <= 1; dy++)
+	    for (dx = -1; dx <= 1; dx++) {
+		sword nx = (sword) (i % w) + dx, ny = (sword) (i / w) + dy;
+
+		if (nx >= 0 && ny >= 0 && nx < (sword) w && ny < (sword) h &&
+		    IsMine(a[nx + w * ny]))
+		    c++;
+	    }
+	if (!c)
+	    return i;
+    }
+    return 0xffff;
+}
+
+static word FirstMine(const byte *a, word n)
+{
+    word i;
+
+    for (i = 0; i < n; i++)
+	if (IsMine(a[i]))
+	    return i;
+    return 0xffff;
+}
+
+/* the text of the time glyph, its first digit as a number */
+static word ClockText(void)
+{
+    ChunkHandle m = @call MN(TimeGlyph)::MSG_GEN_GET_VIS_MONIKER();
+    const VisMoniker *vm;
+    word v;
+
+    if (!m)
+	return 0xffff;
+    ObjLockObjBlock(OptrToHandle(MN(TimeGlyph)));
+    vm = LMemDerefHandles(OptrToHandle(MN(TimeGlyph)), m);
+    v = (word) atoi((const char *) vm + VMWT_text);
+    MemUnlock(OptrToHandle(MN(TimeGlyph)));
+    return v;
+}
+
+/* ---------------------------------------------------------------------
+ * The steps
+ * ------------------------------------------------------------------- */
+
+@method MNTProcessClass, MSG_MNT_STEP
+{
+    Field f;
+    word n, i, safe, left;
+    byte model[800];
+
+    memset(mntState.MNTS_vals, 0, sizeof(mntState.MNTS_vals));
+    if (!mn)
+	mn = GeodeFind("mine    ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* up: the beginner's field, 10 mines at random in 100 tiles */
+	GetField(&f);
+	n = GetArray();
+	VAL(0, Realized(MN(MinePrimary)));
+	VAL(1, f.w);
+	VAL(2, f.h);
+	VAL(3, f.mines);
+	VAL(4, n);
+	VAL(5, CountMines(arr, n));
+	VAL(6, f.state);
+	VAL(7, f.minesLeft);
+	VAL(8, Realized(MN(TheMineField)));
+	break;
+    case 2:
+	/* flags: on a safe tile and off again; the count of the mines
+	 * left follows; none on an uncovered tile (later) */
+	GetArray();
+	safe = FirstSafe(arr, 10, 10, FALSE);
+	Click(safe % 10, safe / 10, TRUE);
+	GetField(&f);
+	n = GetArray();
+	VAL(0, (arr[safe] & MINE_FLAGGED) != 0);
+	VAL(1, f.minesLeft);
+	VAL(2, @call MN(MineCount)::MSG_GEN_VALUE_GET_INTEGER_VALUE());
+	Click(safe % 10, safe / 10, TRUE);
+	GetField(&f);
+	GetArray();
+	VAL(3, (arr[safe] & MINE_FLAGGED) != 0);
+	VAL(4, f.minesLeft);
+	VAL(5, @call MN(MineCount)::MSG_GEN_VALUE_GET_INTEGER_VALUE());
+	VAL(6, f.state);
+	break;
+    case 3: {
+	/* the first click: on a tile with no mine around it; the game on,
+	 * the tiles uncovered as the model says, the clock running */
+	word before;
+
+	n = GetArray();
+	memcpy(model, arr, n);
+	safe = FirstSafe(arr, 10, 10, TRUE);
+	if (safe == 0xffff)
+	    safe = FirstSafe(arr, 10, 10, FALSE);
+	left = TILESLEFT;
+	Click(safe % 10, safe / 10, FALSE);
+	i = Model(model, 10, 10, safe % 10, safe / 10);
+	GetField(&f);
+	GetArray();
+	VAL(0, f.state);
+	VAL(1, memcmp(arr, model, n) == 0);
+	VAL(2, left - TILESLEFT);
+	VAL(3, i);
+	VAL(4, MTIMER != 0);
+	before = (word) MTIME;
+	TimerSleep(130);
+	VAL(5, (word) MTIME - before);
+	VAL(6, ClockText());
+	break;
+    }
+    case 4:
+	/* a flag on a tile that is not uncovered stays when the tile is
+	 * clicked; a flag on an uncovered tile is refused */
+	n = GetArray();
+	for (i = 0; i < n && (arr[i] & (MINE_EXPOSED | MINE_FLAGGED)); i++)
+	    ;
+	if (i < n) {
+	    Click(i % 10, i / 10, TRUE);			/* flag */
+	    Click(i % 10, i / 10, FALSE);		/* left on a flag */
+	    GetArray();
+	    VAL(0, (arr[i] & MINE_FLAGGED) && !(arr[i] & MINE_EXPOSED));
+	    Click(i % 10, i / 10, TRUE);			/* off again */
+	}
+	for (i = 0; i < n && !(arr[i] & MINE_EXPOSED); i++)
+	    ;
+	GetField(&f);
+	left = f.minesLeft;
+	if (i < n) {
+	    Click(i % 10, i / 10, TRUE);	/* right on an uncovered tile */
+	    GetField(&f);
+	    GetArray();
+	    VAL(1, !(arr[i] & MINE_FLAGGED) && f.minesLeft == left);
+	}
+	break;
+    case 5:
+	/* a mine ends the game: all the mines uncovered, the clock stops */
+	n = GetArray();
+	i = FirstMine(arr, n);
+	Click(i % 10, i / 10, FALSE);
+	GetField(&f);
+	GetArray();
+	VAL(0, f.state);
+	VAL(1, MTIMER == 0);
+	{
+	    word bad = 0;
+
+	    for (n = 0; n < 100; n++)
+		if (IsMine(arr[n]) && !(arr[n] & MINE_EXPOSED))
+		    bad++;
+	    VAL(2, bad);
+	}
+	{
+	    word t = (word) MTIME;
+
+	    TimerSleep(130);
+	    VAL(3, (word) MTIME == t);
+	}
+	/* no more clicks count: a tile of the board is left as it is */
+	n = GetArray();
+	for (i = 0; i < n && (arr[i] & MINE_EXPOSED); i++)
+	    ;
+	left = i < n ? arr[i] : 0;
+	if (i < n)
+	    Click(i % 10, i / 10, FALSE);
+	GetArray();
+	VAL(4, i >= n || arr[i] == left);
+	break;
+    case 6:
+	/* a new game: the clock 0, the mines left all, 10 new mines */
+	@call MN(TheMineField)::MSG_MINE_START_NEW_GAME();
+	Sync();
+	GetField(&f);
+	n = GetArray();
+	VAL(0, f.state);
+	VAL(1, f.minesLeft);
+	VAL(2, CountMines(arr, n));
+	VAL(3, ClockText());
+	{
+	    word e = 0;
+
+	    for (i = 0; i < n; i++)
+		if (arr[i] & (MINE_EXPOSED | MINE_FLAGGED))
+		    e++;
+	    VAL(4, e);
+	}
+	VAL(5, TILESLEFT);
+	break;
+    case 7:
+	/* every safe tile uncovered wins the game: the mines flagged */
+	n = GetArray();
+	for (i = 0; i < n; i++)
+	    if (!IsMine(arr[i])) {
+		GetArray();
+		if (arr[i] & MINE_EXPOSED)
+		    continue;
+		if (TILESLEFT > 1) {
+		    Click(i % 10, i / 10, FALSE);
+		    continue;
+		}
+		/* the last tile: the game is won and the best times ask for
+		 * a name, the thread of the game waits for the answer: the
+		 * user cancels the box */
+		{
+		    MouseReturnParams mr;
+		    word w;
+		    MemHandle blk = 0;
+
+		    @send MN(TheMineField)::MSG_META_START_SELECT(
+				&mr, (i % 10) * 16 + 7, (i / 10) * 16 + 5, 0);
+		    for (w = 0; w < 400 && !blk; w++) {
+			TimerSleep(5);
+			blk = ChildBlock(MN(MineLevel0HighScoreControl));
+		    }
+		    VAL(5, blk != 0);
+		    TimerSleep(60);
+		    if (blk)
+			@send ConstructOptr(blk, GAME_GETNAMEBOX_CH)::
+			    MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+		    Sync();
+		}
+	    }
+	GetField(&f);
+	GetArray();
+	VAL(0, f.state);
+	VAL(1, TILESLEFT);
+	VAL(2, MTIMER == 0);
+	{
+	    word bad = 0, flagged = 0;
+
+	    for (i = 0; i < n; i++) {
+		if (IsMine(arr[i]) && !(arr[i] & MINE_FLAGGED))
+		    bad++;
+		if (arr[i] & MINE_FLAGGED)
+		    flagged++;
+	    }
+	    VAL(3, bad);
+	    VAL(4, flagged);
+	}
+	break;
+    case 8:
+	/* the levels: the sizes, the mines, the bounds of the field */
+	for (i = 0; i < 3; i++) {
+	    static const byte W[3] = { 16, 30, 10 }, H[3] = { 16, 16, 10 };
+	    static const byte M[3] = { 40, 99, 10 };
+	    static const byte L[3] = { 1, 2, 0 };
+	    optr fo = MN(TheMineField);
+	    VisInstance *vis;
+	    word r, b;
+
+	    PickLevel(L[i]);
+	    GetField(&f);
+	    n = GetArray();
+	    ObjLockObjBlock(OptrToHandle(fo));
+	    vis = ObjDerefVis(fo);
+	    r = vis->VI_bounds.R_right;
+	    b = vis->VI_bounds.R_bottom;
+	    MemUnlock(OptrToHandle(fo));
+	    CHECK(f.w == W[i] && f.h == H[i] && f.mines == M[i] &&
+		  f.minesLeft == M[i] && n == (word) W[i] * H[i] &&
+		  CountMines(arr, n) == M[i] && r == (word) W[i] * 16 &&
+		  b == (word) H[i] * 16 && f.state == NEW_GAME);
+	    VAL(i, f.w == W[i] && n == (word) W[i] * H[i]);
+	}
+	VAL(3, @call MN(DifficultyList)::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	VAL(4, TILESLEFT);
+	break;
+    case 9:
+	/* a click of a game on the expert's field uncovers as the model
+	 * says, the flood from a tile of no mines around it as far as it
+	 * goes */
+	PickLevel(2);
+	n = GetArray();
+	memcpy(model, arr, n);
+	safe = FirstSafe(arr, 30, 16, TRUE);
+	left = TILESLEFT;
+	Click(safe % 30, safe / 30, FALSE);
+	i = Model(model, 30, 16, safe % 30, safe / 30);
+	GetArray();
+	VAL(0, memcmp(arr, model, n) == 0);
+	VAL(1, left - TILESLEFT);
+	VAL(2, i);
+	break;
+    case 10:
+	/* quit: the game goes (detaching frees the array, stops the sounds) */
+	@send MN(MineApp)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* the test's entry: run a step on the driver's thread */
+void MNTStep(word step)
+{
+    @call ConstructOptr(mntState.MNTS_process, 0)::MSG_MNT_STEP(step);
+}

@@ -1,0 +1,538 @@
+/*
+ * socketPacket.goc -- after socketPacket.asm: packets in the packet heap
+ * (a HugeLMem of netutils), sending datagrams, receiving into a socket's
+ * queue.  Packets keep the layout of the asm (CInclude/Internal/
+ * socketDr.h: the packet header, the address, the data, in a link
+ * driver's packets the LinkDataPacket before the data).
+ * Stage 1: datagrams; the sequenced packets (SendConnectionControl,
+ * SocketSendSequencedLink/Data, SocketInterruptSend, the connection
+ * control and urgent packets) follow with the sequenced sockets.
+ */
+@include "socketInt.goh"
+
+Boolean
+PacketAttach(void)
+{
+    SG.packetHeap = HugeLMemCreate(0, SMALL_BLOCK_SIZE, LARGE_BLOCK_SIZE);
+    return SG.packetHeap == 0;
+}
+
+void
+PacketDetach(void)
+{
+    HugeLMemDestroy(SG.packetHeap);
+}
+
+void *
+SocketPacketLock(optr pkt)
+{
+    HugeLMemLock(OptrToHandle(pkt));
+    return LMemDeref(pkt);
+}
+
+void
+SocketPacketUnlock(optr pkt)
+{
+    HugeLMemUnlock(OptrToHandle(pkt));
+}
+
+/*
+ * Send a datagram: the packet gets the header, the address and the data,
+ * the driver the packet.  The control lock is not held.  The result is a
+ * SocketError (the driver's own error in the high byte for
+ * SE_INTERNAL_ERROR).
+ */
+word
+SocketSendDatagram(PacketInfo *info, const void *buf, word size, word flags,
+		   SocketAddress *addr)
+{
+    word packetSize = size, addrSize = addr->SA_addressSize;
+    optr pkt;
+    DatagramHeader *h;
+    byte *p;
+    DriverRegs r;
+    LinkDataPacket *ldp = NULL;
+    Boolean failed;
+
+    if (info->driverType != SDT_DATA)
+	packetSize += sizeof(LinkDataPacket);
+    if (HugeLMemAllocLock(SG.packetHeap,
+			  packetSize + addrSize + info->headerSize, 0, &pkt))
+	return SE_OUT_OF_MEMORY;
+    h = LMemDeref(pkt);
+    h->DH_common.MH_dataSize = packetSize;
+    h->DH_common.MH_dataOffset = addrSize + info->headerSize;
+    h->DH_addrSize = (byte) addrSize;
+    h->DH_addrOffset = (byte) info->headerSize;
+    h->DH_common.MH_flags = PT_DATAGRAM;
+    if (flags & SSF_OPEN_LINK)
+	h->DH_common.MH_flags |= PF_OPEN_LINK;
+    h->DH_common.MH_domain = info->client;
+    h->DH_lport = info->srcPort.SP_port;
+    h->DH_rport = addr->SA_port.SP_port;
+    p = (byte *) h + info->headerSize;
+    memcpy(p, addr + 1, addrSize);
+    p += addrSize;
+    if (info->driverType != SDT_DATA) {
+	ldp = (LinkDataPacket *) p;
+	ldp->LDP_type = LPT_USER_DATA;
+	ldp->LDP_offset = sizeof(LinkDataPacket);
+	ldp->LDP_source = info->srcPort;
+	ldp->LDP_dest = addr->SA_port;
+	p += sizeof(LinkDataPacket);
+    }
+    memcpy(p, buf, size);
+    HugeLMemUnlock(OptrToHandle(pkt));
+
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = addrSize;
+    r.DR_dsSi = addr + 1;
+    r.DR_cx = packetSize;
+    r.DR_bx = info->client;
+    r.DR_dx = OptrToHandle(pkt);
+    r.DR_bp = OptrToChunk(pkt);
+    failed = info->entry(DR_SOCKET_SEND_DATAGRAM, &r);
+    if (!failed)
+	return SE_NORMAL;
+    switch (r.DR_ax & 0xff) {
+    case SDE_DESTINATION_UNREACHABLE:
+	return SE_DESTINATION_UNREACHABLE;
+    case SDE_DRIVER_NOT_FOUND:
+	return SE_CANT_LOAD_DRIVER;
+    case SDE_LINK_OPEN_FAILED:
+	return SE_LINK_FAILED;
+    }
+    return SE_INTERNAL_ERROR | ((r.DR_ax & 0xff) << 8);
+}
+
+/* the address of the first queued datagram (SRF_ADDRESS) */
+static void
+GetDataAddress(Sock *s, SocketAddress *addr)
+{
+    DatagramHeader *h;
+    byte *a;
+    QPacket *q = s->qhead;
+
+    if (!q)
+	return;
+    h = SocketPacketLock(q->pkt);
+    a = (byte *) h + h->DH_addrOffset;
+    memcpy(addr + 1, a, h->DH_addrSize);
+    if (!(h->DH_common.MH_flags & PF_LINK)) {
+	addr->SA_port.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+	addr->SA_port.SP_port = h->DH_rport;
+    } else {
+	LinkDataPacket *ldp = (LinkDataPacket *)
+	    ((byte *) h + h->DH_common.MH_dataOffset);
+
+	addr->SA_port = ldp->LDP_source;
+    }
+    SocketPacketUnlock(q->pkt);
+}
+
+/*
+ * Copy the data of the queued packets into the buffer: one packet for
+ * datagrams and packets, as many as fit for streams (all of them for a
+ * peek).  The packets are removed unless it is a peek; a stream packet
+ * that did not fit completely stays with the offset of what is left.
+ */
+static word
+GetData(Sock *s, byte *buffer, word bufSize, word flags,
+	SocketAddress *addr, word *received)
+{
+    long bufRemaining = bufSize;
+    dword dataSize = 0;
+    word pktCount = 0, dataOffset = s->dataOffset;
+    QPacket *q;
+    byte *dest = buffer;
+
+    for (q = s->qhead; q; q = q->next) {
+	MbufHeader *h = SocketPacketLock(q->pkt);
+	byte *src = (byte *) h + h->MH_dataOffset;
+	long cnt = h->MH_dataSize, offset;
+
+	if (h->MH_flags & PF_LINK) {
+	    byte skip = ((LinkDataPacket *) src)->LDP_offset;
+
+	    src += skip;
+	    cnt -= skip;
+	}
+	offset = dataOffset;
+	dataOffset = 0;
+	src += offset;
+	cnt -= offset;
+	dataSize += cnt;
+	pktCount++;
+	bufRemaining -= cnt;
+	if (bufRemaining < 0) {
+	    cnt += bufRemaining;
+	    bufRemaining = 0;
+	    if (!(flags & SRF_PEEK))
+		dataOffset = offset + cnt;
+	}
+	if (cnt > 0) {
+	    memcpy(dest, src, cnt);
+	    dest += cnt;
+	}
+	SocketPacketUnlock(q->pkt);
+	if (s->delivery != SDT_STREAM)
+	    break;
+	if (!(flags & SRF_PEEK) && !bufRemaining)
+	    break;
+    }
+    if ((flags & SRF_ADDRESS) && pktCount)
+	GetDataAddress(s, addr);
+    if (!(flags & SRF_PEEK) && pktCount) {
+	word n = pktCount;
+
+	if (s->delivery == SDT_STREAM) {
+	    s->dataOffset = dataOffset;
+	    if (dataOffset)
+		n--;
+	}
+	s->curQueueSize -= SocketDequeuePackets(s, n);
+    }
+    *received = (flags & SRF_PEEK) ? (word) dataSize :
+	(word) (bufSize - bufRemaining);
+    return SE_NORMAL;
+}
+
+/* the urgent data of the socket: up to the buffer, the result is its size */
+static word
+GetUrgent(Sock *s, byte *buffer, word bufSize, word flags, word *received)
+{
+    word size = s->urgentSize, n = size < bufSize ? size : bufSize;
+    Boolean peek = (flags & SRF_PEEK) != 0;
+
+    if (size <= sizeof(s->urgentBuf))
+	memcpy(buffer, s->urgentBuf, n);
+    else {
+	memcpy(buffer, SocketPacketLock(s->urgentPkt), n);
+	SocketPacketUnlock(s->urgentPkt);
+	if (!peek)
+	    HugeLMemFree(s->urgentPkt);
+    }
+    if (!peek)
+	s->urgentSize = 0;
+    *received = size;
+    return SE_NORMAL;
+}
+
+/* the receive state: an error or whether to wait (SocketVerifyRecvState) */
+static word
+VerifyRecvState(Sock *s, word flags, Boolean *fatal, Boolean *canWait)
+{
+    *fatal = TRUE;
+    *canWait = FALSE;
+    if (s->flags & SF_INTERRUPT) {
+	if (flags & SRF_URGENT) {
+	    ThreadPSem(s->semSem);
+	    WakeUpSocketLow(s);
+	    ThreadVSem(s->semSem);
+	} else
+	    s->flags &= ~SF_INTERRUPT;
+	return SE_INTERRUPT;
+    }
+    if (!(flags & SRF_URGENT) && (s->flags & SF_EXCEPT)) {
+	s->flags &= ~SF_EXCEPT;
+	return s->delivery == SDT_DATAGRAM ?
+	    (SE_EXCEPTION | (s->exception << 8)) : SE_EXCEPTION;
+    }
+    *fatal = FALSE;
+    if (s->delivery == SDT_DATAGRAM) {
+	*canWait = TRUE;
+	return SE_TIMED_OUT;
+    }
+    if (s->flags & SF_FAILED)
+	return s->error;
+    if (!(s->flags & SF_RECV_ENABLE))
+	return SE_CONNECTION_CLOSED;
+    *canWait = TRUE;
+    return SE_TIMED_OUT;
+}
+
+/*
+ * Receive: the control lock is held and released while waiting.  The
+ * result is a SocketError; the size is in *received.  A thread waits on a
+ * semaphore that the receiving of a packet raises (WakeUpSocket).
+ */
+word
+SocketRecvLow(Sock *s, void *buffer, word bufSize, SocketTimeout *timeout,
+	      word flags, SocketAddress *addr, word *received)
+{
+    SemaphoreHandle sem;
+    word e;
+    Boolean urgent = (flags & SRF_URGENT) != 0;
+
+    *received = 0;
+    ThreadPSem(s->semSem);
+    if (urgent ? s->exceptSem : s->waitSem) {
+	ThreadVSem(s->semSem);
+	return SE_SOCKET_BUSY;
+    }
+    sem = ThreadAllocSem(0);
+    HandleModifyOwner(sem, GeodeGetCodeProcessHandle());
+    if (urgent)
+	s->exceptSem = sem;
+    else
+	s->waitSem = sem;
+    ThreadVSem(s->semSem);
+
+    for (;;) {
+	Boolean fatal, canWait;
+
+	e = VerifyRecvState(s, flags, &fatal, &canWait);
+	if (fatal)
+	    break;
+	if (urgent) {
+	    s->flags &= ~SF_EXCEPT;
+	    if (s->urgentSize) {
+		e = GetUrgent(s, buffer, bufSize, flags, received);
+		break;
+	    }
+	} else if (SocketCheckQueue(s)) {
+	    e = GetData(s, buffer, bufSize, flags, addr, received);
+	    break;
+	}
+	if (!canWait)
+	    break;
+	SocketControlEnd();
+	e = SocketPTimedSem(sem, timeout);
+	SocketControlStart();
+	if (e != SE_NORMAL) {
+	    *received = 0;
+	    break;
+	}
+    }
+    if (urgent)
+	SocketClearExcept(s);
+    else
+	SocketClearSemaphore(s);
+    return e;
+}
+
+/* a datagram for a port of a data driver */
+word
+ReceiveDatagramDataPacket(MbufHeader *hdr, optr pkt, word size, Sock **woken)
+{
+    DatagramHeader *dh = (DatagramHeader *) hdr;
+    Domain *d;
+    SocketPort id;
+    Port *p;
+    Sock *s;
+    dword space;
+
+    hdr->MH_flags &= ~PF_LINK;
+    for (d = SG.domains; d && d->id != hdr->MH_domain; d = d->next)
+	;
+    id.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+    id.SP_port = dh->DH_lport;
+    p = SocketFindPort(id, d);
+    if (!p || !p->dgram)
+	return 0xffff;
+    s = p->dgram;
+    HugeLMemUnlock(OptrToHandle(pkt));
+    space = SocketEnqueue(s, pkt, size);
+    *woken = s;
+    return space > 0xfffe ? 0xfffe : (word) space;
+}
+
+/* a user data packet of a link driver: datagram or sequenced */
+word
+ReceiveLinkDataPacket(byte *hdr, optr pkt)
+{
+    MbufHeader *h = (MbufHeader *) hdr;
+    LinkDataPacket *ldp = (LinkDataPacket *) (hdr + h->MH_dataOffset);
+    Domain *d;
+    Port *p;
+    Sock *s;
+    word size = LMemGetChunkSize(pkt);
+    dword space;
+
+    for (d = SG.domains; d && d->id != h->MH_domain; d = d->next)
+	;
+    p = SocketFindPort(ldp->LDP_dest, d);
+    if (!p)
+	return 0xffff;
+    if ((h->MH_flags & PF_TYPE) == PT_DATAGRAM)
+	s = p->dgram;
+    else
+	s = SocketFindSocketByConnection(p, d, ((SequencedHeader *) h)->SH_link,
+					 ldp->LDP_source);
+    if (!s)
+	return 0xffff;
+    HugeLMemUnlock(OptrToHandle(pkt));
+    space = SocketEnqueue(s, pkt, size);
+    WakeUpSocket(s);
+    return space > 0xfffe ? 0xfffe : (word) space;
+}
+
+/* a packet of a data driver for a connection */
+word
+ReceiveSequencedDataPacket(MbufHeader *hdr, optr pkt, word size)
+{
+    SequencedHeader *sh = (SequencedHeader *) hdr;
+    Domain *d = SocketFindDomainById(hdr->MH_domain);
+    Conn *c;
+    Sock *s;
+    dword space;
+
+    hdr->MH_flags &= ~PF_LINK;
+    if (!d || !(c = SocketFindConn(d, sh->SH_link)) || !(s = c->socket))
+	return 0xffff;			/* an orphaned packet */
+    HugeLMemUnlock(OptrToHandle(pkt));
+    space = SocketEnqueue(s, pkt, size);
+    WakeUpSocket(s);
+    return space > 0xfffe ? 0xfffe : (word) space;
+}
+
+/* SCO_RECEIVE_URGENT_DATA: the data replace what is there */
+void
+ReceiveUrgentDataPacket(Domain *d, word conn, const byte *data, word size)
+{
+    Conn *c = SocketFindConn(d, conn);
+    Sock *s = c ? c->socket : NULL;
+    optr pkt = 0;
+
+    if (size > 4 && !HugeLMemAllocLock(SG.packetHeap, size, 0, &pkt)) {
+	memcpy(LMemDeref(pkt), data, size);
+	HugeLMemUnlock(OptrToHandle(pkt));
+    }
+    if (!s) {
+	if (pkt)
+	    HugeLMemFree(pkt);
+	return;
+    }
+    if (s->urgentSize > sizeof(s->urgentBuf))
+	HugeLMemFree(s->urgentPkt);
+    if (size <= sizeof(s->urgentBuf)) {
+	memcpy(s->urgentBuf, data, size);
+	s->urgentSize = size;
+    } else if (pkt) {
+	s->urgentPkt = pkt;
+	s->urgentSize = size;
+    } else
+	s->urgentSize = 0;
+    s->flags |= SF_EXCEPT;
+    WakeUpExcept(s);
+}
+
+/* the packet of a connection control operation (SendConnectionControl) */
+void
+SendConnectionControl(PacketInfo *info, byte op)
+{
+    optr pkt;
+    SequencedHeader *h;
+    ConnectionControlPacket *c;
+    DriverRegs r;
+
+    if (HugeLMemAllocLock(SG.packetHeap,
+			  sizeof(ConnectionControlPacket) + info->headerSize,
+			  0, &pkt))
+	return;
+    h = LMemDeref(pkt);
+    h->SH_common.MH_dataSize = sizeof(ConnectionControlPacket);
+    h->SH_common.MH_dataOffset = info->headerSize;
+    h->SH_common.MH_flags = PF_LINK | PT_SEQUENCED;
+    h->SH_common.MH_domain = info->client;
+    h->SH_link = info->link;
+    c = (ConnectionControlPacket *) ((byte *) h + info->headerSize);
+    c->CCP_type = LPT_CONNECTION_CONTROL;
+    c->CCP_source = info->srcPort;
+    c->CCP_dest = info->destPort;
+    c->CCP_opcode = op;
+    HugeLMemUnlock(OptrToHandle(pkt));
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = 0xffff;
+    r.DR_bx = info->link;
+    r.DR_cx = sizeof(ConnectionControlPacket);
+    r.DR_dx = OptrToHandle(pkt);
+    r.DR_bp = OptrToChunk(pkt);
+    r.DR_si = SSM_NORMAL;
+    info->entry(DR_SOCKET_SEND_DATA, &r);
+}
+
+/* user data over a link: the link data packet before the data */
+word
+SocketSendSequencedLink(PacketInfo *info, const void *buf, word size)
+{
+    optr pkt;
+    SequencedHeader *h;
+    LinkDataPacket *ldp;
+    DriverRegs r;
+    word packetSize = size + sizeof(LinkDataPacket);
+
+    if (HugeLMemAllocLock(SG.packetHeap, packetSize + info->headerSize, 0,
+			  &pkt))
+	return SE_OUT_OF_MEMORY;
+    h = LMemDeref(pkt);
+    h->SH_common.MH_dataSize = packetSize;
+    h->SH_common.MH_dataOffset = info->headerSize;
+    h->SH_common.MH_flags = PF_LINK | PT_SEQUENCED;
+    h->SH_common.MH_domain = info->client;
+    h->SH_link = info->link;
+    ldp = (LinkDataPacket *) ((byte *) h + info->headerSize);
+    ldp->LDP_type = LPT_USER_DATA;
+    ldp->LDP_source = info->srcPort;
+    ldp->LDP_dest = info->destPort;
+    ldp->LDP_offset = sizeof(LinkDataPacket);
+    memcpy(ldp + 1, buf, size);
+    HugeLMemUnlock(OptrToHandle(pkt));
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = info->link;
+    r.DR_cx = packetSize;
+    r.DR_ax = DEFAULT_SEND_TIMEOUT;
+    r.DR_dx = OptrToHandle(pkt);
+    r.DR_bp = OptrToChunk(pkt);
+    r.DR_si = SSM_NORMAL;
+    return info->entry(DR_SOCKET_SEND_DATA, &r) ? SE_TIMED_OUT : SE_NORMAL;
+}
+
+/* user data over a data driver's connection: the packet is the data */
+word
+SocketSendSequencedData(PacketInfo *info, const void *buf, word size,
+			word flags)
+{
+    optr pkt;
+    SequencedHeader *h;
+    DriverRegs r;
+
+    if (HugeLMemAllocLock(SG.packetHeap, info->headerSize + size, 0, &pkt))
+	return SE_OUT_OF_MEMORY;
+    h = LMemDeref(pkt);
+    h->SH_common.MH_dataSize = size;
+    h->SH_common.MH_flags = PT_SEQUENCED;
+    h->SH_common.MH_domain = info->client;
+    h->SH_link = info->link;
+    h->SH_common.MH_dataOffset = info->headerSize;
+    memcpy((byte *) h + info->headerSize, buf, size);
+    HugeLMemUnlock(OptrToHandle(pkt));
+    memset(&r, 0, sizeof(r));
+    r.DR_cx = size;
+    r.DR_bx = info->link;
+    r.DR_ax = SG.sendTimeout;
+    r.DR_si = (flags & SSF_URGENT) ? SSM_URGENT : SSM_NORMAL;
+    r.DR_dx = OptrToHandle(pkt);
+    r.DR_bp = OptrToChunk(pkt);
+    if (!info->entry(DR_SOCKET_SEND_DATA, &r))
+	return SE_NORMAL;
+    switch (r.DR_ax & 0xff) {
+    case SDE_CONNECTION_TIMEOUT:	return SE_TIMED_OUT;
+    case SDE_INTERRUPTED:		return SE_INTERRUPT;
+    }
+    return SE_CONNECTION_CLOSED;
+}
+
+/* the send that waits for room is told to stop */
+void
+SocketInterruptSend(Sock *s)
+{
+    Domain *d = s->connection.domain;
+    DriverRegs r;
+
+    SocketGrabMiscLock(d);
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = s->connection.link;
+    SocketCallDriver(d, DR_SOCKET_STOP_SEND_DATA, &r);
+    SocketReleaseMiscLock(d);
+}

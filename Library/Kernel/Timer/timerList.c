@@ -196,6 +196,8 @@ TimerHandle TimerStart(TimerType timerType, optr destObject, word ticks,
     t->TI_msg = msg;
     ghal_crit_enter();
     t->TI_id = timerID++;
+    if (IsContinual(timerType))
+	t->TI_id = 0;	/* "always 0 for continual timers" (timerList.asm) */
     if (timerID == 0)
 	timerID = 1;
     if (IsRealTime(timerType)) {

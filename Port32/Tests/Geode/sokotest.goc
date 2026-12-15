@@ -1,0 +1,503 @@
+/*
+ * sokotest.goc -- the driver of the app.sokoban test
+ * (Port32/Tests/Appl/test_sokoban.c): a process of its own that plays
+ * Sokoban (Appl/Games/Sokoban, the application of "[ui] execOnStartup")
+ * as the user does -- the moves of the man, the undo, saving and
+ * restoring a position, the long moves, the mouse -- and reads the
+ * game's state back from its exports (the map, the level, the moves),
+ * to compare it with a model of the game of its own: the map made of the
+ * text of the level (the screen chunks of sokoban.ui), a step, the push
+ * of a bag, a bag saved, the level finished and the next one begun.  The
+ * checks made here count in sktState, the test prints them.
+ */
+@include <stdapp.goh>
+@include "sokobanInt.goh"
+@include <Objects/gCtrlC.goh>
+#include "sokoban32_res.h"
+#include "sokoban32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	SKTS_process;
+    word	SKTS_attached;
+    word	SKTS_checks, SKTS_fails, SKTS_failLine;
+    word	SKTS_failLines[32];
+    word	SKTS_vals[16];		/* of the last step, to print */
+} SKTState;
+
+SKTState sktState;
+
+#define CHECK(c) \
+    do { sktState.SKTS_checks++; if (!(c)) { \
+	if (sktState.SKTS_fails < 32) \
+	    sktState.SKTS_failLines[sktState.SKTS_fails] = __LINE__; \
+	sktState.SKTS_fails++; \
+	if (!sktState.SKTS_failLine) sktState.SKTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(sktState.SKTS_vals[i] = (word) (v))
+
+@class SKTProcessClass, GenProcessClass;
+    @message void MSG_SKT_STEP(word step);
+@endc
+@classdecl SKTProcessClass, neverSaved;
+
+/* Sokoban's geode and what it exports (sokoban32.gp's order, after the
+ * three classes) */
+static GeodeHandle sk;
+#define EXPORT(n, type)	(*(type *) ProcGetLibraryEntry(sk, n))
+#define XMAP		((Map *) ProcGetLibraryEntry(sk, 3))
+#define XLEVEL		EXPORT(4, word)
+#define XMOVES		EXPORT(5, word)
+#define XPUSHES		EXPORT(6, word)
+#define XSTATE		EXPORT(7, word)
+#define XSOUND		EXPORT(10, word)
+
+/* an object of Sokoban's by its name in sokoban.ui */
+#define SK(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(sk, __goc_xrs_##name), \
+		  __goc_xch_##name)
+#define MAP	SK(TheMap)
+
+@method SKTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    sktState.SKTS_process = GeodeGetProcessHandle();
+    sktState.SKTS_attached++;
+}
+
+/* the queues of the application (the UI thread) and the game's process
+ * worked off */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call SK(SokobanApp)::MSG_GEN_APPLICATION_GET_STATE();
+	@call ConstructOptr(sk, 0)::MSG_META_DUMMY();
+	TimerSleep(2);
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * The model: the map as characters, the man and the counts
+ * ------------------------------------------------------------------- */
+typedef struct {
+    char	t[MAX_ROWS][MAX_COLUMNS];
+    int		px, py;
+    word	moves, pushes, packets, saved;
+    int		cols, rows;
+} Model;
+
+static Model m, snap, savedPos;
+
+/* the text of level n of the game's screens into the model */
+static Boolean ModelFromLevel(Model *md, word n)
+{
+    optr screens[MAX_LEVELS];
+    optr o;
+    MemHandle blk;
+    const byte *p;
+    int r, c;
+
+#define SC(i) screens[i - 1] = ConstructOptr(\
+	GeodeGetGeodeResourceHandle(sk, __goc_xrs_Screen##i), \
+	__goc_xch_Screen##i);
+    SC(1) SC(2) SC(3) SC(4) SC(5) SC(6) SC(7) SC(8) SC(9) SC(10)
+#undef SC
+    if (n < 1 || n > 10)
+	return FALSE;
+    o = screens[n - 1];
+    blk = OptrToHandle(o);
+    MemLock(blk);
+    p = (const byte *) LMemDeref(o);
+    memset(md, 0, sizeof(*md));
+    /* (the bags are counted in the text: a header can be wrong) */
+    md->cols = p[0];
+    md->rows = p[1];
+    md->px = md->py = -1;
+    p += sizeof(MapHeader);
+    for (r = 0; r < MAX_ROWS; r++)
+	for (c = 0; c < MAX_COLUMNS; c++) {
+	    char ch = r < md->rows ? (char) p[r * MAX_COLUMNS + c] : '_';
+
+	    md->t[r][c] = ch;
+	    if (ch == '$' || ch == '*')
+		md->packets++;
+	    if (ch == '*')
+		md->saved++;
+	    if (ch == '@' || ch == '&') {
+		md->px = c;
+		md->py = r;
+	    }
+	}
+    MemUnlock(blk);
+    return TRUE;
+}
+
+/* the model's square of a character, as the game types them */
+static byte WallType(const Model *md, int c, int r)
+{
+    byte t = 0;
+
+    if (c > 0 && md->t[r][c - 1] == '#') t |= WEST;
+    if (c < MAX_COLUMNS - 1 && md->t[r][c + 1] == '#') t |= EAST;
+    if (r > 0 && md->t[r - 1][c] == '#') t |= NORTH;
+    if (r < MAX_ROWS - 1 && md->t[r + 1][c] == '#') t |= SOUTH;
+    return t;
+}
+
+static byte Expect(const Model *md, int c, int r)
+{
+    switch (md->t[r][c]) {
+    case '_': return SST_GRASS;
+    case ' ': return SST_GROUND;
+    case '#': return WallType(md, c, r);
+    case '$': return SST_BAG;
+    case '.': return SST_SAFE;
+    case '*': return SST_SAFE_BAG;
+    case '@': return SST_PLAYER;
+    case '&': return SST_SAFE_PLAYER;
+    }
+    return 0xff;
+}
+
+/* the game's map against the model's: the number of squares that differ */
+static int BadSquares(const Model *md)
+{
+    const Map *g = XMAP;
+    int r, c, bad = 0;
+
+    for (r = 0; r < md->rows; r++)
+	for (c = 0; c < MAX_COLUMNS; c++)
+	    if (g->M_data[r * MAX_COLUMNS + c] != Expect(md, c, r))
+		bad++;
+    return bad;
+}
+
+static int BadCounts(const Model *md)
+{
+    const Map *g = XMAP;
+
+    return (g->M_header.MH_columns != md->cols) |
+	   ((g->M_header.MH_rows != md->rows) << 1) |
+	   ((g->M_header.MH_packets != md->packets) << 2) |
+	   ((g->M_header.MH_saved != md->saved) << 3) |
+	   ((g->M_header.MH_position.P_x != md->px) << 4) |
+	   ((g->M_header.MH_position.P_y != md->py) << 5) |
+	   ((XMOVES != md->moves) << 6) | ((XPUSHES != md->pushes) << 7);
+}
+
+static Boolean Free(char ch)	{ return ch == ' ' || ch == '.'; }
+static Boolean IsBag(char ch)	{ return ch == '$' || ch == '*'; }
+
+static const int ddx[4] = { 0, 0, 1, -1 };	/* MD_UP, DOWN, RIGHT, LEFT */
+static const int ddy[4] = { -1, 1, 0, 0 };
+
+/* the model's step: TRUE if the man moved */
+static Boolean ModelStep(Model *md, int dir)
+{
+    int nx = md->px + ddx[dir], ny = md->py + ddy[dir];
+    int nnx = nx + ddx[dir], nny = ny + ddy[dir];
+    char *here, *next, *nn;
+    Boolean onSafe;
+
+    if (nx < 0 || ny < 0 || nx >= MAX_COLUMNS || ny >= MAX_ROWS)
+	return FALSE;
+    here = &md->t[md->py][md->px];
+    next = &md->t[ny][nx];
+    if (IsBag(*next)) {
+	if (nnx < 0 || nny < 0 || nnx >= MAX_COLUMNS || nny >= MAX_ROWS)
+	    return FALSE;
+	nn = &md->t[nny][nnx];
+	if (!Free(*nn))
+	    return FALSE;
+	onSafe = *next == '*';
+	*here = *here == '&' ? '.' : ' ';
+	*next = onSafe ? '&' : '@';
+	if (*nn == '.') {
+	    *nn = '*';
+	    if (!onSafe)
+		md->saved++;
+	} else {
+	    *nn = '$';
+	    if (onSafe)
+		md->saved--;
+	}
+	md->moves++;
+	md->pushes++;
+    } else if (Free(*next)) {
+	*here = *here == '&' ? '.' : ' ';
+	*next = *next == '.' ? '&' : '@';
+	md->moves++;
+    } else
+	return FALSE;
+    md->px = nx;
+    md->py = ny;
+    return TRUE;
+}
+
+/* the keys: the message and the model's way */
+static void Move(int dir)
+{
+    @call MAP::MSG_MAP_PLAYER_MOVE(dir);
+}
+
+static void Look(void)
+{
+    Sync();
+}
+
+static dword seed = 12345;
+static int Rnd(int n)
+{
+    seed = seed * 1103515245UL + 12345UL;
+    return (int) ((seed >> 16) % n);
+}
+
+static void Press(char key)	/* a key of the content */
+{
+    @call MAP::MSG_META_KBD_CHAR(key, 0, 0);
+}
+
+/* the steps of the test */
+static void Step(word step)
+{
+    int i, d;
+    Boolean ok;
+    MouseReturnParams mr;
+    word before;
+
+    memset(sktState.SKTS_vals, 0, sizeof(sktState.SKTS_vals));
+    sk = GeodeFind("sokoban ", GEODE_NAME_SIZE, 0, 0);
+    if (!sk)
+	return;
+    switch (step) {
+    case 1:
+	/* up: level 1, nothing moved, the map as the text says */
+	if (!OptrToHandle(SK(TheMap)))
+	    break;
+	Look();
+	ok = ModelFromLevel(&m, 1);
+	VAL(0, ok && XLEVEL == 1);
+	VAL(1, BadSquares(&m));
+	VAL(2, BadCounts(&m));
+	VAL(3, XMAP->M_header.MH_columns);
+	VAL(4, XMAP->M_header.MH_rows);
+	VAL(5, XMAP->M_header.MH_packets);
+	VAL(6, XMAP->M_header.MH_position.P_x);
+	VAL(7, XMAP->M_header.MH_position.P_y);
+	break;
+    case 2:
+	/* 300 random steps: the map and the counts as the model's */
+	ModelFromLevel(&m, 1);
+	for (i = 0; i < 300; i++) {
+	    d = Rnd(4);
+	    ModelStep(&m, d);
+	    Move(d);
+	    if (i % 25 == 24) {
+		Look();
+		VAL(0, BadSquares(&m));
+		if (BadSquares(&m) || BadCounts(&m))
+		    break;
+	    }
+	}
+	Look();
+	VAL(0, BadSquares(&m));
+	VAL(1, BadCounts(&m));
+	VAL(2, m.moves);
+	VAL(3, m.pushes);
+	VAL(4, XLEVEL == 1);
+	break;
+    case 3:
+	/* walk until a push, undo it: the squares, the moves and the
+	 * pushes as before the push */
+	for (i = 0; i < 4000; i++) {
+	    snap = m;
+	    d = Rnd(4);
+	    if (ModelStep(&m, d) && m.pushes != snap.pushes) {
+		Move(d);
+		break;
+	    }
+	    Move(d);
+	}
+	Look();
+	VAL(0, i < 4000);
+	VAL(1, BadSquares(&m) + BadCounts(&m));
+	@call MAP::MSG_MAP_UNDO_MOVE();
+	Look();
+	m = snap;
+	VAL(2, BadSquares(&m));
+	VAL(3, BadCounts(&m));
+	break;
+    case 4:
+	/* a position saved, more steps, the position restored */
+	@call MAP::MSG_MAP_SAVE_POSITION();
+	Look();
+	savedPos = m;
+	for (i = 0; i < 80; i++) {
+	    d = Rnd(4);
+	    ModelStep(&m, d);
+	    Move(d);
+	}
+	Look();
+	VAL(0, BadSquares(&m) + BadCounts(&m));
+	@call MAP::MSG_MAP_RESTORE_POSITION();
+	Look();
+	m = savedPos;
+	VAL(1, BadSquares(&m));
+	VAL(2, BadCounts(&m));
+	break;
+    case 5:
+	/* the keys: l moves right, h left, k up, j down; u undoes */
+	for (i = 0; i < 40; i++) {
+	    static const char keys[4] = { 'k', 'j', 'l', 'h' };
+
+	    d = Rnd(4);
+	    ModelStep(&m, d);
+	    Press(keys[d]);
+	}
+	Look();
+	VAL(0, BadSquares(&m));
+	VAL(1, BadCounts(&m));
+	break;
+    case 6:
+	/* the long moves: control up to a wall or bag (the next square free
+	 * of both), shift pushing a bag as far as it goes (the man steps on
+	 * while he can) */
+	for (i = 0; i < 24; i++) {
+	    d = Rnd(4);
+	    if (i % 2) {
+		while (m.px + ddx[d] >= 0 && m.px + ddx[d] < MAX_COLUMNS &&
+		       m.py + ddy[d] >= 0 && m.py + ddy[d] < MAX_ROWS &&
+		       Free(m.t[m.py + ddy[d]][m.px + ddx[d]]))
+		    ModelStep(&m, d);
+		@call MAP::MSG_MAP_CONTROL_MOVE(d);
+	    } else {
+		while (ModelStep(&m, d))
+		    ;
+		@call MAP::MSG_MAP_SHIFT_MOVE(d);
+	    }
+	    Look();
+	    if (BadSquares(&m) || BadCounts(&m))
+		break;
+	}
+	VAL(0, i);
+	VAL(1, BadSquares(&m));
+	VAL(2, BadCounts(&m));
+	break;
+    case 7:
+	/* the mouse: a click on a square the man can walk to, far away */
+	{
+	    int tx = -1, ty = -1, dist = -1;
+	    static int dd[MAX_ROWS][MAX_COLUMNS];
+	    int qx[400], qy[400], head = 0, tail = 0, r, c, k;
+
+	    for (r = 0; r < MAX_ROWS; r++)
+		for (c = 0; c < MAX_COLUMNS; c++)
+		    dd[r][c] = -1;
+	    dd[m.py][m.px] = 0;
+	    qx[tail] = m.px; qy[tail++] = m.py;
+	    while (head < tail) {
+		int x = qx[head], y = qy[head++];
+
+		for (k = 0; k < 4; k++) {
+		    int nx = x + ddx[k], ny = y + ddy[k];
+
+		    if (nx < 0 || ny < 0 || nx >= MAX_COLUMNS || ny >= MAX_ROWS)
+			continue;
+		    if (dd[ny][nx] >= 0 || !Free(m.t[ny][nx]))
+			continue;
+		    dd[ny][nx] = dd[y][x] + 1;
+		    qx[tail] = nx; qy[tail++] = ny;
+		}
+	    }
+	    for (r = 0; r < MAX_ROWS; r++)
+		for (c = 0; c < MAX_COLUMNS; c++)
+		    if (dd[r][c] > dist) {
+			dist = dd[r][c]; tx = c; ty = r;
+		    }
+	    before = XMOVES;
+	    @call MAP::MSG_META_START_SELECT(&mr, tx * 16 + 8, ty * 16 + 8, 0);
+	    @call MAP::MSG_META_END_SELECT(&mr, tx * 16 + 8, ty * 16 + 8, 0);
+	    Look();
+	    VAL(0, dist > 0);
+	    VAL(1, XMAP->M_header.MH_position.P_x == tx &&
+		   XMAP->M_header.MH_position.P_y == ty);
+	    VAL(2, XMOVES - before == dist);
+	    /* the model: the man on the square, as many moves as steps */
+	    m.t[m.py][m.px] = m.t[m.py][m.px] == '&' ? '.' : ' ';
+	    m.t[ty][tx] = m.t[ty][tx] == '.' ? '&' : '@';
+	    m.px = tx; m.py = ty;
+	    if (dist > 0)
+		m.moves += dist;
+	}
+	break;
+    case 8:
+	/* a small level of our own in the game's map: a bag pushed onto the
+	 * goal finishes the level, the next one begins */
+	{
+	    Map *g = XMAP;
+	    int r, c;
+
+	    for (r = 0; r < MAX_ROWS; r++)
+		for (c = 0; c < MAX_COLUMNS; c++)
+		    g->M_data[r * MAX_COLUMNS + c] = SST_GRASS;
+	    for (c = 1; c <= 5; c++)
+		g->M_data[5 * MAX_COLUMNS + c] = SST_WALL;
+	    g->M_data[5 * MAX_COLUMNS + 2] = SST_PLAYER;
+	    g->M_data[5 * MAX_COLUMNS + 3] = SST_BAG;
+	    g->M_data[5 * MAX_COLUMNS + 4] = SST_SAFE;
+	    g->M_header.MH_columns = 19;
+	    g->M_header.MH_rows = 11;
+	    g->M_header.MH_packets = 1;
+	    g->M_header.MH_saved = 0;
+	    g->M_header.MH_position.P_x = 2;
+	    g->M_header.MH_position.P_y = 5;
+	    Move(MD_RIGHT);
+	    Look();
+	    ok = ModelFromLevel(&m, 2);
+	    VAL(0, XLEVEL == 2);
+	    VAL(1, ok);
+	    VAL(2, BadSquares(&m));
+	    VAL(3, BadCounts(&m));
+	}
+	break;
+    case 9:
+	/* the sound option: the selector says what the game uses; each choice
+	 * applied reaches the game (the songs themselves play to nobody here:
+	 * GEOS_AUDIO=null) */
+	VAL(0, (word) @call SK(SoundItemGroup)::MSG_GEN_ITEM_GROUP_GET_SELECTION()
+	       == XSOUND);
+	VAL(1, XSOUND == SSO_USE_DEFAULT);
+	@call SK(SoundItemGroup)::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+								SSO_SOUND_OFF, FALSE);
+	@call SK(SoundItemGroup)::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	@call SK(SoundItemGroup)::MSG_GEN_APPLY();
+	Sync();
+	VAL(2, XSOUND == SSO_SOUND_OFF);
+	@call SK(SoundItemGroup)::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+								SSO_SOUND_ON, FALSE);
+	@call SK(SoundItemGroup)::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	@call SK(SoundItemGroup)::MSG_GEN_APPLY();
+	Sync();
+	VAL(3, XSOUND == SSO_SOUND_ON);
+	break;
+    case 20:
+	/* quit */
+	@send SK(SokobanApp)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* the test's entry: run a step on the driver's thread */
+@method SKTProcessClass, MSG_SKT_STEP
+{
+    Step(step);
+}
+
+void SKTStep(word step)
+{
+    @call ConstructOptr(sktState.SKTS_process, 0)::MSG_SKT_STEP(step);
+}

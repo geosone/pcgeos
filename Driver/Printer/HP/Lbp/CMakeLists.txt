@@ -28,3 +28,4 @@ geos_dotmatrix_driver(lbp GP lbp32.gp REV lbp.rev
     Page/pageStartASFOnly.c Page/pageEndASFOnly.c
     ${DOTMATRIX_NO_COLOR}
   SOURCES lbpControlCodes.c)
+add_subdirectory(Zoomer)

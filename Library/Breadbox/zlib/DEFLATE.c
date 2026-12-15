@@ -72,8 +72,10 @@ typedef enum {
 } block_state;
 
 typedef block_state (*compress_func) OF((deflate_state *s, int flush));
+#ifndef GEOS_PORT32
 typedef block_state (*pcfm_compress_func) \
   OF((void far *, deflate_state *s, int flush));
+#endif
 /* Compression function. Returns the block state after the call. */
 
 local void fill_window    OF((deflate_state *s));
@@ -249,6 +251,15 @@ int ZEXPORT deflateInit2_(strm, level, method, windowBits, memLevel, strategy,
 	strategy < 0 || strategy > Z_HUFFMAN_ONLY) {
         return Z_STREAM_ERROR;
     }
+#ifdef GEOS_PORT32
+    /* a block of the heap has less than 64K: the window of 2^15 bytes (twice
+       that, the hash table of 2^15 entries, the buffer of 2^14 symbols) does
+       not fit; as the 16-bit build (MAX_WBITS 14, MAX_MEM_LEVEL 7) the
+       compressor makes a smaller window, which every decompressor reads.
+       Inflating takes the whole range. */
+    if (windowBits > 14) windowBits = 14;
+    if (memLevel > 7) memLevel = 7;
+#endif
     s = (deflate_state *) ZALLOC(strm, 1, sizeof(deflate_state));
     if (s == Z_NULL) return Z_MEM_ERROR;
     STRM_STATE = (struct def_internal_state FAR *)s;

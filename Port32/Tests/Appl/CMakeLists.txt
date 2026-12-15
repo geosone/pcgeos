@@ -118,6 +118,16 @@ if(TARGET geode_geodex)
   # the same from an empty document of the 16-bit GeoDex
   geos_add_test(app.geodex.doc16 test_geodex DISPLAY doc16)
 endif()
+# CDex (Appl/CDex, the CAddress Book) the same way, driven by cdextest
+if(TARGET geode_cdex AND TARGET geode_cdextest)
+  geos_test_program(test_cdex
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math impex ansic cdex cdextest ssmeta
+                          compress convert berkeley
+                          contacts16
+                    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(app.cdex test_cdex DISPLAY)
+endif()
 # Calendar (Appl/Calendar) the same way, driven by caltest: up with its
 # document, the year on today and the day plan, an event typed and
 # written, saved, closed and opened again, quit
@@ -183,6 +193,14 @@ if(TARGET geode_bigcalc)
                           spool math parse cell ansic bigcalc bctest compress
                           berkeley led bison)
   geos_add_test(app.bigcalc test_bigcalc DISPLAY)
+endif()
+# The arithmetic of the Calculator (Appl/Calc/calcMath.c, plain C) alone,
+# against known values
+if(TRUE)
+  geos_test_program(test_calcmath
+                    SOURCES ${PROJECT_SOURCE_DIR}/Appl/Calc/calcMath.c
+                    INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Calc)
+  geos_add_test(app.calcmath test_calcmath)
 endif()
 # The Character Map (Appl/Charm) the same way, driven by chtest: up,
 # a character typed, the cursor moved, a box clicked, multiple
@@ -281,4 +299,189 @@ if(TARGET geode_sutest)
                           spool math ansic spell config setup sutest
                           compress berkeley hostmse epson9)
   geos_add_test(app.setup test_setup DISPLAY)
+endif()
+# GeoLadder (Appl/Games/GeoLadder) the same way, driven by ladtest: up
+# with the menu, the difficulty and the instructions, a game played
+# (Lad runs, pause, stop), the ranking list saved and loaded, quit
+if(TARGET geode_ladder)
+  geos_test_embed(bison ${PROJECT_SOURCE_DIR}/FontData/Bison.fnt bison_fnt)
+  geos_test_program(test_ladder
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic sound stream ladder ladtest compress
+                          berkeley bison)
+  geos_add_test(app.ladder test_ladder DISPLAY)
+endif()
+# Mine Sweeper (Appl/Games/Mine) the same way, driven by mntest: the
+# field, flags, clicks against a model of the game, a mine, a win, the
+# levels, quit
+if(TARGET geode_msweep)
+  geos_test_program(test_msweep
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic game wav sound stream msweep
+                          mntest compress berkeley)
+  geos_add_test(app.msweep test_msweep DISPLAY)
+endif()
+# Taipei Mahjongg (Appl/Games/Taipei) the same way, driven by taitest: the
+# board, the free tiles, clicks on the tiles, pairs, undo, hint, cheat, a
+# new and the same game, a game won
+if(TARGET geode_taipei)
+  geos_test_program(test_taipei
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic game wav sound stream taipei taitest
+                          compress
+                          berkeley)
+  geos_add_test(app.taipei test_taipei DISPLAY)
+endif()
+# Sokoban (Appl/Games/Sokoban) the same way, driven by sokotest: the map of
+# a level, steps and pushes, undo, a position saved, the long moves, the
+# mouse, a level finished
+if(TARGET geode_sokoban)
+  geos_test_program(test_sokoban
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic sound stream sokoban sokotest compress berkeley)
+  geos_add_test(app.sokoban test_sokoban DISPLAY)
+endif()
+# Pyramid (Appl/Games/Pyramid) the same way, driven by pyrtest: the deal,
+# the hand, pairs that sum to 13 and 14, the undo, the Options menu, a win
+if(TARGET geode_pyramid AND TARGET geode_cards AND TARGET embed_deck)
+  geos_test_program(test_pyramid
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic game cards deck wav sound stream
+                          pyramid
+                          pyrtest compress berkeley)
+  geos_add_test(app.pyramid test_pyramid DISPLAY)
+endif()
+# The small applications (the EduApps, TicTac, FFinder, ...): started as
+# the UI starts an application, looked at by the generic driver apptest
+# (up: the application object attached, its primary built and on the
+# screen with a window; quit), one test program of test_apps.c each.
+# <app>:<geode name>:<the libraries beyond the UI's, separated by +>
+if(TARGET geode_apptest)
+  # the installers of the Breadbox products (Appl/Installers): the same smoke
+  # test; <target>:<permanent name>:
+  set(_apps_inst
+    bginst:bginst: bmlinst:bmlinst: cvt1xins:cvt1xins: dtpvinst:dtpvinst:
+    fcinst:tpinst: fmrinst:tginst: fntinst:tginst: fsinst:tginst:
+    gfrinst:gfrinst: gpinst:olinst: gpoldm:olinst:
+    hainst:hminst: hainstorig:hainst: hminst:hminst:
+    kninst:kninst: llinst:ttinst: mfinst:mfinst: olinst:olinst: p1inst:p1inst::sysver
+    tainst:tainst::sysver tginst:tginst: tpinst:tpinst: ttinst:ttinst:
+    ttkinst:tginst: ttoolins:ttoolins: wmatinst:wmatinst: wsminst:wsminst:
+    wspinst:wsminst: xwminst:xwminst:)
+  # the third-party applications of Breadbox (Appl/Breadbox/BreadboxApps.cmake)
+  set(_apps_bb
+    gpcbase:gpcbase: bbgrmt:bbg10: frotz:frotz:)
+  set(_apps
+    tictac:tictac: firstrun:firstrun::selfquit laserl:laserl::enter ffinder:FFinder: ctedit:ctedit:spell
+    wavplay:wavplay:wav+sound+stream flash:flash: hangman:hangman:wmlib
+    mflash:mflash:treplib numbers:numbers: pvault:pvault: thinker:thinker:
+    ttkr:ttkr:basicdb wsm:wsm: wsplay:wsplay: xwplay:xwplay: xwm:xwm:
+    oliner:oliner:basicdb+treplib+spell ttype:ttype:treplib
+    tgen:tgen:basicdb+treplib bkrt:bkrt:bckrst bounce:bounce: cwrite:cwrite:spline+bitmap+grobj+impex iconed:iconed:spline+bitmap+grobj+impex+bmptools+rsftool+icmtool picalbum:picalbum:extgraph+streamc+photopc cgtest:cgtest:cgadget gadgtest:gadgtest:ansic+gadgets sbutest:sbutest:sbarutil mktest:mktest:easyarr+plugcol+text+styles+ruler+color+ansic+math wwtest:wwtest:winword8+wfwlib+sstor+impex+ansic+math hstest:hstest:spline+bitmap+grobj+hotspot+ansic+math fontmgck:FontMgck:gsol taide:taide:basicdb+treplib+gridlib oliner_old:oliner:basicdb+extui)
+  foreach(_a IN LISTS _apps _apps_inst _apps_bb)
+    string(REPLACE ":" ";" _p "${_a}")
+    list(GET _p 0 _t)
+    list(GET _p 1 _n)
+    list(LENGTH _p _len)
+    if(NOT _n)
+      set(_n ${_t})
+    endif()
+    set(_defs "")
+    if(_len GREATER 3)
+      list(GET _p 3 _sq)
+      string(TOUPPER "APP_${_sq}" _sqd)
+      list(APPEND _defs ${_sqd})
+    endif()
+    set(_embed "")
+    if(_len GREATER 2)
+      list(GET _p 2 _l)
+      string(REPLACE "+" ";" _l "${_l}")
+      foreach(_e ${_l})
+        list(LENGTH _embed _k)
+        math(EXPR _k "${_k}+1")
+        list(APPEND _defs "APP_E${_k}=${_e}")
+        list(APPEND _embed ${_e})
+      endforeach()
+    endif()
+    set(_ok TRUE)
+    foreach(_e ${_t} ${_embed})
+      if(NOT TARGET geode_${_e})
+        set(_ok FALSE)
+      endif()
+    endforeach()
+    if(_ok)
+      geos_test_embed(${_t})
+      # (the run tree: 8 characters, for DOS)
+      string(SUBSTRING "AT${_t}" 0 8 _top)
+      set(_prog test_app_${_t})
+      add_executable(${_prog} test_apps.c)
+      set_target_properties(${_prog} PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${GEOS_TESTS_DIR})
+      target_link_libraries(${_prog} PRIVATE geos_kernel)
+      target_compile_definitions(${_prog} PRIVATE APP_NAME=${_t}
+        ${_defs} "APP_GEODE_NAME=\"${_n}\"" "APP_TOPDIR=\"${_top}\"")
+      foreach(_e ui motif hostvid vidmem styles text ruler color spool math
+                 ansic compress apptest berkeley ${_t} ${_embed})
+        geos_test_embed(${_e})
+        target_link_libraries(${_prog} PRIVATE embed_${_e})
+      endforeach()
+      geos_add_test(app.${_t} ${_prog} DISPLAY)
+    endif()
+  endforeach()
+endif()
+# The games of Appl/Breadbox (and the like), one program for all of them
+# (test_bbgames.c, driven by bbgtest): the game started as the UI starts
+# it, its application and its primary on the screen, keys pressed, quit.
+# Each entry: <geode>:<geode target>:<permanent name>:<key>,<key>...
+set(_bbg_games
+    noid:noid:noid:32 paddle:paddle:paddle:32 munch:munch:munch:32
+    vacman:vacman:vacman:32 battle:battle:battle:32 column:column:column:32
+    follow:follow:follow:32 mine:mine:mine:32 treas:treas:treas:32
+    blkbox:blkbox:blkbox:32 hiho:hiho:hiho:32 magic:magic:magic:32
+    row4:row4:row4:32 scode:scode:scode:32
+    maze:bbmaze:maze:32 frcell:frcell:frcell:32 spider:spider:spider:32,display=800x600)
+set(_bbg_list)
+set(_bbg_embed)
+foreach(_g IN LISTS _bbg_games)
+  string(REPLACE ":" ";" _p "${_g}")
+  list(GET _p 0 _file)
+  list(GET _p 1 _target)
+  if(TARGET geode_${_target})
+    list(APPEND _bbg_list ${_g})
+    list(APPEND _bbg_embed ${_target})
+  endif()
+endforeach()
+if(_bbg_list)
+  set(_h "#define BBG_GAMES(X)")
+  foreach(_g IN LISTS _bbg_list)
+    string(REPLACE ":" ";" _p "${_g}")
+    list(GET _p 1 _target)
+    list(GET _p 0 _gfile)
+    string(APPEND _h " X(${_target}, ${_gfile})")
+  endforeach()
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/bbgames.h "${_h}\n")
+  geos_test_embed(bison ${PROJECT_SOURCE_DIR}/FontData/Bison.fnt bison_fnt)
+  geos_test_embed(munchlevel ${PROJECT_SOURCE_DIR}/Appl/Breadbox/Arcade/munch/MUNCHDAT.000/LEVEL_DA.000 munchlevel_dat)
+  # the cards library and its default deck, for the card games
+  set(_bbg_cards)
+  set(_bbg_defs)
+  if(TARGET geode_cards AND TARGET embed_deck)
+    set(_bbg_cards cards deck)
+    set(_bbg_defs BBG_HAVE_CARDS)
+  endif()
+  geos_test_program(test_bbgames
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic sound stream wav game compress bbgtest
+                          berkeley bison munchlevel ${_bbg_cards} ${_bbg_embed}
+                    INCLUDES ${CMAKE_CURRENT_BINARY_DIR}
+                    DEFINITIONS ${_bbg_defs})
+  foreach(_g IN LISTS _bbg_list)
+    string(REPLACE ":" ";" _p "${_g}")
+    list(GET _p 0 _file)
+    list(GET _p 2 _perm)
+    list(GET _p 3 _keys)
+    string(REPLACE "," ";" _keys "${_keys}")
+    geos_add_test(app.breadbox.${_file} test_bbgames DISPLAY ${_file} ${_perm}
+                  ${_keys})
+  endforeach()
 endif()

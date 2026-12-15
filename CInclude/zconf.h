@@ -276,7 +276,7 @@ typedef uLong FAR uLongf;
 #   pragma map(inflate_trees_free,"INTRFR")
 #endif
 
-#if defined(__GEOS__)
+#if defined(__GEOS__) || defined(GEOS_PORT32)
 #  undef  ZEXPORT
 #  define ZEXPORT   _export _pascal
 #  undef  ZEXPORTVA

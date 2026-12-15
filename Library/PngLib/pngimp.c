@@ -12,7 +12,7 @@
 
 /* some forward declarations for internal functions */
 int nextIDATChunk(pngIDATState* state);
-static void unfilterRow(unsigned char *data, unsigned char *previousRow, unsigned long bytesPerPixel, unsigned long rowBytes);
+static void unfilterRow(unsigned char *data, unsigned char *previousRow, dword bytesPerPixel, dword rowBytes);
 
 /* Reading and processing a complete PNG file */
 VMBlockHandle _pascal _export pngImportConvertFile(FileHandle fileHan, VMFileHandle vmFile, pngAlphaTransformData* pngAlphaTransform)
@@ -199,7 +199,7 @@ int _pascal _export pngImportProcessChunks(FileHandle file, pngIHDRData* ihdrDat
 void _pascal _export pngImportInitIDATProcessingState(pngIDATState* state, FileHandle file, MemHandle idatChunksHan, int idatNumChunks, pngIHDRData ihdr)
 {
     /* how many bytes to allocate for a scanline */
-    unsigned long allocSize = NULL;
+    dword allocSize = 0;
     pngIDATChunkEntry* idatChunks;
 
     /* Initialize the zlib stream */
@@ -259,10 +259,10 @@ void _pascal _export pngImportInitIDATProcessingState(pngIDATState* state, FileH
 /* NOTE: currentRow stays locked for further processing */
 void _pascal _export pngImportIDATProcessingUnlockHandles(pngIDATState* state)
 {
-    state->inOff = state->strm.next_in - MemDeref(state->inHan);
+    state->inOff = (word)(state->strm.next_in - (Bytef *)MemDeref(state->inHan));
     MemUnlock(state->inHan);
 
-    state->outOff = state->strm.next_out - MemDeref(state->outHan);
+    state->outOff = (word)(state->strm.next_out - (Bytef *)MemDeref(state->outHan));
     MemUnlock(state->outHan);
 
     MemUnlock(state->previousRowHandle);
@@ -283,11 +283,11 @@ void _pascal _export pngImportIDATProcessingLockHandles(pngIDATState* state)
 /* Processing of IDAT-Chunks */
 int _pascal _export pngImportGetNextIDATScanline(pngIDATState* state)
 {
-    unsigned long have;  /* Amount of data decompressed into the output buffer */
+    dword have;  /* Amount of data decompressed into the output buffer */
     unsigned char *src;  /* Pointer to the current position in the output buffer */
     int ret;  /* Return value of the zlib inflate function */
 
-    unsigned long rowBytes = state->rowBytes;  /* Total number of bytes per scanline (excluding the filter byte) */
+    dword rowBytes = state->rowBytes;  /* Total number of bytes per scanline (excluding the filter byte) */
 
     do
     {
@@ -301,7 +301,7 @@ int _pascal _export pngImportGetNextIDATScanline(pngIDATState* state)
             while (have > 0)
             {
                 /* Calculate how many bytes to copy into the row buffer (excluding the filter byte) */
-                unsigned long toCopy = (rowBytes + 1 - state->rowBufferOffset) < have ? (rowBytes + 1 - state->rowBufferOffset) : have;
+                dword toCopy = (rowBytes + 1 - state->rowBufferOffset) < have ? (rowBytes + 1 - state->rowBufferOffset) : have;
                 memcpy(state->currentRow + state->rowBufferOffset, src, toCopy);  /* Copy data from output buffer to row buffer */
                 state->rowBufferOffset += toCopy;  /* Update the row buffer offset */
                 src += toCopy;  /* Move source pointer forward */
@@ -343,7 +343,7 @@ int _pascal _export pngImportGetNextIDATScanline(pngIDATState* state)
             /* If there is no more input data in the zlib stream, read more from the file */
             if (state->strm.avail_in == 0 && state->length > 0)
             {
-                unsigned long bytesToRead = (state->length < PNG_CHUNK_SIZE_IN) ? state->length : PNG_CHUNK_SIZE_IN;
+                dword bytesToRead = (state->length < PNG_CHUNK_SIZE_IN) ? state->length : PNG_CHUNK_SIZE_IN;
 
                 /* Read the next chunk of compressed data from the file */
                 if (FileRead(state->file, state->in, bytesToRead, FALSE) != bytesToRead)
@@ -379,7 +379,7 @@ int _pascal _export pngImportGetNextIDATScanline(pngIDATState* state)
             while (have > 0)
             {
                 /* Calculate how many bytes to copy into the row buffer */
-                unsigned long toCopy = (rowBytes + 1 - state->rowBufferOffset) < have ? (rowBytes + 1 - state->rowBufferOffset) : have;
+                dword toCopy = (rowBytes + 1 - state->rowBufferOffset) < have ? (rowBytes + 1 - state->rowBufferOffset) : have;
                 memcpy(state->currentRow + state->rowBufferOffset, src, toCopy);  /* Copy the decompressed data to the row buffer */
                 state->rowBufferOffset += toCopy;  /* Update the row buffer offset */
                 src += toCopy;  /* Move the source pointer forward */
@@ -703,7 +703,7 @@ void _pascal _export pngImportApplyGEOSFormatTransformations(pngIDATState* state
 }
 
 /* write a scanline to the VMFile */
-void _pascal _export pngImportWriteScanlineToBitmap(VMFileHandle vmFile, VMBlockHandle vmBlock, unsigned long lineNo, unsigned char* rowData)
+void _pascal _export pngImportWriteScanlineToBitmap(VMFileHandle vmFile, VMBlockHandle vmBlock, dword lineNo, unsigned char* rowData)
 {
     void *scanlinePtr;
     word size;
@@ -729,10 +729,10 @@ void _pascal _export pngImportWriteScanlineToBitmap(VMFileHandle vmFile, VMBlock
  */
 
 /* Calculate the number of bits per pixel based on bitDepth and colorType */
-unsigned long _pascal _export pngCalcBytesPerRow(unsigned long width, unsigned char colorType, unsigned char bitDepth)
+dword _pascal _export pngCalcBytesPerRow(dword width, unsigned char colorType, unsigned char bitDepth)
 {
-    unsigned long bitsPerPixel;
-    unsigned long rowBytes;
+    dword bitsPerPixel;
+    dword rowBytes;
 
     switch (colorType)
     {
@@ -762,16 +762,16 @@ unsigned long _pascal _export pngCalcBytesPerRow(unsigned long width, unsigned c
 }
 
 /* Bytes per Pixel. */
-unsigned long _pascal _export pngCalcBytesPerPixel(unsigned char colorType, unsigned char bitDepth)
+dword _pascal _export pngCalcBytesPerPixel(unsigned char colorType, unsigned char bitDepth)
 {
     return pngCalcBytesPerRow(1, colorType, bitDepth);
 }
 
 /* determine how much memory to allocate - we need to allocate a little more */
 /* for 1 and 2 bit pixel data as it gets "padded to 4" */
-unsigned long _pascal _export pngCalcLineAllocSize(unsigned long width, unsigned char colorType, unsigned char bitDepth)
+dword _pascal _export pngCalcLineAllocSize(dword width, unsigned char colorType, unsigned char bitDepth)
 {
-    unsigned long allocSize = 0;
+    dword allocSize = 0;
 
     if ((colorType == PNG_COLOR_TYPE_GREY) && (bitDepth == 2))
     {
@@ -793,15 +793,15 @@ unsigned long _pascal _export pngCalcLineAllocSize(unsigned long width, unsigned
 }
 
 /* reduce 16 bit values to 8 bit, GEOS doesn't know about 16 bit ;-) */
-void _pascal _export pngConvert16BitLineTo8Bit(unsigned char *line, unsigned long width, unsigned char colorType, unsigned char bitDepth)
+void _pascal _export pngConvert16BitLineTo8Bit(unsigned char *line, dword width, unsigned char colorType, unsigned char bitDepth)
 {
     /* Variable declarations */
-    unsigned long i;
-    unsigned long index16;
-    unsigned long index8;
-    unsigned long bytes_per_pixel_16;
-    unsigned long bytes_per_pixel_8;
-    unsigned long rowBytes;
+    dword i;
+    dword index16;
+    dword index8;
+    dword bytes_per_pixel_16;
+    dword bytes_per_pixel_8;
+    dword rowBytes;
     MemHandle dstHan;
     unsigned char *dst;
     unsigned char *dstStart;
@@ -923,9 +923,9 @@ void _pascal _export pngConvert16BitLineTo8Bit(unsigned char *line, unsigned lon
 }
 
 /* remove the alpha channel, for now. blend it with a blendColor */
-void _pascal _export pngAlphaChannelBlend(unsigned char *data, unsigned long width, int colorType, RGBValue blendColor)
+void _pascal _export pngAlphaChannelBlend(unsigned char *data, dword width, int colorType, RGBValue blendColor)
 {
-    unsigned long j;
+    dword j;
     unsigned char *src = data; /* Start at the first pixel */
     unsigned char *dst = data;
     unsigned char gray, a, blendedGray;
@@ -984,17 +984,17 @@ void _pascal _export pngAlphaChannelBlend(unsigned char *data, unsigned long wid
  */
 void _pascal _export pngAlphaChannelToMask(
     unsigned char *data,
-    unsigned long  width,
+    dword  width,
     int            colorType,
     byte           alphaThreshold)
 {
     MemHandle       tmpHan;
     unsigned char  *tmp;
-    unsigned long   maskBytes;
-    unsigned long   outBytes;
+    dword   maskBytes;
+    dword   outBytes;
     unsigned char  *dstMask;
     unsigned char  *dstPix;
-    unsigned long   x;
+    dword   x;
 
     /* Only RGBA and GREY+ALPHA have alpha to convert. */
     if (!((colorType == PNG_COLOR_TYPE_RGBA) ||
@@ -1025,7 +1025,7 @@ void _pascal _export pngAlphaChannelToMask(
     if (colorType == PNG_COLOR_TYPE_RGBA)
     {
         const unsigned char *src = data;   /* R G B A */
-        unsigned long  mIdx = 0;
+        dword  mIdx = 0;
         unsigned char  bit  = 0x80;
 
         /* mask is zeroed by HAF_ZERO_INIT */
@@ -1050,7 +1050,7 @@ void _pascal _export pngAlphaChannelToMask(
     else /* PNG_COLOR_TYPE_GREY_ALPHA */
     {
         const unsigned char *src = data;   /* Gray, Alpha */
-        unsigned long  mIdx = 0;
+        dword  mIdx = 0;
         unsigned char  bit  = 0x80;
 
         for (x = 0; x < width; x++)
@@ -1195,11 +1195,11 @@ void _pascal _export pngPad2BitTo4Bit(unsigned char *input, unsigned int width, 
 }
 
 /* Unfilter-Function for processing PNG image data, basically the heart of PNG */
-static void unfilterRow(unsigned char *data, unsigned char *previousRow, unsigned long bytesPerPixel, unsigned long rowBytes)
+static void unfilterRow(unsigned char *data, unsigned char *previousRow, dword bytesPerPixel, dword rowBytes)
 {
     unsigned char *currentRow = data;
     unsigned char filterType = *currentRow; /* just the first byte! */
-    unsigned long i;
+    dword i;
 
     /* Pointer to the first byte after the filter type */
     currentRow++;

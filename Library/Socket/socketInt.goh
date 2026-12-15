@@ -1,0 +1,390 @@
+/*
+ * socketInt.goh -- the socket library (socket.lib, Library/Socket) in C
+ * (Port32/ABI.md): what its files share.  The library's API is
+ * CInclude/socket.goh, the interface to the drivers is
+ * CInclude/Internal/socketDr.h.
+ *
+ * The 16-bit library keeps its state in LMem chunk arrays (the control
+ * block, the socket, port and domain arrays); there is no file with that
+ * layout, so the C library keeps it in C structures: a table of sockets
+ * (a Socket is the index), a list of ports, a list of domains.  The
+ * flows, the locking and the driver interface are those of the asm: the
+ * control lock is released before every call into a driver and before
+ * every wait.
+ */
+#ifndef _SOCKETINT_GOH_
+#define _SOCKETINT_GOH_
+
+#define SOCKET_C_API
+@include <stdapp.goh>
+@include <socket.goh>
+#include <geosdriver.h>
+#include <Internal/socketDr.h>
+#include <initfile.h>
+#include <sem.h>
+#include <timer.h>
+#include <thread.h>
+#include <library.h>
+#include <string.h>
+#include <stdlib.h>
+#include <netutils32.h>
+
+#define MAX_SOCKETS			1024
+#define DEFAULT_MAX_RECV_QUEUE_SIZE	4096
+#define DEFAULT_MAX_SEND_QUEUE_SIZE	4096
+#define IMPLICIT_PORT_MIN		0x8000
+#define IMPLICIT_PORT_MAX		0xffff
+#define DEFAULT_DRIVER_CLOSE_DELAY	100	/* seconds */
+#define DEFAULT_SEND_TIMEOUT		30	/* seconds */
+#define SMALL_BLOCK_SIZE		4000
+#define LARGE_BLOCK_SIZE		8000
+#define DRIVER_CLOSE_STACK		2000
+#define LOM_LISTEN_QUEUE_SIZE		5
+
+/* OpenCloseState */
+enum { OCS_STANDBY, OCS_OPENING, OCS_OPEN, OCS_CLOSING };
+
+/* the internal socket errors (after SE_CONNECTION_RESET) */
+#define SE_LINK_NOT_FOUND		41
+#define SE_CONNECTION_CANCELED		42
+#define SE_RETRY			0xfffe	/* accept: try the next request */
+
+/* InternalSocketState */
+enum { ISS_UNCONNECTED, ISS_LISTENING, ISS_ACCEPTING, ISS_CONNECTING,
+       ISS_CONNECTED, ISS_CLOSING, ISS_ERROR };
+
+/* SocketFlags */
+#define SF_INTERRUPTIBLE	0x0001
+#define SF_INTERRUPT		0x0002
+#define SF_SEND_ENABLE		0x0004
+#define SF_RECV_ENABLE		0x0008
+#define SF_FAILED		0x0010
+#define SF_EXCEPT		0x0020
+#define SF_INLINE		0x0040
+#define SF_NODELAY		0x0080
+#define SF_DISCARD		0x0100
+#define SF_SINTERRUPT		0x0200
+#define SF_SENDING		0x0400
+#define SF_LINGER		0x0800
+
+#define DF_SELF_LOAD		0x01
+
+/* the link packet types (the byte at PH_dataOffset of a link's packets) */
+#define LPT_USER_DATA		0
+#define LPT_CONNECTION_CONTROL	1
+
+/* ConnectionControlOperation */
+enum { CCO_OPEN, CCO_ACCEPT, CCO_BEGIN, CCO_REFUSE, CCO_CLOSE, CCO_CANCEL };
+
+#pragma pack(push, 1)
+typedef struct {
+    byte	LDP_type;
+    byte	LDP_offset;
+    SocketPort	LDP_source;
+    SocketPort	LDP_dest;
+} LinkDataPacket;
+
+typedef struct {
+    byte	CCP_type;
+    SocketPort	CCP_source;
+    SocketPort	CCP_dest;
+    byte	CCP_opcode;
+} ConnectionControlPacket;
+#pragma pack(pop)
+
+typedef struct _Domain	Domain;
+typedef struct _Port	Port;
+typedef struct _Sock	Sock;
+typedef struct _QPacket	QPacket;
+
+/* a packet in a socket's receive queue (the packet stays in the HugeLMem) */
+struct _QPacket {
+    QPacket	*next;
+    optr	pkt;
+    word	size;			/* its chunk's size */
+};
+
+/* a link of a link driver (LinkInfo) */
+typedef struct _Link {
+    struct _Link *next;
+    word	handle, id, state, refCount, addrSize;
+    byte	*address;
+} Link;
+
+/* a connection of a data driver (ConnectionInfo) */
+typedef struct _Conn {
+    struct _Conn *next;
+    word	handle;
+    Sock	*socket;
+} Conn;
+
+typedef struct {
+    Domain	*domain;
+    word	link;			/* the link or connection handle */
+    SocketPort	port;
+} ConnectionEndpoint;
+
+struct _Sock {
+    word	handle;			/* the index in the table */
+    byte	delivery;
+    byte	state;
+    word	flags;
+    GeodeHandle	owner;
+    Port	*port;
+    SemaphoreHandle semSem, waitSem, exceptSem;
+    word	*waitPtr, *exceptPtr;
+    QPacket	*qhead, *qtail;
+    word	qcount;
+    dword	curQueueSize, maxQueueSize;
+    word	maxSendSize;
+    word	dataOffset;
+    /* sequenced sockets */
+    word	error;
+    byte	urgentBuf[4];
+    optr	urgentPkt;
+    word	urgentSize;
+    Sock	*portNext;		/* the list of the port's connected sockets */
+    ConnectionEndpoint connection;
+    /* datagram sockets */
+    byte	exception;
+    Domain	*domain;
+    SocketPort	dport;
+    word	addrSize;
+    byte	*address;
+};
+
+typedef struct _ListenEntry {
+    struct _ListenEntry *next;
+    Domain	*domain;
+    word	link;
+    SocketPort	port;
+} ListenEntry;
+
+typedef struct {
+    ListenEntry	*head;
+    word	count, maxEntries;
+} ListenQueue;
+
+typedef struct {
+    word	loadType, disk;
+    char	*path;
+} LoadRequest;
+
+struct _Port {
+    Port	*next;
+    SocketPort	number;
+    Domain	*restriction;
+    word	numActive, numPassive;
+    Sock	*listener;
+    ListenQueue	*listenQueue;
+    Sock	*dgram;
+    Sock	*socks;			/* the connected sockets (the port array) */
+    LoadRequest	*loadInfo;
+};
+
+struct _Domain {
+    Domain	*next;
+    word	id;
+    byte	driverType, flags;
+    GeodeHandle	driver;
+    word	client;
+    DriverStrategy *entry;
+    word	state;
+    SemaphoreHandle openMutex, closeMutex;
+    word	miscCount;
+    byte	seqHeaderSize, dgramHeaderSize;
+    word	closeGen;		/* the pending close timer, if odd */
+    Link	*links;
+    Conn	*conns;
+    word	nameSize;
+    char	name[1];
+};
+
+typedef struct {
+    SemaphoreHandle control;		/* the control lock */
+    SemaphoreHandle driverSem;
+    HugeLMemHandle packetHeap;
+    Sock	*sockets[MAX_SOCKETS];
+    Port	*ports;
+    Domain	*domains;
+    word	nextID;
+    word	minImplicitPort, maxImplicitPort, curImplicitPort;
+    word	driverCloseDelay;	/* ticks */
+    word	sendTimeout;		/* ticks */
+} SocketGlobals;
+
+extern SocketGlobals SG;
+
+/* timeouts: the tick at which the call gives up */
+typedef struct {
+    Boolean	forever;
+    dword	deadline;
+} SocketTimeout;
+
+/* what a packet needs to be sent (PacketInfo) */
+typedef struct {
+    SocketPort	srcPort, destPort;
+    byte	driverType;
+    DriverStrategy *entry;
+    word	client, link, headerSize;
+} PacketInfo;
+
+#define SOCK(h)	(((h) && (h) < MAX_SOCKETS) ? SG.sockets[h] : NULL)
+
+/* socketMisc.goc */
+extern void SocketControlStart(void);
+extern void SocketControlEnd(void);
+extern void SocketSetupTimeout(SocketTimeout *t, sword timeout);
+extern word SocketPTimedSem(SemaphoreHandle sem, SocketTimeout *t);
+extern word SocketGetTimeout(SocketTimeout *t);
+extern Boolean SocketCheckQueue(Sock *s);
+extern dword SocketEnqueue(Sock *s, optr pkt, word size);
+extern word SocketDequeuePackets(Sock *s, word count);
+extern Boolean SocketAllocQueue(Sock *s);
+extern void SocketFreeQueue(Sock *s);
+extern void SocketInitParameters(void);
+extern void SocketFreeClientSockets(GeodeHandle client);
+extern void *SocketAlloc(word size);
+extern void SocketFree(void *p);
+extern int SocketNameCmp(const char *a, const char *b);
+
+/* socketControl.goc */
+extern void SocketControlInit(void);
+extern void SocketControlExit(void);
+extern void WakeUpSocket(Sock *s);
+extern void WakeUpExcept(Sock *s);
+extern void WakeUpForClose(Sock *s);
+extern void WakeUpSocketLow(Sock *s);
+extern void WakeUpExceptLow(Sock *s);
+extern Port *SocketFindPort(SocketPort id, Domain *dom);
+extern void SocketClearSemaphore(Sock *s);
+extern void SocketClearExcept(Sock *s);
+extern Sock *SocketCreateLow(byte delivery);
+extern word SocketFindOrCreatePort(SocketPort id, const char *domain,
+				   Port **result);
+extern word SocketImplicitBind(Sock *s, Domain *dom);
+extern word SocketBindLow(Sock *s, SocketPort id, word flags,
+			  const char *domain);
+extern Port *SocketAllocatePort(SocketPort id, Domain *dom);
+extern word SocketConnectDatagram(Sock *s, SocketAddress *addr);
+extern void RemoveSocketFromPort(Sock *s);
+extern void SocketFreeLow(Sock *s);
+extern void SocketFreePort(Port *p);
+extern word SocketSetSendFlag(Sock *s);
+extern void SocketClearSendFlag(Sock *s);
+extern void SetupDatagramInfo(Sock *s, Domain *dom, PacketInfo *info);
+
+/* socketLink.goc */
+extern Domain *SocketFindDomainLow(const char *name);
+extern Domain *SocketFindDomain(const char *name);
+extern Domain *SocketCreateDomain(const char *name);
+extern void SocketFreeDomain(Domain *d);
+extern void SocketResetDomain(Domain *d);
+extern void SocketRemoveDomain(Domain *d);
+extern word SocketLoadDriver(const char *name, Domain **result);
+extern word SocketAddressToDomain(SocketAddress *addr, Domain **result);
+extern void SocketGrabMiscLock(Domain *d);
+extern void SocketReleaseMiscLock(Domain *d);
+extern word SocketAddDomain(const char *name, word client,
+			    DriverStrategy *entry, word hdrSizes, word type,
+			    GeodeHandle driver);
+extern Boolean SocketCallDriver(Domain *d, word function, DriverRegs *r);
+
+/* socketLoad.goc */
+extern void LoadAttach(void);
+extern void LoadDetach(void);
+
+/* socketPacket.goc */
+extern Boolean PacketAttach(void);
+extern void PacketDetach(void);
+extern word SocketSendDatagram(PacketInfo *info, const void *buf, word size,
+			       word flags, SocketAddress *addr);
+extern word SocketRecvLow(Sock *s, void *buffer, word bufSize,
+			  SocketTimeout *timeout, word flags,
+			  SocketAddress *addr, word *received);
+extern word ReceiveLinkDataPacket(byte *hdr, optr pkt);
+extern word ReceiveDatagramDataPacket(MbufHeader *hdr, optr pkt, word size,
+				      Sock **woken);
+extern word ReceiveSequencedDataPacket(MbufHeader *hdr, optr pkt, word size);
+extern void *SocketPacketLock(optr pkt);
+extern void SocketPacketUnlock(optr pkt);
+
+/* socketApi.goc */
+extern word SocketApiCreate(byte delivery, Socket *result);
+extern word SocketApiRecv(Socket s, void *buffer, word bufSize, sword timeout,
+			  word flags, SocketAddress *addr, word *received);
+
+/* socketStrategy.goc */
+extern Boolean SocketDataStrategy(word operation, DriverRegs *r);
+extern Boolean SocketLinkStrategy(word operation, DriverRegs *r);
+
+
+/* socketControl.goc: the sequenced sockets */
+extern void SetupPacketInfo(Sock *s, PacketInfo *info);
+extern word SocketRegisterConnection(Sock *s, Domain *d, SocketPort port,
+				     Link *link, Conn *conn);
+extern void SocketClearConnection(Sock *s);
+extern ListenQueue *SocketCreateListenQueue(Port *p, word maxEntries);
+extern word SocketListenLow(Sock *s, word qsize);
+extern word SocketCheckOpenState(Sock *s);
+extern word SocketPreAccept(Sock *s, SocketTimeout *t, Sock **result);
+extern word SocketPostLinkAccept(Sock *n);
+extern word SocketPostDataAccept(Sock *n, SocketTimeout *t);
+extern void FreePortListenQueue(Port *p);
+extern int SocketCheckReadyLow(SocketCheckRequest *req, word n,
+			       SocketTimeout *t, word *err);
+extern word SocketGetLink(Sock *s, Domain **d, word *link);
+extern word SocketFindFirstQueuedListen(SocketPort id, ListenQueue **result);
+
+/* socketLink.goc: links and connections */
+extern Domain *SocketFindDomainById(word id);
+extern Link *SocketFindLinkByHandle(Domain *d, word handle);
+extern Link *SocketFindLinkById(Domain *d, word id);
+extern Link *SocketFindLink(Domain *d, const byte *addr, word size);
+extern Link *SocketAddLink(Domain *d, word handle, const byte *addr,
+			   word size);
+extern Conn *SocketFindConn(Domain *d, word handle);
+extern Conn *SocketAddConn(Domain *d, word handle);
+extern void SocketDeleteConn(Domain *d, Conn *c);
+extern void LinkIncRefCount(Domain *d, word handle);
+extern void LinkDecRefCount(Domain *d, word handle);
+extern void LinkDecRefCountNoClose(Domain *d, word handle);
+extern void SocketLinkOpened(Domain *d, const byte *addr, word size,
+			     word handle);
+extern void SocketLinkClosed(Domain *d, word handle);
+extern word SocketMapConnectError(word dr);
+extern void SocketRemoveConnection(Domain *d, word handle, word err);
+extern word SocketAddressToLink(SocketAddress *addr, SocketTimeout *t,
+				Domain **result, Link **link, Conn **conn);
+
+/* socketConnection.goc */
+extern Boolean ListenQueueAppend(ListenQueue *q, Domain *d, word link,
+				 SocketPort port);
+extern void ListenQueueDelete(ListenQueue *q, Domain *d, word link,
+			      SocketPort port);
+extern void ReceiveConnectionControlPacket(Domain *d, SequencedHeader *h,
+					   ConnectionControlPacket *c);
+extern Sock *SocketFindSocketByConnection(Port *p, Domain *d, word link,
+					  SocketPort port);
+extern word SocketFullClose(Sock *s);
+extern word SocketSendClose(Sock *s);
+extern word SocketDataConnect(Sock *s, Domain *d, Conn *c,
+			      SocketAddress *addr, SocketTimeout *t);
+extern word SocketResetLow(Sock *s);
+extern void SocketInterruptConnect(Sock *s);
+extern word SocketCheckConnectInterrupt(Sock *s);
+
+/* socketPacket.goc: the sequenced packets */
+extern void SendConnectionControl(PacketInfo *info, byte op);
+extern word SocketSendSequencedLink(PacketInfo *info, const void *buf,
+				    word size);
+extern word SocketSendSequencedData(PacketInfo *info, const void *buf,
+				    word size, word flags);
+extern void SocketInterruptSend(Sock *s);
+extern void ReceiveUrgentDataPacket(Domain *d, word conn, const byte *data,
+				    word size);
+
+/* socketLoad.goc */
+extern Boolean SocketActivateLoadOnMsg(Port *p);
+
+#endif

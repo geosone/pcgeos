@@ -117,9 +117,9 @@ void set_error (j_decompress_ptr cinfo, FatalErrors error_code)
  *
  *  the calling function should check for a valid (non-NULL) return value.
  */
-void far * _pascal smalloc (j_decompress_ptr cinfo, size_t size)
+void FJ_FAR * _pascal smalloc (j_decompress_ptr cinfo, size_t size)
 {
-  void far * far * ptr;
+  void FJ_FAR * FJ_FAR * ptr;
   ptr =  malloc (size+sizeof(ptr));
   if(ptr== NULL) {
     set_error(cinfo,JERR_MEMFULL);
@@ -162,9 +162,9 @@ JSAMPARRAY _pascal fjpeg_smallocarr (j_decompress_ptr cinfo, size_t size, int el
  *  It will look down the memorz chain starting in cinfo->memchain to
  *  check for a valid free pointer before calling free().
  */
-void _pascal fjpeg_smfree (j_decompress_ptr cinfo, void far * far * ptr)
+void _pascal fjpeg_smfree (j_decompress_ptr cinfo, void FJ_FAR * FJ_FAR * ptr)
 {
-  void far * far * ptr2;
+  void FJ_FAR * FJ_FAR * ptr2;
   ptr--;
   if(cinfo->memchain ==NULL) {
     set_error(cinfo,JERR_MEMFREE);
@@ -193,7 +193,7 @@ void _pascal fjpeg_smfree (j_decompress_ptr cinfo, void far * far * ptr)
  */
 void _pascal freeall (j_decompress_ptr cinfo)
 {
-   void far * far * ptr;
+   void FJ_FAR * FJ_FAR * ptr;
    while(cinfo->memchain!= NULL) {
      ptr = cinfo->memchain;
      cinfo->memchain = ptr[0];
@@ -390,7 +390,7 @@ void start_pass (j_decompress_ptr cinfo)
   JQUANT_TBL * qtbl;
   /* set to lib dgroup */
   PUSHDS;
-  GeodeLoadDGroup(GeodeGetCodeProcessHandle());
+  FJ_LOAD_DGROUP();
   for (ci = 0, compptr = cinfo->comp_info; ci < cinfo->num_components;
        ci++, compptr++) {
     /* Create multiplier table from quant table.
@@ -873,7 +873,7 @@ JDIMENSION _pascal fjpeg_read_scanlines (j_decompress_ptr cinfo,
         }
     }
     PUSHDS;
-    GeodeLoadDGroup(GeodeGetCodeProcessHandle());
+    FJ_LOAD_DGROUP();
 
     /* need switch as soon as progressive supported !!! */
 

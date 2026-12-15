@@ -156,6 +156,12 @@ Boolean VidDevSet(const char *name)
     hostOpen = TRUE;
     DriverTable.VDI_pageW = hostSurf.width;
     DriverTable.VDI_pageH = hostSurf.height;
+    /* the size class the 16-bit SVGA drivers give a display of 800x600 or
+     * more (svgaDevInfo.c): a game that wants a large display (Spider) asks */
+    DriverTable.VDI_displayType = (DisplayType)
+	((DriverTable.VDI_displayType & ~DT_DISP_SIZE) |
+	 (((hostSurf.width >= 800 && hostSurf.height >= 600) ? DS_LARGE :
+	   DS_STANDARD) << DT_DISP_SIZE_OFFSET));
     DriverTable.VDI_bpScan = (word) (hostSurf.width * 3);
     HostPtrReset();
     HostDirty(0, 0, (sword) (hostSurf.width - 1),

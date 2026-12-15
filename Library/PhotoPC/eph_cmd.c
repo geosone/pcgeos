@@ -284,8 +284,7 @@ eph_setvar(eph_iob *iob,int reg,byte *val,dword length)
 			putpoint=buf;
 			maywrite=sizeof(buf);
 			pktsize=0;
-			((pcfm_runcb *)ProcCallFixedOrMovable_cdecl)(
-			    iob->runcb,written);
+			EPH_RUNCB(iob,written);
 		}
 		if (length <= maywrite) {
 			maywrite=length;
@@ -436,7 +435,7 @@ readagain:
 		if (pkt.seq == expect) {
 			index += readsize;
 			expect++;
-			((pcfm_runcb *)ProcCallFixedOrMovable_cdecl)(iob->runcb, index);
+			EPH_RUNCB(iob, index);
 			if (buffer == NULL) {
 #ifdef DEBUG
 				if (iob->debug)

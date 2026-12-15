@@ -7,3 +7,4 @@ geos_dotmatrix_driver(nec24 GP nec2432.gp REV nec24.rev
     ${DOTMATRIX_LQ2_COMMON}
     ${DOTMATRIX_LQ2_GRAPHICS}
   SOURCES nec24ControlCodes.c)
+add_subdirectory(Zoomer)

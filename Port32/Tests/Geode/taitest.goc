@@ -1,0 +1,766 @@
+/*
+ * taitest.goc -- the driver of the app.taipei test
+ * (Port32/Tests/Appl/test_taipei.c): a process of its own that plays
+ * Taipei Mahjongg (Appl/Games/Taipei, the application of "[ui]
+ * execOnStartup") as the user does -- clicks on the tiles in the content,
+ * the menu's messages -- and reads the game's state back from its
+ * objects (the content's instance data, the tiles', BoardInfo), to
+ * compare it with a model of the game of its own: the board (144 tiles
+ * of the right types at the right places), which tiles are free, the
+ * click on the tile on top, the pairs (also seasons and flowers),
+ * undo, the hint's flash, the clock, a new and the same game, a won
+ * game.  The checks made here count in tatState, the test prints them.
+ */
+@include <stdapp.goh>
+@include "taipeiInt.goh"
+@include <Objects/gCtrlC.goh>
+#include "taipei32_res.h"
+#include "taipei32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	TATS_process;
+    word	TATS_attached;
+    word	TATS_checks, TATS_fails, TATS_failLine;
+    word	TATS_failLines[32];
+    word	TATS_vals[16];		/* of the last step, to print */
+} TATState;
+
+TATState tatState;
+
+#define CHECK(c) \
+    do { tatState.TATS_checks++; if (!(c)) { \
+	if (tatState.TATS_fails < 32) \
+	    tatState.TATS_failLines[tatState.TATS_fails] = __LINE__; \
+	tatState.TATS_fails++; \
+	if (!tatState.TATS_failLine) tatState.TATS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(tatState.TATS_vals[i] = (word) (v))
+
+@class TATProcessClass, GenProcessClass;
+    @message void MSG_TAT_STEP(word step);
+@endc
+@classdecl TATProcessClass, neverSaved;
+
+/* Taipei's geode and an object of it by its name in taipei.ui */
+static GeodeHandle tp;
+#define TP(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(tp, __goc_xrs_##name), \
+		  __goc_xch_##name)
+#define CONTENT	TP(TaipeiViewContent)
+
+@method TATProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    tatState.TATS_process = GeodeGetProcessHandle();
+    tatState.TATS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the queues of the application (the UI thread) and the game's process
+ * worked off */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call TP(TaipeiApp)::MSG_GEN_APPLICATION_GET_STATE();
+	@call ConstructOptr(tp, 0)::MSG_META_DUMMY();
+	TimerSleep(2);
+    }
+}
+
+/* the board of the game (BoardInfo of DataResource) */
+static BoardConfigBlock board[INITIAL_NUMBER_OF_TILES];
+
+static void GetBoard(void)
+{
+    MemHandle block = GeodeGetGeodeResourceHandle(tp, __goc_xrs_BoardInfo);
+    word i;
+
+    MemLock(block);
+    for (i = 0; i < INITIAL_NUMBER_OF_TILES; i++)
+	board[i] = *(const BoardConfigBlock *) ChunkArrayElementToPtr(
+	    ConstructOptr(block, __goc_xch_BoardInfo), i, NULL);
+    MemUnlock(block);
+}
+
+/* the content's instance data */
+typedef struct {
+    word	tilesLeft;
+    byte	stillIn[INITIAL_NUMBER_OF_TILES];
+    word	numFree[NUM_OF_DIFF_TILE_TYPES];
+    byte	hint;
+    word	selHandle, selType;
+    byte	flags;
+    word	last1, last2;
+    word	time;
+    TimerHandle	timer;
+} CState;
+
+static CState cs;
+
+static void GetContent(void)
+{
+    optr o = CONTENT;
+    TaipeiContentInstance *c;
+
+    ObjLockObjBlock(OptrToHandle(o));
+    c = (TaipeiContentInstance *) ObjDerefVis(o);
+    cs.tilesLeft = c->TCI_tilesLeft;
+    memcpy(cs.stillIn, c->TCI_stillIn, sizeof(cs.stillIn));
+    memcpy(cs.numFree, c->TCI_numFreeTileOfType, sizeof(cs.numFree));
+    cs.hint = c->TCI_hintTimeElapsed;
+    cs.selHandle = c->TCI_selectedTileHandle;
+    cs.selType = c->TCI_selectedTileType;
+    cs.flags = c->TCI_miscFlags;
+    cs.last1 = c->TCI_lastRemovedTile1Handle;
+    cs.last2 = c->TCI_lastRemovedTile2Handle;
+    cs.time = c->TCI_time;
+    cs.timer = c->TCI_timerHandle;
+    MemUnlock(OptrToHandle(o));
+}
+
+/* the tiles: the children of the content, by index */
+typedef struct {
+    optr	o;
+    word	index, type;
+    byte	flags, attrs;
+    Rectangle	b;
+    Boolean	there;
+} Tile;
+
+static Tile tile[INITIAL_NUMBER_OF_TILES];
+static word nTiles, nOther;
+
+static Boolean _pascal TileCB(optr parent, optr child, void *cbData)
+{
+    TaipeiTileInstance *t = (TaipeiTileInstance *) ObjDerefVis(child);
+    Tile *k;
+
+    (void) parent;
+    (void) cbData;
+    if (t->TTI_index >= INITIAL_NUMBER_OF_TILES) {
+	nOther++;
+	return FALSE;
+    }
+    k = &tile[t->TTI_index];
+    k->o = child;
+    k->index = t->TTI_index;
+    k->type = t->TTI_type;
+    k->flags = t->TTI_miscFlags;
+    k->attrs = t->VI_attrs;
+    k->b = t->VI_bounds;
+    k->there = TRUE;
+    nTiles++;
+    return FALSE;
+}
+
+static void GetTiles(void)
+{
+    optr o = CONTENT;
+    word i;
+
+    for (i = 0; i < INITIAL_NUMBER_OF_TILES; i++)
+	tile[i].there = FALSE;
+    nTiles = nOther = 0;
+    ObjLockObjBlock(OptrToHandle(o));
+    (void) ObjCompProcessChildren(o, NullOptr,
+				  OCCT_DONT_SAVE_PARAMS_DONT_TEST_ABORT, NULL,
+				  word_offsetof(VisBase, Vis_offset),
+				  word_offsetof(VisCompInstance, VCI_comp),
+				  word_offsetof(VisInstance, VI_link),
+				  TileCB);
+    MemUnlock(OptrToHandle(o));
+}
+
+/* everything of the game now */
+static void Look(void)
+{
+    GetBoard();
+    GetContent();
+    GetTiles();
+}
+
+static Boolean In(word i)
+{
+    return i != NO_TILE && cs.stillIn[i];
+}
+
+/* the model of "free": nothing at the left or nothing at the right, and
+ * nothing above */
+static Boolean ModelFree(word i)
+{
+    const BoardConfigBlock *b = &board[i];
+
+    if (In(b->BCT_left1) || In(b->BCT_left2))
+	if (In(b->BCT_right1) || In(b->BCT_right2))
+	    return FALSE;
+    return !(In(b->BCT_top1) || In(b->BCT_top2) || In(b->BCT_top3) ||
+	     In(b->BCT_top4));
+}
+
+/* the model of a pair: the same type, two seasons or two flowers */
+static Boolean ModelPair(word a, word b)
+{
+    if (a == b)
+	return TRUE;
+    if (a >= TTT_SEASON_SP && a < TTT_FLOWER_PLUM)
+	return b >= TTT_SEASON_SP && b < TTT_FLOWER_PLUM;
+    if (a >= TTT_FLOWER_PLUM)
+	return b >= TTT_FLOWER_PLUM;
+    return FALSE;
+}
+
+/* the model of the place of a tile */
+static void ModelPlace(word i, sword *left, sword *top)
+{
+    static const sword dx[] = { 0, -3, -6, -9, -12, -15, -18 };
+    const BoardConfigBlock *b = &board[i];
+
+    *left = (b->BCT_position.P_x * 27) / 2 + 25 + dx[b->BCT_level];
+    *top = (b->BCT_position.P_y * 42) / 2 - 36 + dx[b->BCT_level];
+}
+
+/* the tile the user hits at a point: the last of the children (the
+ * highest index) that is in the board and has the point in its bounds */
+static int ModelHit(sword x, sword y)
+{
+    int i, hit = -1;
+
+    for (i = 0; i < INITIAL_NUMBER_OF_TILES; i++)
+	if (cs.stillIn[i] && tile[i].there &&
+	    x >= tile[i].b.R_left && x < tile[i].b.R_right &&
+	    y >= tile[i].b.R_top && y < tile[i].b.R_bottom)
+	    hit = i;
+    return hit;
+}
+
+/* the center of a tile (inside its face, where its bounds are, not the
+ * shadow) */
+static void Center(word i, sword *x, sword *y)
+{
+    *x = tile[i].b.R_left + TILE_WIDTH / 2;
+    *y = tile[i].b.R_top + TILE_HEIGHT / 2;
+}
+
+/* the user's click in the content: START_SELECT as the view sends it;
+ * the flags of the answer */
+static word ClickAt(sword x, sword y)
+{
+    MouseReturnParams mrp;
+
+    memset(&mrp, 0, sizeof(mrp));
+    @call CONTENT::MSG_META_START_SELECT(&mrp, x, y, 0);
+    Sync();
+    return mrp.flags;
+}
+
+/* a click on the center of a tile */
+static word ClickTile(word i)
+{
+    sword x, y;
+
+    Center(i, &x, &y);
+    return ClickAt(x, y);
+}
+
+/* a free tile that is the topmost at its center (not the one given);
+ * -1 if none */
+static int FreeOnTop(int not1, int not2)
+{
+    int i;
+    sword x, y;
+
+    for (i = 0; i < INITIAL_NUMBER_OF_TILES; i++) {
+	if (i == not1 || i == not2 || !cs.stillIn[i] || !ModelFree(i))
+	    continue;
+	Center(i, &x, &y);
+	if (ModelHit(x, y) == i)
+	    return i;
+    }
+    return -1;
+}
+
+/* a free tile on top that makes a pair (or not) with a tile; -1 if none */
+static int FreeFor(int a, Boolean pair)
+{
+    int i;
+    sword x, y;
+
+    for (i = 0; i < INITIAL_NUMBER_OF_TILES; i++) {
+	if (i == a || !cs.stillIn[i] || !ModelFree(i) ||
+	    ModelPair(tile[a].type, tile[i].type) != pair)
+	    continue;
+	Center(i, &x, &y);
+	if (ModelHit(x, y) == i)
+	    return i;
+    }
+    return -1;
+}
+
+/* two free tiles on top that make a pair (or none); FALSE if there are none */
+static Boolean FindPair(int *a, int *b, Boolean pair)
+{
+    int i, j;
+
+    for (i = 0; i < INITIAL_NUMBER_OF_TILES; i++) {
+	sword x, y;
+
+	if (!cs.stillIn[i] || !ModelFree(i))
+	    continue;
+	Center(i, &x, &y);
+	if (ModelHit(x, y) != i)
+	    continue;
+	j = FreeFor(i, pair);
+	if (j >= 0) {
+	    *a = i;
+	    *b = j;
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+static word CountFree(void)
+{
+    word i, n = 0;
+
+    for (i = 0; i < INITIAL_NUMBER_OF_TILES; i++)
+	if (cs.stillIn[i] && ModelFree(i))
+	    n++;
+    return n;
+}
+
+/* the tiles' types agree with the board's; the number of tiles of each
+ * type is right (four of a kind, one of each season and flower) */
+static word BadTypes(void)
+{
+    word i, bad = 0, count[NUM_OF_DIFF_TILE_TYPES];
+
+    memset(count, 0, sizeof(count));
+    for (i = 0; i < INITIAL_NUMBER_OF_TILES; i++) {
+	if (!tile[i].there || tile[i].type != board[i].BCT_type)
+	    bad++;
+	else if (tile[i].type < NUM_OF_DIFF_TILE_TYPES)
+	    count[tile[i].type]++;
+	else
+	    bad++;
+    }
+    for (i = 0; i < NUM_OF_DIFF_TILE_TYPES; i++)
+	if (count[i] != (i < TTT_SEASON_SP ? 4 : 1))
+	    bad++;
+    return bad;
+}
+
+/* the places of the tiles as the model's */
+static word BadPlaces(void)
+{
+    word i, bad = 0;
+    sword l, t;
+
+    for (i = 0; i < INITIAL_NUMBER_OF_TILES; i++) {
+	ModelPlace(i, &l, &t);
+	if (!tile[i].there || tile[i].b.R_left != l || tile[i].b.R_top != t ||
+	    tile[i].b.R_right - tile[i].b.R_left != TILE_WIDTH_WITH_SHADOW ||
+	    tile[i].b.R_bottom - tile[i].b.R_top != TILE_HEIGHT_WITH_SHADOW)
+	    bad++;
+    }
+    return bad;
+}
+
+/* the content's answers "free" and "in" against the model's, for all
+ * tiles */
+static word BadFree(void)
+{
+    word i, bad = 0;
+
+    for (i = 0; i < INITIAL_NUMBER_OF_TILES; i++) {
+	if ((word) (@call CONTENT::MSG_TAIPEI_CONTENT_IS_TILE_FREE(i) != 0)
+	    != (word) ModelFree(i))
+	    bad++;
+	if ((word) (@call CONTENT::MSG_TAIPEI_CONTENT_IS_TILE_IN(i) != 0) !=
+	    (word) (cs.stillIn[i] != 0))
+	    bad++;
+    }
+    return bad;
+}
+
+/* tiles that are in the board but not detectable and drawable, or the
+ * other way around, or the count of the ones in not tilesLeft */
+static word BadIn(void)
+{
+    word i, bad = 0, n = 0;
+
+    for (i = 0; i < INITIAL_NUMBER_OF_TILES; i++) {
+	Boolean on = (tile[i].attrs & VA_DETECTABLE) &&
+		     (tile[i].attrs & VA_DRAWABLE);
+
+	if (cs.stillIn[i])
+	    n++;
+	if (on != (cs.stillIn[i] != 0))
+	    bad++;
+    }
+    if (n != cs.tilesLeft)
+	bad++;
+    return bad;
+}
+
+static word Selected(void)
+{
+    word i, n = 0;
+
+    for (i = 0; i < INITIAL_NUMBER_OF_TILES; i++)
+	if (tile[i].flags & TTF_SELECTED)
+	    n++;
+    return n;
+}
+
+static word CountValue(void)
+{
+    return @call TP(TaipeiTilesCount)::MSG_GEN_VALUE_GET_INTEGER_VALUE();
+}
+
+static Boolean UndoEnabled(void)
+{
+    return @call TP(UndoMoveTrigger)::MSG_GEN_GET_ENABLED();
+}
+
+/* the types of the tiles, as a number (to see a new game) */
+static dword TypesHash(void)
+{
+    dword h = 0;
+    word i;
+
+    for (i = 0; i < INITIAL_NUMBER_OF_TILES; i++)
+	h = h * 31 + tile[i].type + 1;
+    return h;
+}
+
+static dword hash1;
+
+/* all of the tiles, with the click: a pair removed */
+static void RemovePair(int a, int b)
+{
+    ClickTile(a);
+    ClickTile(b);
+    Sync();
+}
+
+/* ---------------------------------------------------------------------
+ * The steps
+ * ------------------------------------------------------------------- */
+
+@method TATProcessClass, MSG_TAT_STEP
+{
+    int a, b, c, i;
+    word r;
+    sword x, y;
+    dword h;
+
+    memset(tatState.TATS_vals, 0, sizeof(tatState.TATS_vals));
+    tp = GeodeFind("taipei  ", GEODE_NAME_SIZE, 0, 0);
+    if (!tp)
+	return;
+    switch (step) {
+    case 1:
+	/* up: the primary, 144 tiles at the places of the board, of the
+	 * right types, all in, none selected, the model's free tiles
+	 * the content's, the count, no undo */
+	if (!OptrToHandle(TP(TaipeiViewContent)))
+	    break;
+	Look();
+	VAL(0, Realized(TP(TaipeiPrimary)));
+	VAL(1, nTiles);
+	VAL(2, BadTypes());
+	VAL(3, BadPlaces());
+	VAL(4, BadFree());
+	VAL(5, cs.tilesLeft);
+	VAL(6, BadIn());
+	VAL(7, CountValue());
+	VAL(8, UndoEnabled());
+	VAL(9, CountFree());
+	break;
+    case 2:
+	/* a click: a free tile is selected, a second click undoes it, a tile
+	 * under another one is not, a click beside the tiles is not for
+	 * any */
+	/* (a deal that has a pair and a non-pair of free tiles on top: the
+	 * game is dealt at random, a new one until it has) */
+	for (i = 0; i < 40; i++) {
+	    Look();
+	    if (FindPair(&a, &b, TRUE) && FindPair(&a, &b, FALSE))
+		break;
+	    @call CONTENT::MSG_TAIPEI_CONTENT_ANOTHER_GAME();
+	    Sync();
+	}
+	VAL(8, i);
+	a = FreeOnTop(-1, -1);
+	CHECK(a >= 0);
+	if (a < 0)
+	    break;
+	VAL(0, ClickTile(a) == MRF_PROCESSED);
+	Look();
+	VAL(1, cs.selHandle == OptrToChunk(tile[a].o));
+	VAL(2, (tile[a].flags & TTF_SELECTED) != 0 && Selected() == 1);
+	VAL(3, cs.selType == tile[a].type);
+	ClickTile(a);
+	Look();
+	VAL(4, cs.selHandle == 0 && Selected() == 0);
+	/* a tile that is not free (the one on top of the first; an
+	 * unfree tile that is on top at its center) */
+	for (b = 0; b < INITIAL_NUMBER_OF_TILES; b++) {
+	    Center(b, &x, &y);
+	    if (cs.stillIn[b] && !ModelFree(b) && ModelHit(x, y) == b)
+		break;
+	}
+	CHECK(b < INITIAL_NUMBER_OF_TILES);
+	if (b < INITIAL_NUMBER_OF_TILES) {
+	    r = ClickTile(b);
+	    Look();
+	    VAL(5, r == MRF_PROCESSED);
+	    VAL(6, cs.selHandle == 0 && Selected() == 0);
+	}
+	VAL(7, ClickAt(5000, 5000) == 0);
+	break;
+    case 3:
+	/* two free tiles that are no pair: the second is the one selected
+	 * (the first is not any more) */
+	Look();
+	if (!FindPair(&a, &b, FALSE)) {
+	    CHECK(0);
+	    break;
+	}
+	ClickTile(a);
+	ClickTile(b);
+	Look();
+	VAL(0, cs.selHandle == OptrToChunk(tile[b].o));
+	VAL(1, (tile[b].flags & TTF_SELECTED) != 0 &&
+	       !(tile[a].flags & TTF_SELECTED) && Selected() == 1);
+	VAL(2, cs.tilesLeft == INITIAL_NUMBER_OF_TILES);
+	ClickTile(b);
+	Look();
+	VAL(3, cs.selHandle == 0 && Selected() == 0);
+	break;
+    case 4:
+	/* a pair: both gone, the count, undo enabled, the others free
+	 * now as the model says; the tiles' flags */
+	Look();
+	if (!FindPair(&a, &b, TRUE)) {
+	    CHECK(0);
+	    break;
+	}
+	RemovePair(a, b);
+	Look();
+	VAL(0, cs.tilesLeft == INITIAL_NUMBER_OF_TILES - 2);
+	VAL(1, !cs.stillIn[a] && !cs.stillIn[b]);
+	VAL(2, BadIn());
+	VAL(3, CountValue() == INITIAL_NUMBER_OF_TILES - 2);
+	VAL(4, UndoEnabled());
+	VAL(5, cs.selHandle == 0 && Selected() == 0);
+	VAL(6, cs.last1 == OptrToChunk(tile[b].o) &&
+	       cs.last2 == OptrToChunk(tile[a].o));
+	VAL(7, BadFree());
+	/* the removed tiles are not hit any more */
+	Center(a, &x, &y);
+	VAL(8, ModelHit(x, y) != a);
+	break;
+    case 5:
+	/* undo with a tile selected: it is not any more, the two tiles are
+	 * back, no undo */
+	Look();
+	a = FreeOnTop(-1, -1);
+	CHECK(a >= 0);
+	if (a >= 0)
+	    ClickTile(a);
+	@call CONTENT::MSG_TAIPEI_CONTENT_UNDO();
+	Sync();
+	Look();
+	VAL(0, cs.tilesLeft == INITIAL_NUMBER_OF_TILES);
+	VAL(1, BadIn());
+	VAL(2, CountValue() == INITIAL_NUMBER_OF_TILES);
+	VAL(3, !UndoEnabled());
+	VAL(4, cs.selHandle == 0 && Selected() == 0);
+	VAL(5, BadFree());
+	VAL(6, BadTypes());
+	break;
+    case 6:
+	/* hint: the free tiles that have a free partner flash (selected
+	 * look): as many as the model has; a free pair is found */
+	Look();
+	@call CONTENT::MSG_TAIPEI_CONTENT_HINT();
+	Sync();
+	Look();
+	{
+	    word model = 0, flash = 0;
+
+	    for (i = 0; i < INITIAL_NUMBER_OF_TILES; i++) {
+		Boolean partner = FALSE;
+
+		if (!cs.stillIn[i] || !ModelFree(i))
+		    continue;
+		for (c = 0; c < INITIAL_NUMBER_OF_TILES; c++)
+		    if (c != i && cs.stillIn[c] && ModelFree(c) &&
+			ModelPair(tile[i].type, tile[c].type))
+			partner = TRUE;
+		if (partner)
+		    model++;
+		if (tile[i].flags & TTF_SELECTED)
+		    flash++;
+	    }
+	    VAL(0, (cs.flags & TCF_FREE_PAIR_FOUND) != 0);
+	    VAL(1, cs.hint);
+	    VAL(2, model);
+	    VAL(3, flash);
+	    VAL(4, flash == model && model >= 2);
+	}
+	break;
+    case 7:
+	/* three seconds later: the flash back (not selected), the hint's
+	 * count again 0; and the clock ran */
+	Look();
+	VAL(0, Selected());
+	VAL(1, cs.hint);
+	VAL(2, cs.time);
+	VAL(3, cs.timer != 0);
+	{
+	    char text[32];
+
+	    memset(text, 0, sizeof(text));
+	    (void) @call TP(TimeValue)::MSG_VIS_TEXT_GET_ALL_PTR(text);
+	    VAL(4, strlen(text));
+	    VAL(5, strlen(text) >= 3 && strchr(text, ':') != NULL);
+	}
+	break;
+    case 8:
+	/* no cheating: the first time says so (the dialog), the flag; then
+	 * the cheat: two tiles that are no pair go; the flag of cheating
+	 * is gone after it, the one of the cheat stays */
+	Look();
+	@call CONTENT::MSG_TAIPEI_CONTENT_NO_CHEAT();
+	Sync();
+	Look();
+	VAL(0, (cs.flags & TCF_TRIED_TO_CHEAT) != 0);
+	VAL(1, (cs.flags & TCF_CHEATED) == 0);
+	(void) @call TP(TaipeiNoCheatBox)::MSG_GEN_GUP_INTERACTION_COMMAND(
+	    IC_DISMISS);
+	Sync();
+	if (!FindPair(&a, &b, FALSE)) {
+	    CHECK(0);
+	    break;
+	}
+	@call CONTENT::MSG_TAIPEI_CONTENT_CHEAT_NOW();
+	Sync();
+	Look();
+	VAL(2, (cs.flags & TCF_CHEATING) != 0 &&
+	       (cs.flags & TCF_CHEATED) != 0);
+	RemovePair(a, b);
+	Look();
+	VAL(3, cs.tilesLeft == INITIAL_NUMBER_OF_TILES - 2);
+	VAL(4, (cs.flags & TCF_CHEATING) == 0 &&
+	       (cs.flags & TCF_CHEATED) != 0);
+	VAL(5, BadIn());
+	VAL(6, UndoEnabled());
+	break;
+    case 9:
+	/* the same game again: the types as they were, all tiles in, the
+	 * clock at 0, no undo */
+	Look();
+	hash1 = TypesHash();
+	VAL(0, cs.tilesLeft == INITIAL_NUMBER_OF_TILES - 2);
+	@call CONTENT::MSG_TAIPEI_CONTENT_RESTART_GAME();
+	Sync();
+	Look();
+	VAL(1, TypesHash() == hash1);
+	VAL(2, cs.tilesLeft == INITIAL_NUMBER_OF_TILES);
+	VAL(3, BadIn());
+	VAL(4, CountValue() == INITIAL_NUMBER_OF_TILES);
+	VAL(5, !UndoEnabled());
+	VAL(6, cs.time <= 1);
+	VAL(7, cs.flags == 0);
+	VAL(8, BadFree());
+	break;
+    case 10:
+	/* a new game: other types (a hash that differs), as many of each,
+	 * all tiles in; and the tiles as the board says */
+	Look();
+	hash1 = TypesHash();
+	@call CONTENT::MSG_TAIPEI_CONTENT_ANOTHER_GAME();
+	Sync();
+	Look();
+	h = TypesHash();
+	VAL(0, h != hash1);
+	VAL(1, BadTypes());
+	VAL(2, cs.tilesLeft == INITIAL_NUMBER_OF_TILES);
+	VAL(3, BadIn());
+	VAL(4, CountValue() == INITIAL_NUMBER_OF_TILES);
+	VAL(5, BadPlaces());
+	VAL(6, BadFree());
+	break;
+    case 11:
+	/* a game won (by cheating): pairs of free tiles, 72 of them: no
+	 * tiles, the timer gone, the count 0, the box of the cheater; the
+	 * box's New Game starts another game with the clock running */
+	Look();
+	for (i = 0; i < INITIAL_NUMBER_OF_TILES / 2; i++) {
+	    a = FreeOnTop(-1, -1);
+	    b = a >= 0 ? FreeOnTop(a, -1) : -1;
+	    if (a < 0 || b < 0)
+		break;
+	    @call CONTENT::MSG_TAIPEI_CONTENT_CHEAT_NOW();
+	    RemovePair(a, b);
+	    Look();
+	}
+	Sync();
+	Look();
+	VAL(0, i);
+	VAL(1, cs.tilesLeft == 0);
+	VAL(2, cs.timer == 0);
+	VAL(3, CountValue() == 0);
+	VAL(4, !UndoEnabled());
+	VAL(5, BadIn());
+	VAL(6, Realized(TP(WinGameWithCheatBox)));
+	VAL(7, Realized(TP(WinGameNoCheatBox)));
+	break;
+    case 12:
+	/* the box's New Game: another game, the clock runs again */
+	@call TP(NewGameTrigger2)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	Sync();
+	Look();
+	VAL(0, cs.tilesLeft == INITIAL_NUMBER_OF_TILES);
+	VAL(1, cs.timer != 0);
+	VAL(2, BadIn());
+	VAL(3, BadTypes());
+	VAL(4, CountValue() == INITIAL_NUMBER_OF_TILES);
+	VAL(5, !Realized(TP(WinGameWithCheatBox)));
+	break;
+    case 20:
+	/* quit */
+	@send TP(TaipeiApp)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* the test's entry: run a step on the driver's thread */
+void TATStep(word step)
+{
+    @call ConstructOptr(tatState.TATS_process, 0)::MSG_TAT_STEP(step);
+}

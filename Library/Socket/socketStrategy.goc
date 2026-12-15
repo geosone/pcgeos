@@ -1,0 +1,345 @@
+/*
+ * socketStrategy.goc -- after socketStrategy.asm: what the drivers call.
+ * SocketRegister (the library's first export) is for drivers that find
+ * the library themselves (SCO_GET_PROTOCOL, SCO_ADD_DOMAIN); the
+ * strategies of a domain, one for data drivers and one for link drivers,
+ * are what the library hands a driver in DR_SOCKET_REGISTER.  A client
+ * operation is a driver strategy call the other way round: Boolean
+ * strategy(op, DriverRegs *), the registers of socketInt.def in the
+ * DriverRegs (CInclude/Internal/socketDr.h).
+ * Stage 1: the packets (datagrams); the link and connection events
+ * (SocketLinkOpened/Closed, the connect requests, SocketConnectionClosed,
+ * the exceptions, urgent data, SocketLinkGetInfo, SocketDataGetInfo)
+ * follow with the sequenced sockets.
+ */
+@include "socketInt.goh"
+
+static Boolean
+GetProtocol(DriverRegs *r)
+{
+    r->DR_cx = SOCKET_PROTO_MAJOR;
+    r->DR_dx = SOCKET_PROTO_MINOR;
+    return FALSE;
+}
+
+/* SCO_ADD_DOMAIN for a driver that is not loaded by the library */
+static Boolean
+AddDomainRaw(DriverRegs *r)
+{
+    word type = (word) r->DR_dx;
+    Boolean failed = SocketAddDomain((const char *) r->DR_dsSi,
+				     (word) r->DR_ax,
+				     (DriverStrategy *) r->DR_esDi,
+				     (word) r->DR_cx, type,
+				     (GeodeHandle) r->DR_bp) != SE_NORMAL;
+
+    r->DR_farPtr = type == SDT_LINK ? (void *) SocketLinkStrategy :
+	(void *) SocketDataStrategy;
+    return failed;
+}
+
+Boolean
+SocketRegister(word operation, DriverRegs *r)
+{
+    switch (operation) {
+    case SCO_GET_PROTOCOL:
+	return GetProtocol(r);
+    case SCO_ADD_DOMAIN:
+	return AddDomainRaw(r);
+    }
+    return TRUE;			/* INVALID_SOCKET_CLIENT_OPERATION */
+}
+
+/* the remaining space in the receive buffer goes back in dx:ax; a packet
+ * that no socket takes was freed, its sender need not know (no space) */
+static Boolean
+PacketResult(DriverRegs *r, word space)
+{
+    r->DR_dx = 0;
+    r->DR_ax = space == 0xffff ? 0 : space;
+    return FALSE;
+}
+
+/* SCO_RECEIVE_PACKET of a data driver */
+static Boolean
+SocketDataPacket(DriverRegs *r)
+{
+    optr pkt = ConstructOptr(r->DR_cx, r->DR_dx);
+    MbufHeader *h;
+    word size, space;
+    Sock *woken = NULL;
+
+    SocketControlStart();
+    h = SocketPacketLock(pkt);
+    size = LMemGetChunkSize(pkt);
+    if ((h->MH_flags & PF_TYPE) == PT_SEQUENCED)
+	space = ReceiveSequencedDataPacket(h, pkt, size);
+    else
+	space = ReceiveDatagramDataPacket(h, pkt, size, &woken);
+    if (space == 0xffff) {
+	SocketPacketUnlock(pkt);
+	HugeLMemFree(pkt);
+    } else if (woken)
+	WakeUpSocket(woken);
+    SocketControlEnd();
+    return PacketResult(r, space);
+}
+
+/* SCO_RECEIVE_PACKET of a link driver */
+static Boolean
+SocketLinkPacket(DriverRegs *r)
+{
+    optr pkt = ConstructOptr(r->DR_cx, r->DR_dx);
+    MbufHeader *h;
+    word space = 0xffff;
+
+    SocketControlStart();
+    h = SocketPacketLock(pkt);
+    h->MH_flags |= PF_LINK;
+    if (*((byte *) h + h->MH_dataOffset) == LPT_USER_DATA)
+	space = ReceiveLinkDataPacket((byte *) h, pkt);
+    else {
+	Domain *d = SocketFindDomainById(h->MH_domain);
+
+	if (d)
+	    ReceiveConnectionControlPacket(d, (SequencedHeader *) h,
+					   (ConnectionControlPacket *)
+					   ((byte *) h + h->MH_dataOffset));
+    }
+    if (space == 0xffff) {
+	SocketPacketUnlock(pkt);
+	HugeLMemFree(pkt);
+    }
+    SocketControlEnd();
+    return PacketResult(r, space);
+}
+
+/* SCO_LINK_OPENED (link drivers) */
+static Boolean
+LinkOpened(DriverRegs *r)
+{
+    Domain *d;
+
+    SocketControlStart();
+    d = SocketFindDomainById((word) r->DR_bx);
+    if (d)
+	SocketLinkOpened(d, r->DR_dsSi, (word) r->DR_cx, (word) r->DR_ax);
+    SocketControlEnd();
+    return FALSE;
+}
+
+/* SCO_LINK_CLOSED (link drivers) */
+static Boolean
+LinkClosed(DriverRegs *r)
+{
+    Domain *d;
+
+    SocketControlStart();
+    d = SocketFindDomainById((word) r->DR_bx);
+    if (d)
+	SocketLinkClosed(d, (word) r->DR_ax);
+    SocketControlEnd();
+    return FALSE;
+}
+
+/* SCO_CONNECT_REQUESTED (data drivers): TRUE if nobody listens */
+static Boolean
+ConnectRequest(DriverRegs *r)
+{
+    Domain *d;
+    Port *p;
+    Conn *c;
+    SocketPort id, remote;
+    Boolean refused = TRUE;
+
+    SocketControlStart();
+    d = SocketFindDomainById((word) r->DR_bx);
+    if (!d)
+	goto done;
+    id.SP_port = (word) r->DR_cx;
+    id.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+    remote.SP_port = (word) r->DR_dx;
+    remote.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+    p = SocketFindPort(id, d);
+    if (!p || !p->listenQueue)
+	goto done;
+    c = SocketAddConn(d, (word) r->DR_ax);
+    if (!c)
+	goto done;
+    if (ListenQueueAppend(p->listenQueue, d, c->handle, remote)) {
+	SocketDeleteConn(d, c);
+	SocketRemoveDomain(d);
+	goto done;
+    }
+    refused = FALSE;
+    if (p->listener)
+	WakeUpSocket(p->listener);
+    else
+	SocketActivateLoadOnMsg(p);
+done:
+    SocketControlEnd();
+    return refused;
+}
+
+/* SCO_CONNECT_CONFIRMED (data drivers) */
+static Boolean
+ConnectConfirm(DriverRegs *r)
+{
+    Domain *d;
+    Conn *c;
+
+    SocketControlStart();
+    d = SocketFindDomainById((word) r->DR_bx);
+    c = d ? SocketFindConn(d, (word) r->DR_ax) : NULL;
+    if (c && c->socket) {
+	Sock *s = c->socket;
+
+	s->state = ISS_CONNECTED;
+	s->flags |= SF_SEND_ENABLE | SF_RECV_ENABLE;
+	if (s->waitSem)
+	    ThreadVSem(s->waitSem);
+    }
+    SocketControlEnd();
+    return FALSE;
+}
+
+/* SCO_CONNECT_FAILED (data drivers) */
+static Boolean
+ConnectFailed(DriverRegs *r)
+{
+    Domain *d;
+
+    SocketControlStart();
+    d = SocketFindDomainById((word) r->DR_bx);
+    if (d)
+	SocketRemoveConnection(d, (word) r->DR_ax, (word) r->DR_dx);
+    SocketControlEnd();
+    return FALSE;
+}
+
+/* SCO_CONNECTION_CLOSED (data drivers) */
+static Boolean
+ConnectionClosed(DriverRegs *r)
+{
+    Domain *d;
+    Conn *c;
+    Sock *s;
+
+    SocketControlStart();
+    d = SocketFindDomainById((word) r->DR_bx);
+    if (!d)
+	goto done;
+    if ((word) r->DR_cx == SCT_FULL) {
+	SocketRemoveConnection(d, (word) r->DR_ax, (word) r->DR_dx);
+	goto done;
+    }
+    c = SocketFindConn(d, (word) r->DR_ax);
+    s = c ? c->socket : NULL;
+    if (!s)
+	goto done;			/* closing an unused connection */
+    s->flags &= ~SF_RECV_ENABLE;
+    WakeUpForClose(s);
+    if (!(s->flags & SF_SEND_ENABLE)) {
+	s->connection.domain = NULL;
+	s->connection.link = 0;
+	SocketDeleteConn(d, c);
+	SocketRemoveDomain(d);
+    }
+done:
+    SocketControlEnd();
+    return FALSE;
+}
+
+/* SCO_EXCEPTION: an error for the datagram socket of a port */
+static Boolean
+DatagramException(DriverRegs *r)
+{
+    SocketPort id;
+    Port *p;
+    Boolean none = TRUE;
+
+    SocketControlStart();
+    id.SP_port = (word) r->DR_bx;
+    id.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+    p = SocketFindPort(id, SocketFindDomainById((word) r->DR_dx));
+    if (p && p->dgram) {
+	p->dgram->exception = (byte) r->DR_ax;
+	WakeUpExcept(p->dgram);
+	none = FALSE;
+    }
+    SocketControlEnd();
+    return none;
+}
+
+/* SCO_RECEIVE_URGENT_DATA (data drivers) */
+static Boolean
+UrgentData(DriverRegs *r)
+{
+    Domain *d;
+
+    SocketControlStart();
+    d = SocketFindDomainById((word) r->DR_bx);
+    if (d && r->DR_cx)
+	ReceiveUrgentDataPacket(d, (word) r->DR_ax, r->DR_dsSi,
+				(word) r->DR_cx);
+    SocketControlEnd();
+    return FALSE;
+}
+
+/* SCO_GET_INFO of a data driver: the space of a connection's receive buffer */
+static Boolean
+DataGetInfo(DriverRegs *r)
+{
+    Domain *d;
+    Conn *c;
+    dword space = 0;
+
+    SocketControlStart();
+    d = SocketFindDomainById((word) r->DR_dx);
+    c = d ? SocketFindConn(d, (word) r->DR_bx) : NULL;
+    if (c && c->socket) {
+	Sock *s = c->socket;
+
+	space = s->maxQueueSize;
+	if (!(s->flags & SF_DISCARD))
+	    space = s->maxQueueSize > s->curQueueSize ?
+		s->maxQueueSize - s->curQueueSize : 0;
+    }
+    SocketControlEnd();
+    r->DR_ax = (word) space;
+    r->DR_dx = (word) (space >> 16);
+    return FALSE;
+}
+
+Boolean
+SocketDataStrategy(word operation, DriverRegs *r)
+{
+    switch (operation) {
+    case SCO_GET_PROTOCOL:		return GetProtocol(r);
+    case SCO_RECEIVE_PACKET:		return SocketDataPacket(r);
+    case SCO_CONNECT_REQUESTED:		return ConnectRequest(r);
+    case SCO_CONNECT_CONFIRMED:		return ConnectConfirm(r);
+    case SCO_CONNECT_FAILED:		return ConnectFailed(r);
+    case SCO_CONNECTION_CLOSED:		return ConnectionClosed(r);
+    case SCO_EXCEPTION:			return DatagramException(r);
+    case SCO_RECEIVE_URGENT_DATA:	return UrgentData(r);
+    case SCO_GET_INFO:			return DataGetInfo(r);
+    }
+    return TRUE;
+}
+
+Boolean
+SocketLinkStrategy(word operation, DriverRegs *r)
+{
+    switch (operation) {
+    case SCO_GET_PROTOCOL:		return GetProtocol(r);
+    case SCO_RECEIVE_PACKET:		return SocketLinkPacket(r);
+    case SCO_LINK_OPENED:		return LinkOpened(r);
+    case SCO_LINK_CLOSED:		return LinkClosed(r);
+    case SCO_EXCEPTION:			return DatagramException(r);
+    case SCO_GET_INFO:
+	r->DR_ax = r->DR_dx = 0xffff;	/* no limit */
+	return FALSE;
+    }
+    return TRUE;
+}

@@ -962,6 +962,11 @@ main(int argc, char **argv)
 	}
 	if (j < numResources) {
 	    flags = resources[j].flags;
+	    /* "@start x, data" is a plain LMem block (goc made its header and
+	     * chunk handles so), whatever "object" the .gp says of it */
+	    if (gocName[i] != NULL && gocData[i]) {
+		flags &= ~RESF_OBJECT;
+	    }
 	} else if (gocName[i] != NULL) {
 	    /* only in a .goc file: an LMem block (glue: an object block
 	     * unless "@start x, data") */

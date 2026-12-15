@@ -14,3 +14,4 @@ geos_dotmatrix_driver(prop9 GP prop932.gp REV prop9.rev
     Cursor/cursorConvert216.c
     printcomIBMStyles.c
   SOURCES prop9ControlCodes.c)
+add_subdirectory(Zoomer)

@@ -762,7 +762,7 @@ int ZEXPORT gzrewind (file)
     s->crc = crc32(0L, Z_NULL, 0);
 	
     if (s->startpos == 0) { /* not a compressed file */
-#ifdef __GEOS__
+#if defined(__GEOS__) || defined(GEOS_PORT32)
         fseek(s->file, 0, SEEK_SET);
 #else
         rewind(s->file);
@@ -804,7 +804,16 @@ local void putLong (file, x)
     FILE *file;
     uLong x;
 {
-#ifdef __GEOS__
+#ifdef GEOS_PORT32
+    /* the ansic library has no fputc; x is 64 bits on some hosts */
+    unsigned char b[4];
+
+    b[0] = (unsigned char) x;
+    b[1] = (unsigned char) (x >> 8);
+    b[2] = (unsigned char) (x >> 16);
+    b[3] = (unsigned char) (x >> 24);
+    fwrite(b, 4, 1, file);
+#elif defined(__GEOS__)
     fwrite(&x, 4, 1, file);
 #else
     int n;

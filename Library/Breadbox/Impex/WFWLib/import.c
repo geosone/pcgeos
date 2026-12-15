@@ -53,8 +53,10 @@ TransError _pascal WFWImport (FileHandle source, optr dest, WFWTransferData* dat
     FileHandle fh;
 #endif
     
+#ifndef GEOS_PORT32
      _asm push ds;
      GeodeLoadDGroup( GeodeGetCodeProcessHandle() );
+#endif
 
 #ifdef DEBUG
     fh = FileCreate("impex.log", FCF_NATIVE | FILE_CREATE_TRUNCATE
@@ -90,7 +92,9 @@ TransError _pascal WFWImport (FileHandle source, optr dest, WFWTransferData* dat
 #endif
 
     retval = GetError();
+#ifndef GEOS_PORT32
     _asm pop ds;
+#endif
     
     return retval;
 }

@@ -8,3 +8,6 @@ geos_dotmatrix_driver(epson24 GP epson2432.gp REV epson24.rev
     Graphics/Rotate/rotate2pass24.c Graphics/graphicsMed24.c
     Graphics/Rotate/rotate24.c
   SOURCES epson24ControlCodes.c)
+add_subdirectory(Zoomer)
+add_subdirectory(JEDI)
+add_subdirectory(Pizza)

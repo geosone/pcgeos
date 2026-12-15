@@ -19,6 +19,11 @@
 #define THUMB_WIDTH     88
 #define THUMB_HEIGHT    80
 
+#ifdef GEOS_PORT32
+/* the layout of the 16-bit build: the bitmap data of an item follows the
+   header at sizeof(thumbDBItem), where the kernel reads it */
+#pragma pack(push, 1)
+#endif
 typedef struct
 {
   DBGroupAndItem TDBM_firstItem;
@@ -45,6 +50,9 @@ typedef struct {
     Bitmap          TDBI_bitmap ;
 
 } thumbDBItem;
+#ifdef GEOS_PORT32
+#pragma pack(pop)
+#endif
 
 /***************************************************************************/
 /* declaration of local functions */
@@ -180,7 +188,7 @@ ThumbEntry(LibraryCallType ty, GeodeHandle client)
 
             if(thumbLockSem != 0)
             {
-                ThreadFreeSem(thumbLockSem);
+                ThreadFreeThreadLock(thumbLockSem);
                 thumbLockSem = 0;
             }
         }
@@ -216,7 +224,7 @@ ThumbCreateItem(FileLongName name, dword size, FileDateAndTime date,
     VMBlockHandle compact ;
     word loopCount, elemSize ;
     dword newPlace ;
-    byte *elemPtr ;
+    byte *elemPtr, *elemBase ;
     word bitmapSize = 0 ;
     thumbDBMap *map ;
 
@@ -393,6 +401,7 @@ ThumbCreateItem(FileLongName name, dword size, FileDateAndTime date,
 
     /* transfer the bitmap data */
     HugeArrayLock(thumbDBFile, thumbDBArray, newPlace, (void**) &elemPtr, &elemSize) ;
+    elemBase = elemPtr ;
 
     elemPtr += sizeof(thumbDBItem)  ;
 
@@ -411,8 +420,8 @@ ThumbCreateItem(FileLongName name, dword size, FileDateAndTime date,
         loopCount++ ;
     } 
 
-    HugeArrayDirty(elemPtr) ;
-    HugeArrayUnlock(elemPtr) ;
+    HugeArrayDirty(elemBase) ;
+    HugeArrayUnlock(elemBase) ;
 
     /* free the huge bitmap */
     HugeArrayDestroy(thumbDBFile, compact) ;

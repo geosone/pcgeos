@@ -17,3 +17,5 @@ geos_dotmatrix_driver(propx24 GP propx2432.gp REV propx24.rev
     Graphics/Rotate/rotate2pass24.c
     printcomIBMStyles.c
   SOURCES propx24ControlCodes.c)
+add_subdirectory(Zoomer)
+add_subdirectory(JEDI)

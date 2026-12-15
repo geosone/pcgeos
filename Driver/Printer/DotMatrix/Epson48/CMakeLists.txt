@@ -10,3 +10,6 @@ geos_dotmatrix_driver(epson48 GP epson4832.gp REV epson48.rev
     Graphics/graphicsMed24.c
     Graphics/Rotate/rotate24.c
   SOURCES epson48ControlCodes.c)
+add_subdirectory(Zoomer)
+add_subdirectory(JEDI)
+add_subdirectory(Pizza)
