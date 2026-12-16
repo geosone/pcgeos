@@ -251,7 +251,7 @@ int main(int argc, char **argv)
 #define V(i)	(st->SOTS_vals[i])
 
     /* 1. up: Klondike dealt, the quick tips shown */
-    POLL(1, V(0) && V(1) && V(2) == 24 && V(4));
+    POLL(1, V(0) && V(1) && V(2) == 24 && V(4) && V(5) == 21 && V(8) == 1);
     printf("up: primary %u, 52 cards %u, hand %u, tableau %u, dealt %u,"
 	   " face down %u, draw %u, scoring %u, time status %u, New Game"
 	   " %u, Undo %u, tips %u, score %d\n", V(0), V(1), V(2), V(3), V(4),

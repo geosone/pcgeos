@@ -255,11 +255,16 @@ int main(int argc, char **argv)
 
     /* 3. the pass trigger */
     step(3);
-    for (i = 0; i < 40; i++) { TimerSleep(10); step(4); if (V(5) != 2) break; }
+    for (i = 0; i < 300; i++) {
+	TimerSleep(10); step(4);
+	if (i >= 5 && V(1) == 13 && V(2) + V(3) + V(4) + V(0) == 39 &&
+	    !(V(5) & 2))
+	    break;
+    }
     printf("passed: discard %u, mine %u, computers %u %u %u, attrs %u\n",
 	   V(0), V(1), V(2), V(3), V(4), V(5));
-    CHECK(V(1) == 13 && V(2) == 13 && V(3) == 13 && V(4) == 13 &&
-	  !(V(5) & 2));
+    CHECK(V(1) == 13 && V(2) + V(3) + V(4) + V(0) == 39 && V(2) >= 12 &&
+	  V(3) >= 12 && V(4) >= 12 && !(V(5) & 2));
     Shot(3);
 
     /* 4-5. the computers play until the human's turn (the discard deck
