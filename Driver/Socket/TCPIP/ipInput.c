@@ -86,6 +86,10 @@
 #endif
 
 #include <geos.h>
+#ifdef GEOS_PORT32
+#include "tcpipInt.h"
+extern int IpDoOptions(MbufHeader *m);
+#endif
 #include <resource.h>
 #include <geode.h>
 #include <Ansi/string.h>
@@ -201,6 +205,9 @@ IpExit()
 void
 IpInput (optr dataBuffer)
 {
+#ifdef GEOS_PORT32
+    byte mff;
+#endif
     struct ip *ip;
     struct ipq *fp;
     word hlen;
@@ -356,9 +363,13 @@ found:
 	 * convert offset of this to bytes.
 	 */
 	ip->ip_len -= hlen;
+#ifdef GEOS_PORT32
+	mff = (ip->ip_off & IP_MF) != 0;
+#else
 	((struct ipasfrag *)ip)->ipf_mff &= ~1;
 	if (ip->ip_off & IP_MF)
 	    ((struct ipasfrag *)ip)->ipf_mff |= 1;
+#endif
 	ip->ip_off <<= 3;
 
 	/*
@@ -367,10 +378,18 @@ found:
 	 * Store the optr of the data buffer in the fragment header.
 	 * If reassembly succeeds, proceed.
 	 */
+#ifdef GEOS_PORT32
+	if (mff || ip->ip_off) {
+#else
 	if (((struct ipasfrag *)ip)->ipf_mff & 1 || ip->ip_off) {
+#endif
 	    LOG_STAT(ipstat.ips_fragments++;)
+#ifdef GEOS_PORT32
+	    ip = IpReassemble(ip, fp, dataBuffer, mff, &dataBuffer);
+#else
 	    ip = IpReassemble((struct ipasfrag *)ip, fp, dataBuffer,
 			      &dataBuffer);
+#endif
 	    if (ip == 0)
 		 return;
 	    LOG_STAT(ipstat.ips_reassembled++;)
@@ -423,6 +442,159 @@ freeBuffer:
 
 
 
+#ifdef GEOS_PORT32
+/*
+ * Port32: the fragments are records (struct ipasfrag in ip.h) that point at
+ * the header in the locked data buffer; the bytes at the front of a
+ * fragment that overlap its neighbour are skipped (ipf_skip), the 16-bit
+ * code only changed the length and offset and then copied the data from
+ * the old start).
+ */
+struct ip *
+IpReassemble(struct ip *ip, struct ipq *fp, optr dataBuffer, byte mff,
+	     optr *newBuffer)
+{
+    struct ipasfrag *q, *f, *head;
+    word i, next, hlen;
+    MbufHeader *m;
+    struct ip *newip;
+    byte *p;
+
+    f = Alloc(sizeof(*f));
+    if (!f)
+	goto dropfrag;
+    f->ip_hl = ip->ip_hl;
+    f->ip_v = ip->ip_v;
+    f->ipf_mff = mff;
+    f->ip_len = ip->ip_len;
+    f->ip_id = ip->ip_id;
+    f->ip_off = ip->ip_off;
+    f->ipf_buffer = dataBuffer;
+    f->ipf_data = (byte *) ip;
+    f->ipf_skip = 0;
+    if (fp == (struct ipq *)0) {
+	fp = Alloc(sizeof(*fp));
+	if (!fp) {
+	    Free(f);
+	    goto dropfrag;
+	}
+	InsertQueue(fp, &ipq);
+	fp->ipq_ttl = IPFRAGTTL;
+	fp->ipq_p = ip->ip_p;
+	fp->ipq_id = ip->ip_id;
+	fp->ipq_frags.ipf_next = fp->ipq_frags.ipf_prev = &fp->ipq_frags;
+	fp->ipq_src = ip->ip_src;
+	fp->ipq_dst = ip->ip_dst;
+	head = &fp->ipq_frags;
+	q = head;
+	goto insert;
+    }
+    head = &fp->ipq_frags;
+    for (q = head->ipf_next; q != head; q = q->ipf_next)
+	 if (q->ip_off > f->ip_off)
+	     break;
+    if (q->ipf_prev != head) {
+	i = q->ipf_prev->ip_off + q->ipf_prev->ip_len - f->ip_off;
+	if (i > 0) {
+	    if (i >= f->ip_len) {
+		Free(f);
+		goto dropfrag;
+	    }
+	    f->ip_off += i;
+	    f->ip_len -= i;
+	    f->ipf_skip += i;
+	    LOG_EVENT(LM_IP_DROPPING_OVERLAPPING_BYTES);
+	}
+    }
+    while (q != head && f->ip_off + f->ip_len > q->ip_off) {
+	   i = (f->ip_off + f->ip_len) - q->ip_off;
+	   if (i < q->ip_len) {
+	       q->ip_len -= i;
+	       q->ip_off += i;
+	       q->ipf_skip += i;
+	       LOG_EVENT(LM_IP_DROPPING_OVERLAPPING_BYTES);
+	       break;
+	   }
+	   LOG_EVENT(LM_IP_DROPPING_COMPLETELY_OVERLAPPED_FRAGMENT);
+	   q = q->ipf_next;
+	   IpDequeueFrag(q->ipf_prev);
+    }
+insert:
+    IpEnqueueFrag(f, q->ipf_prev);
+    next = 0;
+    for (q = head->ipf_next; q != head; q = q->ipf_next) {
+	if (q->ip_off != next)
+	    return (0);
+	next += q->ip_len;
+    }
+    if (q->ipf_prev->ipf_mff & 1)
+	return (0);
+    hlen = head->ipf_next->ip_hl << 2;
+    m = (MbufHeader *)LMemDeref(dataBuffer);
+    i = m->MH_domain;
+    *newBuffer = TcpipAllocDataBuffer(next + hlen, i);
+    if (*newBuffer == 0)
+	return (0);
+    TcpipLock(OptrToHandle(*newBuffer));
+    m = (MbufHeader *)LMemDeref(*newBuffer);
+    m->MH_domain = i;
+    newip = (struct ip *)mtod(m);
+    p = (byte *)newip + hlen;
+    for (q = head->ipf_next; q != head; q = q->ipf_next) {
+	memcpy(p, q->ipf_data + (q->ip_hl << 2) + q->ipf_skip, q->ip_len);
+	p += q->ip_len;
+    }
+    memcpy((byte *)newip, head->ipf_next->ipf_data, hlen);
+    newip->ip_len = next;
+    newip->ip_src = fp->ipq_src;
+    newip->ip_dst = fp->ipq_dst;
+    newip->ip_tos &= ~1;
+    newip->ip_p = fp->ipq_p;
+    IpFreeFragmentQueue(fp);
+    return (newip);
+dropfrag:
+    LOG_STAT(ipstat.ips_fragdropped++;)
+    LOG_EVENT(LM_IP_DROPPING_COMPLETELY_OVERLAPPED_FRAGMENT);
+    TcpipUnlock(OptrToHandle(dataBuffer));
+    TcpipFreeDataBuffer(dataBuffer);
+    return (0);
+}
+
+void
+IpDequeueFrag (struct ipasfrag *f)
+{
+    optr buf = f->ipf_buffer;
+
+    f->ipf_next->ipf_prev = f->ipf_prev;
+    f->ipf_prev->ipf_next = f->ipf_next;
+    TcpipUnlock(OptrToHandle(buf));
+    TcpipFreeDataBuffer(buf);
+    Free(f);
+}
+
+void
+IpEnqueueFrag (struct ipasfrag *f, struct ipasfrag *prev)
+{
+    f->ipf_prev = prev;
+    f->ipf_next = prev->ipf_next;
+    prev->ipf_next->ipf_prev = f;
+    prev->ipf_next = f;
+}
+
+void
+IpFreeFragmentQueue(struct ipq *fq)
+{
+    struct ipasfrag *q, *p, *head = &fq->ipq_frags;
+
+    RemoveQueue(fq);
+    for (q = head->ipf_next; q != head; q = p) {
+	LOG_EVENT(LM_IP_DISCARDING_FRAGMENT_FROM_QUEUE);
+	p = q->ipf_next;
+	IpDequeueFrag(q);
+    }
+    Free(fq);
+}
+#else
 /***********************************************************************
  *				IpReassemble
  ***********************************************************************
@@ -697,6 +869,8 @@ IpFreeFragmentQueue(struct ipq *fq)
     }
     MemFree(fq->ipq_block);
 }
+
+#endif /* GEOS_PORT32 */
 
 #ifdef __HIGHC__
 #pragma Code("TSOCKETCODE");

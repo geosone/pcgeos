@@ -81,6 +81,9 @@
 #endif
 
 #include <geos.h>
+#ifdef GEOS_PORT32
+#include "tcpipInt.h"
+#endif
 #include <resource.h>
 #include <geode.h>
 #include <Ansi/string.h>
@@ -140,7 +143,11 @@ TcpInitTCB (struct tcpcb *tcb,
 {
     GeodeLoadDGroup(GeodeGetCodeProcessHandle());	/* Set up dgroup */
 
+#ifdef GEOS_PORT32
+    TcpSetSegHead(tcb, 0);
+#else
     tcb->seg_next = tcb->seg_prev = 0;
+#endif
     tcb->t_maxseg = tcp_mssdflt;
 
     tcb->rqueue_size = 0;
@@ -267,8 +274,12 @@ void CALLCONV
 TcpFreeTCB (optr tp)
 {
     struct tcpcb *tcb;
+#ifdef GEOS_PORT32
+    TcpSeg *t, *p;
+#else
     struct tcpiphdr *t, *p;
     optr obuf;
+#endif
 
     GeodeLoadDGroup(GeodeGetCodeProcessHandle());	/* Set up dgroup */
 
@@ -278,6 +289,18 @@ TcpFreeTCB (optr tp)
     /*
      * Free the reassembly queue, if any.
      */
+#ifdef GEOS_PORT32
+    t = TcpSegHead(tcb);
+    while (t != 0) {
+	LOG_EVENT(LM_TCP_FREEING_ELEMENT_IN_REASSEMBLY_QUEUE);
+	p = t->next;
+	TcpipUnlock(OptrToHandle(t->buf));
+	TcpipFreeDataBuffer(t->buf);
+	Free(t);
+	t = p;
+    }
+    TcpSetSegHead(tcb, 0);
+#else
     t = tcb->seg_next;
 
 #ifdef LOG_EVENTS
@@ -292,6 +315,8 @@ TcpFreeTCB (optr tp)
 	TcpipFreeDataBuffer(obuf);
     	t = p;
     }
+
+#endif
 
     TcpipUnlock(OptrToHandle(tp));
     TcpipFreeDataBuffer(tp);
@@ -331,7 +356,7 @@ TcpFreeTCB (optr tp)
  *
  ***********************************************************************/
 void CALLCONV
-TcpError(dword tcpSocket, optr tp, word code)
+TcpError(TcpSocketRef tcpSocket, optr tp, word code)
 {
 	struct tcpcb *tcb;
 
@@ -844,6 +869,37 @@ TcpMSS(struct tcpcb *tcb, word offer, word link)
  *	jwu	11/11/94		Initial Revision
  *
  ***********************************************************************/
+#ifdef GEOS_PORT32
+/* Port32: the segments of the reassembly queue are records */
+TcpSeg *
+TcpSegHead(struct tcpcb *tcb)
+{
+    TcpSeg *seg;
+
+    memcpy(&seg, tcb->seg_head, sizeof(seg));
+    return seg;
+}
+
+void
+TcpSetSegHead(struct tcpcb *tcb, TcpSeg *seg)
+{
+    memcpy(tcb->seg_head, &seg, sizeof(seg));
+}
+
+/* take a segment out of the list and free its record (its buffer is the
+ * caller's) */
+void
+TcpRemoveSeg(TcpSeg *seg, struct tcpcb *tcb)
+{
+    if (seg->next != 0)
+	seg->next->prev = seg->prev;
+    if (seg->prev != 0)
+	seg->prev->next = seg->next;
+    else
+	TcpSetSegHead(tcb, seg->next);
+    Free(seg);
+}
+#else
 void
 TcpRemoveQueue (struct tcpiphdr *ti, struct tcpcb *tcb)
 {
@@ -858,6 +914,7 @@ TcpRemoveQueue (struct tcpiphdr *ti, struct tcpcb *tcb)
 	tcb->seg_next = (struct tcpiphdr *)ti->ti_next;
 
 }
+#endif /* GEOS_PORT32 */
 
 
 /***********************************************************************
@@ -925,7 +982,7 @@ TcpSetOption (word connection, word optionType, word optionValue)
 word CALLCONV
 TcpGetOption (word connection, word optionType)
 {
-    word optionValue;
+    word optionValue = 0;
     optr tp;
     struct tcpcb *tcb;
 

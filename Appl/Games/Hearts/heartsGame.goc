@@ -1,0 +1,833 @@
+/***********************************************************************
+ * heartsGame.goc -- after heartsGame.asm: the Hearts game object (Peter
+ * Weck, 1993): the score chart, the rules around a hand (passing,
+ * shooting the moon, ending), who leads and takes, what the computer
+ * players know about each other.
+ ***********************************************************************/
+@include "heartsInt.goh"
+@include "heartsObjs.goh"
+#include <chunkarr.h>
+#include <lmem.h>
+
+#define HGI(g)		HeartsGameInstOf(g)
+
+/* the rank of a card (2 .. 14) */
+static byte HeartsGameCardRank(byte attrs)
+{
+    attrs &= H_RANK_MASK;
+    if (attrs == H_RANK_ACE)
+        return ACE_VALUE;
+    return (byte) (attrs >> 3);
+}
+
+/* the four players in the order of heartsGamePlayersTable */
+static void HeartsGamePlayers(optr players[NUM_PLAYERS])
+{
+    players[0] = @ComputerDeck3;
+    players[1] = @ComputerDeck2;
+    players[2] = @ComputerDeck1;
+    players[3] = @MyDeck;
+}
+
+/*----------------------------------------------------------------------
+ *			drawing
+ *--------------------------------------------------------------------*/
+/* HeartsDrawChartPlayingUntil: the maximum score in the chart area */
+static void HeartsDrawChartPlayingUntil(optr game, GStateHandle gs)
+{
+    HeartsDrawNumber(gs, CHART_PLAYING_UNTIL_X, CHART_PLAYING_UNTIL_Y,
+		     (sword) HGI(game)->HGI_maxScore);
+}
+
+/* HeartsDrawScoreChart: the static part of the chart */
+static void HeartsDrawScoreChart(optr game, GStateHandle gs)
+{
+    MemHandle mh = OptrToHandle(@PlayerText);
+
+    MemLock(mh);
+    GrDrawText(gs, CHART_PLAYER_TEXT_X, CHART_PLAYER_TEXT_Y,
+	       (const char *) LMemDeref(@PlayerText), 0);
+    GrDrawText(gs, CHART_HAND_TEXT_X, CHART_HAND_TEXT_Y,
+	       (const char *) LMemDeref(@HandText), 0);
+    GrDrawText(gs, CHART_GAME_TEXT_X, CHART_GAME_TEXT_Y,
+	       (const char *) LMemDeref(@GameText), 0);
+    GrDrawText(gs, CHART_PLAYING_UNTIL_TEXT_X, CHART_PLAYING_UNTIL_TEXT_Y,
+	       (const char *) LMemDeref(@PlayingUntilText), 0);
+    MemUnlock(mh);
+    HeartsDrawChartPlayingUntil(game, gs);
+}
+
+/* MSG_VIS_DRAW: the children, the names, the chart, the scores */
+@extern method HeartsGameClass, MSG_VIS_DRAW
+{
+    @callsuper();
+    @call ComputerDeck1::MSG_HEARTS_DECK_DRAW_NAME(gstate);
+    @call ComputerDeck2::MSG_HEARTS_DECK_DRAW_NAME(gstate);
+    @call ComputerDeck3::MSG_HEARTS_DECK_DRAW_NAME(gstate);
+    HeartsDrawScoreChart(oself, gstate);
+    @call oself::MSG_HEARTS_GAME_SETUP_SCORE(DRAW_SCORE_AS_BEFORE, gstate);
+}
+
+/*----------------------------------------------------------------------
+ *			passing
+ *--------------------------------------------------------------------*/
+/* HeartsGameStopPassingCards: stop the round of passing, start the game */
+static void HeartsGameStopPassingCards(void)
+{
+    optr players[NUM_PLAYERS];
+    word i;
+
+    HeartsGamePlayers(players);
+    HeartsDeckRemovePassTrigger();
+    HeartsDeckSetDiscardDeck(1);
+    for (i = 0; i < NUM_PLAYERS; i++)
+	@call players[i]::MSG_HEARTS_DECK_CLEAR_PASS_POINTER();
+    for (i = 0; i < NUM_PLAYERS; i++)
+	@call players[i]::MSG_HEARTS_DECK_CLEAR_CHUNK_ARRAY();
+    for (i = 0; i < NUM_PLAYERS; i++)
+	@call players[i]::MSG_DECK_CLEAR_INVERTED();
+    for (i = 0; i < NUM_PLAYERS; i++)
+	@call players[i]::MSG_HEARTS_DECK_SORT_DECK();
+    for (i = 0; i < NUM_PLAYERS; i++)
+	@call players[i]::MSG_HEARTS_DECK_REDRAW_IF_FACE_UP();
+    @send,forceQueue ComputerDeck3::MSG_HEARTS_DECK_START_GAME();
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_SET_PASS_CARDS
+{
+    pself->HGI_passCards = passCount;
+    if (!passCount && (pself->HGI_gameAttributes & HGA_PASSING_CARDS)) {
+	pself->HGI_gameAttributes &= ~HGA_PASSING_CARDS;
+	HeartsGameStopPassingCards();
+    }
+    ObjMarkDirty(oself);
+}
+
+/*----------------------------------------------------------------------
+ *			the end of a game
+ *--------------------------------------------------------------------*/
+/* MSG_HEARTS_GAME_GAME_OVER: a dialog says who won */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_GAME_OVER
+{
+    word mine = @call MyDeck::MSG_HEARTS_DECK_GET_SCORE(0);
+    word theirs[3];
+    Boolean tie = FALSE;
+    word i;
+
+    theirs[0] = @call ComputerDeck1::MSG_HEARTS_DECK_GET_SCORE(0);
+    theirs[1] = @call ComputerDeck2::MSG_HEARTS_DECK_GET_SCORE(0);
+    theirs[2] = @call ComputerDeck3::MSG_HEARTS_DECK_GET_SCORE(0);
+    for (i = 0; i < 3; i++) {
+	if ((sword) mine > (sword) theirs[i]) {
+	    HeartsGamePlaySound(HS_LOSER);
+	    @send HeartsLoser::MSG_GEN_INTERACTION_INITIATE();
+	    return;
+	}
+	if (mine == theirs[i])
+	    tie = TRUE;
+    }
+    if (tie) {
+	@send HeartsTied::MSG_GEN_INTERACTION_INITIATE();
+	return;
+    }
+    HeartsGamePlaySound(HS_WINNER);
+    @send HeartsWinner::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* MSG_HEARTS_GAME_SHOW_WINNERS: the winners' scores in red */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_SHOW_WINNERS
+{
+    @call MyDeck::MSG_HEARTS_DECK_TURN_RED_IF_WINNER(winnersScore);
+    @call ComputerDeck1::MSG_HEARTS_DECK_TURN_RED_IF_WINNER(winnersScore);
+    @call ComputerDeck2::MSG_HEARTS_DECK_TURN_RED_IF_WINNER(winnersScore);
+    @call ComputerDeck3::MSG_HEARTS_DECK_TURN_RED_IF_WINNER(winnersScore);
+}
+
+/* did the deck shoot the moon? */
+static Boolean HeartsGameCheckDeckShotMoon(optr deck)
+{
+    word raw = @call deck::MSG_HEARTS_DECK_GET_RAW_SCORE();
+
+    return (byte) raw == SHOOT_MOON_SCORE &&
+	   (sbyte) (raw >> 8) == JACK_OF_DIAMONDS_POINTS;
+}
+
+/* MSG_HEARTS_GAME_CHECK_SHOOT_MOON: if someone shot the moon the scores
+ * are adjusted */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_CHECK_SHOOT_MOON
+{
+    optr decks[4];
+    optr players[NUM_PLAYERS];
+    optr shooter = 0;
+    word i;
+
+    decks[0] = @MyDeck;
+    decks[1] = @ComputerDeck1;
+    decks[2] = @ComputerDeck2;
+    decks[3] = @ComputerDeck3;
+    for (i = 0; i < 4; i++) {
+	if (HeartsGameCheckDeckShotMoon(decks[i])) {
+	    shooter = decks[i];
+	    break;
+	}
+    }
+    if (!shooter)
+	return;
+    if (shooter == @MyDeck) {
+	HeartsGamePlaySound(HS_SHOT_MOON);
+	UserDoDialog(@HeartsHumanShotMoon);
+    } else
+	@send shooter::MSG_HEARTS_DECK_COMPUTER_SHOT_MOON_GLOAT();
+    HeartsGamePlayers(players);
+    for (i = 0; i < NUM_PLAYERS; i++)
+	@call players[i]::MSG_HEARTS_DECK_INCREMENT_SCORE(SHOOT_MOON_SCORE, 0);
+    @call shooter::MSG_HEARTS_DECK_INCREMENT_SCORE(0,
+			    (SHOOT_MOON_SCORE * -2) - JACK_OF_DIAMONDS_POINTS);
+    @call oself::MSG_HEARTS_GAME_SETUP_SCORE(0, 0);
+}
+
+/* MSG_HEARTS_GAME_GET_PLAYERS_SCORE: the highest (cx != 0) or lowest */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_GET_PLAYERS_SCORE
+{
+    sword s[4], r;
+    word i;
+
+    s[0] = (sword) @call MyDeck::MSG_HEARTS_DECK_GET_SCORE(0);
+    s[1] = (sword) @call ComputerDeck1::MSG_HEARTS_DECK_GET_SCORE(0);
+    s[2] = (sword) @call ComputerDeck2::MSG_HEARTS_DECK_GET_SCORE(0);
+    s[3] = (sword) @call ComputerDeck3::MSG_HEARTS_DECK_GET_SCORE(0);
+    r = s[0];
+    for (i = 1; i < 4; i++) {
+	if (highest) {
+	    if (s[i] >= r)
+		r = s[i];
+	} else {
+	    if (s[i] <= r)
+		r = s[i];
+	}
+    }
+    return (word) r;
+}
+
+/*----------------------------------------------------------------------
+ *			sound
+ *--------------------------------------------------------------------*/
+/* MSG_HEARTS_GAME_CHECK_PLAY_SOUND: the Jack of Diamonds or the Queen of
+ * Spades was played */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_CHECK_PLAY_SOUND
+{
+    CardAttrs a;
+    byte kind;
+
+    if (pself->HGI_cardsPlayed <= 0)
+	return;
+    a = @call DiscardDeck::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(0);
+    kind = (byte) a & (H_SUIT_MASK | H_RANK_MASK);
+    if (kind == (H_JACK | H_DIAMONDS)) {
+	HGI(oself)->HGI_soundAttributes |= HSA_JACK_PLAYED;
+	HeartsGamePlaySound(HS_DEAL_CARDS);
+    } else if (kind == (H_QUEEN | H_SPADES)) {
+	HGI(oself)->HGI_soundAttributes |= HSA_QUEEN_PLAYED;
+	HeartsGamePlaySound(HS_LOSER);
+    } else
+	return;
+    TimerSleep(APPRECIATE_QUEEN_OR_JACK_BEING_PLAYED_TIME);
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_CHECK_HEARTS_BROKEN
+{
+    return pself->HGI_heartsBroken;
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_SET_HEARTS_BROKEN
+{
+    pself->HGI_heartsBroken = 1;
+    ObjMarkDirty(oself);
+    HeartsDeckDrawPlayerInstructions(oself, @HeartsHaveBeenBrokenText);
+    HeartsGamePlaySound(HS_HEARTS_BROKEN);
+    TimerSleep(30);
+}
+
+/*----------------------------------------------------------------------
+ *			the maximum score
+ *--------------------------------------------------------------------*/
+@extern method HeartsGameClass, MSG_HEARTS_GAME_GET_MAX_SCORE
+{
+    return pself->HGI_maxScore;
+}
+
+/* the apply of the max score value: the integer part of the value */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_SET_MAX_SCORE
+{
+    word score = (word) (value >> 16);
+    GStateHandle gs;
+
+    (void) stateFlags;
+    if (pself->HGI_maxScore == score)
+	return;
+    pself->HGI_maxScore = score;
+    ObjMarkDirty(oself);
+    gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    HeartsDrawChartPlayingUntil(oself, gs);
+    GrDestroyState(gs);
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_CLOSE_MAX_SCORE
+{
+    @send HeartsScoreValue::MSG_GEN_VALUE_SET_INTEGER_VALUE(pself->HGI_maxScore,
+							    0);
+}
+
+/*----------------------------------------------------------------------
+ *			the instance data
+ *--------------------------------------------------------------------*/
+@extern method HeartsGameClass, MSG_HEARTS_GAME_GET_CARDS_PLAYED
+{
+    return pself->HGI_cardsPlayed;
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_SET_CARDS_PLAYED
+{
+    pself->HGI_cardsPlayed = cardsPlayed;
+    ObjMarkDirty(oself);
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_GET_TAKE_CARD_ATTR
+{
+    return pself->HGI_takeCardAttr;
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_SET_TAKE_CARD_ATTR
+{
+    pself->HGI_takeCardAttr = takeAttr;
+    ObjMarkDirty(oself);
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_SET_TAKE_POINTER
+{
+    pself->HGI_takePointer = taker;
+    ObjMarkDirty(oself);
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_GET_TAKE_POINTER
+{
+    return pself->HGI_takePointer;
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_SET_LEAD_POINTER
+{
+    pself->HGI_leadPointer = leader;
+    ObjMarkDirty(oself);
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_GET_LEAD_POINTER
+{
+    return pself->HGI_leadPointer;
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_GET_NUMBER_OF_PASS_CARDS
+{
+    return pself->HGI_passCards;
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_GET_GAME_ATTRS
+{
+    return pself->HGI_gameAttributes;
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_SET_GAME_ATTRS
+{
+    pself->HGI_gameAttributes = gameAttrs;
+    ObjMarkDirty(oself);
+}
+
+/*----------------------------------------------------------------------
+ *			ending a hand early
+ *--------------------------------------------------------------------*/
+/* MSG_HEARTS_GAME_GET_ABSOLUTE_POINTS: the sum of the absolute values of
+ * the points played so far; at the maximum the user is asked if the rest
+ * of the hand should be skipped */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_GET_ABSOLUTE_POINTS
+{
+    optr takeOD = pself->HGI_takePointer;
+    byte gameAttrs = pself->HGI_gameAttributes;
+    optr players[NUM_PLAYERS];
+    byte total = 0;
+    word i;
+
+    HeartsGamePlayers(players);
+    for (i = 0; i < NUM_PLAYERS; i++) {
+	word raw = @call players[i]::MSG_HEARTS_DECK_GET_RAW_SCORE();
+
+	total += (byte) ((byte) raw - (byte) (raw >> 8));
+    }
+    if ((sword) (word) total < (sword) maxPoints)
+	return total;
+    if (!(gameAttrs & HGA_END_EARLY))
+	@send HeartsTrashHand::MSG_GEN_INTERACTION_INITIATE();
+    else
+	@send,forceQueue takeOD::MSG_HEARTS_DECK_PLAY_CARD();
+    return total;
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_SKIP_TO_END_OF_HAND
+{
+    word best;
+
+    @call oself::MSG_HEARTS_GAME_CHECK_SHOOT_MOON();
+    best = @call oself::MSG_HEARTS_GAME_GET_PLAYERS_SCORE(1);
+    if ((sword) best < (sword) HGI(oself)->HGI_maxScore)
+	@call oself::MSG_HEARTS_GAME_DEAL_ANOTHER_HAND();
+    else
+	@call oself::MSG_HEARTS_GAME_GAME_OVER();
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_DONT_SKIP_TO_END_OF_HAND
+{
+    optr taker;
+
+    pself->HGI_gameAttributes |= HGA_END_EARLY;
+    ObjMarkDirty(oself);
+    taker = pself->HGI_takePointer;
+    @send,forceQueue taker::MSG_HEARTS_DECK_PLAY_CARD();
+}
+
+/* MSG_HEARTS_GAME_TOGGLE_OPTIONS: card movement, passing */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_TOGGLE_OPTIONS
+{
+    (void) selectedBooleans; (void) indeterminateBooleans;
+    if (modifiedBooleans & HTOS_CARD_MOVEMENT_BOOLEAN)
+	pself->HGI_gameAttributes ^= HGA_DONT_SHOW_MOVEMENT;
+    if (modifiedBooleans & HTOS_PASS_BOOLEAN) {
+	byte n = pself->HGI_passCards ^ NUMBER_PASS_CARDS;
+
+	@call oself::MSG_HEARTS_GAME_SET_PASS_CARDS(n);
+    }
+    ObjMarkDirty(oself);
+}
+
+/* the flush of the queue: the input is ignored while a number of messages
+ * go around the queue */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_RESET_GAME_WITH_QUEUE_FLUSH
+{
+    @send HeartsApp::MSG_GEN_APPLICATION_IGNORE_INPUT();
+    @send,forceQueue oself::MSG_HEARTS_GAME_RESET_GAME_INTERNAL(9);
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_RESET_GAME_INTERNAL
+{
+    if (repeatCount) {
+	@send,forceQueue oself::MSG_HEARTS_GAME_RESET_GAME_INTERNAL(
+							    repeatCount - 1);
+	return;
+    }
+    @send HeartsApp::MSG_GEN_APPLICATION_ACCEPT_INPUT();
+    @call oself::MSG_HEARTS_GAME_RESET_GAME();
+}
+
+/* MSG_HEARTS_GAME_RESET_GAME: the scores are reset and the cards redealt */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_RESET_GAME
+{
+    optr players[NUM_PLAYERS];
+    word i;
+
+    HeartsGamePlayers(players);
+    for (i = 0; i < NUM_PLAYERS; i++)
+	@call players[i]::MSG_HEARTS_DECK_RESET_SCORE(1);
+    for (i = 0; i < NUM_PLAYERS; i++)
+	@call players[i]::MSG_HEARTS_DECK_CLEAR_PASS_POINTER();
+    for (i = 0; i < NUM_PLAYERS; i++)
+	@call players[i]::MSG_DECK_CLEAR_INVERTED();
+    @call oself::MSG_HEARTS_GAME_RESET_STUFF();
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_DEAL_ANOTHER_HAND
+{
+    @call oself::MSG_HEARTS_GAME_RESET_STUFF();
+}
+
+/*----------------------------------------------------------------------
+ *			setting up
+ *--------------------------------------------------------------------*/
+/* MSG_HEARTS_GAME_RESET_STUFF: reset and redeal */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_RESET_STUFF
+{
+    optr players[NUM_PLAYERS];
+    word i;
+
+    pself->HGI_heartsBroken = 0;
+    pself->HGI_takeCardAttr = 0;
+    pself->HGI_shootData = 0;
+    pself->HGI_cardsPlayed = -1;
+    pself->HGI_gameAttributes &= ~HGA_END_EARLY;
+    ObjMarkDirty(oself);
+    HeartsDeckSetHumanPlayer(0);
+    HeartsGamePlayers(players);
+    for (i = 0; i < NUM_PLAYERS; i++)
+	@call players[i]::MSG_HEARTS_DECK_RESET_SCORE(0);
+    HGI(oself)->HGI_gameAttributes &= ~HGA_PASSING_CARDS;
+    @call MyDeck::MSG_HEARTS_DECK_UNINVERT_CHUNK_ARRAY();
+    HeartsDeckRemovePassTrigger();
+    HeartsDeckSetDiscardDeck(1);
+    for (i = 0; i < NUM_PLAYERS; i++)
+	@call players[i]::MSG_HEARTS_DECK_CLEAR_CHUNK_ARRAY();
+    @call oself::MSG_GAME_SEED_RANDOM((word) TimerGetCount());
+    @call oself::MSG_HEARTS_GAME_NEW_GAME();
+}
+
+/* MSG_GAME_SHUTDOWN: all sound is stopped */
+@extern method HeartsGameClass, MSG_GAME_SHUTDOWN
+{
+    HeartsSoundShutOffSounds();
+    @callsuper();
+}
+
+/* MSG_GAME_SETUP_STUFF: the sounds, the card back, the random numbers */
+@extern method HeartsGameClass, MSG_GAME_SETUP_STUFF
+{
+    word back = 1;
+
+    @callsuper();
+    HeartsSoundSetupSounds();
+    InitFileReadInteger(HeartsCardBackCategory(), HeartsCardBackKey(), &back);
+    @call oself::MSG_GAME_SET_WHICH_BACK(back);
+    @call oself::MSG_GAME_SEED_RANDOM((word) TimerGetCount());
+    HGI(oself)->GI_hand = @MyHand;
+    ObjMarkDirty(oself);
+}
+
+/* MSG_GAME_SAVE_STATE: the decks save theirs, the superclass isn't called */
+@extern method HeartsGameClass, MSG_GAME_SAVE_STATE
+{
+    optr child;
+    word i;
+
+    ObjMarkDirty(oself);
+    for (i = 0; (child = @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(i)); i++)
+	@call child::MSG_DECK_SAVE_STATE();
+    return 0;
+}
+
+/* MSG_HEARTS_GAME_SETUP_NEIGHBORS: the order of play */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_SETUP_NEIGHBORS
+{
+    @send MyDeck::MSG_HEARTS_DECK_SET_NEIGHBOR(@ComputerDeck3);
+    @send ComputerDeck3::MSG_HEARTS_DECK_SET_NEIGHBOR(@ComputerDeck2);
+    @send ComputerDeck2::MSG_HEARTS_DECK_SET_NEIGHBOR(@ComputerDeck1);
+    @send ComputerDeck1::MSG_HEARTS_DECK_SET_NEIGHBOR(@MyDeck);
+}
+
+/* MSG_HEARTS_GAME_SETUP_SCORE: the scores are drawn */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_SETUP_SCORE
+{
+    @call MyDeck::MSG_HEARTS_DECK_DRAW_SCORE(howToDraw, gstate);
+    @send ComputerDeck1::MSG_HEARTS_DECK_DRAW_SCORE(howToDraw, gstate);
+    @send ComputerDeck2::MSG_HEARTS_DECK_DRAW_SCORE(howToDraw, gstate);
+    @send ComputerDeck3::MSG_HEARTS_DECK_DRAW_SCORE(howToDraw, gstate);
+}
+
+/* MSG_GAME_SETUP_GEOMETRY: where the decks are */
+@extern method HeartsGameClass, MSG_GAME_SETUP_GEOMETRY
+{
+    @callsuper();
+    @call MyDeck::MSG_VIS_SET_POSITION(MYDECK_X_POSITION, MYDECK_Y_POSITION);
+    @call MyDeck::MSG_HEARTS_DECK_SET_CHUNK_ARRAY();
+    @call ComputerDeck1::MSG_VIS_SET_POSITION(COMPUTERDECK1_X_POSITION,
+					      COMPUTERDECK1_Y_POSITION);
+    @call ComputerDeck1::MSG_HEARTS_DECK_SET_CHUNK_ARRAY();
+    @call ComputerDeck2::MSG_VIS_SET_POSITION(COMPUTERDECK2_X_POSITION,
+					      COMPUTERDECK2_Y_POSITION);
+    @call ComputerDeck2::MSG_HEARTS_DECK_SET_CHUNK_ARRAY();
+    @call ComputerDeck3::MSG_VIS_SET_POSITION(COMPUTERDECK3_X_POSITION,
+					      COMPUTERDECK3_Y_POSITION);
+    @call ComputerDeck3::MSG_HEARTS_DECK_SET_CHUNK_ARRAY();
+    @call DiscardDeck::MSG_VIS_SET_POSITION(DISCARDDECK_X_POSITION,
+					    DISCARDDECK_Y_POSITION);
+    @call MyDiscardDeck::MSG_VIS_SET_POSITION(MYDISCARDDECK_X_POSITION,
+					      MYDISCARDDECK_Y_POSITION);
+    @call MyHand::MSG_VIS_SET_POSITION(MYHAND_X_POSITION, MYHAND_Y_POSITION);
+    @call ShowLastTrickDeck::MSG_VIS_SET_POSITION(
+				SHOWLASTTRICKDECK_X_POSITION,
+				SHOWLASTTRICKDECK_Y_POSITION);
+}
+
+@extern method HeartsGameClass, MSG_GAME_SET_UP_SPREADS
+{
+    pself->GI_upSpreadX = xSpread;
+    pself->GI_upSpreadY = ySpread;
+    ObjMarkDirty(oself);
+}
+
+@extern method HeartsGameClass, MSG_GAME_SET_DOWN_SPREADS
+{
+    pself->GI_downSpreadX = xSpread;
+    pself->GI_downSpreadY = ySpread;
+    ObjMarkDirty(oself);
+}
+
+/* MSG_HEARTS_GAME_NEW_GAME: shuffle, deal, pass, start */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_NEW_GAME
+{
+    optr players[NUM_PLAYERS];
+    word n, i;
+    byte pass;
+
+    HeartsGamePlayers(players);
+    n = @call MyHand::MSG_DECK_GET_N_CARDS();
+    if (n != 52)
+	@call oself::MSG_GAME_COLLECT_ALL_CARDS();
+    @call MyHand::MSG_HAND_SHUFFLE();
+    @call oself::MSG_HEARTS_GAME_SETUP_SCORE(0, 0);
+    for (i = 0; i < NUM_PLAYERS; i++)
+	@call players[i]::MSG_HEARTS_DECK_CLEAR_STRATEGY_DATA();
+    @send,forceQueue oself::MSG_HEARTS_GAME_DEAL();
+    pass = HGI(oself)->HGI_passCards;
+    if (pass) {
+	word hold = 0;
+
+	for (i = 0; i < NUM_PLAYERS; i++)
+	    hold = @call players[i]::MSG_HEARTS_DECK_UPDATE_PASS_POINTER();
+	if (!hold) {
+	    @send,forceQueue ComputerDeck3::MSG_HEARTS_DECK_PASS_CARDS();
+	    return;
+	}
+    }
+    @send,forceQueue ComputerDeck3::MSG_HEARTS_DECK_START_GAME();
+}
+
+/* MSG_HEARTS_GAME_SET_TRICK_DATA: the trick is added to what every
+ * player remembers */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_SET_TRICK_DATA
+{
+    optr players[NUM_PLAYERS];
+    optr taker = pself->HGI_takePointer;
+    optr leader = pself->HGI_leadPointer;
+    byte takeId = @call taker::MSG_HEARTS_DECK_GET_DECK_ID_NUMBER();
+    byte leadId = @call leader::MSG_HEARTS_DECK_GET_DECK_ID_NUMBER();
+    word i;
+
+    HeartsGamePlayers(players);
+    for (i = 0; i < NUM_PLAYERS; i++) {
+	optr array = @call players[i]::MSG_HEARTS_DECK_GET_PLAYED_CARD_POINTER();
+	TrickData *t;
+
+	MemLock(OptrToHandle(array));
+	t = (TrickData *) ChunkArrayAppend(array, 0);
+	t->TD_whoLeadId = leadId;
+	t->TD_whoTookId = takeId;
+	t->TD_cardsPlayed.HTC_card1 = (byte) cards43;
+	t->TD_cardsPlayed.HTC_card2 = (byte) (cards43 >> 8);
+	t->TD_cardsPlayed.HTC_card3 = (byte) cards21;
+	t->TD_cardsPlayed.HTC_card4 = (byte) (cards21 >> 8);
+	ObjMarkDirty(array);
+	MemUnlock(OptrToHandle(array));
+    }
+}
+
+/*----------------------------------------------------------------------
+ *			what the players know
+ *--------------------------------------------------------------------*/
+/* HeartsGameModifyPlayersData: the players data of all decks; deckId is
+ * the player (1 .. 4) whose void suits, assumptions and points are
+ * changed (and, with SET_ASSUMPTIONS_FOR_ALL_PLAYERS, the assumptions of
+ * everyone) */
+void
+HeartsGameModifyPlayersData(byte setIndicator, byte deckId,
+			    byte newVoidSuits, byte newAssumptions,
+			    byte score)
+{
+    optr players[NUM_PLAYERS];
+    word i, j;
+
+    HeartsGamePlayers(players);
+    deckId--;
+    for (i = 0; i < NUM_PLAYERS; i++) {
+	optr array = @call players[i]::MSG_HEARTS_DECK_GET_PLAYERS_DATA_POINTER();
+	PlayerData *p;
+
+	MemLock(OptrToHandle(array));
+	if (setIndicator == SET_ASSUMPTIONS_FOR_ALL_PLAYERS) {
+	    for (j = 0; j < NUM_PLAYERS; j++) {
+		p = (PlayerData *) ChunkArrayElementToPtr(array, j, NULL);
+		p->PD_cardAssumptions |= newAssumptions;
+	    }
+	}
+	p = (PlayerData *) ChunkArrayElementToPtr(array, deckId, NULL);
+	p->PD_voidSuits |= newVoidSuits;
+	p->PD_cardAssumptions |= newAssumptions;
+	p->PD_points += score;
+	ObjMarkDirty(array);
+	MemUnlock(OptrToHandle(array));
+    }
+}
+
+/* MSG_HEARTS_GAME_SET_PLAYERS_DATA: what a played card tells the players
+ * (the Queen of Spades or Jack of Diamonds played, who didn't follow
+ * suit) */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_SET_PLAYERS_DATA
+{
+    sbyte cardsPlayed = pself->HGI_cardsPlayed;
+    byte takeCardAttr = pself->HGI_takeCardAttr;
+    byte newAssumptions = 0, newVoidSuits = 0;
+    byte al = takeCardAttr, ah, cl = cardAttrs & (H_RANK_MASK | H_SUIT_MASK);
+    byte rank;
+
+    if (cl == (H_QUEEN | H_SPADES))
+	HeartsGameModifyPlayersData(SET_ASSUMPTIONS_FOR_ALL_PLAYERS, deckId, 0,
+				    HA_NO_QUEEN, 0);
+    else if (cl == (H_JACK | H_DIAMONDS))
+	HeartsGameModifyPlayersData(SET_ASSUMPTIONS_FOR_ALL_PLAYERS, deckId, 0,
+				    HA_NO_JACK, 0);
+    cl = cardAttrs;
+    if (cardsPlayed) {
+	cl &= H_SUIT_MASK;
+	al &= H_SUIT_MASK;
+	if (al != cl) {
+	    /* not following the suit: void in the suit that was led */
+	    if (al == H_SPADES) {
+		newAssumptions |= HA_NO_QUEEN;
+		newVoidSuits |= HS_SPADES_BIT;
+	    } else if (al == H_DIAMONDS) {
+		newAssumptions |= HA_NO_JACK;
+		newVoidSuits |= HS_DIAMONDS_BIT;
+	    } else if (al == H_HEARTS)
+		newVoidSuits |= HS_HEARTS_BIT;
+	    else
+		newVoidSuits |= HS_CLUBS_BIT;
+	    goto startSettingData;
+	}
+    }
+    ah = al;
+    rank = HeartsGameCardRank(takeCardAttr);
+    if (ah == H_DIAMONDS) {
+	dword r;
+
+	if (cardsPlayed < NUM_PLAYERS - 1)
+	    goto startSettingData;
+	if ((sbyte) rank > RANK_VALUE_OF_JACK)
+	    goto startSettingData;
+	r = @call DiscardDeck::MSG_HEARTS_DECK_CALCULATE_SCORE();
+	if (HCS_TOTAL(r) > MAXIMUM_POINTS_BEFORE_DEFINITELY_BAD)
+	    goto startSettingData;
+	newAssumptions |= HA_NO_JACK;
+    } else if (ah == H_SPADES) {
+	if ((sbyte) rank < RANK_VALUE_OF_QUEEN)
+	    goto startSettingData;
+	newAssumptions |= HA_NO_QUEEN;
+    }
+startSettingData:
+    HeartsGameModifyPlayersData(0, deckId, newVoidSuits, newAssumptions, 0);
+}
+
+/*----------------------------------------------------------------------
+ *			shooting the moon
+ *--------------------------------------------------------------------*/
+/* HeartsGameCheckIfPointsOut: are there points in the discard deck? */
+static Boolean HeartsGameCheckIfPointsOut(void)
+{
+    dword s = @call DiscardDeck::MSG_HEARTS_DECK_CALCULATE_SCORE();
+
+    return HCS_POSITIVE(s) != 0;
+}
+
+/* MSG_HEARTS_GAME_SET_SHOOT_DATA: who, if anyone, may be shooting the moon */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_SET_SHOOT_DATA
+{
+    sbyte sd = (sbyte) pself->HGI_shootData;
+    optr taker;
+    byte id;
+
+    if (sd == SHOOTING_NOT_POSSIBLE)
+	return;
+    if (sd == SHOOTING_NOT_DETERMINED) {
+	if (!HeartsGameCheckIfPointsOut())
+	    return;
+	if (HGI(oself)->HGI_cardsPlayed != NUM_PLAYERS - 1) {
+	    HGI(oself)->HGI_shootData = (byte) SHOOTING_SET_AS_TAKER;
+	    return;
+	}
+    } else if (sd == SHOOTING_SET_AS_TAKER) {
+	if (pself->HGI_cardsPlayed != NUM_PLAYERS - 1)
+	    return;
+    } else {
+	word r;
+
+	taker = pself->HGI_takePointer;
+	id = @call taker::MSG_HEARTS_DECK_GET_DECK_ID_NUMBER();
+	if ((byte) sd == id)
+	    return;
+	if (!HeartsGameCheckIfPointsOut())
+	    return;
+	r = @call oself::MSG_HEARTS_GAME_CHECK_IF_DECK_PLAYED((byte) sd);
+	if ((sbyte) (r & 0xff) > (sbyte) (r >> 8))
+	    return;
+	HGI(oself)->HGI_shootData = (byte) SHOOTING_NOT_POSSIBLE;
+	return;
+    }
+    taker = HGI(oself)->HGI_takePointer;
+    id = @call taker::MSG_HEARTS_DECK_GET_DECK_ID_NUMBER();
+    HGI(oself)->HGI_shootData = id;
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_GET_SHOOT_DATA
+{
+    return pself->HGI_shootData;
+}
+
+/* MSG_HEARTS_GAME_CHECK_IF_DECK_PLAYED: when the deck plays its card (0:
+ * it leads) in cl, the number of cards played in ch */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_CHECK_IF_DECK_PLAYED
+{
+    byte played = (byte) pself->HGI_cardsPlayed;
+    optr leader = pself->HGI_leadPointer;
+    byte lead = @call leader::MSG_HEARTS_DECK_GET_DECK_ID_NUMBER();
+    byte cl = deckId;
+
+    if ((sbyte) cl < (sbyte) lead)
+	cl += NUM_PLAYERS;
+    cl -= lead;
+    return (word) cl | ((word) played << 8);
+}
+
+/*----------------------------------------------------------------------
+ *			dealing
+ *--------------------------------------------------------------------*/
+/* MSG_HEARTS_GAME_DEAL: 13 rounds, one card each (MyDeck's face up) */
+@extern method HeartsGameClass, MSG_HEARTS_GAME_DEAL
+{
+    optr players[NUM_PLAYERS];
+    optr card;
+    word round, i;
+
+    HeartsGamePlayers(players);
+    for (round = 0; round < 13; round++) {
+	card = @call MyHand::MSG_DECK_POP_CARD();
+	@send card::MSG_CARD_TURN_FACE_UP();
+	@send MyDeck::MSG_DECK_PUSH_CARD(card);
+	card = @call MyHand::MSG_DECK_POP_CARD();
+	@send ComputerDeck3::MSG_DECK_PUSH_CARD(card);
+	card = @call MyHand::MSG_DECK_POP_CARD();
+	@send ComputerDeck2::MSG_DECK_PUSH_CARD(card);
+	card = @call MyHand::MSG_DECK_POP_CARD();
+	@send ComputerDeck1::MSG_DECK_PUSH_CARD(card);
+    }
+    for (i = 0; i < NUM_PLAYERS; i++)
+	@call players[i]::MSG_HEARTS_DECK_SORT_DECK();
+    for (i = 0; i < NUM_PLAYERS; i++)
+	@call players[i]::MSG_HEARTS_DECK_REDRAW_IF_FACE_UP();
+}
+
+@extern method HeartsGameClass, MSG_HEARTS_GAME_FLIP_COMPUTER_DECKS
+{
+    @call ComputerDeck1::MSG_HEARTS_DECK_FLIP_CARDS();
+    @call ComputerDeck2::MSG_HEARTS_DECK_FLIP_CARDS();
+    @call ComputerDeck3::MSG_HEARTS_DECK_FLIP_CARDS();
+}
+
+/* MSG_GAME_QUERY_DRAG_CARD: only the card itself is dragged (the card
+ * numbers are equal) */
+@extern method HeartsGameClass, MSG_GAME_QUERY_DRAG_CARD
+{
+    (void) deckAttrs;
+    return (selected >> 8) == (queryCard >> 8);
+}

@@ -351,6 +351,19 @@ if(TARGET geode_pyramid AND TARGET geode_cards AND TARGET embed_deck)
                           pyrtest compress berkeley)
   geos_add_test(app.pyramid test_pyramid DISPLAY)
 endif()
+# Solitaire (Appl/Games/Solitaire) the same way, driven by soltest: the
+# deal, the hand and the talon, the foundations and the undo, the
+# options (user level, draw number, scoring, sound) with the box that asks
+# with a game in progress, vegas, the countdown, the auto finish and the
+# win, the options saved
+if(TARGET geode_solitaire AND TARGET geode_cards AND TARGET embed_deck)
+  geos_test_program(test_solitaire
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic game cards deck wav sound stream
+                          solitaire
+                          soltest compress berkeley)
+  geos_add_test(app.solitaire test_solitaire DISPLAY)
+endif()
 if(TARGET geode_cdplay AND TARGET geode_cdrom AND TARGET geode_cdptest)
   geos_test_program(test_cdplayer
                     EMBED ui motif hostvid vidmem styles text ruler color
@@ -491,4 +504,13 @@ if(_bbg_list)
     geos_add_test(app.breadbox.${_file} test_bbgames DISPLAY ${_file} ${_perm}
                   ${_keys})
   endforeach()
+endif()
+# Hearts (Appl/Games/Hearts) the same way, driven by heartest
+if(TARGET geode_hearts AND TARGET geode_cards AND TARGET embed_deck)
+  geos_test_program(test_hearts
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic game cards deck wav sound stream
+                          hearts
+                          heartest compress berkeley)
+  geos_add_test(app.hearts test_hearts DISPLAY)
 endif()

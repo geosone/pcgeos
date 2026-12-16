@@ -601,3 +601,12 @@ geos_test_program(test_resolver
                   EMBED resolver accpnt socket netutils dnsdrv ansic math ui
                         config color)
 geos_add_test(library.resolver test_resolver)
+
+# the TCP/IP socket driver (Driver/Socket/TCPIP) under the socket library:
+# UDP datagrams over the loopback link
+if(TARGET geode_tcpip)
+  geos_test_program(test_tcpip
+                    EMBED socket netutils tcpip resolver accpnt ansic math ui
+                          config color)
+  geos_add_test(library.tcpip test_tcpip)
+endif()

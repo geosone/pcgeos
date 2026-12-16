@@ -76,6 +76,9 @@
 #endif
 
 #include <geos.h>
+#ifdef GEOS_PORT32
+#include "tcpipInt.h"
+#endif
 #include <resource.h>
 #include <Ansi/string.h>
 #include <timer.h>

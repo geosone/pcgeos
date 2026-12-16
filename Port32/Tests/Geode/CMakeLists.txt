@@ -342,6 +342,13 @@ if(TARGET geode_pyramid)
                       ${CMAKE_BINARY_DIR}/Appl/Games/Pyramid/goc/pyramid32)
   add_dependencies(geode_pyrtest geode_pyramid)
 endif()
+# the driver of app.solitaire, the same way
+if(TARGET geode_solitaire)
+  geos_geode(soltest GP soltest.gp GOC soltest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/Solitaire
+                      ${CMAKE_BINARY_DIR}/Appl/Games/Solitaire/goc/solitaire32)
+  add_dependencies(geode_soltest geode_solitaire)
+endif()
 # the generic driver of the app.<name> smoke tests of the small applications
 # (Appl/test_apps.c)
 geos_geode(apptest GP apptest.gp GOC apptest.goc)
@@ -354,4 +361,11 @@ if(TARGET geode_cdplay)
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Calendar/CDPlayer
                       ${CMAKE_BINARY_DIR}/Appl/Calendar/CDPlayer/goc/cdplayer32)
   add_dependencies(geode_cdptest geode_cdplay)
+endif()
+# the driver of app.hearts, the same way
+if(TARGET geode_hearts)
+  geos_geode(heartest GP heartest.gp GOC heartest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/Hearts
+                      ${CMAKE_BINARY_DIR}/Appl/Games/Hearts/goc/hearts32)
+  add_dependencies(geode_heartest geode_hearts)
 endif()

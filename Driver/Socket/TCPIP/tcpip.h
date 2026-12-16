@@ -44,8 +44,15 @@ extern optr
 
 /***/
 #ifdef MERGE_TCP_SEGMENTS
+#ifdef GEOS_PORT32
+/* Port32: the buffer is the optr (the chunk's size is the header's offset
+ * and size); the copy is left locked */
+extern optr
+    _pascal TcpipDupDataBuffer(optr buffer, word extraSize);
+#else
 extern optr
     _pascal TcpipDupDataBuffer(MbufHeader *buffer, word extraSize);
+#endif
 #endif
 
 /***/
@@ -65,8 +72,14 @@ extern optr
     _pascal TSocketToTCB(word connection);
 
 /***/
+#ifdef GEOS_PORT32
+struct TcpSocket;
+typedef struct TcpSocket *TcpSocketRef;	/* the asm's fptr.TcpSocket */
+#else
+typedef dword TcpSocketRef;
+#endif
 extern	void
-    _pascal TSocketWakeWaiter(dword tcpSocket, word code);
+    _pascal TSocketWakeWaiter(TcpSocketRef tcpSocket, word code);
 
 /***/
 extern void

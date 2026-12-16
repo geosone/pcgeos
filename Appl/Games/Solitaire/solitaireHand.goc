@@ -1,0 +1,174 @@
+/***********************************************************************
+ * solitaireHand.goc -- after solitaireHand.asm: SolitaireHandClass, the
+ * stock of Klondike: a click turns draw-number cards over to the talon,
+ * or, when the hand is empty, flushes the talon back (or uncovers the
+ * talon's cards when flushing would change nothing).  Port32/ABI.md 13da.
+ ***********************************************************************/
+@include "solitaireInt.goh"
+@include "solitaireObjs.goh"
+
+/* the first child of the deck (its top card), or 0 */
+static optr
+FirstCard(optr oself)
+{
+    return @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(0);
+}
+
+/* whether the top card of the deck is fading in or out */
+static Boolean
+TopCardFading(optr deck)
+{
+    optr card = FirstCard(deck);
+
+    if (!card)
+	return FALSE;
+    return (@call card::MSG_CARD_GET_ATTRIBUTES()) & CA_FADING;
+}
+
+/***********************************************************************
+ *		SolitaireHandTurnOrFlush
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TURN_OR_FLUSH: the hand plays cards to the talon, or
+ *		with no card left the talon is flushed back to the hand.
+ *		Not while the top card of the hand or of the talon is
+ *		fading: the message is queued then.
+ ***********************************************************************/
+@extern method SolitaireHandClass, MSG_TURN_OR_FLUSH
+{
+    word drawNumber, played;
+    optr talon = pself->KHI_talon;
+
+    if (TopCardFading(oself) ||
+	((@call talon::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(0)) & CA_FADING)) {
+	@send,forceQueue,checkDuplicate oself::MSG_TURN_OR_FLUSH();
+	return;
+    }
+    drawNumber = @call @visParent::MSG_SOLITAIRE_GET_DRAW_NUMBER();
+    if (!pself->DI_nCards) {
+	/* nothing left: flushing the talon makes sense only if it has
+	 * more cards than are drawn at once, else the talon's cards are
+	 * just shown (uncovered) */
+	if (drawNumber >= (word) (@call talon::MSG_DECK_GET_N_CARDS())) {
+	    @send talon::MSG_TALON_UNCOVER();
+	    return;
+	}
+	if (!(@call @visParent::MSG_SOLITAIRE_QUERY_FLUSH_OK()))
+	    return;
+	@send talon::MSG_TALON_FLUSH();
+	/* the hand's top card fades in: it has cards now */
+	{
+	    optr card = FirstCard(oself);
+
+	    if (card)
+		@send card::MSG_CARD_FADE_REDRAW();
+	}
+	return;
+    }
+    @call MyPlayingTable::MSG_SOLITAIRE_PLAY_SOUND(SS_CARD_MOVE_FLIP);
+    played = @call oself::MSG_PLAY_TO_TALON(drawNumber, MSG_DECK_PUSH_CARD);
+    /* the receipt for the undo */
+    pself->DI_lastRecipient = pself->KHI_talon;
+    pself->DI_lastGift = played;
+    @call @visParent::MSG_GAME_SET_DONOR(oself);
+}
+
+/***********************************************************************
+ *		SolitaireHandPlayToTalon
+ ***********************************************************************
+ * SYNOPSIS:	MSG_PLAY_TO_TALON: count cards to the talon, the talon
+ *		warned before, each pushed by the message pushMsg.
+ * RETURN:	the number of cards played
+ ***********************************************************************/
+@extern method SolitaireHandClass, MSG_PLAY_TO_TALON
+{
+    word done = 0;
+    optr talon = pself->KHI_talon;
+    optr card;
+
+    @send talon::MSG_TALON_PRE_PUSH();
+    while (done < count) {
+	card = @call oself::MSG_DECK_POP_CARD();
+	if (!card)
+	    break;
+	if (!pself->DI_nCards)
+	    @send,forceQueue oself::MSG_DECK_REDRAW();
+	if (pushMsg == MSG_DECK_PUSH_CARD_NO_EFFECTS)
+	    @send talon::MSG_DECK_PUSH_CARD_NO_EFFECTS(card);
+	else
+	    @send talon::MSG_DECK_PUSH_CARD(card);
+	done++;
+    }
+    @call talon::MSG_DECK_UPDATE_TOPLEFT();
+    @send,forceQueue talon::MSG_TALON_POST_PUSH();
+    return done;
+}
+
+/***********************************************************************
+ *		SolitaireHandReturnCards
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DECK_RETURN_CARDS (the undo of a flush): all of the
+ *		hand's cards back to the talon, draw-number at a time,
+ *		without effects.  Waits while the top card fades.
+ ***********************************************************************/
+@extern method SolitaireHandClass, MSG_DECK_RETURN_CARDS
+{
+    word drawNumber, played;
+
+    (void) deck; (void) numToGive;
+    if (TopCardFading(oself)) {
+	@send,forceQueue oself::MSG_DECK_RETURN_CARDS(deck, numToGive);
+	return;
+    }
+    drawNumber = @call @visParent::MSG_SOLITAIRE_GET_DRAW_NUMBER();
+    do {
+	played = @call oself::MSG_PLAY_TO_TALON(drawNumber,
+						MSG_DECK_PUSH_CARD_NO_EFFECTS);
+    } while (pself->DI_nCards && played);
+    (void) @call @visParent::MSG_SOLITAIRE_UPDATE_TIMES_THRU(-1);
+}
+
+/***********************************************************************
+ *		SolitaireHandRetrieveCards
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DECK_RETRIEVE_CARDS (undo): when the hand was empty its
+ *		top card fades in again.
+ ***********************************************************************/
+@extern method SolitaireHandClass, MSG_DECK_RETRIEVE_CARDS
+{
+    word nCards = pself->DI_nCards;
+
+    @callsuper();
+    if (!nCards) {
+	optr card = FirstCard(oself);
+
+	if (card)
+	    @send card::MSG_CARD_FADE_REDRAW();
+    }
+}
+
+/***********************************************************************
+ *		SolitaireHandRedraw
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DECK_REDRAW: an empty hand which cannot be flushed
+ *		(vegas) is invalidated (no marker), else drawn as usual.
+ ***********************************************************************/
+@extern method SolitaireHandClass, MSG_DECK_REDRAW
+{
+    if (pself->DI_nCards ||
+	(@call @visParent::MSG_SOLITAIRE_QUERY_FLUSH_OK()))
+	@callsuper();
+    else
+	@call oself::MSG_VIS_INVALIDATE();
+}
+
+/***********************************************************************
+ *		SolitaireHandDrawMarker
+ ***********************************************************************
+ * SYNOPSIS:	MSG_DECK_DRAW_MARKER: the marker shows only where the hand
+ *		can be flushed.
+ ***********************************************************************/
+@extern method SolitaireHandClass, MSG_DECK_DRAW_MARKER
+{
+    if (@call @visParent::MSG_SOLITAIRE_QUERY_FLUSH_OK())
+	@callsuper();
+}

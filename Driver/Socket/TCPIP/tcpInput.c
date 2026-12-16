@@ -69,6 +69,9 @@
 #endif
 
 #include <geos.h>
+#ifdef GEOS_PORT32
+#include "tcpipInt.h"
+#endif
 #include <resource.h>
 #include <Ansi/string.h>
 #include <lmem.h>
@@ -123,6 +126,190 @@ struct tcpstat tcpstat;
 #endif
 
 
+#ifdef GEOS_PORT32
+/*
+ * Port32: the reassembly queue is a list of records (TcpSeg, tcp.h) beside
+ * the buffers: the 16-bit code threaded the list through the headers of the
+ * locked buffers (ti_next/ti_prev overlay the first 8 bytes of the IP
+ * header, pointers of this size do not fit there).  The segments are
+ * handled as before; two things differ: a FIN of a segment that is merged
+ * into its predecessor is kept (the original merged the header of the
+ * predecessor only), and the merged buffer's header is the incoming one's
+ * (TcpDropHeaders was done on both, only the data counts).
+ * Called with ti == 0 after the connection is established to force the
+ * pre-ESTABLISHED data up to the socket.
+ */
+word
+TcpReassemble (struct tcpcb *tcb,
+	       struct tcpiphdr *ti,
+	       optr dataBuf,
+	       word socket)
+{
+    TcpSeg *q, *prev, *seg;
+    word flags = 0;
+    MbufHeader *m;
+    tcp_seq seq;
+    word len;
+    byte tiFlags;
+
+    if (ti == 0)
+	goto present;
+    seq = ti->ti_seq;
+    len = ti->ti_len;
+    tiFlags = ti->ti_flags & TH_FIN;
+    /* find a segment which begins after this one does */
+    prev = 0;
+    for (q = TcpSegHead(tcb); q != 0; q = q->next) {
+	LOG_EVENT(LM_TCP_USING_REASSEMBLY_QUEUE);
+	if (SEQ_GT(q->seq, seq))
+	    break;
+	prev = q;
+    }
+    /* a preceding segment may provide some of our data already */
+    if (prev != 0) {
+	sword i = prev->seq + prev->len - seq;
+
+	if (i > 0) {
+	    if (i >= len) {
+		LOG_STAT(tcpstat.tcps_rcvduppack++;)
+		LOG_STAT(tcpstat.tcps_rcvdupbyte += len;)
+		LOG_EVENT(LM_TCP_DROPPING_COMPLETELY_OVERLAPPED_SEGMENT);
+		TcpipUnlock(OptrToHandle(dataBuf));
+		TcpipFreeDataBuffer(dataBuf);
+		return (0);
+	    }
+	    LOG_EVENT(LM_TCP_DROPPING_OVERLAPPING_BYTES);
+	    len -= i;
+	    seq += i;
+	    m = (MbufHeader *)LMemDeref(dataBuf);
+	    m->MH_dataSize -= i;
+	    m->MH_dataOffset += i;
+	}
+#ifdef MERGE_TCP_SEGMENTS
+	/*
+	 * If the incoming segment is contiguous with the preceding one,
+	 * merge the two in a new buffer (many small segments would make
+	 * many not so small locked blocks) when the result is not too big.
+	 */
+	if (i == 0 && prev->len + len < TCP_RECV_WIN) {
+	    optr newBuf = TcpipDupDataBuffer(prev->buf, len);
+
+	    if (newBuf != 0) {
+		MbufHeader *newSeg, *tempSeg;
+
+		LOG_EVENT(LM_TCP_MERGING_SEGMENTS_IN_REASSEMBLY_QUEUE);
+		newSeg = (MbufHeader *)LMemDeref(newBuf);
+		newSeg->MH_dataSize += len;
+		tempSeg = (MbufHeader *)LMemDeref(dataBuf);
+		memcpy((byte *)newSeg + newSeg->MH_dataOffset + prev->len,
+		       (byte *)tempSeg + tempSeg->MH_dataOffset, len);
+		/* the merged segment replaces the preceding one */
+		tcb->rqueue_size -= prev->len;
+		tcb->rcv_buf += prev->len;
+		TcpipUnlock(OptrToHandle(prev->buf));
+		TcpipFreeDataBuffer(prev->buf);
+		TcpipUnlock(OptrToHandle(dataBuf));
+		TcpipFreeDataBuffer(dataBuf);
+		seq = prev->seq;
+		len += prev->len;
+		tiFlags |= prev->flags;
+		dataBuf = newBuf;
+		TcpRemoveSeg(prev, tcb);
+	    }
+	}
+#endif
+    }
+    LOG_STAT(tcpstat.tcps_rcvoopack++;)
+    LOG_STAT(tcpstat.tcps_rcvoobyte += len;)
+    /* the segments that this one overlaps are trimmed or dropped */
+    while (q != 0) {
+	sword i = (seq + len) - q->seq;
+
+	if (i <= 0)
+	    break;
+	tcb->rqueue_size -= i;
+	tcb->rcv_buf += i;
+	if (i < q->len) {
+	    LOG_EVENT(LM_TCP_DROPPING_OVERLAPPING_BYTES);
+	    q->len -= i;
+	    q->seq += i;
+	    m = LMemDeref(q->buf);
+	    m->MH_dataSize -= i;
+	    m->MH_dataOffset += i;
+	    break;
+	}
+	LOG_EVENT(LM_TCP_DROPPING_COMPLETELY_OVERLAPPED_SEGMENT);
+	{
+	    TcpSeg *next = q->next;
+	    optr buf = q->buf;
+
+	    TcpRemoveSeg(q, tcb);
+	    q = next;
+	    TcpipUnlock(OptrToHandle(buf));
+	    TcpipFreeDataBuffer(buf);
+	}
+    }
+    /* put the new segment in its place (before q) */
+    LOG_EVENT(LM_TCP_INSERTING_SEGMENT_IN_REASSEMBLY_QUEUE);
+    tcb->rqueue_size += len;
+    tcb->rcv_buf -= len;
+    if (tcb->rcv_buf < 0)
+	tcb->rcv_buf = 0;
+    seg = Alloc(sizeof(*seg));
+    if (seg == 0) {
+	tcb->rqueue_size -= len;
+	TcpipUnlock(OptrToHandle(dataBuf));
+	TcpipFreeDataBuffer(dataBuf);
+	return (0);
+    }
+    seg->seq = seq;
+    seg->len = len;
+    seg->flags = tiFlags;
+    seg->buf = dataBuf;
+    seg->next = q;
+    if (q != 0)
+	prev = q->prev;
+    else {
+	prev = TcpSegHead(tcb);
+	while (prev != 0 && prev->next != 0)
+	    prev = prev->next;
+    }
+    seg->prev = prev;
+    if (q != 0)
+	q->prev = seg;
+    if (prev != 0)
+	prev->next = seg;
+    else
+	TcpSetSegHead(tcb, seg);
+present:
+    /*
+     * Present data to the socket, advancing rcv_nxt through completed
+     * sequence space.
+     */
+    if (TCPS_HAVERCVDSYN(tcb->t_state) == 0)
+	return (0);
+    q = TcpSegHead(tcb);
+    if (q == 0 || q->seq != tcb->rcv_nxt ||
+	(tcb->t_state == TCPS_SYN_RECEIVED && q->len))
+	return (0);
+    LOG_EVENT(LM_TCP_DELIVERING_SEGMENTS_FROM_REASSEMBLY_QUEUE);
+    do {
+	optr buf = q->buf;
+	TcpSeg *next = q->next;
+
+	tcb->rcv_nxt += q->len;
+	tcb->rqueue_size -= q->len;
+	flags = q->flags;
+	TcpRemoveSeg(q, tcb);
+	q = next;
+	TcpipUnlock(OptrToHandle(buf));
+	tcb->rcv_buf = TSocketRecvInput(buf, socket) - tcb->rqueue_size;
+	if (tcb->rcv_buf < 0)
+	    tcb->rcv_buf = 0;
+    } while (q != 0 && q->seq == tcb->rcv_nxt);
+    return (flags);
+}
+#else
 /***********************************************************************
  *				TcpReassemble
  ***********************************************************************
@@ -394,6 +581,8 @@ present:
 }
 
 
+#endif /* GEOS_PORT32 */
+
 /***********************************************************************
  *				TcpDropHeaders
  ***********************************************************************
@@ -656,7 +845,11 @@ findpcb:
 		return;
 	    }
 	} else if (ti->ti_ack == tcb->snd_una &&
+#ifdef GEOS_PORT32
+		   TcpSegHead(tcb) == 0 &&
+#else
 		   tcb->seg_next == 0 &&
+#endif
 		   ti->ti_len <= tcb->rcv_buf) {
 	    	/*
 		 * This is a pure, in-sequence data packet with
@@ -723,7 +916,8 @@ findpcb:
 	     * request.  Not accepted yet.
 	     * Initialize sender and receiver's sequence numbers.
 	     */
-	    tcb->iss = ((dword)tcb ^ (word)TimerGetCount()) & 0x7fffffff;
+	    tcb->iss = ((dword)(unsigned long)tcb ^ (word)TimerGetCount()) &
+		0x7fffffff;
 	    tcp_sendseqinit(tcb);
 	    tcb->irs = ti->ti_seq;
 	    tcp_rcvseqinit(tcb);
@@ -1009,6 +1203,7 @@ trimThenStep6:
 	    tcb->snd_wl1 = ti->ti_seq - 1;
 
 	    /* fall into ... */
+	    /* fall through */
 
 	    /*
 	     * In ESTABLISHED state: drop duplicate ACKs; ACK out of range
@@ -1199,9 +1394,9 @@ step6:
      * Don't look at window if no ACK:  TAC's send garbage on first SYN.
      */
     if ((tiflags & TH_ACK) &&
-	(SEQ_LT(tcb->snd_wl1, ti->ti_seq) || tcb->snd_wl1 == ti->ti_seq &&
+	(SEQ_LT(tcb->snd_wl1, ti->ti_seq) || (tcb->snd_wl1 == ti->ti_seq &&
 	 (SEQ_LT(tcb->snd_wl2, ti->ti_ack) ||
-	  tcb->snd_wl2 == ti->ti_ack && tiwin > tcb->snd_wnd))) {
+	  (tcb->snd_wl2 == ti->ti_ack && tiwin > tcb->snd_wnd))))) {
 
 #ifdef LOG_STATS
 	 /* keep track of pure window updates */
@@ -1280,7 +1475,11 @@ step6:
 	  * received in order.
 	  */
 	if (ti->ti_seq == tcb->rcv_nxt &&
+#ifdef GEOS_PORT32
+	    TcpSegHead(tcb) == 0 &&
+#else
 	    tcb->seg_next == 0 &&
+#endif
 	    tcb->t_state >= TCPS_ESTABLISHED) {
 	    tcb->t_flags |= TF_DELACK;
 	    tcb->rcv_nxt += ti->ti_len;
@@ -1337,7 +1536,8 @@ step6:
 		LOG_STATE(TCPS_TIME_WAIT);
 		tcb->t_state = TCPS_TIME_WAIT;
 		TcpCancelTimers(tcb);
-		    	    	    /* fall thru to set MSL timer */
+		/* the MSL timer is set below */
+		/* fall through */
 	    case TCPS_TIME_WAIT:
 		tcb->t_timer[TCPT_2MSL] = 2 * TCPTV_MSL;
 		break;

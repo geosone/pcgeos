@@ -1,0 +1,825 @@
+/*
+ * tcpipLink.goc -- after tcpipLink.asm: the link table of the TCP/IP driver
+ * and the links themselves.  Entry 0 of the table is the loopback link
+ * (always open, no driver), entry 1 the main link (the driver of the
+ * [tcpip] link key, PPP, loaded when the first packet or connection needs
+ * it); more entries come from link drivers that registered themselves as
+ * domains (SCO_ADD_DOMAIN).  The index of an entry is the domain handle
+ * the packets carry.
+ *
+ * Differences from the asm: the table is an array of structures (malloc),
+ * not a chunk array; "the table is locked" is a semaphore (the asm's
+ * MemLockExcl), a pointer into it stays valid while it is held.  The link
+ * address is a block of its own, not the end of the entry.  The link
+ * drivers' functions are called through their strategy routine with the
+ * registers of socketDr.def in a DriverRegs (the asm's
+ * ProcCallFixedOrMovable with di = function).
+ */
+@include <stdapp.goh>
+#include "tcpipInt.h"
+#include <geoworks.h>
+
+void
+LinkTableUnlock(void)
+{
+    ThreadVSem(Tcpip.linkLock);
+}
+
+LinkControlBlock *
+LinkTableGetEntry(word link)
+{
+    ThreadPSem(Tcpip.linkLock);
+    EC_ERROR_IF(link >= Tcpip.numLinks, -1);
+    return Tcpip.links[link];
+}
+
+static SemaphoreHandle
+AllocSem(word value)
+{
+    SemaphoreHandle sem = ThreadAllocSem(value);
+
+    HandleModifyOwner(sem, GeodeGetCodeProcessHandle());
+    return sem;
+}
+
+/* the loopback link has no driver: its functions do nothing */
+static Boolean
+LinkDoNothing(word function, DriverRegs *r)
+{
+    (void) function;
+    (void) r;
+    return FALSE;
+}
+
+static LinkControlBlock *
+NewEntry(void)
+{
+    LinkControlBlock *lcb = Alloc(sizeof(*lcb));
+
+    if (!lcb || Tcpip.numLinks >= MAX_LINKS) {
+	Free(lcb);
+	return NULL;
+    }
+    Tcpip.links[Tcpip.numLinks++] = lcb;
+    return lcb;
+}
+
+/* LinkCreateLinkTable: the loopback and the main link; TRUE: no memory */
+Boolean
+LinkCreateLinkTable(void)
+{
+    LinkControlBlock *lcb;
+
+    Tcpip.linkLock = AllocSem(1);
+    Tcpip.numLinks = 0;
+    ThreadPSem(Tcpip.linkLock);
+    lcb = NewEntry();
+    if (lcb) {
+	lcb->LCB_state = LS_OPEN;
+	lcb->LCB_strategy = LinkDoNothing;
+	lcb->LCB_mtu = MAX_LINK_MTU;
+	lcb->LCB_minHdr = TCPIP_SEQUENCED_PACKET_HDR_SIZE;
+	lcb->LCB_localAddr = LOOPBACK_LOCAL_IP_ADDR;
+	lcb = NewEntry();
+    }
+    if (!lcb) {
+	while (Tcpip.numLinks)
+	    Free(Tcpip.links[--Tcpip.numLinks]);
+	ThreadVSem(Tcpip.linkLock);
+	ThreadFreeSem(Tcpip.linkLock);
+	return TRUE;
+    }
+    lcb->LCB_state = LS_CLOSED;
+    lcb->LCB_sem = AllocSem(0);
+    lcb->LCB_closeSem = AllocSem(0);
+    ThreadVSem(Tcpip.linkLock);
+    return FALSE;
+}
+
+/* LinkTableAddEntry: a link driver's domain; the domain handle */
+word
+LinkTableAddEntry(DriverStrategy *strategy, byte minHdr, word clientHan,
+		  GeodeHandle drvr)
+{
+    LinkControlBlock *lcb;
+    word link = 0;
+
+    ThreadPSem(Tcpip.linkLock);
+    lcb = NewEntry();
+    if (lcb) {
+	lcb->LCB_strategy = strategy;
+	lcb->LCB_minHdr = minHdr;
+	lcb->LCB_mtu = DEFAULT_LINK_MTU;
+	lcb->LCB_state = LS_CLOSED;
+	lcb->LCB_clientHan = clientHan;
+	lcb->LCB_drvr = drvr;
+	link = Tcpip.numLinks - 1;
+    }
+    ThreadVSem(Tcpip.linkLock);
+    return link;
+}
+
+/* the entry goes (not the fixed ones' semaphores); the table is locked */
+static void
+DeleteEntry(word link)
+{
+    word i;
+
+    Free(Tcpip.links[link]->LCB_linkAddr);
+    Free(Tcpip.links[link]);
+    for (i = link; i + 1 < Tcpip.numLinks; i++)
+	Tcpip.links[i] = Tcpip.links[i + 1];
+    Tcpip.numLinks--;
+}
+
+/* LinkRemoveEntry: a link driver's entry goes (the driver is freed) */
+void
+LinkRemoveEntry(word link)
+{
+    ThreadPSem(Tcpip.linkLock);
+    DeleteEntry(link);
+    ThreadVSem(Tcpip.linkLock);
+}
+
+/* LinkTableDeleteEntry: the driver's thread got MSG_TCPIP_DELETE_LINK: a
+ * closed link of a link driver goes, with the driver; the last one takes
+ * the thread with it */
+void _pascal
+LinkTableDeleteEntry(word link)
+{
+    LinkControlBlock *lcb;
+    DriverRegs r;
+    GeodeHandle drvr;
+    DriverStrategy *strategy;
+    word clientHan;
+
+    ThreadPSem(Tcpip.regSem);
+    if (Tcpip.regStatus)
+	goto exit;
+    lcb = LinkTableGetEntry(link);
+    if (lcb->LCB_state != LS_CLOSED) {
+	LinkTableUnlock();
+	goto exit;
+    }
+    drvr = lcb->LCB_drvr;
+    lcb->LCB_drvr = 0;
+    clientHan = lcb->LCB_clientHan;
+    strategy = lcb->LCB_strategy;
+    LinkTableUnlock();
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = clientHan;
+    strategy(DR_SOCKET_UNREGISTER, &r);
+    EC_ERROR_IF(!drvr, -1);
+    GeodeFreeDriver(drvr);
+    ThreadPSem(Tcpip.linkLock);
+    if (link != MAIN_LINK_DOMAIN_HANDLE)
+	DeleteEntry(link);
+    if (Tcpip.numLinks <= NUM_FIXED_LINK_ENTRIES &&
+	!Tcpip.links[MAIN_LINK_DOMAIN_HANDLE]->LCB_drvr)
+	TcpipDestroyThread();
+    ThreadVSem(Tcpip.linkLock);
+exit:
+    ThreadVSem(Tcpip.regSem);
+}
+
+/* LinkTableDestroyTable: the main link's blockers go on, the table goes */
+void
+LinkTableDestroyTable(void)
+{
+    LinkControlBlock *lcb = LinkTableGetEntry(MAIN_LINK_DOMAIN_HANDLE);
+    word n;
+
+    EC_WARNING_IF(lcb->LCB_semCount, -1);
+    for (n = lcb->LCB_semCount; n; n--)
+	ThreadVSem(lcb->LCB_sem);
+    EC_WARNING_IF(lcb->LCB_closeCount, -1);
+    for (n = lcb->LCB_closeCount; n; n--)
+	ThreadVSem(lcb->LCB_closeSem);
+    ThreadFreeSem(lcb->LCB_sem);
+    ThreadFreeSem(lcb->LCB_closeSem);
+    while (Tcpip.numLinks) {
+	Free(Tcpip.links[Tcpip.numLinks - 1]->LCB_linkAddr);
+	Free(Tcpip.links[--Tcpip.numLinks]);
+    }
+    ThreadVSem(Tcpip.linkLock);
+    ThreadFreeSem(Tcpip.linkLock);
+}
+
+/* LinkGetLocalAddr: the address of the link (in network order); the
+ * state of the link is the result: TRUE when it is not open */
+dword _pascal
+LinkGetLocalAddr(word link)
+{
+    LinkControlBlock *lcb = LinkTableGetEntry(link);
+    dword addr = lcb->LCB_localAddr;
+
+    LinkTableUnlock();
+    return addr;
+}
+
+word _pascal
+LinkGetMTU(word link)
+{
+    LinkControlBlock *lcb = LinkTableGetEntry(link);
+    word mtu = lcb->LCB_mtu;
+
+    LinkTableUnlock();
+    return mtu;
+}
+
+/* LinkCheckLocalAddr: 0 when the link's address is it */
+word _pascal
+LinkCheckLocalAddr(word link, dword addr)
+{
+    LinkControlBlock *lcb = LinkTableGetEntry(link);
+    word result = addr == lcb->LCB_localAddr ? 0 : (word) -1;
+
+    LinkTableUnlock();
+    return result;
+}
+
+/* a link driver's strategy: the registers */
+static Boolean
+CallLink(DriverStrategy *strategy, word function, DriverRegs *r)
+{
+    return strategy(function, r);
+}
+
+/*
+ * LinkResolveLinkAddr: the link driver turns the link part of an address (a
+ * phone number, a port) into its own form: linkAddr/linkSize are the link
+ * address, buf/bufSize take the resolved one.  TRUE: *outSize is the SDE_
+ * error, else the size of the resolved address (it may be more than
+ * bufSize).
+ */
+Boolean
+LinkResolveLinkAddr(const byte *linkAddr, word linkSize, byte *buf,
+		    word bufSize, word *outSize)
+{
+    GeodeHandle drvr;
+    DriverRegs r;
+    Boolean failed;
+
+    drvr = LinkLoadLinkDriver();
+    if (!drvr) {
+	*outSize = SDE_DRIVER_NOT_FOUND;
+	return TRUE;
+    }
+    memset(&r, 0, sizeof(r));
+    r.DR_dsSi = (void *) linkAddr;
+    r.DR_cx = linkSize;
+    r.DR_esDi = buf;
+    r.DR_ax = bufSize;
+    failed = CallLink(DriverStrategyOf(GeodeInfoDriver(drvr)),
+		      DR_SOCKET_RESOLVE_ADDR, &r);
+    GeodeFreeDriver(drvr);
+    *outSize = failed ? (word) r.DR_ax : (word) r.DR_cx;
+    return failed;
+}
+
+void
+LinkStopLinkResolve(const byte *linkAddr, word linkSize)
+{
+    LinkControlBlock *lcb;
+    GeodeHandle drvr;
+    DriverRegs r;
+
+    lcb = LinkTableGetEntry(MAIN_LINK_DOMAIN_HANDLE);
+    drvr = lcb->LCB_drvr;
+    LinkTableUnlock();
+    if (!drvr)
+	return;
+    drvr = LinkLoadLinkDriver();
+    if (!drvr)
+	return;
+    memset(&r, 0, sizeof(r));
+    r.DR_dsSi = (void *) linkAddr;
+    r.DR_cx = linkSize;
+    CallLink(DriverStrategyOf(GeodeInfoDriver(drvr)),
+	     DR_SOCKET_STOP_RESOLVE, &r);
+    GeodeFreeDriver(drvr);
+}
+
+/* LinkCloseAllLinks: the driver goes, so do all the links */
+void
+LinkCloseAllLinks(void)
+{
+    LinkControlBlock *lcb;
+    DriverRegs r;
+    int link;
+
+    EC_ERROR_IF(Tcpip.regStatus, -1);
+    for (link = Tcpip.numLinks - 1; link >= 0; link--) {
+	GeodeHandle drvr;
+	DriverStrategy *strategy;
+	word clientHan, connection;
+	byte state;
+
+	ThreadPSem(Tcpip.linkLock);
+	lcb = Tcpip.links[link];
+	drvr = lcb->LCB_drvr;
+	if (!drvr) {
+	    ThreadVSem(Tcpip.linkLock);
+	    continue;
+	}
+	lcb->LCB_drvr = 0;
+	clientHan = lcb->LCB_clientHan;
+	strategy = lcb->LCB_strategy;
+	state = lcb->LCB_state;
+	lcb->LCB_state = LS_CLOSED;
+	connection = lcb->LCB_connection;
+	ThreadVSem(Tcpip.linkLock);
+	memset(&r, 0, sizeof(r));
+	if (state != LS_CLOSED) {
+	    r.DR_bx = connection;
+	    r.DR_ax = SCT_FULL;
+	    CallLink(strategy, DR_SOCKET_DISCONNECT_REQUEST, &r);
+	}
+	memset(&r, 0, sizeof(r));
+	r.DR_bx = clientHan;
+	CallLink(strategy, DR_SOCKET_UNREGISTER, &r);
+	GeodeFreeDriver(drvr);
+	if (link > MAIN_LINK_DOMAIN_HANDLE) {
+	    ThreadPSem(Tcpip.linkLock);
+	    DeleteEntry(link);
+	    ThreadVSem(Tcpip.linkLock);
+	}
+    }
+}
+
+/* the part of an address after the link address: the IP address */
+static const byte *
+IpPart(const byte *addr)
+{
+    return addr + 2 + (addr[0] | (addr[1] << 8));
+}
+
+/* LinkCheckIfLoopback: FALSE (no carry) when the address is a loopback
+ * address; *link is then the loopback link */
+Boolean
+LinkCheckIfLoopback(const byte *addr, word *link)
+{
+    if (IpPart(addr)[0] != LOOPBACK_NET)
+	return TRUE;
+    *link = LOOPBACK_LINK_DOMAIN_HANDLE;
+    return FALSE;
+}
+
+/* LinkCheckOpen: the link for a datagram to addr; error: *link the error */
+Boolean
+LinkCheckOpen(const byte *addr, word *link)
+{
+    LinkControlBlock *lcb;
+    word size;
+    Boolean bad;
+
+    if (!LinkCheckIfLoopback(addr, link))
+	return FALSE;
+    if (Tcpip.dhcpThread && Tcpip.dhcpThread == ThreadGetInfo(0,
+							       TGIT_THREAD_HANDLE)) {
+	*link = MAIN_LINK_DOMAIN_HANDLE;
+	return FALSE;
+    }
+    TcpipGainAccess();
+    lcb = LinkTableGetEntry(MAIN_LINK_DOMAIN_HANDLE);
+    size = addr[0] | (addr[1] << 8);
+    bad = lcb->LCB_state == LS_CLOSED || size != lcb->LCB_linkSize ||
+	(size && memcmp(addr + 2, lcb->LCB_linkAddr, size));
+    LinkTableUnlock();
+    TcpipReleaseAccess();
+    if (bad) {
+	*link = SDE_DESTINATION_UNREACHABLE;
+	return TRUE;
+    }
+    *link = MAIN_LINK_DOMAIN_HANDLE;
+    return FALSE;
+}
+
+/*
+ * LinkLoadLinkDriver: the link driver of the [tcpip] link key, first by its
+ * permanent name, then by its file name (SYSTEM/SOCKET); 0 if it cannot be
+ * loaded.
+ */
+GeodeHandle
+LinkLoadLinkDriver(void)
+{
+    char name[FILE_LONGNAME_BUFFER_SIZE];
+    word size;
+    GeodeLoadError err;
+    GeodeHandle drvr = 0;
+
+    if (!InitFileReadStringBuffer(TCPIP_CATEGORY, TCPIP_LINK_PERM_KEY, name,
+				  IFCC_INTACT | GEODE_NAME_SIZE, &size)) {
+	char perm[GEODE_NAME_SIZE + 1];
+	word i;
+
+	/* a permanent name is 8 characters, padded with spaces */
+	for (i = 0; i < GEODE_NAME_SIZE && name[i]; i++)
+	    perm[i] = name[i];
+	for (; i < GEODE_NAME_SIZE; i++)
+	    perm[i] = ' ';
+	perm[i] = 0;
+	drvr = GeodeUseDriverPermName(perm, SOCKET_PROTO_MAJOR,
+				      SOCKET_PROTO_MINOR, &err);
+	if (drvr)
+	    return drvr;
+    }
+    if (InitFileReadStringBuffer(TCPIP_CATEGORY, TCPIP_LINK_KEY, name,
+				 IFCC_INTACT | sizeof(name), &size))
+	return 0;
+    FilePushDir();
+    if (FileSetCurrentPath(SP_SYSTEM, "socket"))
+	drvr = GeodeUseDriver(name, SOCKET_PROTO_MAJOR, SOCKET_PROTO_MINOR,
+			      &err);
+    FilePopDir();
+    return drvr;
+}
+
+void
+LinkUnloadLinkDriver(GeodeHandle drvr)
+{
+    GeodeFreeDriver(drvr);
+}
+
+/*
+ * LinkSetupMainLink: the main link has a driver (it is loaded and
+ * registered); the table is locked.  TRUE: *error is why not.
+ */
+static Boolean
+LinkSetupMainLink(LinkControlBlock *lcb, word *error)
+{
+    GeodeHandle drvr;
+    const DriverInfoStruct *dis;
+    DriverRegs r;
+    DriverStrategy *strategy;
+    byte cl, ch;
+
+    if (lcb->LCB_drvr)
+	return FALSE;
+    drvr = LinkLoadLinkDriver();
+    if (!drvr) {
+	*error = SDE_DRIVER_NOT_FOUND;
+	return TRUE;
+    }
+    dis = GeodeInfoDriver(drvr);
+    strategy = DriverStrategyOf(dis);
+    lcb->LCB_drvr = drvr;
+    lcb->LCB_strategy = strategy;
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = MAIN_LINK_DOMAIN_HANDLE;
+    r.DR_dsSi = (void *) TCPIP_CATEGORY;
+    r.DR_farPtr = (void *) TcpipClientStrategy;
+    r.DR_cx = SDT_LINK;
+    if (CallLink(strategy, DR_SOCKET_REGISTER, &r)) {
+	lcb->LCB_drvr = 0;
+	GeodeFreeDriver(drvr);
+	*error = (word) r.DR_ax;
+	return TRUE;
+    }
+    lcb->LCB_clientHan = (word) r.DR_bx;
+    cl = (byte) r.DR_cx;
+    ch = (byte) (r.DR_cx >> 8);
+    lcb->LCB_minHdr = cl > ch ? cl : ch;
+    return FALSE;
+}
+
+/* the main link's address is addr: TRUE when it is not */
+static Boolean
+LinkCompareLinkAddress(LinkControlBlock *lcb, const byte *addr)
+{
+    word size = addr[0] | (addr[1] << 8);
+
+    return size != lcb->LCB_linkSize ||
+	(size && memcmp(addr + 2, lcb->LCB_linkAddr, size));
+}
+
+/* the address of the link is stored with the link; TRUE: no memory */
+static Boolean
+LinkStoreLinkAddress(LinkControlBlock *lcb, const byte *addr, word *error)
+{
+    word size = addr[0] | (addr[1] << 8);
+
+    if (size != lcb->LCB_linkSize) {
+	byte *a = size ? Alloc(size) : NULL;
+
+	if (size && !a) {
+	    *error = SDE_INSUFFICIENT_MEMORY;
+	    return TRUE;
+	}
+	Free(lcb->LCB_linkAddr);
+	lcb->LCB_linkAddr = a;
+	lcb->LCB_linkSize = size;
+    }
+    if (size)
+	memcpy(lcb->LCB_linkAddr, addr + 2, size);
+    return FALSE;
+}
+
+/*
+ * LinkOpenLink: the connection of the main link is allocated and the
+ * driver asked to connect it; the caller waits for SCO_LINK_OPENED (or
+ * CONNECT_FAILED).  TRUE: *result is the error, else the link.
+ */
+static Boolean
+LinkOpenLink(const byte *addr, word timeout, word *result)
+{
+    LinkControlBlock *lcb;
+    DriverRegs r;
+    DriverStrategy *strategy;
+    word clientHan, openCount, ax;
+    Boolean failed;
+    SemaphoreHandle sem;
+
+    lcb = LinkTableGetEntry(MAIN_LINK_DOMAIN_HANDLE);
+    lcb->LCB_lastError = lcb->LCB_error;
+    lcb->LCB_error = SDE_NO_ERROR;
+    clientHan = lcb->LCB_clientHan;
+    strategy = lcb->LCB_strategy;
+    LinkTableUnlock();
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = clientHan;
+    failed = CallLink(strategy, DR_SOCKET_ALLOC_CONNECTION, &r);
+    ax = (word) r.DR_ax;
+    if (!failed) {
+	lcb = LinkTableGetEntry(MAIN_LINK_DOMAIN_HANDLE);
+	lcb->LCB_connection = ax;
+	openCount = ++lcb->LCB_openCount;
+	strategy = lcb->LCB_strategy;
+	LinkTableUnlock();
+	memset(&r, 0, sizeof(r));
+	r.DR_bx = ax;
+	r.DR_cx = timeout;
+	r.DR_ax = addr[0] | (addr[1] << 8);
+	r.DR_dsSi = (void *) (addr + 2);
+	failed = CallLink(strategy, DR_SOCKET_LINK_CONNECT_REQUEST, &r);
+	ax = (word) r.DR_ax;
+	if (!failed) {
+	    lcb = LinkTableGetEntry(MAIN_LINK_DOMAIN_HANDLE);
+	    EC_ERROR_IF(lcb->LCB_semCount, -1);
+	    lcb->LCB_semCount++;
+	    sem = lcb->LCB_sem;
+	    LinkTableUnlock();
+	    TcpipReleaseAccess();
+	    ThreadPSem(sem);
+	    TcpipGainAccess();
+	}
+    } else
+	openCount = 0;
+    lcb = LinkTableGetEntry(MAIN_LINK_DOMAIN_HANDLE);
+    if (failed && !openCount)
+	goto gotError;
+    if (openCount != lcb->LCB_openCount) {
+	/* another request has come in since */
+	ax = lcb->LCB_lastError;
+	goto gotError;
+    }
+    if (lcb->LCB_state == LS_OPENING) {
+	lcb->LCB_connection = 0;
+	lcb->LCB_state = LS_CLOSED;
+	LinkTableUnlock();
+	LinkSendNotification(TSNT_CLOSED);
+	LinkTableGetEntry(MAIN_LINK_DOMAIN_HANDLE);
+	goto gotError;
+    }
+    if (lcb->LCB_state > LS_OPENING) {
+	/* LS_OPEN */
+	*result = MAIN_LINK_DOMAIN_HANDLE;
+	LinkTableUnlock();
+	return FALSE;
+    }
+    ax = lcb->LCB_error;
+    if (ax == SDE_INTERRUPTED && lcb->LCB_closeCount) {
+	word n;
+
+	for (n = lcb->LCB_closeCount; n; n--)
+	    ThreadVSem(lcb->LCB_closeSem);
+	lcb->LCB_closeCount = 0;
+    }
+gotError:
+    LinkTableUnlock();
+    *result = ax;
+    return TRUE;
+}
+
+/*
+ * LinkOpenConnection: the link to addr is opened (the loopback needs no
+ * opening); the address and the timeout (ticks) as the library has them.
+ * *result is the link, or the SDE_ error.
+ */
+Boolean
+LinkOpenConnection(const byte *addr, word timeout, word *result)
+{
+    LinkControlBlock *lcb;
+    SemaphoreHandle sem;
+    Boolean different, failed;
+    word error;
+
+    if (!LinkCheckIfLoopback(addr, result))
+	return FALSE;
+    for (;;) {
+	TcpipGainAccess();
+	lcb = LinkTableGetEntry(MAIN_LINK_DOMAIN_HANDLE);
+	if (!lcb->LCB_closeCount && lcb->LCB_state != LS_CLOSING)
+	    break;
+	/* the link is closing: wait until it is closed */
+	lcb->LCB_closeCount++;
+	sem = lcb->LCB_closeSem;
+	LinkTableUnlock();
+	TcpipReleaseAccess();
+	ThreadPSem(sem);
+    }
+    if (LinkSetupMainLink(lcb, &error)) {
+	*result = error;
+	goto unlockTable;
+    }
+    if (lcb->LCB_state == LS_CLOSED)
+	goto openNow;
+    different = LinkCompareLinkAddress(lcb, addr);
+    if (lcb->LCB_state != LS_OPEN) {
+	if (different)
+	    goto mediumBusy;
+	/* the link is opening: wait for it */
+	lcb->LCB_semCount++;
+	sem = lcb->LCB_sem;
+	LinkTableUnlock();
+	TcpipReleaseAccess();
+	ThreadPSem(sem);
+	TcpipGainAccess();
+	lcb = LinkTableGetEntry(MAIN_LINK_DOMAIN_HANDLE);
+	if (lcb->LCB_state == LS_OPEN) {
+	    *result = MAIN_LINK_DOMAIN_HANDLE;
+	    LinkTableUnlock();
+	    TcpipReleaseAccess();
+	    return FALSE;
+	}
+	*result = lcb->LCB_error;
+	goto unlockTable;
+    }
+    if (!different) {
+	*result = MAIN_LINK_DOMAIN_HANDLE;
+	goto success;
+    }
+    /* open to another address: only if nobody uses it */
+    if ((lcb->LCB_options & LO_ALWAYS_BUSY) ||
+	TSocketCheckLinkBusy(MAIN_LINK_DOMAIN_HANDLE))
+	goto mediumBusy;
+    {
+	DriverRegs r;
+	DriverStrategy *strategy = lcb->LCB_strategy;
+
+	memset(&r, 0, sizeof(r));
+	r.DR_bx = lcb->LCB_connection;
+	r.DR_ax = SCT_FULL;
+	LinkTableUnlock();
+	CallLink(strategy, DR_SOCKET_DISCONNECT_REQUEST, &r);
+	lcb = LinkTableGetEntry(MAIN_LINK_DOMAIN_HANDLE);
+    }
+openNow:
+    if (LinkStoreLinkAddress(lcb, addr, &error)) {
+	*result = error;
+	goto unlockTable;
+    }
+    lcb->LCB_state = LS_OPENING;
+    LinkTableUnlock();
+    LinkSendNotification(TSNT_OPENING);
+    failed = LinkOpenLink(addr, timeout, result);
+    TcpipReleaseAccess();
+    return failed;
+mediumBusy:
+    *result = SDE_MEDIUM_BUSY;
+unlockTable:
+    LinkTableUnlock();
+    TcpipReleaseAccess();
+    return TRUE;
+success:
+    LinkTableUnlock();
+    TcpipReleaseAccess();
+    return FALSE;
+}
+
+/* the medium and unit of an address, from the main link's driver (loaded
+ * for the question when it is not): the registers of DR_SOCKET_GET_INFO
+ * with SGIT_MEDIUM_AND_UNIT come back in r */
+Boolean
+LinkGetMediumAndUnit(DriverRegs *r)
+{
+    LinkControlBlock *lcb;
+    GeodeHandle loaded = 0, drvr;
+    DriverStrategy *strategy;
+    Boolean failed;
+
+    lcb = LinkTableGetEntry(MAIN_LINK_DOMAIN_HANDLE);
+    drvr = lcb->LCB_drvr;
+    strategy = lcb->LCB_strategy;
+    LinkTableUnlock();
+    if (!drvr) {
+	loaded = LinkLoadLinkDriver();
+	if (!loaded)
+	    return TRUE;
+	strategy = DriverStrategyOf(GeodeInfoDriver(loaded));
+    }
+    r->DR_ax = SGIT_MEDIUM_AND_UNIT;
+    failed = CallLink(strategy, DR_SOCKET_GET_INFO, r);
+    if (loaded)
+	GeodeFreeDriver(loaded);
+    return failed;
+}
+
+/*
+ * LinkGetMediumAndUnitConnection: the link that is open over the medium
+ * mau; its link address (the size word, then the address) goes to destBuf
+ * as far as destSize says.  TRUE when there is none, else *link is the link
+ * and *size the size the address has (size word included).
+ */
+Boolean
+LinkGetMediumAndUnitConnection(const MediumAndUnit *mau, byte *destBuf,
+			       word destSize, word *link, word *size)
+{
+    word i;
+    Boolean found = FALSE;
+
+    ThreadPSem(Tcpip.linkLock);
+    for (i = 0; i < Tcpip.numLinks && !found; i++) {
+	LinkControlBlock *lcb = Tcpip.links[i];
+	DriverRegs r;
+	word total, n;
+
+	if (!lcb->LCB_drvr || lcb->LCB_state == LS_CLOSED)
+	    continue;
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = SGIT_MEDIUM_AND_UNIT;
+	r.DR_dsSi = lcb->LCB_linkAddr;
+	r.DR_dx = lcb->LCB_linkSize;
+	if (CallLink(lcb->LCB_strategy, DR_SOCKET_GET_INFO, &r))
+	    continue;
+	if ((word) r.DR_cx != mau->MU_medium.MET_manuf ||
+	    (word) r.DR_dx != mau->MU_medium.MET_id ||
+	    (byte) r.DR_bx != mau->MU_unitType ||
+	    (mau->MU_unitType != MUT_NONE &&
+	     (word) r.DR_bp != mau->MU_unit))
+	    continue;
+	total = lcb->LCB_linkSize + 2;
+	n = total > destSize ? destSize : total;
+	if (n >= 2) {
+	    destBuf[0] = (byte) lcb->LCB_linkSize;
+	    destBuf[1] = (byte) (lcb->LCB_linkSize >> 8);
+	    memcpy(destBuf + 2, lcb->LCB_linkAddr, n - 2);
+	}
+	*size = total;
+	*link = i;
+	found = TRUE;
+    }
+    ThreadVSem(Tcpip.linkLock);
+    return !found;
+}
+
+/*
+ * LinkSendData: the packet goes over the link: DR_SOCKET_SEND_DATAGRAM of
+ * the link driver, or, no link driver and no link, back as undeliverable.
+ * 0, or the SDE_ error.
+ */
+word _pascal
+LinkSendData(optr dataBuffer, word link)
+{
+    LinkControlBlock *lcb;
+    DriverRegs r;
+    DriverStrategy *strategy;
+    word clientHan, offset, size;
+    MbufHeader *h;
+
+    EC_ERROR_IF(link == LOOPBACK_LINK_DOMAIN_HANDLE, -1);
+    lcb = LinkTableGetEntry(link);
+    clientHan = lcb->LCB_clientHan;
+    strategy = lcb->LCB_strategy;
+    if (lcb->LCB_state != LS_OPEN && !Tcpip.dhcpThread) {
+	LinkTableUnlock();
+	HugeLMemFree(dataBuffer);
+	return SDE_DESTINATION_UNREACHABLE;
+    }
+    LinkTableUnlock();
+    HugeLMemLock(OptrToHandle(dataBuffer));
+    h = LMemDeref(dataBuffer);
+    offset = h->MH_dataOffset;
+    size = h->MH_dataSize;
+    HugeLMemUnlock(OptrToHandle(dataBuffer));
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = clientHan;
+    r.DR_ax = offset;
+    r.DR_cx = size;
+    r.DR_dx = OptrToHandle(dataBuffer);
+    r.DR_bp = OptrToChunk(dataBuffer);
+    CallLink(strategy, DR_SOCKET_SEND_DATAGRAM, &r);
+    return 0;
+}
+
+/* the status of the links: GCNSLT_TCPIP_STATUS_NOTIFICATIONS */
+void
+LinkSendNotification(word status)
+{
+    EventHandle ev;
+
+    ev = @record null::MSG_META_NOTIFY(MANUFACTURER_ID_GEOWORKS,
+				       GWNT_TCPIP_LINK_STATUS, status);
+    GCNListSend(MANUFACTURER_ID_GEOWORKS, GCNSLT_TCPIP_STATUS_NOTIFICATIONS,
+		ev, 0, GCNLSF_SET_STATUS);
+}

@@ -1749,12 +1749,28 @@ TopLevelComma(const char *c)
 }
 
 /*
- * The name of an instance variable for goc: by its position
+ * The name of the .ui component the instance variable written next is the
+ * variable of (NULL: none to check: a static component, one that is part
+ * of a structure, or the second variable of a component)
+ */
+static const char *curCompName;
+static char curCompBuf[300];
+
+/*
+ * The name of an instance variable for goc: by its position, and by the
+ * name of its component where there is one: goc checks that the variable
+ * at that position is the one of that name (the .goh orders its variables
+ * as the .ui its components, or the values go to the wrong variables)
  */
 static void
 OutputFieldName(Symbol *class, int index, int count)
 {
-    Output("    __uic_%d_%d_%sClass = ", index, count, class->name);
+    if (curCompName != NULL) {
+	Output("    __uic_%d_%d_%sClass__%s = ", index, count, class->name,
+	       curCompName);
+    } else {
+	Output("    __uic_%d_%d_%sClass = ", index, count, class->name);
+    }
 }
 
 /*
@@ -2542,7 +2558,20 @@ OutputClassData(Symbol *class, Symbol *object)
 	    OutputFracPair(class, comp, object, index, count);
 	    continue;
 	}
+	if (comp->type == ACTION_COMP_SYM || !(class->flags & SYM_CLASS_IN_UI) ||
+	    strlen(comp->name) > sizeof(curCompBuf) - 4) {
+	    curCompName = NULL;
+	} else {
+	    /* the width of the component's value (goc checks that of the
+	     * variable at the position): b, w, d, or x for any other */
+	    sprintf(curCompBuf, "%c_%s",
+		    comp->type == BYTE_COMP_SYM ? 'b' :
+		    comp->type == WORD_COMP_SYM ? 'w' :
+		    comp->type == DWORD_COMP_SYM ? 'd' : 'x', comp->name);
+	    curCompName = curCompBuf;
+	}
 	OutputComp(class, comp, object, index, count);
+	curCompName = NULL;
     }
 }
 

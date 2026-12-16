@@ -3561,18 +3561,77 @@ SkipWhiteSpace(void)
 static int uicChunkField;	/* the field is a ChunkHandle: its value,
 				 * written OptrToChunk(@X), is taken as X */
 
+/*
+ * Whether the instance variable of the .goh and the component of the .ui
+ * file are the same thing by name: equal (case does not count, as in the
+ * .ui's Esp), or the variable's name is a prefix, an underscore and the
+ * component's name (LAI_fontID of fontID)
+ */
+static int
+ScanUicNameMatches(const char *var, const char *comp)
+{
+  const char *us;
+
+  if (strcasecmp(var, comp) == 0) {
+    return 1;
+  }
+  for (us = strchr(var, '_'); us != NULL; us = strchr(us + 1, '_')) {
+    if (strcasecmp(us + 1, comp) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/*
+ * The width of an instance variable of a basic C type (0: other)
+ */
+static int
+ScanUicTypeWidth(const char *t)
+{
+  if (t == NULL) {
+    return 0;
+  }
+  if (strcmp(t, "byte") == 0 || strcmp(t, "sbyte") == 0 ||
+      strcmp(t, "char") == 0 || strcmp(t, "ByteEnum") == 0 ||
+      strcmp(t, "ByteFlags") == 0) {
+    return 1;
+  }
+  if (strcmp(t, "word") == 0 || strcmp(t, "sword") == 0 ||
+      strcmp(t, "WordFlags") == 0) {
+    return 2;
+  }
+  if (strcmp(t, "dword") == 0 || strcmp(t, "sdword") == 0) {
+    return 4;
+  }
+  return 0;
+}
+
 static char *
 ScanUicField(char *text)
 {
   int	    index, count, n, used;
   Symbol    *class, *inst, *found = NullSymbol;
+  char	    *cname, *p, *uiname = NULL, clsbuf[256];
 
   if (sscanf(text, "__uic_%d_%d_%n", &index, &count, &used) != 2) {
     return text;
   }
-  class = Symbol_Find(String_EnterNoLen(text + used), TRUE);
+  cname = text + used;
+  if ((p = strstr(cname, "__")) != NULL) {
+    /* the .ui component the variable is of: <class>__<component> */
+    n = (int) (p - cname);
+    if (n >= (int) sizeof(clsbuf)) {
+      n = (int) sizeof(clsbuf) - 1;
+    }
+    memcpy(clsbuf, cname, n);
+    clsbuf[n] = '\0';
+    cname = clsbuf;
+    uiname = p + 2;
+  }
+  class = Symbol_Find(String_EnterNoLen(cname), TRUE);
   if (class == NullSymbol || class->type != CLASS_SYM) {
-    yyerror("%s: %s is not a class", text, text + used);
+    yyerror("%s: %s is not a class", text, cname);
     return text;
   }
   for (n = 0, inst = class->data.symClass.instanceData; inst != NullSymbol;
@@ -3585,6 +3644,35 @@ ScanUicField(char *text)
     yyerror("%s: the class defines %d instance variables, the .ui file's "
 	    "class %d", text, n, count);
     return text;
+  }
+  if (uiname != NULL && uiname[0] != '\0' && uiname[1] == '_') {
+    /* the component and the variable at its position (<kind>_<name>):
+     * the position stays what decides (the .goh names its variables
+     * by its own conventions), but an object's value must not go to a
+     * variable of another width, nor to one whose name another
+     * variable of the class has by the component's name */
+    int	  kind = uiname[0], w = ScanUicTypeWidth(found->data.symRegInstance.ctype), cw;
+
+    uiname += 2;
+    cw = kind == 'b' ? 1 : kind == 'w' ? 2 : kind == 'd' ? 4 : 0;
+    if (cw != 0 && w != 0 && cw != w) {
+      yyerror("%s: the .ui file's component %s of %s is %d bytes, the "
+	      "instance variable %s (%s) at its position %d", text, uiname,
+	      cname, cw, found->name,
+	      found->data.symRegInstance.ctype, index);
+    } else if (!ScanUicNameMatches(found->name, uiname)) {
+      for (inst = class->data.symClass.instanceData; inst != NullSymbol;
+	   inst = inst->data.symRegInstance.next) {
+	if (inst != found && ScanUicNameMatches(inst->name, uiname)) {
+	  yyerror("%s: the .ui file's component %s of %s is the instance "
+		  "variable %s, not %s at its position %d (the .goh has its "
+		  "variables in another order than the .ui file has its "
+		  "components)", text, uiname, cname, inst->name, found->name,
+		  index);
+	  break;
+	}
+      }
+    }
   }
   uicChunkField = found->type == CHUNK_INST_SYM;
   return found->name;

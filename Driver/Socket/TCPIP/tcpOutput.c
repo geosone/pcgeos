@@ -67,6 +67,9 @@
 #endif
 
 #include <geos.h>
+#ifdef GEOS_PORT32
+#include "tcpipInt.h"
+#endif
 #include <resource.h>
 #include <Ansi/string.h>
 #include <lmem.h>
@@ -243,7 +246,7 @@ again:
 	    goto send;
 	if (tcb->t_force)
 	    goto send;
-	if (len >= tcb->max_sndwnd / 2)     	    /* not a small segment */
+	if (len >= (sdword)(tcb->max_sndwnd / 2))     	    /* not a small segment */
 	    goto send;
 	if (SEQ_LT(tcb->snd_nxt, tcb->snd_max))	    /* retransmitting */
 	    goto send;
@@ -261,10 +264,10 @@ again:
 	 * "adv" is the amount we can increase the window, taking
 	 * into account that we are limited by the maximum TCP window size.
 	 */
-	sdword adv = min(win, tcp_maxwin) - (tcb->rcv_adv - tcb->rcv_nxt);
-	if (adv >= (dword)(2 * tcb->t_maxseg))
+	sdword adv = min((dword)win, tcp_maxwin) - (tcb->rcv_adv - tcb->rcv_nxt);
+	if (adv >= (sdword)(2 * tcb->t_maxseg))
 	    goto send;
-	if (2 * adv >= tcp_maxwin)
+	if (2 * adv >= (sdword)tcp_maxwin)
 	    goto send;
     }
 
@@ -452,9 +455,9 @@ send:
       * Calculate the receive window.  Don't shrink window, but avoid
       * silly window syndrome.
       */
-    if (win < (dword)tcb->t_maxseg)
+    if ((dword)win < (dword)tcb->t_maxseg)
 	win = 0;
-    if (win > tcp_maxwin)
+    if ((dword)win > tcp_maxwin)
 	win = tcp_maxwin;
     if (win < (sdword)(tcb->rcv_adv - tcb->rcv_nxt))
 	win = (sdword)(tcb->rcv_adv - tcb->rcv_nxt);

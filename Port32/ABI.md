@@ -14040,3 +14040,188 @@ behind a GHAL real-mode callback, a drive D: with an audio disk of six
 tracks), `app.cdplayer` (driver geode `cdptest`: buttons, list, time button,
 eject and re-insert, data disk dialog; on other hosts the "no MSCDEX"
 notification). Nothing touches a real drive.
+
+## 13da. Resolver library (`Library/Resolver`)
+
+DNS resolver in C beside the asm, one C file for each asm file:
+`resolver.goc`, `resolverActions.goc`, `resolverCache.goc`,
+`resolverComm.goc`, `resolverEvents.goc`, `resolverUtils.goc`,
+`resolverCApi.goc`, `resolverManager.goc`; `resolverInt.goh` has what they
+share (`resolverInt.def` and the globals of `resolver.asm`), `resolver32.gp`
+has the entry numbers of `resolver.gp` (`ResolverGetHostByName` and
+`ResolverGetHostInfo` are `skip`ped, as in the asm).
+
+- **State**: C structures (`malloc`) for the request tree, the cache tree,
+  the name server lists and the answers where the asm uses LMem blocks and
+  chunk arrays; the packets are RFC 1035 messages sent through the socket
+  library (datagrams, port 53; the library's own port `RESOLVER_PORT`).  One
+  lock (`resLock`) is held by whoever touches the trees or an answer (the asm
+  has the exclusive lock of the answer block and the "valid id" mask).
+- **Threads**: an event thread and a server thread, as the asm.  The asm's
+  routine timers (they run at interrupt time, where `malloc` is not allowed)
+  are deadlines the event thread checks every `RESOLVER_POLL_INTERVAL` (30)
+  ticks.  This is a deliberate difference.
+- **Cache file**: `rescache` in `PRIVDATA`, the nodes and their records as
+  the asm wrote them (same format, same rules: how many days a record lives,
+  which records go first); the library reads it again when it starts.
+- **INI**: `[resolver] detachDelay` (seconds until the library detaches
+  itself when idle, default 3 hours as the asm).  The key does not exist in
+  the original; the test needs a short delay.  DNS servers come from the
+  `[resolver]` category and the DHCP lists (`ResolverAddDhcpDnsServers`).
+- **Open (not understood)**: `ResolverExit` (`LCT_DETACH`) cannot wait until
+  the two threads have ended: while `GeodeFreeLibrary` holds the geode lock
+  neither thread runs on.  If a client or a thread is still running when the
+  library is freed, freeing the library hangs.  The test makes the threads end
+  first through the detach timer.
+- **Test**: `library.resolver` (`Port32/Tests/Library/test_resolver.c`, test
+  driver `Port32/Tests/Geode/dnsdrv.c`: a datagram driver with an openable
+  medium, as the loopback driver refuses `DR_SOCKET_MEDIUM_CONNECT_REQUEST`
+  like the asm; a fake DNS server thread on port 53, DNS servers from the DHCP
+  list): query and answer, cache hit, CNAME with an address in the answer,
+  `nx` gives `RE_HOST_NOT_AVAILABLE`, no server gives `RE_TEMPORARY`, clear
+  the cache, end the library and start it again with the cache from the file.
+  Green on amd64 and djgpp; not built or run on i686, arm64 and armhf (no
+  geode targets there).
+
+### 13db. TCP/IP socket driver (Driver/Socket/TCPIP, tcpip.geo)
+
+Stage 1 of the C port of `tcpip.drvr`: the driver interface, the link table,
+IP, UDP, ICMP and raw IP.  TCP, DHCP and the address controller follow.
+
+- **Driver interface**: `TcpipStrategy(function, DriverRegs *)` with the
+  registers of the `.def` files as `DriverRegs` fields, the carry flag as the
+  `Boolean` result (TRUE = error).  The driver table (`tcpipManager.c`) has
+  the preference bits TYPE|ADDRESS|SUBLAYER|MAX_PKT and
+  `TcpipClientStrategy` for the link drivers.  The raw-IP send is the
+  function code `0x8000` (the asm used the carry flag and `di`).
+- **Domains**: "tcpip" (data client, `SDT_DATA`) and "tcpip_geos" (the link
+  domain of a link driver).  The socket library is loaded with
+  `GeodeUseLibrary` when a packet arrives for a domain nobody registered.
+- **Thread**: the driver's thread (`ThreadCreate`, no process class) takes
+  the messages of `TcpipMessage` from a mailbox (`TcpipSendMsg`; called on the
+  thread itself it runs inline).  The 30-tick timeout is the thread's wait
+  deadline.  The thread is destroyed at unregister, not in `DR_EXIT`
+  (the geode lock is held while `GeodeFreeLibrary` runs).
+- **Heap**: geodes have no C library; `Alloc`/`ReAlloc`/`Free` are
+  `_Malloc(n, GeodeGetCodeProcessHandle(), 1)` etc.
+- **Data model**: HugeLMem buffers as in the asm (`MbufHeader`, 8 bytes),
+  the input queue is a list in the driver state (not an LMem queue), the link
+  table a malloc'd array (loopback entry 0, main link 1).
+- **IP structures under `GEOS_PORT32`**: `ipovly` keeps its 20 bytes
+  (`ih_next`/`ih_prev` are 32-bit placeholders).  The reassembly queue is out
+  of line: `ipq` has a ring of `ipasfrag` records (`ipf_data` points at the
+  header in the locked buffer); `IpReassemble(ip, fp, buffer, mff,
+  &newBuffer)` copies the fragments (`ipf_skip` for overlapped front bytes).
+- **Resolving**: a dotted address is parsed in C (`IPParseDecimalAddr`),
+  other names go to `ResolverResolveAddress` (13da, access id 0).
+- **TCP** (stage 2): `tcpInput.c`, `tcpOutput.c`, `tcpUtils.c` are the
+  original BSD stack with `GEOS_PORT32` sections where the 16-bit code
+  threads pointers through the headers: `struct tcpcb` keeps its
+  reassembly head as `byte seg_head[sizeof(void*)]` (the TCB is a HugeLMem
+  chunk, only 4-byte aligned, so no pointer fields), the reassembly queue
+  is out-of-line `TcpSeg` records (`next/prev/seq/len/flags/buf`), with
+  `MERGE_TCP_SEGMENTS` merging neighbours through `TcpipDupDataBuffer`.
+  `tcpiphdr` is 40 bytes (the `ih_next/ih_prev` overlay is two dwords).
+- **Connections** (`tcpipSocket.c`): a malloc'd list of `TcpSocket` under one
+  semaphore (`Tcpip.sockLock`; the asm used the info block's locks).  The
+  handle is a nonzero word of its own (0 means "no connection" in
+  `TcpInput`).  The list lock is never held while the client's strategy is
+  called or a message goes to the driver thread.  Output queue and (link
+  connections) input queue are lists of HugeLMem buffers; a link
+  connection (local port 0xdead) prefixes each packet with its 2-byte
+  little-endian size.  `tcpipEntry.c` has the connection functions
+  (ALLOC_CONNECTION, LINK/DATA_CONNECT_REQUEST, DISCONNECT, SEND_DATA with
+  the wait for queue room, STOP_*, RESET, ATTACH, REJECT, SET/GET_OPTION);
+  `tcpipProc.c` the thread's TCP messages and `[tcpip]` protocol settings
+  (maxTTL, defaultMSS, maxWin, minRexmt, maxRexmt, maxIdle, maxProbes,
+  compatBSD42, rtt, rttShift, rttvarShift).
+- **Not yet**: DHCP; `SGIT_ADDR_CTRL` answers "none"; the GCN access-point
+  netmask notification; a test with a dropped segment (the loopback link
+  has no loss; it needs a lossy test link driver).
+- **Test**: `library.tcpip` (`Port32/Tests/Library/test_tcpip.c`): UDP over
+  the loopback link (short and 3000-byte datagrams, order, an unbound
+  port), address size, resolving, media list; streams and sequenced packets:
+  connect from a thread, accept, data both ways, a 30000-byte transfer
+  larger than the windows, half close, full close, a refused connect.
+  Green on amd64 and djgpp.
+
+## 13dc. Solitaire (`Appl/Games/Solitaire`)
+
+Klondike in C beside the asm, one file for each asm file: `solitaire.goc`
+(`solitaire.asm`: the process, the init-file options of `[klondike]`, the
+three note sounds, the class declarations and the `@extern method` list),
+`solitaireGame.goc` (`solitaireGame.asm`: SolitaireClass, the game: deal,
+scoring, timer and countdown, undo, auto finish, the winner, the options
+with their "end this game?" box), `solitaireHand.goc` (the hand),
+`solitaireTalon.goc` (the talon).  The classes of `solitaire.def` are in
+`solitaireInt.goh` (instance data in the order of the .ui components);
+the UI is `solitaire.ui` as it is (uic -g, with `cards.uih`).
+`solitaire32.gp` has the parameters (`library cards wav sound ansic`); the
+16-bit build keeps `solitaire.gp`.
+
+- The decks are the children of the game in the .ui's order: hand 0,
+  talon 1, foundations 2-5, tableau 6-12.
+- The library's `MSG_GAME_MARK_ACCEPTORS` calls `MSG_GAME_UNMARK_ACCEPTORS`
+  before the drag is registered, so the asm's pass of the dragged deck in
+  `cx:dx` is a static in `solitaireGame.goc` set by the override of
+  `MSG_GAME_MARK_ACCEPTORS`.  `MSG_GAME_SETUP_GEOMETRY` gets the spacings
+  as its two arguments (named `cardWidth`, `cardHeight` there).
+- New internal messages: `MSG_SOLITAIRE_QUERY_ICONIFIED` (the asm tested
+  the application's state in line) and `MSG_SOLITAIRE_DECK_RESET_WANTS_DRAG`.
+- `UserDoDialog` in the game's thread dispatches the thread's own queue, so
+  a test must `@send` what leads to the box and answer by pressing the box's
+  trigger of the command (`ATTR_GEN_TRIGGER_INTERACTION_COMMAND` IC_YES);
+  `MSG_GEN_GUP_INTERACTION_COMMAND` on the box does not end it.
+- Deliberate deviation: `MSG_GAME_SAVE_STATE`/`RESTORE_STATE` call the
+  superclass first (the asm did not; the cards' own state is the
+  library's).
+- Test `app.solitaire` (`Port32/Tests/Appl/test_solitaire.c`, driver
+  `Geode/soltest.goc`): deal and counts, geometry, hand, flush and undo,
+  an ace to the foundation (+10, no flip of the card under it; the click on
+  it flips for +5), undo, the options, the confirm boxes (No and Yes),
+  Vegas, minimum, countdown and out of time, the standard timed game, auto
+  finish, the win and the new game, saving the options, quit.  `SOL_SHOT`
+  writes PPM shots.
+- The Yes answer of the confirm box works (the response is IC_YES, 6; the
+  trigger sends IC_INTERACTION_COMPLETE, IC_DISMISS and then its command,
+  the response is the command that reaches `OLDialogWin` with the
+  UserDoDialog structure still set).  The earlier "does not redeal" was the
+  test: `POLL(12, V(0))` read the stale answer of step 10 before it ever
+  ran the driver step, and the auto-finish step popped only 6 of the 7
+  tableau elements.  All 27 steps are in the test now.
+
+## 13dd. Hearts (`Appl/Games/Hearts`)
+
+`hearts.app` in C beside the asm, one `.goc` per asm file (`hearts.goc` for
+`hearts.asm` and `heartsSound.asm`, `heartsHand.goc`, `heartsGame.goc`,
+`heartsDeck.goc`), `heartsInt.goh` for the classes and `.def` constants,
+`hearts32.gp` for the parameters (the 16-bit build keeps `hearts.gp`), the UI
+from `hearts.ui` through `uic -g` (`heartsUIClasses.goh`).  Built on the
+cards library like Solitaire (13dc).
+
+- The AI follows the asm exactly (passing, void suits, strategic card
+  values, shooting the moon, the take-trick logic), quirks included:
+  `DrawScore` ignores its colour parameter; `SetPlayersData` uses the take
+  card attribute unmasked when no card was played yet; `GetPlayersScore`
+  nonzero = max; `GameOver` lost = any computer score below mine; `TakeTrick`
+  returns without `PLAY_CARD` at `MAXIMUM_ABSOLUTE_POINTS`.  The computers'
+  passing is seeded from `TimerGetCount`, so a run is not repeatable.
+- `WAV_SOUND` is 0 in the asm: only the standard sounds are ported.
+- `MSG_VIS_FIND_CHILD` with cx = 0 and dx = n is the "nth child" form in
+  the kernel; the port uses `MSG_VIS_FIND_CHILD_AT_POSITION`.
+- Deviations that follow the goc rules: `HeartsShootStyle` has no
+  `HSS_currentInfo` (the .ui never sets it, a three byte initializer of
+  two values warns); its one bit (`HSI_PREVENTING_SHOOT`) is
+  `HDA_PREVENTING_SHOOT` of the deck attributes.  `MSG_HEARTS_GAME_SET_TRICK_DATA`
+  passes the four cards as two words (goc takes three registers at most).
+  The card query of the parent is `MSG_VIS_P32_VUP_QUERY`
+  (`Internal/specC.goh`) sent to `HeartsPlayingTable`.
+- The blocking `UserDoDialog` boxes (`HeartsExplaining` in `EXPLAIN`,
+  `HeartsHumanShotMoon`) are not driven by the test (`TODO`: answer them
+  as in 13dc).
+- Test `app.hearts` (`Port32/Tests/Appl/test_hearts.c`, driver
+  `Geode/heartest.goc`), amd64 and djgpp: up (13 cards in each of four
+  hands, pass trigger shown), three cards selected to pass, the pass
+  (the computers pass too), the computers play until the human's turn, the
+  human plays the first legal card (`TEST_SUIT_CONDITION`), a trick runs
+  to its end, a new game, quit.  `HRT_SHOT` writes PPM shots.

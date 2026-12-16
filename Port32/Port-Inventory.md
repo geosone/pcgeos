@@ -38,9 +38,9 @@ are obsolete for Port32 by design (marked *obsolete*).
 |---|---|---|---|
 | socket | Library/Socket | 21086 | stage 2b C port (13cx): datagram + sequenced sockets, load-on-message, domain/medium queries, resolving; both |
 | loopback | Driver/Socket/Loopback | 1347 | stage 2b C port (13cx): datagrams, connections, info, resolve; UI controllers open; both |
-| tcpip | Driver/Socket/TCPIP | 17496 / 9526 C | dos32 (packet driver); linux uses the host sockets |
+| tcpip | Driver/Socket/TCPIP | 17496 / 9526 C | C port stages 1-2 (13db): IP, UDP, ICMP, raw IP, TCP streams on amd64 + dos32; DHCP, address UI open |
 | hsttcpip | Driver/Socket/HstTCPIP | 7035 | linux model for host sockets (GHAL-Concept §5) |
-| resolver | Library/Resolver | 11620 | both |
+| resolver | Library/Resolver | 11620 | C port (13da), both |
 | accpnt | Library/AccPnt | 8297 | C port (13cv), both |
 | net | Library/Net | 6027 | both |
 | netutils | Library/NetUtils | 4832 | C port (13cw), both |
@@ -128,7 +128,8 @@ are obsolete for Port32 by design (marked *obsolete*).
 | sokoban | Appl/Games/Sokoban | 14387 | game |
 | amateur | Appl/Games/Amateur | 9266 | game, sound |
 | gwpoker | Appl/Games/GWPoker | 8410 | game, cards, wav |
-| soli | Appl/Games/Solitaire | 7730 | cards, wav |
+| soli | Appl/Games/Solitaire | 7730 (C port, 13dc; app.solitaire) | cards, wav |
+| hearts | Appl/Games/Hearts | 15.7k asm (C port, 13dd; app.hearts) | cards, wav, sound |
 | bjack | Appl/Games/BJack | 7073 | game, cards, wav |
 | uki | Appl/Games/Uki | 6496 | sound |
 | pyramid | Appl/Games/Pyramid | 3469 (done, 13cp) | cards |

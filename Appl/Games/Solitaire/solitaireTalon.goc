@@ -1,0 +1,242 @@
+/***********************************************************************
+ * solitaireTalon.goc -- after solitaireTalon.asm: SolitaireTalonClass,
+ * the waste pile of Klondike: it takes the hand's cards face up (only
+ * its top draw-number cards are drawn), flushes them back to the hand
+ * and uncovers cards again after a transfer.  Port32/ABI.md 13da.
+ ***********************************************************************/
+@include "solitaireInt.goh"
+@include "solitaireObjs.goh"
+
+/* the first child of the deck (its top card), or 0 */
+static optr
+FirstCard(optr oself)
+{
+    return @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(0);
+}
+
+/***********************************************************************
+ *		SolitaireTalonCheckUncover
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TALON_CHECK_UNCOVER: no card of the talon drawable
+ *		(the last one was taken): uncover cards.
+ ***********************************************************************/
+@extern method SolitaireTalonClass, MSG_TALON_CHECK_UNCOVER
+{
+    optr top;
+
+    pself->DI_deckAttrs &= ~DA_JUST_UNCOVERED;
+    if (!pself->DI_nCards)
+	return;
+    top = FirstCard(oself);
+    if (top && (@call top::MSG_CARD_QUERY_DRAWABLE()))
+	return;
+    @call oself::MSG_TALON_UNCOVER();
+}
+
+@extern method SolitaireTalonClass, MSG_DECK_REPAIR_SUCCESSFUL_TRANSFER
+{
+    pself->DI_nDragCards = 0;
+    @send oself::MSG_TALON_CHECK_UNCOVER();
+    @callsuper();
+}
+
+/***********************************************************************
+ *		SolitaireTalonFlush
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TALON_FLUSH: all the talon's cards back to the hand,
+ *		turned over as a whole (their order reversed), counted as
+ *		a time through the hand (a penalty if gone through too
+ *		often), the area of the talon invalidated.
+ * RETURN:	TRUE if there was nothing to flush
+ ***********************************************************************/
+@extern method SolitaireTalonClass, MSG_TALON_FLUSH
+{
+    sword overDraw, penalty;
+    dword size;
+    Rectangle bounds;
+    GStateHandle gs;
+
+    /* flushing an iconified game crashed the original */
+    if (@call MyPlayingTable::MSG_SOLITAIRE_QUERY_ICONIFIED())
+	return FALSE;
+    if (!pself->DI_nCards)
+	return TRUE;
+    /* the transfer is registered: the cards go to the hand */
+    pself->DI_deckAttrs &= ~DA_JUST_UNCOVERED;
+    pself->DI_lastRecipient = pself->TI_hand;
+    pself->DI_lastGift = pself->DI_nCards;
+    overDraw = @call @visParent::MSG_SOLITAIRE_UPDATE_TIMES_THRU(1);
+    penalty = pself->DI_flipPoints;
+    if (penalty) {
+	if (overDraw > 0)
+	    penalty *= overDraw;
+	@call MyPlayingTable::MSG_GAME_UPDATE_SCORE(0, penalty);
+    }
+    size = @call oself::MSG_VIS_GET_SIZE();
+    /* MSG_DECK_GET_RID_OF_CARDS: the cards to the hand without the
+     * score change of popping them off the talon */
+    @call oself::MSG_DECK_GET_RID_OF_CARDS(pself->TI_hand);
+    @call @visParent::MSG_GAME_SET_DONOR(oself);
+    gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    @call oself::MSG_VIS_GET_BOUNDS(&bounds);
+    GrInvalRect(gs, bounds.R_left, bounds.R_top,
+		bounds.R_left + (word) size, bounds.R_top + (word) (size >> 16));
+    GrDestroyState(gs);
+    return FALSE;
+}
+
+/* with no card to draw (the top one not drawable) there is nothing to
+ * move and clip */
+@extern method SolitaireTalonClass, MSG_DECK_MOVE_AND_CLIP
+{
+    optr top;
+
+    if (!pself->DI_nCards)
+	return;
+    top = FirstCard(oself);
+    if (!top || !(@call top::MSG_CARD_QUERY_DRAWABLE()))
+	return;
+    @callsuper();
+}
+
+/* the cards underneath the ones just pushed are hidden again */
+@extern method SolitaireTalonClass, MSG_TALON_POST_PUSH
+{
+    GStateHandle gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+
+    (void) pself;
+    if (!gs)
+	return;
+    @call oself::MSG_DECK_CLEAN_AFTER_SHRINK(gs);
+    GrDestroyState(gs);
+}
+
+/* after an uncover the area stays as it is */
+@extern method SolitaireTalonClass, MSG_DECK_INVALIDATE_INIT
+{
+    if (pself->DI_deckAttrs & DA_JUST_UNCOVERED)
+	return;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		SolitaireTalonPrePush
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TALON_PRE_PUSH: a sequence of cards is coming: all
+ *		children not drawable, the vis bounds kept for the clean
+ *		up of MSG_TALON_POST_PUSH.
+ * RETURN:	TRUE if cards are being dragged (nothing prepared)
+ ***********************************************************************/
+@extern method SolitaireTalonClass, MSG_TALON_PRE_PUSH
+{
+    Rectangle bounds;
+    word i;
+    optr card;
+
+    if (pself->DI_nDragCards)
+	return TRUE;
+    for (i = 0; (card = @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(i)); i++)
+	(void) @call card::MSG_CARD_SET_NOT_DRAWABLE();
+    @call oself::MSG_VIS_GET_BOUNDS(&bounds);
+    pself->DI_topCardLeft = bounds.R_left;
+    pself->DI_topCardTop = bounds.R_top;
+    pself->DI_initRight = bounds.R_right;
+    pself->DI_initBottom = bounds.R_bottom;
+    return FALSE;
+}
+
+/* a card from the hand: face up and drawable, pushed, scored, faded in */
+@extern method SolitaireTalonClass, MSG_DECK_PUSH_CARD
+{
+    word points;
+
+    @send card::MSG_CARD_TURN_FACE_UP();
+    @send card::MSG_CARD_SET_DRAWABLE();
+    @call oself::MSG_DECK_MOVE_AND_CLIP();
+    @call oself::MSG_DECK_ADD_CARD_FIRST(card);
+    points = pself->DI_pushPoints;
+    if (points)
+	@call MyPlayingTable::MSG_GAME_UPDATE_SCORE(0, points);
+    @send card::MSG_CARD_FADE_REDRAW();
+}
+
+/* the offsets of the up cards are not restored: the talon's cards lie
+ * on top of each other, the spreads of the talon are set after */
+@extern method SolitaireTalonClass, MSG_DECK_RESTORE_STATE
+{
+    word offX = pself->DI_offsetFromUpCardX;
+    word offY = pself->DI_offsetFromUpCardY;
+
+    pself->DI_offsetFromUpCardX = 0;
+    pself->DI_offsetFromUpCardY = 0;
+    @callsuper();
+    pself->DI_offsetFromUpCardX = offX;
+    pself->DI_offsetFromUpCardY = offY;
+}
+
+@extern method SolitaireTalonClass, MSG_DECK_PUSH_CARD_NO_EFFECTS
+{
+    (void) pself;
+    @send card::MSG_CARD_TURN_FACE_UP();
+    @callsuper();
+}
+
+/***********************************************************************
+ *		SolitaireTalonUncover
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TALON_UNCOVER: the last of the visible cards went:
+ *		the top draw-number cards are given to the hand and
+ *		played back (the score of popping them not counted).
+ ***********************************************************************/
+@extern method SolitaireTalonClass, MSG_TALON_UNCOVER
+{
+    word drawNumber, n, popPoints;
+    optr hand;
+
+    drawNumber = @call MyPlayingTable::MSG_SOLITAIRE_GET_DRAW_NUMBER();
+    popPoints = pself->DI_popPoints;
+    pself->DI_popPoints = 0;
+    n = pself->DI_nCards;
+    if (drawNumber < n)
+	n = drawNumber;
+    hand = pself->TI_hand;
+    if (n) {
+	@call oself::MSG_DECK_POP_N_CARDS(hand, n);
+	(void) @call hand::MSG_PLAY_TO_TALON(n, MSG_DECK_PUSH_CARD);
+    }
+    pself->DI_popPoints = popPoints;
+    pself->DI_deckAttrs |= DA_JUST_UNCOVERED;
+}
+
+/* undo of a transfer from the hand: the talon's cards go back without
+ * a score change, the new top card is drawn */
+@extern method SolitaireTalonClass, MSG_DECK_RETURN_CARDS
+{
+    word popPoints;
+    optr top;
+
+    if (!pself->DI_nCards)
+	return;
+    popPoints = pself->DI_popPoints;
+    pself->DI_popPoints = 0;
+    @call oself::MSG_VIS_INVALIDATE();
+    @call oself::MSG_DECK_POP_N_CARDS(deck, numToGive);
+    top = FirstCard(oself);
+    if (top)
+	@call top::MSG_CARD_MAXIMIZE();
+    @call oself::MSG_TALON_CHECK_UNCOVER();
+    pself->DI_popPoints = popPoints;
+}
+
+@extern method SolitaireTalonClass, MSG_DECK_RETRIEVE_CARDS
+{
+    if (!(pself->DI_deckAttrs & DA_JUST_UNCOVERED)) {
+	@callsuper();
+	return;
+    }
+    (void) @call oself::MSG_TALON_PRE_PUSH();
+    @call oself::MSG_VIS_INVALIDATE();
+    @callsuper();
+    @call oself::MSG_DECK_UPDATE_TOPLEFT();
+    @call oself::MSG_TALON_POST_PUSH();
+}

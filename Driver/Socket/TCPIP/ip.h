@@ -200,7 +200,13 @@ struct	ip_timestamp {
  *
  ---------------------------------------------------------------------- */
 struct	ipovly {
-    	byte 	*ih_next, *ih_prev;	/* for protocol sequence q's */
+#ifdef GEOS_PORT32
+    	/* Port32: the two pointers of the 16-bit overlay, as the 4 bytes
+	 * they had: the overlay of a pseudo header has to stay 20 bytes */
+    	dword	ih_next, ih_prev;
+#else
+    	byte 	*ih_next, *ih_prev;
+#endif	/* for protocol sequence q's */
 	byte	ih_x1;	    	    	/* (unused) */
 	byte	ih_pr;	    	    	/* protocol */
 	word	ih_len;	    	    	/* protocol length */
@@ -216,6 +222,39 @@ struct	ipovly {
  * tight.
  *
  --------------------------------------------------------------------- */
+#ifdef GEOS_PORT32
+/*
+ * Port32: the fragments are records of their own.  The 16-bit code laid
+ * its list pointers over the header of the fragment (ipasfrag over struct
+ * ip: ipf_next over the source address ...), which pointers of 8 bytes
+ * cannot do; the record points at the header in the locked data buffer
+ * instead, the header stays as it came.  The queue of a datagram has a
+ * record as its head (the list is a ring through ipq_frags).
+ */
+struct	ipasfrag {
+    	byte	ip_hl:4,
+	    	ip_v:4;
+	byte	ipf_mff;    	    /* more fragments (the low bit) */
+	word	ip_len;
+	word	ip_id;
+	word	ip_off;
+	optr	ipf_buffer; 	    	/* the locked data buffer */
+	byte	*ipf_data;		/* its IP header */
+	word	ipf_skip;		/* data bytes at the front that are dropped */
+	struct	ipasfrag *ipf_next;
+	struct	ipasfrag *ipf_prev;
+};
+
+struct	ipq {
+    	struct	ipq *next, *prev;   	/* to other reassembly headers */
+	byte	ipq_ttl;    	    	/* time for reassembly q to live */
+	byte	ipq_p;	    	    	/* protocol of this fragment */
+	word	ipq_id;	    	    	/* sequence id for reassembly */
+	dword	ipq_src;    	    	/* source internet address */
+	dword	ipq_dst;    	    	/* destination internet address */
+	struct	ipasfrag ipq_frags;	/* head of the ring of fragments */
+};
+#else
 struct	ipq {
     	struct	ipq *next, *prev;   	/* to other reassembly headers */
 	byte	ipq_ttl;    	    	/* time for reassembly q to live */
@@ -252,7 +291,8 @@ struct	ipasfrag {
 	
 	struct	ipasfrag *ipf_next; 	/* next fragment (overlays src) */
 	struct	ipasfrag *ipf_prev; 	/* previous fragment (overlays dst) */ 
-};
+};#endif /* GEOS_PORT32 */
+
 
 /*
  * Definitions of bits in internet address integers.
@@ -280,8 +320,8 @@ struct	ipasfrag {
 #define	INADDR_ANY		(dword)0x00000000
 #define	INADDR_BROADCAST	(dword)0xffffffff	/* must be masked */
 #define IN_BROADCAST(i) \
-    ((long)(i) == INADDR_BROADCAST || (long)(i) == INADDR_ANY || \
-    (ip_net_host && ((long)(i) & ip_net_host) == ip_net_host) || \
+    ((dword)(i) == INADDR_BROADCAST || (dword)(i) == INADDR_ANY || \
+    (ip_net_host && ((dword)(i) & ip_net_host) == ip_net_host) || \
     (IN_CLASSA(i) && ((long)(i) & IN_CLASSA_HOST) == IN_CLASSA_HOST) || \
     (IN_CLASSB(i) && ((long)(i) & IN_CLASSB_HOST) == IN_CLASSB_HOST) || \
     (IN_CLASSC(i) && ((long)(i) & IN_CLASSC_HOST) == IN_CLASSC_HOST))
@@ -306,10 +346,15 @@ extern dword	ip_net_host;         /* complement of netmask for
 
 extern word IpOutput (optr dataBuffer, word link, byte flags);
 extern void IpInput (optr dataBuffer);
+#ifdef GEOS_PORT32
+extern struct ip *IpReassemble(struct ip *ip, struct ipq *fp, optr dataBuffer,
+			       byte mff, optr *newBuffer);
+#else
 extern struct ip *IpReassemble(struct ipasfrag *ip, 
 			       struct ipq *fp,
 			       optr dataBuffer,
 			       optr *newBuffer);
+#endif
 extern void IpDequeueFrag(struct ipasfrag *f);
 extern void IpEnqueueFrag(struct ipasfrag *f,
 			  struct ipasfrag *prev);

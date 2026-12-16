@@ -1,0 +1,822 @@
+/*
+ * soltest.goc -- the driver of the app.solitaire test
+ * (Port32/Tests/Appl/test_solitaire.c): a process of its own that sends
+ * Solitaire's objects (Appl/Games/Solitaire) what the user would: the
+ * click of the hand, a double click on a card, the Undo and New Game
+ * triggers, the lists of the options (draw number, scoring, user level),
+ * the timer's ticks and the answers to the dialogs, and looks at the
+ * decks, the instance data and the UI against its own model of Klondike.
+ * The values of each step are in sotState, the test checks them.
+ */
+@include <stdapp.goh>
+@include "solitaireInt.goh"
+@include <Objects/gCtrlC.goh>
+#include "solitaire32_res.h"
+#include "solitaire32_objs.h"
+#include <string.h>
+#include <stdlib.h>
+
+typedef struct {
+    GeodeHandle	SOTS_process;
+    word	SOTS_attached;
+    word	SOTS_vals[20];		/* of the last step, to print */
+} SOTState;
+
+SOTState sotState;
+
+#define VAL(i, v)	(sotState.SOTS_vals[i] = (word) (v))
+
+@class SOTProcessClass, GenProcessClass;
+    @message void MSG_SOT_STEP(word step);
+@endc
+@classdecl SOTProcessClass, neverSaved;
+
+static GeodeHandle so;
+
+/* an object of Solitaire's by its name in solitaire.ui */
+#define SO(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(so, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method SOTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    sotState.SOTS_process = GeodeGetProcessHandle();
+    sotState.SOTS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the queues of the application (the UI thread) and the game's process
+ * worked off */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call SO(SolitaireApp)::MSG_GEN_APPLICATION_GET_STATE();
+	@call ConstructOptr(so, 0)::MSG_META_DUMMY();
+	TimerSleep(2);
+    }
+}
+
+#define GAME	SO(MyPlayingTable)
+
+#define HAND	0
+#define TALON	1
+#define FOUND	2			/* 2..5 */
+#define TE	6			/* 6..12 */
+
+static optr Child(word n)
+{
+    return @call GAME::MSG_VIS_FIND_CHILD_AT_POSITION(n);
+}
+
+static word NCards(optr deck)
+{
+    return @call deck::MSG_DECK_GET_N_CARDS();
+}
+
+static CardAttrs NthAttrs(optr deck, word n)
+{
+    return @call deck::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(n);
+}
+
+static word Rank(optr deck)
+{
+    return (NthAttrs(deck, 0) & CA_RANK) >> CA_RANK_OFFSET;
+}
+
+typedef struct {
+    byte	drawNumber, scoringType, timeStatus, muteSound, gameAttrs;
+    word	time, countdownTime, nTimesThru, nFaceDown, cash, total;
+    sword	score, lastScore;
+    word	lastDonorChunk;
+    byte	userMode;
+} Game;
+
+static void GetGame(Game *g)
+{
+    SolitaireInstance *p;
+
+    ObjLockObjBlock(OptrToHandle(GAME));
+    p = (SolitaireInstance *) ObjDeref2(GAME);
+    g->drawNumber = p->KI_drawNumber;
+    g->scoringType = p->KI_scoringType;
+    g->timeStatus = p->KI_timeStatus;
+    g->muteSound = p->KI_muteSound;
+    g->gameAttrs = p->GI_gameAttrs;
+    g->time = p->KI_time;
+    g->countdownTime = p->KI_countdownTime;
+    g->nTimesThru = p->KI_nTimesThru;
+    g->nFaceDown = p->KI_nFaceDownCardsInTableau;
+    g->cash = p->KI_cash;
+    g->total = p->KI_totalCountdownTime;
+    g->score = (sword) p->GI_score;
+    g->lastScore = (sword) p->GI_lastScore;
+    g->lastDonorChunk = OptrToChunk(p->GI_lastDonor);
+    g->userMode = p->GI_userMode;
+    MemUnlock(OptrToHandle(GAME));
+}
+
+static void SetGameTime(word time)
+{
+    SolitaireInstance *p;
+
+    ObjLockObjBlock(OptrToHandle(GAME));
+    p = (SolitaireInstance *) ObjDeref2(GAME);
+    p->KI_time = time;
+    MemUnlock(OptrToHandle(GAME));
+}
+
+static void SetFaceDown(word n)
+{
+    SolitaireInstance *p;
+
+    ObjLockObjBlock(OptrToHandle(GAME));
+    p = (SolitaireInstance *) ObjDeref2(GAME);
+    p->KI_nFaceDownCardsInTableau = n;
+    MemUnlock(OptrToHandle(GAME));
+}
+
+static byte DeckAttrsOf(optr deck)
+{
+    SolitaireDeckInstance *p;
+    byte a;
+
+    ObjLockObjBlock(OptrToHandle(deck));
+    p = (SolitaireDeckInstance *) ObjDeref2(deck);
+    a = p->DI_deckAttrs;
+    MemUnlock(OptrToHandle(deck));
+    return a;
+}
+
+static void ClickHand(void)
+{
+    MouseReturnParams mr;
+
+    @call SO(MyHand)::MSG_META_START_SELECT(&mr, 5, 5, 0);
+    Sync();
+}
+
+static void Trigger(optr t)
+{
+    @call t::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+    Sync();
+    Sync();
+}
+
+/* the user picks an item of a list */
+static void PickItem(optr list, word id)
+{
+    @call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(id, 0);
+    @call list::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+    @send list::MSG_GEN_APPLY();
+}
+
+static void PickBooleans(optr list, word booleans)
+{
+    @call list::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(booleans, 0);
+    @call list::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_MODIFIED_STATE(0xffff, 0);
+    @send list::MSG_GEN_APPLY();
+}
+
+static void NewGame(void)
+{
+    Trigger(SO(RedealTrigger));
+    Sync();
+}
+
+/* a dialog box of the game is up: realized */
+static Boolean Up(optr box)
+{
+    return Realized(box);
+}
+
+/* the user's answer to a box (a command of its trigger) */
+static void Answer(optr box, word command)
+{
+    @send box::MSG_GEN_INTERACTION_ACTIVATE_COMMAND(command);
+}
+
+/* the question box of UserDoDialog (ResetGameConfirmBox, application
+ * modal) while the game's thread waits in it: the box, or 0 */
+static optr Asking(void)
+{
+    optr m = @call SO(SolitaireApp)::MSG_GEN_APPLICATION_GET_MODAL_WIN();
+
+    return m == SO(ResetGameConfirmBox) ? m : 0;
+}
+
+/* the trigger under o with this interaction command, depth first */
+static optr FindCommand(optr o, word command)
+{
+    word n, i;
+    optr c, f;
+
+    if (ObjIsObjectInClass(o, &GenTriggerClass)) {
+	InteractionCommand *ic;
+	Boolean r;
+
+	ObjLockObjBlock(OptrToHandle(o));
+	ic = ObjVarFindData(o, ATTR_GEN_TRIGGER_INTERACTION_COMMAND);
+	r = ic && *ic == command;
+	MemUnlock(OptrToHandle(o));
+	if (r)
+	    return o;
+    }
+    n = @call o::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++) {
+	c = @call o::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	if (c && (f = FindCommand(c, command)) != NullOptr)
+	    return f;
+    }
+    /* (the reply bar is a visual child of the dialog) */
+    n = @call o::MSG_VIS_COUNT_CHILDREN();
+    for (i = 0; i < n; i++) {
+	c = @call o::MSG_VIS_FIND_CHILD_AT_POSITION(i);
+	if (c && (f = FindCommand(c, command)) != NullOptr)
+	    return f;
+    }
+    return NullOptr;
+}
+
+/* the question box answered as the user does (its trigger of the
+ * command pressed): TRUE if there was one */
+static Boolean Reply(word command)
+{
+    optr box = Asking(), t;
+
+    if (!box)
+	return FALSE;
+    t = FindCommand(box, command);
+    if (!t)
+	return FALSE;
+    @send t::MSG_GEN_ACTIVATE();
+    return TRUE;
+}
+
+/* a dialog of the application (a UserStandardDialog, its child): OK */
+static Boolean AnswerDialog(void)
+{
+    optr app = GeodeGetAppObject(so), child;
+    word n, i;
+    Boolean found = FALSE;
+
+    n = @call app::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++) {
+	child = @call app::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	if (OptrToHandle(child) &&
+	    ObjIsObjectInClass(child, &GenInteractionClass) &&
+	    Realized(child) &&
+	    @call child::MSG_GEN_INTERACTION_GET_TYPE() == GIT_NOTIFICATION) {
+	    @send child::MSG_GEN_GUP_INTERACTION_COMMAND(IC_OK);
+	    found = TRUE;
+	}
+    }
+    return found;
+}
+
+/* the cards in the hand, the talon, the foundations and the tableau */
+static word Total(word *hand, word *talon, word *found, word *tab)
+{
+    word i;
+
+    *hand = NCards(Child(HAND));
+    *talon = NCards(Child(TALON));
+    *found = *tab = 0;
+    for (i = 0; i < 4; i++)
+	*found += NCards(Child(FOUND + i));
+    for (i = 0; i < 7; i++)
+	*tab += NCards(Child(TE + i));
+    return *hand + *talon + *found + *tab;
+}
+
+/* a tableau element's top card an ace the foundations take (one that is
+ * face up): the element, or -1 */
+static sword FindAce(void)
+{
+    word i;
+
+    for (i = 0; i < 7; i++) {
+	optr d = Child(TE + i);
+
+	if (NCards(d) && (NthAttrs(d, 0) & CA_FACE_UP) && Rank(d) == CR_ACE)
+	    return (sword) i;
+    }
+    return -1;
+}
+
+/* the tableau as Klondike deals it: element i has i + 1 cards, only the
+ * top one face up */
+static Boolean Dealt(void)
+{
+    word i, j;
+
+    for (i = 0; i < 7; i++) {
+	optr d = Child(TE + i);
+
+	if (NCards(d) != i + 1 || !(NthAttrs(d, 0) & CA_FACE_UP))
+	    return FALSE;
+	for (j = 1; j <= i; j++)
+	    if (NthAttrs(d, j) & CA_FACE_UP)
+		return FALSE;
+    }
+    return TRUE;
+}
+
+static Boolean lastAceOk, askSent;
+static word aceRow, faceDownBefore;
+static sword scoreBefore, scoreAtStart;
+
+@method SOTProcessClass, MSG_SOT_STEP
+{
+    Game g;
+    word hand, talon, found, tab, i, j, n;
+    sword ace;
+
+    memset(sotState.SOTS_vals, 0, sizeof(sotState.SOTS_vals));
+    if (!so)
+	so = GeodeFind("solitair", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* up: the primary, the quick tips (shown at the start), the 52
+	 * cards: the hand with 24, the tableau dealt, the options of the
+	 * UI as the game has them, New Game enabled */
+	GetGame(&g);
+	VAL(0, Realized(SO(SolitairePrimary)));
+	VAL(1, Total(&hand, &talon, &found, &tab) == 52);
+	VAL(2, hand);
+	VAL(3, tab);
+	VAL(4, Dealt() ? 1 : 0);
+	VAL(5, g.nFaceDown);
+	VAL(6, g.drawNumber);
+	VAL(7, g.scoringType);
+	VAL(8, g.timeStatus);
+	VAL(9, @call SO(RedealTrigger)::MSG_GEN_GET_ENABLED());
+	VAL(10, @call SO(UndoTrigger)::MSG_GEN_GET_ENABLED());
+	VAL(11, Up(SO(TipsInteraction)));
+	VAL(12, g.score);
+	break;
+    case 2: {
+	/* the geometry: the hand at (2, 2), the talon next to it, the
+	 * foundations after two cards of space, the tableau under */
+	word cw, ch, hx, hy, tx, f0x, f3x, te0x, te0y, te6x, gap;
+	VisInstance *v;
+	SolitaireInstance *p;
+
+	ObjLockObjBlock(OptrToHandle(GAME));
+	p = (SolitaireInstance *) ObjDeref2(GAME);
+	cw = p->GI_cardWidth;
+	ch = p->GI_cardHeight;
+	v = (VisInstance *) ObjDerefVis(Child(HAND));
+	hx = v->VI_bounds.R_left;
+	hy = v->VI_bounds.R_top;
+	v = (VisInstance *) ObjDerefVis(Child(TALON));
+	tx = v->VI_bounds.R_left;
+	v = (VisInstance *) ObjDerefVis(Child(FOUND));
+	f0x = v->VI_bounds.R_left;
+	v = (VisInstance *) ObjDerefVis(Child(FOUND + 3));
+	f3x = v->VI_bounds.R_left;
+	v = (VisInstance *) ObjDerefVis(Child(TE));
+	te0x = v->VI_bounds.R_left;
+	te0y = v->VI_bounds.R_top;
+	v = (VisInstance *) ObjDerefVis(Child(TE + 6));
+	te6x = v->VI_bounds.R_left;
+	MemUnlock(OptrToHandle(GAME));
+	gap = tx - hx - cw;
+	VAL(0, hx == 2 && hy == 2);
+	VAL(1, cw > 10 && ch > 10 && gap < 100);
+	VAL(2, f0x == tx + 2 * (cw + gap));
+	VAL(3, f3x == f0x + 3 * (cw + gap));
+	VAL(4, te0x == 2);
+	VAL(5, te0y > 2 + ch);
+	VAL(6, te6x == 2 + 6 * (cw + gap));
+	break;
+    }
+    case 3:
+	/* the hand clicked: three cards (draw 3) to the talon, face up,
+	 * Undo enabled, the last move the hand's */
+	ClickHand();
+	GetGame(&g);
+	Total(&hand, &talon, &found, &tab);
+	VAL(0, hand);
+	VAL(1, talon);
+	VAL(2, (NthAttrs(Child(TALON), 0) & CA_FACE_UP) != 0);
+	VAL(3, @call SO(UndoTrigger)::MSG_GEN_GET_ENABLED());
+	VAL(4, g.lastDonorChunk == OptrToChunk(SO(MyHand)));
+	VAL(5, g.score);
+	break;
+    case 4:
+	/* seven more: the hand empty, the talon has it all; one more:
+	 * the talon turned back to the hand, a time through the hand,
+	 * the penalty not below zero */
+	for (i = 0; i < 7; i++)
+	    ClickHand();
+	Total(&hand, &talon, &found, &tab);
+	VAL(0, hand);
+	VAL(1, talon);
+	ClickHand();
+	GetGame(&g);
+	Total(&hand, &talon, &found, &tab);
+	VAL(2, hand);
+	VAL(3, talon);
+	VAL(4, g.nTimesThru);
+	VAL(5, g.score);
+	VAL(6, g.lastDonorChunk == OptrToChunk(SO(MyTalon)));
+	VAL(7, (NthAttrs(Child(HAND), 0) & CA_FACE_UP) == 0);
+	break;
+    case 5:
+	/* Undo of the flush: the cards back on the talon, the time
+	 * through the hand taken back */
+	Trigger(SO(UndoTrigger));
+	GetGame(&g);
+	Total(&hand, &talon, &found, &tab);
+	VAL(0, hand);
+	VAL(1, talon);
+	VAL(2, g.nTimesThru);
+	VAL(3, @call SO(UndoTrigger)::MSG_GEN_GET_ENABLED());
+	VAL(4, Total(&hand, &talon, &found, &tab) == 52);
+	break;
+    case 6: {
+	/* a new game until an ace is on top of the tableau; a double click
+	 * moves it to a foundation: 10 points (5 more for a card turned
+	 * up under it) */
+	word games = 0;
+
+	NewGame();
+	while ((ace = FindAce()) < 0 && games < 40) {
+	    NewGame();
+	    games++;
+	}
+	if (ace < 0)
+	    break;
+	aceRow = (word) ace;
+	VAL(0, 1);
+	VAL(1, Dealt() ? 1 : 0);
+	GetGame(&g);
+	scoreBefore = g.score;
+	faceDownBefore = g.nFaceDown;
+	@call Child(TE + aceRow)::MSG_DECK_CARD_DOUBLE_CLICKED(5, 5, 0);
+	Sync();
+	GetGame(&g);
+	Total(&hand, &talon, &found, &tab);
+	VAL(2, found);
+	VAL(3, tab);
+	VAL(4, g.score - scoreBefore == 10);
+	VAL(5, g.nFaceDown == faceDownBefore);
+	VAL(6, g.lastDonorChunk == OptrToChunk(Child(TE + aceRow)));
+	VAL(7, @call SO(UndoTrigger)::MSG_GEN_GET_ENABLED());
+	break;
+    }
+    case 7:
+	/* Undo: the ace back, the score of before */
+	Trigger(SO(UndoTrigger));
+	GetGame(&g);
+	Total(&hand, &talon, &found, &tab);
+	VAL(0, found);
+	VAL(1, tab);
+	VAL(2, g.score == scoreBefore);
+	VAL(3, NCards(Child(TE + aceRow)) == aceRow + 1);
+	VAL(4, Rank(Child(TE + aceRow)) == CR_ACE);
+	VAL(5, @call SO(UndoTrigger)::MSG_GEN_GET_ENABLED());
+	/* the ace moved again, and a card turned up under it (the user
+	 * clicks it): 5 points and one less face down; the undo of that
+	 * turns it down again */
+	if (aceRow) {
+	    optr d = Child(TE + aceRow);
+	    MouseReturnParams mr;
+	    optr card;
+
+	    GetGame(&g);
+	    scoreAtStart = g.score;
+	    @call d::MSG_DECK_CARD_DOUBLE_CLICKED(5, 5, 0);
+	    Sync();
+	    GetGame(&g);
+	    scoreBefore = g.score;
+	    faceDownBefore = g.nFaceDown;
+	    card = @call d::MSG_VIS_FIND_CHILD_AT_POSITION(0);
+	    VAL(6, (NthAttrs(d, 0) & CA_FACE_UP) == 0);
+	    @call card::MSG_META_START_SELECT(&mr, 5, 5, 0);
+	    Sync();
+	    Sync();
+	    GetGame(&g);
+	    VAL(7, (NthAttrs(d, 0) & CA_FACE_UP) != 0);
+	    VAL(8, g.score - scoreBefore == 5);
+	    VAL(9, g.nFaceDown == faceDownBefore - 1);
+	    Trigger(SO(UndoTrigger));
+	    GetGame(&g);
+	    /* the last donor is the column: the ace is back, as before */
+	    VAL(10, NCards(d) == aceRow + 1 && Rank(d) == CR_ACE);
+	    VAL(11, g.score == scoreAtStart);
+	    VAL(12, NCards(d));
+	    VAL(13, Rank(d));
+	    VAL(14, g.score - scoreAtStart);
+	    VAL(15, g.lastDonorChunk == OptrToChunk(d));
+	}
+	break;
+    case 8:
+	/* the options with no game in progress: a new game, the user
+	 * level (the drag rules of the decks), the draw number, the
+	 * mute, the fading */
+	NewGame();
+	PickItem(SO(UserModeList), ADVANCED_MODE);
+	Sync();
+	GetGame(&g);
+	VAL(0, g.userMode == ADVANCED_MODE);
+	VAL(1, DeckAttrsOf(Child(TE)) ==
+	       ((DDWC_TOP_OR_UPS << DA_DDWC_OFFSET) | DA_IGNORE_EXPRESS_DRAG));
+	VAL(2, DeckAttrsOf(Child(FOUND)) ==
+	       ((DDWC_NONE << DA_DDWC_OFFSET) | DA_IGNORE_DOUBLE_CLICKS));
+	PickItem(SO(UserModeList), INTERMEDIATE_MODE);
+	Sync();
+	VAL(3, DeckAttrsOf(Child(TE + 3)) ==
+	       ((DDWC_UNTIL_SELECTED << DA_DDWC_OFFSET) |
+		DA_IGNORE_EXPRESS_DRAG));
+	VAL(4, DeckAttrsOf(Child(FOUND + 2)) ==
+	       ((DDWC_NONE << DA_DDWC_OFFSET) | DA_IGNORE_DOUBLE_CLICKS));
+	PickItem(SO(UserModeList), BEGINNER_MODE);
+	Sync();
+	VAL(5, DeckAttrsOf(Child(TE + 6)) ==
+	       ((DDWC_UNTIL_SELECTED << DA_DDWC_OFFSET) |
+		DA_IGNORE_EXPRESS_DRAG));
+	VAL(6, DeckAttrsOf(Child(FOUND + 1)) ==
+	       ((DDWC_TOP_ONLY << DA_DDWC_OFFSET) | DA_IGNORE_DOUBLE_CLICKS));
+	PickItem(SO(DrawList), 1);
+	Sync();
+	GetGame(&g);
+	VAL(7, g.drawNumber);
+	ClickHand();
+	Total(&hand, &talon, &found, &tab);
+	VAL(8, hand);
+	VAL(9, talon);
+	PickBooleans(SO(SoundList), 1);
+	Sync();
+	GetGame(&g);
+	VAL(10, g.muteSound);
+	PickBooleans(SO(SoundList), 0);
+	Sync();
+	GetGame(&g);
+	VAL(11, g.muteSound == 0);
+	break;
+    case 9:
+	/* with a game in progress (a card drawn) the draw number change
+	 * asks: the box is up; No puts the list back */
+	PickItem(SO(DrawList), 3);
+	break;
+    case 10:
+	if (!Reply(IC_NO))
+	    break;
+	VAL(0, 1);
+	break;
+    case 11:
+	Sync();
+	GetGame(&g);
+	VAL(0, g.drawNumber);
+	VAL(1, (@call SO(DrawList)::MSG_GEN_ITEM_GROUP_GET_SELECTION()));
+	Total(&hand, &talon, &found, &tab);
+	VAL(2, hand);
+	VAL(3, talon);
+	VAL(4, !Asking());
+	break;
+    case 12:
+	/* once more, Yes: a new game with three cards */
+	if (!askSent) {
+	    VAL(0, 0);		/* (the answer of step 10 is still there) */
+	    PickItem(SO(DrawList), 3);
+	    askSent = TRUE;
+	}
+	if (!Reply(IC_YES))
+	    break;
+	VAL(0, 1);
+	askSent = FALSE;
+	break;
+    case 13:
+	for (n = 0; n < 40; n++) {
+	    Sync();
+	    GetGame(&g);
+	    if (g.drawNumber == 3 && !Asking())
+		break;
+	    TimerSleep(5);
+	}
+	Sync();
+	GetGame(&g);
+	Total(&hand, &talon, &found, &tab);
+	VAL(0, g.drawNumber);
+	VAL(1, hand);
+	VAL(2, talon);
+	VAL(3, Dealt() ? 1 : 0);
+	VAL(4, g.lastDonorChunk);
+	VAL(5, !Asking());
+	VAL(6, @call SO(DrawList)::MSG_GEN_ITEM_GROUP_GET_SELECTION());
+	break;
+    case 14:
+	/* vegas: -52 at the start, a foundation card is worth 5, the
+	 * hand may be turned over until its draw number; the score
+	 * display is there, the time is not */
+	PickItem(SO(ScoringList), ST_VEGAS);
+	Sync();
+	Sync();
+	GetGame(&g);
+	VAL(0, g.scoringType == ST_VEGAS);
+	VAL(1, g.score == -52 && g.cash == (word) -52);
+	VAL(2, Realized(SO(ScoreDisplay)));
+	VAL(3, !Realized(SO(TimeDisplay)));
+	VAL(4, @call GAME::MSG_SOLITAIRE_QUERY_FLUSH_OK());
+	(void) @call GAME::MSG_SOLITAIRE_UPDATE_TIMES_THRU(2);
+	VAL(5, !(@call GAME::MSG_SOLITAIRE_QUERY_FLUSH_OK()));
+	(void) @call GAME::MSG_SOLITAIRE_UPDATE_TIMES_THRU(-2);
+	VAL(6, @call GAME::MSG_SOLITAIRE_QUERY_FLUSH_OK());
+	break;
+    case 15: {
+	/* the minimum score of vegas: -25000 at most below */
+	word s = @call GAME::MSG_GAME_CHECK_MINIMUM_SCORE((word) -30000);
+
+	VAL(0, (sword) s == -25000);
+	s = @call GAME::MSG_GAME_CHECK_MINIMUM_SCORE((word) -100);
+	VAL(1, (sword) s == -100);
+	break;
+    }
+    case 16:
+	/* the countdown: the time of the UI (7:00) is the time to play;
+	 * a card drawn and ticks count it down; at 0 the time is out:
+	 * the box is up */
+	PickItem(SO(ScoringList), ST_COUNTDOWN);
+	Sync();
+	Sync();
+	GetGame(&g);
+	VAL(0, g.scoringType == ST_COUNTDOWN);
+	VAL(1, g.time);
+	VAL(2, g.countdownTime);
+	VAL(3, Realized(SO(TimeDisplay)));
+	VAL(4, !Realized(SO(ScoreDisplay)));
+	ClickHand();
+	@call GAME::MSG_SOLITAIRE_ONE_SECOND_ELAPSED();
+	@call GAME::MSG_SOLITAIRE_ONE_SECOND_ELAPSED();
+	@call GAME::MSG_SOLITAIRE_ONE_SECOND_ELAPSED();
+	GetGame(&g);
+	VAL(5, g.time);
+	SetGameTime(1);
+	@send GAME::MSG_SOLITAIRE_ONE_SECOND_ELAPSED();
+	Sync();
+	Sync();
+	GetGame(&g);
+	VAL(6, g.time);
+	VAL(7, g.timeStatus == TIME_EXPIRED);
+	break;
+    case 17:
+	VAL(0, Up(SO(OutOfTimeBox)));
+	Answer(SO(OutOfTimeBox), IC_DISMISS);
+	break;
+    case 18:
+	/* standard timed with a game in progress: asks; Yes: a new game,
+	 * the time counts up from 0; a tick is a second */
+	Sync();
+	PickItem(SO(ScoringList), ST_STANDARD_TIMED);
+	break;
+    case 19:
+	if (!Reply(IC_YES))
+	    break;
+	VAL(0, 1);
+	break;
+    case 20:
+	for (n = 0; n < 40; n++) {
+	    Sync();
+	    GetGame(&g);
+	    if (g.scoringType == ST_STANDARD_TIMED && g.time <= 1 &&
+		!Asking())
+		break;
+	    TimerSleep(5);
+	}
+	GetGame(&g);
+	VAL(0, g.scoringType == ST_STANDARD_TIMED);
+	VAL(1, g.time);
+	VAL(2, g.countdownTime);
+	ClickHand();
+	@call GAME::MSG_SOLITAIRE_ONE_SECOND_ELAPSED();
+	@call GAME::MSG_SOLITAIRE_ONE_SECOND_ELAPSED();
+	GetGame(&g);
+	VAL(3, g.time);
+	VAL(4, g.countdownTime);
+	VAL(5, Realized(SO(ScoreDisplay)) && Realized(SO(TimeDisplay)));
+	break;
+    case 21: {
+	/* the auto finish: all the cards face up in four tableau
+	 * elements (one for each suit, the king at the bottom), the hand
+	 * and the talon empty: the Auto Finish trigger shows; it moves
+	 * them all to the foundations: the game is won */
+	optr slot[4][14];
+	optr card;
+	word s, r, k;
+
+	NewGame();
+	memset(slot, 0, sizeof(slot));
+	for (k = 0; k < 9; k++) {
+	    optr d = Child(k == 0 ? HAND : k == 1 ? TALON : TE + k - 2);
+
+	    while ((card = @call d::MSG_DECK_POP_CARD())) {
+		CardAttrs a = @call card::MSG_CARD_GET_ATTRIBUTES();
+
+		slot[(a & CA_SUIT) >> CA_SUIT_OFFSET]
+		    [(a & CA_RANK) >> CA_RANK_OFFSET] = card;
+	    }
+	}
+	n = 0;
+	for (s = 0; s < 4; s++)
+	    for (r = 13; r >= 1; r--)
+		if (slot[s][r]) {
+		    @call slot[s][r]::MSG_CARD_TURN_FACE_UP();
+		    @call Child(TE + s)::MSG_DECK_PUSH_CARD_NO_EFFECTS(
+								slot[s][r]);
+		    n++;
+		}
+	VAL(0, n);
+	Total(&hand, &talon, &found, &tab);
+	VAL(1, hand == 0 && talon == 0 && tab == 52);
+	SetFaceDown(1);
+	@call GAME::MSG_GAME_NOTIFY_CARD_FLIPPED();
+	Sync();
+	VAL(2, Realized(SO(AutoFinishTrigger)));
+	VAL(3, !Realized(SO(NewGameTrigger)));
+	break;
+    }
+    case 22:
+	/* the game's thread stops in the dialog of the win: no wait */
+	@send SO(AutoFinishTrigger)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 23:
+	VAL(0, AnswerDialog());
+	break;
+    case 24:
+	Sync();
+	Sync();
+	Total(&hand, &talon, &found, &tab);
+	VAL(0, found);
+	VAL(1, tab);
+	GetGame(&g);
+	VAL(2, (g.gameAttrs & GA_JUST_WON_A_GAME) != 0);
+	VAL(3, g.timeStatus == TIME_STOPPED);
+	VAL(4, @call SO(UndoTrigger)::MSG_GEN_GET_ENABLED());
+	VAL(5, !Realized(SO(AutoFinishTrigger)));
+	VAL(6, Realized(SO(NewGameTrigger)));
+	break;
+    case 25:
+	/* a new game after the win: the winner's card back, the cards
+	 * dealt again */
+	NewGame();
+	GetGame(&g);
+	Total(&hand, &talon, &found, &tab);
+	VAL(0, (g.gameAttrs & GA_USE_WIN_BACK) != 0);
+	VAL(1, (g.gameAttrs & GA_JUST_WON_A_GAME) == 0);
+	VAL(2, hand);
+	VAL(3, Dealt() ? 1 : 0);
+	VAL(4, Total(&hand, &talon, &found, &tab) == 52);
+	break;
+    case 26: {
+	/* the options saved: the init file has the lists' values */
+	word v;
+	Boolean ok1, ok2;
+
+	@call ConstructOptr(so, 0)::MSG_META_SAVE_OPTIONS();
+	Sync();
+	ok1 = !InitFileReadInteger("klondike", "drawHowManyCards", &v);
+	VAL(0, ok1 && v == 3);
+	ok2 = !InitFileReadInteger("klondike", "scoringMode", &v);
+	VAL(1, ok2 && v == ST_STANDARD_TIMED);
+	VAL(2, !InitFileReadInteger("klondike", "playLevel", &v) &&
+	       v == BEGINNER_MODE);
+	VAL(3, !InitFileReadInteger("klondike", "countdown", &v) && v == 420);
+	VAL(4, !InitFileReadInteger("klondike", "whichBack", &v));
+	break;
+    }
+    case 27:
+	/* quit */
+	@send SO(SolitaireApp)::MSG_META_QUIT();
+	break;
+    default:
+	break;
+    }
+    (void) lastAceOk; (void) i; (void) j;
+}
+
+/* the test's entry: run a step on the driver's thread */
+void SOTStep(word step)
+{
+    @call ConstructOptr(sotState.SOTS_process, 0)::MSG_SOT_STEP(step);
+}

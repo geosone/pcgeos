@@ -267,8 +267,15 @@ extern byte 	tcp_keeplen;	/* length of keepalive probe */
  *
  * --------------------------------------------------------------------- */
 struct tcpcb {
+#ifdef GEOS_PORT32
+	/* Port32: the sequencing/reassembly queue is a list of records
+	 * (TcpSeg); the TCB, a chunk that is only 4 byte aligned, holds
+	 * the pointer to the first as bytes (TcpSegHead/TcpSetSegHead) */
+	byte	seg_head[sizeof(void *)];
+#else
 	struct	tcpiphdr *seg_next;	/* sequencing/reassembly queue */
 	struct	tcpiphdr *seg_prev;
+#endif
 	sdword	rqueue_size;      	/* amount of data in sequencing queue */
 
 	word	t_state;		/* state of this connection */
@@ -458,7 +465,22 @@ extern  void TcpPullOutOfBand(struct tcpcb *tcb, word urp,
 			      MbufHeader *m);
 extern 	void TcpDoOptions(struct tcpcb *tcb, byte *cp, sword cnt, 
 			  struct tcpiphdr *ti, word link);
-extern 	void TcpRemoveQueue(struct tcpiphdr *ti, struct tcpcb *tcb);
+#ifdef GEOS_PORT32
+/* a segment of the reassembly queue: its buffer stays locked while it is
+ * queued; ti_seq, ti_len and the FIN flag of its header are the record's */
+typedef struct TcpSeg {
+    struct TcpSeg *next, *prev;
+    tcp_seq	seq;
+    word	len;
+    byte	flags;		/* TH_FIN or 0 */
+    optr	buf;
+} TcpSeg;
+extern TcpSeg *TcpSegHead(struct tcpcb *tcb);
+extern void TcpSetSegHead(struct tcpcb *tcb, TcpSeg *seg);
+extern void TcpRemoveSeg(TcpSeg *seg, struct tcpcb *tcb);
+#else
+extern	void TcpRemoveQueue(struct tcpiphdr *ti, struct tcpcb *tcb);
+#endif
 
 
 /*------------------------------------------------------------------------

@@ -1,0 +1,1149 @@
+/***********************************************************************
+ * solitaireGame.goc -- after solitaireGame.asm: SolitaireClass, the game
+ * of Klondike: the scoring (standard, vegas, countdown), the timer, the
+ * deal, the options, undo, the auto finish and the sounds.  The deck
+ * class of the tableau (SolitaireDeckClass) is here too.
+ * Port32/ABI.md 13da.
+ ***********************************************************************/
+@include "solitaireInt.goh"
+@include "solitaireObjs.goh"
+#include <timer.h>
+@include <wav.goh>
+
+extern MemHandle dealingSoundHandle, cardMoveFlipSoundHandle,
+		 dropBadSoundHandle;
+
+#define PLAY_SOUND(s) \
+    @call MyPlayingTable::MSG_SOLITAIRE_PLAY_SOUND(s)
+
+/* the n-th child of the game (the decks) */
+static optr
+GameChildAt(optr oself, word n)
+{
+    return @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(n);
+}
+
+static optr
+TableauElement(optr oself, word n)
+{
+    return GameChildAt(oself, FIRST_TABLEAU_ELEMENT + n);
+}
+
+static optr
+Foundation(optr oself, word n)
+{
+    return GameChildAt(oself, FIRST_FOUNDATION_ELEMENT + n);
+}
+
+/***********************************************************************
+ *		the timer
+ ***********************************************************************/
+
+/* the timer of one second ticks (no delay before the first), its handle
+ * kept */
+static void
+StartTimer(optr oself, SolitaireInstance *p)
+{
+    word id;
+
+    p->KI_timerHandle = TimerStart(TIMER_EVENT_CONTINUAL, oself, 0,
+				   MSG_SOLITAIRE_ONE_SECOND_ELAPSED,
+				   ONE_SECOND, &id);
+}
+
+static void
+StopTimerHandle(SolitaireInstance *p)
+{
+    word handle = p->KI_timerHandle;
+
+    p->KI_timerHandle = 0;
+    if (handle)
+	TimerStop(handle, 0);		/* 0: the continual timer */
+}
+
+/* the game won: the time stops for good */
+static void
+SolitaireStopTimer(SolitaireInstance *p)
+{
+    p->KI_timeStatus = TIME_STOPPED;
+    StopTimerHandle(p);
+}
+
+/* a dialog is up: the time stops, but for an expired one */
+static void
+SolitairePauseTimer(SolitaireInstance *p)
+{
+    if (p->KI_timeStatus != TIME_EXPIRED)
+	p->KI_timeStatus = TIME_PAUSED;
+    StopTimerHandle(p);
+}
+
+static void
+SolitaireUnpauseTimer(optr oself, SolitaireInstance *p)
+{
+    if (p->KI_timeStatus != TIME_PAUSED)
+	return;
+    p->KI_timeStatus = TIME_ON;
+    StartTimer(oself, p);
+}
+
+/***********************************************************************
+ *		SolitaireGameSaveState
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GAME_SAVE_STATE: the time and the counters in a block
+ *		of five words (SolitaireExtraSaveData), after the decks
+ *		are told to save (the asm's did not call the superclass:
+ *		its objects were saved by their dirty state alone).
+ * RETURN:	the block's handle and the number of bytes in it
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_GAME_SAVE_STATE
+{
+    MemHandle mh;
+    SolitaireExtraSaveData *data;
+    word secs;
+
+    (void) @callsuper();
+    mh = MemAlloc(sizeof(SolitaireExtraSaveData), HF_DYNAMIC, HAF_LOCK);
+    if (!mh)
+	return 0;
+    secs = @call oself::MSG_SOLITAIRE_GET_COUNTDOWN_SECONDS_FROM_UI();
+    data = MemDeref(mh);
+    data->SESD_totalCountdownSecs = secs;
+    data->SESD_time = pself->KI_time;
+    data->SESD_countdownTime = pself->KI_countdownTime;
+    data->SESD_nTimesThru = pself->KI_nTimesThru;
+    data->SESD_nFaceDownCardsInTableau = pself->KI_nFaceDownCardsInTableau;
+    MemUnlock(mh);
+    return ((dword) mh << 16) | sizeof(SolitaireExtraSaveData);
+}
+
+/***********************************************************************
+ *		SolitaireGameRestoreState
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GAME_RESTORE_STATE: the time and the counters back
+ *		from the block of MSG_GAME_SAVE_STATE (the times through
+ *		the hand are not restored, as in the asm).
+ * RETURN:	the size of the data used
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_GAME_RESTORE_STATE
+{
+    SolitaireExtraSaveData *data;
+    word secs;
+
+    (void) @callsuper();
+    data = MemLock(memBlock);
+    if (!data)
+	return 0;
+    secs = data->SESD_totalCountdownSecs;
+    @call oself::MSG_SOLITAIRE_SET_UI_COUNTDOWN_SECONDS(secs);
+    pself->KI_nFaceDownCardsInTableau = data->SESD_nFaceDownCardsInTableau;
+    pself->KI_time = data->SESD_time;
+    pself->KI_countdownTime = data->SESD_countdownTime;
+    pself->KI_totalCountdownTime = secs;
+    MemUnlock(memBlock);
+    @call oself::MSG_SOLITAIRE_UPDATE_TIME();
+    return sizeof(SolitaireExtraSaveData);
+}
+
+/* the draw number, the scoring, the user mode, the fading and the sound
+ * from the UI's lists */
+@extern method SolitaireClass, MSG_SOLITAIRE_INIT_DATA_FROM_UI
+{
+    (void) pself;
+    @call oself::MSG_SOLITAIRE_SET_DRAW_NUMBER();
+    @call oself::MSG_SOLITAIRE_SET_SCORING_TYPE();
+    if ((@call oself::MSG_SOLITAIRE_GET_SCORING_TYPE()) == ST_VEGAS)
+	@call oself::MSG_GAME_UPDATE_SCORE(0, -INITIAL_VEGAS_SCORE);
+    @call oself::MSG_GAME_SET_USER_MODE(0);
+    @call oself::MSG_SOLITAIRE_SET_FADE_STATUS();
+    @call oself::MSG_SOLITAIRE_SET_SOUND_STATUS();
+}
+
+/***********************************************************************
+ *		SolitaireSetupGeometry
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GAME_SETUP_GEOMETRY: the hand, the talon and the four
+ *		foundations on the first row, the seven tableau elements
+ *		under them; the spacings between the decks are passed.
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_GAME_SETUP_GEOMETRY
+{
+    word cw = pself->GI_cardWidth;
+    word ch = pself->GI_cardHeight;
+    word spaceX = cardWidth, spaceY = cardHeight;
+    word x, y, i;
+
+    @callsuper();
+    x = 2;
+    y = 2;
+    @send MyHand::MSG_VIS_SET_POSITION(x, y);
+    x += cw + spaceX;
+    @send MyTalon::MSG_VIS_SET_POSITION(x, y);
+    x += cw + cw + spaceX + spaceX;
+    for (i = 0; i < 4; i++) {
+	@send Foundation(oself, i)::MSG_VIS_SET_POSITION(x, y);
+	x += cw + spaceX;
+    }
+    x = 2;
+    y += ch + spaceY;
+    for (i = 0; i < 7; i++) {
+	@send TableauElement(oself, i)::MSG_VIS_SET_POSITION(x, y);
+	x += cw + spaceX;
+    }
+}
+
+/***********************************************************************
+ *		SolitaireSetRules
+ ***********************************************************************
+ * SYNOPSIS:	MSG_SOLITAIRE_SET_RULES: which cards a drag takes: the
+ *		DeckDragWhichCards of the tableau (cx) and of the
+ *		foundations (dx).
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_SOLITAIRE_SET_RULES
+{
+    word i;
+    byte attrs;
+
+    (void) pself;
+    attrs = (tableau << DA_DDWC_OFFSET) | DA_IGNORE_EXPRESS_DRAG;
+    for (i = 0; i < 7; i++)
+	@send TableauElement(oself, i)::MSG_DECK_SET_ATTRS(attrs);
+    attrs = (foundations << DA_DDWC_OFFSET) | DA_IGNORE_DOUBLE_CLICKS;
+    for (i = 0; i < 4; i++)
+	@send Foundation(oself, i)::MSG_DECK_SET_ATTRS(attrs);
+}
+
+/***********************************************************************
+ *		SolitaireSetUserMode
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GAME_SET_USER_MODE: the mode of the UI's list; the
+ *		advanced player drags the top card or the up cards of
+ *		the tableau, the intermediate player the cards up to
+ *		the one picked, the beginner as that but the top card
+ *		only from the foundations.
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_GAME_SET_USER_MODE
+{
+    word tableau, foundations;
+
+    userMode = @call UserModeList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    @callsuper();
+    tableau = DDWC_TOP_OR_UPS;
+    foundations = DDWC_NONE;
+    if (userMode != ADVANCED_MODE) {
+	tableau = DDWC_UNTIL_SELECTED;
+	if (userMode != INTERMEDIATE_MODE)
+	    foundations = DDWC_TOP_ONLY;
+    }
+    @call oself::MSG_SOLITAIRE_SET_RULES(tableau, foundations);
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_GET_SCORING_TYPE
+{
+    return pself->KI_scoringType;
+}
+
+/***********************************************************************
+ *		SolitaireSetScoringType
+ ***********************************************************************
+ * SYNOPSIS:	MSG_SOLITAIRE_SET_SCORING_TYPE: the scoring of the UI's
+ *		list; the score display only for the scorings up to
+ *		vegas, the time only for the timed standard one.
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_SOLITAIRE_SET_SCORING_TYPE
+{
+    word type = @call ScoringList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+
+    pself->KI_scoringType = (byte) type;
+    if (type <= ST_VEGAS)
+	@send ScoreDisplay::MSG_GEN_SET_USABLE(VUM_NOW);
+    else
+	@send ScoreDisplay::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    if (type == ST_STANDARD_TIMED)
+	@call oself::MSG_SOLITAIRE_TURN_TIME_ON();
+    else
+	@call oself::MSG_SOLITAIRE_TURN_TIME_OFF();
+    if (type <= ST_STANDARD_UNTIMED)
+	@call oself::MSG_SOLITAIRE_SETUP_STANDARD_SCORING();
+    else if (type == ST_VEGAS)
+	@call oself::MSG_SOLITAIRE_SETUP_ST_VEGAS();
+    else if (type == ST_COUNTDOWN)
+	@call oself::MSG_SOLITAIRE_SETUP_ST_COUNTDOWN();
+    pself = (SolitaireInstance *) ObjDeref2(oself);
+    @call oself::MSG_GAME_UPDATE_SCORE(pself->GI_score, 0);
+}
+
+/* the fading of the cards: all or none of it */
+@extern method SolitaireClass, MSG_SOLITAIRE_SET_FADE_STATUS
+{
+    word on = @call FadeList::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+
+    (void) pself;
+    @call oself::MSG_GAME_SET_FADE_PARAMETERS(
+		(byte) -4,		/* (SDM_12_5 - SDM_0) / 2 */
+		(on & 1) ? SDM_0 : SDM_100);
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_SET_SOUND_STATUS
+{
+    word on = @call SoundList::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+
+    pself->KI_muteSound = on & 1;
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_TURN_TIME_ON
+{
+    pself->KI_timeStatus = TIME_ON;
+    @send TimeDisplay::MSG_GEN_SET_USABLE(VUM_NOW);
+    @call oself::MSG_SOLITAIRE_INITIALIZE_TIME();
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_TURN_TIME_OFF
+{
+    pself->KI_timeStatus = TIME_OFF;
+    StopTimerHandle(pself);
+    @send TimeDisplay::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+}
+
+/* the points of the decks of the standard (timed or not) scoring */
+@extern method SolitaireClass, MSG_SOLITAIRE_SETUP_STANDARD_SCORING
+{
+    word i;
+
+    pself->GI_score = INITIAL_STANDARD_SCORE;
+    @send MyHand::MSG_DECK_SET_POINTS(SS_HAND_PUSH, SS_HAND_POP,
+				      SS_HAND_FLIP);
+    /* the talon: a penalty for each time through, by the draw number */
+    @send MyTalon::MSG_DECK_SET_POINTS(SS_TALON_PUSH, SS_TALON_POP,
+				       10 * pself->KI_drawNumber - 40);
+    for (i = 0; i < 4; i++)
+	@send Foundation(oself, i)::MSG_DECK_SET_POINTS(
+			SS_FOUNDATION_PUSH, SS_FOUNDATION_POP,
+			SS_FOUNDATION_FLIP);
+    for (i = 0; i < 7; i++)
+	@send TableauElement(oself, i)::MSG_DECK_SET_POINTS(
+			SS_TABLEAU_PUSH, SS_TABLEAU_POP, SS_TABLEAU_FLIP);
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_SETUP_ST_VEGAS
+{
+    word i;
+
+    pself->GI_score = INITIAL_VEGAS_SCORE;
+    @send MyHand::MSG_DECK_SET_POINTS(VS_HAND_PUSH, VS_HAND_POP,
+				      VS_HAND_FLIP);
+    @send MyTalon::MSG_DECK_SET_POINTS(VS_TALON_PUSH, VS_TALON_POP,
+				       VS_TALON_FLIP);
+    for (i = 0; i < 4; i++)
+	@send Foundation(oself, i)::MSG_DECK_SET_POINTS(
+			VS_FOUNDATION_PUSH, VS_FOUNDATION_POP,
+			VS_FOUNDATION_FLIP);
+    for (i = 0; i < 7; i++)
+	@send TableauElement(oself, i)::MSG_DECK_SET_POINTS(
+			VS_TABLEAU_PUSH, VS_TABLEAU_POP, VS_TABLEAU_FLIP);
+}
+
+/***********************************************************************
+ *		SolitaireInitializeScore
+ ***********************************************************************
+ * SYNOPSIS:	The score of a new game: the points set for the scoring,
+ *		the score at its start, remembered for the undo.
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_SOLITAIRE_INITIALIZE_SCORE
+{
+    byte type = pself->KI_scoringType;
+
+    if (type <= ST_STANDARD_UNTIMED) {
+	@call oself::MSG_SOLITAIRE_SETUP_STANDARD_SCORING();
+	@call oself::MSG_GAME_UPDATE_SCORE(INITIAL_STANDARD_SCORE, 0);
+    } else if (type == ST_VEGAS) {
+	@call oself::MSG_SOLITAIRE_SETUP_ST_VEGAS();
+	@call oself::MSG_GAME_UPDATE_SCORE(0, 0);
+    }
+    pself->GI_lastScore = pself->GI_score;
+}
+
+/***********************************************************************
+ *		SolitaireInitializeTime
+ ***********************************************************************
+ * SYNOPSIS:	The time of a new game: the countdown's time, or from 0
+ *		for the timed standard scoring; the timer started.
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_SOLITAIRE_INITIALIZE_TIME
+{
+    if (pself->KI_scoringType == ST_COUNTDOWN) {
+	pself->KI_time = pself->KI_countdownTime;
+    } else if (pself->KI_scoringType == ST_STANDARD_TIMED) {
+	/* one more, as the first tick of the timer comes at once */
+	pself->KI_countdownTime = SS_SECONDS_PER_TAX + 1;
+	pself->KI_time = 0;
+    } else {
+	return;
+    }
+    pself->KI_timeStatus = TIME_ON;
+    @call oself::MSG_SOLITAIRE_UPDATE_TIME();
+    if (!pself->KI_timerHandle)
+	StartTimer(oself, pself);
+}
+
+/***********************************************************************
+ *		SolitaireSetCountdownTime
+ ***********************************************************************
+ * SYNOPSIS:	MSG_SOLITAIRE_SET_COUNTDOWN_TIME: the box for the time of
+ *		the countdown (the timer paused meanwhile); with OK the
+ *		scoring is changed to the countdown, else the box shows
+ *		the time of before.
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_SOLITAIRE_SET_COUNTDOWN_TIME
+{
+    word response;
+
+    SolitairePauseTimer(pself);
+    response = UserDoDialog(@CountdownBox);
+    pself = (SolitaireInstance *) ObjDeref2(oself);
+    SolitaireUnpauseTimer(oself, pself);
+    if (response == IC_OK) {
+	@call oself::MSG_SOLITAIRE_USER_REQUESTS_SCORING_TYPE_CHANGE(
+				ST_COUNTDOWN, 1, 0);
+	return;
+    }
+    @call oself::MSG_SOLITAIRE_SET_UI_COUNTDOWN_SECONDS(
+				pself->KI_totalCountdownTime);
+    @call TooEasyInteraction::MSG_GEN_SET_NOT_USABLE(
+				VUM_DELAYED_VIA_UI_QUEUE);
+    @send CountdownBox::MSG_GEN_RESET_TO_INITIAL_SIZE(VUM_NOW);
+}
+
+/***********************************************************************
+ *		SolitaireSetupCountdownScoring
+ ***********************************************************************
+ * SYNOPSIS:	The countdown scoring: the time of the UI's boxes is the
+ *		time to play; with no time (0:00) the box says it is
+ *		too easy and asks again.
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_SOLITAIRE_SETUP_ST_COUNTDOWN
+{
+    word secs = @call oself::MSG_SOLITAIRE_GET_COUNTDOWN_SECONDS_FROM_UI();
+
+    if (secs) {
+	pself->KI_countdownTime = secs;
+	pself->KI_totalCountdownTime = secs;
+	@send TooEasyInteraction::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@send CountdownBox::MSG_GEN_RESET_TO_INITIAL_SIZE(VUM_NOW);
+	@call oself::MSG_SOLITAIRE_INITIALIZE_TIME();
+	@call oself::MSG_SOLITAIRE_TURN_TIME_ON();
+	return;
+    }
+    @send TooEasyInteraction::MSG_GEN_SET_USABLE(VUM_MANUAL);
+    @send CountdownBox::MSG_GEN_RESET_TO_INITIAL_SIZE(VUM_NOW);
+    /* the time of before is taken back and the box asked again */
+    pself->KI_countdownTime = pself->KI_totalCountdownTime;
+    @call oself::MSG_SOLITAIRE_SET_UI_COUNTDOWN_SECONDS(
+				pself->KI_totalCountdownTime);
+    @call oself::MSG_SOLITAIRE_INITIALIZE_TIME();
+    @call oself::MSG_SOLITAIRE_TURN_TIME_ON();
+    @call oself::MSG_SOLITAIRE_SET_COUNTDOWN_TIME();
+}
+
+/* the seconds of the countdown's two value boxes */
+@extern method SolitaireClass, MSG_SOLITAIRE_GET_COUNTDOWN_SECONDS_FROM_UI
+{
+    WWFixedAsDWord m = @call MinuteRange::MSG_GEN_VALUE_GET_VALUE();
+    WWFixedAsDWord s = @call SecondRange::MSG_GEN_VALUE_GET_VALUE();
+
+    (void) pself;
+    return IntegerOf(m) * 60 + IntegerOf(s);
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_SET_UI_COUNTDOWN_SECONDS
+{
+    (void) pself;
+    @call MinuteRange::MSG_GEN_VALUE_SET_VALUE(MakeWWFixed(seconds / 60), 0);
+    @call SecondRange::MSG_GEN_VALUE_SET_VALUE(MakeWWFixed(seconds % 60), 0);
+}
+
+/***********************************************************************
+ *		SolitaireOneSecondElapsed
+ ***********************************************************************
+ * SYNOPSIS:	The timer's tick: a second more (the countdown: less) once
+ *		the user has started playing.
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_SOLITAIRE_ONE_SECOND_ELAPSED
+{
+    if (pself->GI_lastDonor == USER_HASNT_STARTED_PLAYING_YET)
+	return;
+    if (pself->KI_timeStatus > TIME_ON)
+	return;
+    if (pself->KI_scoringType == ST_COUNTDOWN)
+	pself->KI_time--;
+    else
+	pself->KI_time++;
+    @call oself::MSG_SOLITAIRE_UPDATE_TIME();
+}
+
+/***********************************************************************
+ *		SolitaireUpdateTime
+ ***********************************************************************
+ * SYNOPSIS:	The time shown; each SS_SECONDS_PER_TAX seconds of the
+ *		timed standard game cost a point, the countdown out of
+ *		time ends the game (when no drag is going on).
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_SOLITAIRE_UPDATE_TIME
+{
+    char buffer[EVEN_DATE_TIME_BUFFER_SIZE];
+    word time = pself->KI_time;
+
+    WriteTime(buffer, time);
+    @call TimeValue::MSG_VIS_TEXT_REPLACE_ALL_PTR(buffer, 0);
+    if (pself->GI_lastDonor == USER_HASNT_STARTED_PLAYING_YET)
+	return;
+    if (pself->KI_scoringType == ST_STANDARD_TIMED) {
+	if (--pself->KI_countdownTime == 0) {
+	    pself->KI_countdownTime = SS_SECONDS_PER_TAX;
+	    @call oself::MSG_GAME_UPDATE_SCORE(0, SS_POINTS_PER_TAX);
+	}
+	return;
+    }
+    if (time)
+	return;
+    /* out of time */
+    StopTimerHandle(pself);
+    pself->KI_timeStatus = TIME_WAITING_FOR_HOMEBOY_TO_STOP_DRAGGING;
+    if (pself->GI_dragger)
+	return;
+    PLAY_SOUND(SS_OUT_OF_TIME);
+    pself->KI_timeStatus = TIME_EXPIRED;
+    @send OutOfTimeBox::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *		SolitaireNewGame / SolitaireRedeal
+ ***********************************************************************
+ * SYNOPSIS:	MSG_SOLITAIRE_NEW_GAME asks for a redeal (once at a
+ *		time); MSG_SOLITAIRE_REDEAL gathers the cards, shuffles,
+ *		deals again and starts the score and the time.
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_SOLITAIRE_NEW_GAME
+{
+    if (pself->GI_gameAttrs & GA_REDEAL_REQUESTED)
+	return;
+    pself->GI_gameAttrs |= GA_REDEAL_REQUESTED;
+    @call oself::MSG_GAME_ZERO_FADE_ARRAY();
+    @send,forceQueue oself::MSG_SOLITAIRE_REDEAL();
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_REDEAL
+{
+    word n;
+
+    pself->GI_gameAttrs &= ~GA_USE_WIN_BACK;
+    if (pself->GI_gameAttrs & GA_JUST_WON_A_GAME)
+	pself->GI_gameAttrs |= GA_USE_WIN_BACK;
+    pself->GI_gameAttrs &= ~GA_JUST_WON_A_GAME;
+    @send RedealTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    @send UndoTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    n = @call MyHand::MSG_DECK_GET_N_CARDS();
+    @send AutoFinishTrigger::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+    @send NewGameTrigger::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+    if (n != 52)
+	@call oself::MSG_GAME_COLLECT_ALL_CARDS();
+    @send,forceQueue MyHand::MSG_HAND_SHUFFLE();
+    @send,forceQueue MyPlayingTable::MSG_SOLITAIRE_DEAL();
+    pself->GI_lastDonor = USER_HASNT_STARTED_PLAYING_YET;
+    if (pself->KI_scoringType == ST_VEGAS)
+	@call oself::MSG_GAME_UPDATE_SCORE(0, INITIAL_VEGAS_SCORE);
+    else
+	@call oself::MSG_SOLITAIRE_INITIALIZE_SCORE();
+    @call oself::MSG_SOLITAIRE_INITIALIZE_TIME();
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_GET_DRAW_NUMBER
+{
+    return pself->KI_drawNumber;
+}
+
+/* the draw number of the UI's list; the talon's penalty for each time
+ * through the hand follows it with the standard scoring */
+@extern method SolitaireClass, MSG_SOLITAIRE_SET_DRAW_NUMBER
+{
+    word n = @call DrawList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+
+    pself->KI_drawNumber = (byte) n;
+    if (pself->KI_scoringType > ST_STANDARD_UNTIMED)
+	return;
+    @send MyTalon::MSG_DECK_SET_POINTS(SS_TALON_PUSH, SS_TALON_POP,
+				       10 * n - 40);
+}
+
+
+/* the deck being dragged, as the asm's MSG_GAME_UNMARK_ACCEPTORS has it
+ * from MSG_GAME_MARK_ACCEPTORS (the library's drag registers after) */
+static optr markDragger;
+
+@extern method SolitaireClass, MSG_GAME_MARK_ACCEPTORS
+{
+    markDragger = deck;
+    @callsuper();
+    markDragger = 0;
+}
+
+@extern method SolitaireDeckClass, MSG_SOLITAIRE_DECK_RESET_WANTS_DRAG
+{
+    pself->DI_deckAttrs &= ~DA_WANTS_DRAG;
+}
+
+/* an ace dragged: no tableau element wants it, aces do not go on twos
+ * in Klondike */
+@extern method SolitaireClass, MSG_GAME_UNMARK_ACCEPTORS
+{
+    CardAttrs attrs;
+    word i;
+
+    (void) pself;
+    if (!markDragger)
+	return;
+    attrs = @call markDragger::MSG_DECK_GET_DROP_CARD_ATTRIBUTES();
+    if (((attrs & CA_RANK) >> CA_RANK_OFFSET) != CR_ACE)
+	return;
+    for (i = 0; i < 7; i++)
+	@send TableauElement(oself, i)::MSG_SOLITAIRE_DECK_RESET_WANTS_DRAG();
+}
+
+/***********************************************************************
+ *		SolitaireUndo
+ ***********************************************************************
+ * SYNOPSIS:	MSG_SOLITAIRE_UNDO: the cards of the last move back to
+ *		where they came from, the score before it.
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_SOLITAIRE_UNDO
+{
+    optr donor;
+    word lastScore;
+
+    if (pself->GI_gameAttrs & (GA_REDEAL_REQUESTED | GA_JUST_WON_A_GAME))
+	return;
+    donor = pself->GI_lastDonor;
+    if (!donor)
+	return;
+    pself->GI_lastDonor = 0;
+    lastScore = pself->GI_lastScore;
+    @send donor::MSG_DECK_RETRIEVE_CARDS();
+    if (OptrToChunk(donor) == OptrToChunk(@MyTalon)) {
+	@send AutoFinishTrigger::MSG_GEN_SET_NOT_USABLE(
+				VUM_DELAYED_VIA_APP_QUEUE);
+	@send NewGameTrigger::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+    }
+    @send,forceQueue oself::MSG_GAME_UPDATE_SCORE(lastScore, 0);
+    @send UndoTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_UPDATE_TIMES_THRU
+{
+    pself->KI_nTimesThru += delta;
+    return (sword) pself->KI_nTimesThru - pself->KI_drawNumber;
+}
+
+/* flushing the talon is fine, but with vegas scoring when the hand has
+ * been through as often as the draw number allows */
+@extern method SolitaireClass, MSG_SOLITAIRE_QUERY_FLUSH_OK
+{
+    if (pself->KI_scoringType != ST_VEGAS)
+	return TRUE;
+    return (sbyte) (pself->KI_nTimesThru + 1) < (sbyte) pself->KI_drawNumber;
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_QUERY_ICONIFIED
+{
+    return (pself->GI_gameAttrs & GA_ICONIFIED) != 0;
+}
+
+/* the score does not go below the minimum of its scoring */
+@extern method SolitaireClass, MSG_GAME_CHECK_MINIMUM_SCORE
+{
+    sword s = (sword) score;
+
+    if (pself->KI_scoringType == ST_VEGAS) {
+	if (s < VS_MINIMUM_SCORE)
+	    s = VS_MINIMUM_SCORE;
+    } else if (pself->KI_scoringType <= ST_STANDARD_UNTIMED) {
+	if (s < SS_MINIMUM_SCORE)
+	    s = SS_MINIMUM_SCORE;
+    }
+    return (word) s;
+}
+
+/* with vegas scoring the score is the cash */
+@extern method SolitaireClass, MSG_GAME_UPDATE_SCORE
+{
+    @callsuper();
+    if (pself->KI_scoringType == ST_VEGAS)
+	pself->KI_cash = pself->GI_score;
+}
+
+/***********************************************************************
+ *		SolitaireDeal
+ ***********************************************************************
+ * SYNOPSIS:	MSG_SOLITAIRE_DEAL: 28 cards from the hand to the seven
+ *		tableau elements, the first of each face up.
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_SOLITAIRE_DEAL
+{
+    word first, te;
+    optr card;
+
+    for (first = 0; first < 7; first++) {
+	card = @call MyHand::MSG_DECK_POP_CARD();
+	if (!card)
+	    break;
+	@send card::MSG_CARD_TURN_FACE_UP();
+	PLAY_SOUND(SS_DEALING);
+	@send TableauElement(oself, first)::MSG_DECK_GET_DEALT(card);
+	for (te = first + 1; te < 7; te++) {
+	    card = @call MyHand::MSG_DECK_POP_CARD();
+	    if (!card)
+		break;
+	    @send TableauElement(oself, te)::MSG_DECK_GET_DEALT(card);
+	}
+    }
+    pself->GI_gameAttrs &= ~GA_REDEAL_REQUESTED;
+    pself->KI_nTimesThru = 0;
+    pself->KI_nFaceDownCardsInTableau = 21;
+    @send RedealTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+@extern method SolitaireClass, MSG_GAME_HAND_SELECTED
+{
+    (void) pself;
+    @send MyHand::MSG_TURN_OR_FLUSH();
+}
+
+@extern method SolitaireClass, MSG_GAME_SHUTDOWN
+{
+    StopTimerHandle(pself);
+    @callsuper();
+}
+
+/* the up cards of the tableau do not spread sideways, the talon's do */
+@extern method SolitaireClass, MSG_GAME_SET_UP_SPREADS
+{
+    word i;
+
+    pself->GI_upSpreadX = xSpread;
+    pself->GI_upSpreadY = ySpread;
+    for (i = 0; i < 7; i++)
+	@send TableauElement(oself, i)::MSG_DECK_SET_UP_SPREADS(0, ySpread);
+    @send MyTalon::MSG_DECK_SET_UP_SPREADS(xSpread, 0);
+}
+
+@extern method SolitaireClass, MSG_GAME_SET_DOWN_SPREADS
+{
+    word i;
+
+    (void) pself;
+    @callsuper();
+    for (i = 0; i < 7; i++)
+	@send TableauElement(oself, i)::MSG_DECK_SET_DOWN_SPREADS(0, ySpread);
+}
+
+/* the point size of the score's and the time's texts */
+@extern method SolitaireClass, MSG_GAME_SET_FONT_SIZE
+{
+    WWFixed size;
+
+    (void) pself;
+    size.WWF_int = pointSize;
+    size.WWF_frac = 0;
+    @send ScoreLabel::MSG_VIS_TEXT_SET_POINT_SIZE(size,
+						  TEXT_ADDRESS_PAST_END, 0);
+    @send ScoreValue::MSG_VIS_TEXT_SET_POINT_SIZE(size,
+						  TEXT_ADDRESS_PAST_END, 0);
+    @send TimeLabel::MSG_VIS_TEXT_SET_POINT_SIZE(size,
+						 TEXT_ADDRESS_PAST_END, 0);
+    @send TimeValue::MSG_VIS_TEXT_SET_POINT_SIZE(size,
+						 TEXT_ADDRESS_PAST_END, 0);
+}
+
+/* the dialog of the congratulations, shown once */
+static void
+Congratulate(void)
+{
+    UserStandardDialogOptr(0, 0, 0, 0, @WinningString,
+			   ((CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) |
+			    (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET)));
+}
+
+/***********************************************************************
+ *		SolitaireCheckForWinner
+ ***********************************************************************
+ * SYNOPSIS:	All four foundations full: the game is won (once): undo
+ *		off, the timer stopped, a new game offered, the sound
+ *		and the congratulations.  Else a countdown waiting for
+ *		the end of a drag runs out now.
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_SOLITAIRE_CHECK_FOR_WINNER
+{
+    word i;
+    Boolean won = TRUE;
+
+    for (i = 0; i < 4; i++)
+	if ((word) (@call Foundation(oself, i)::MSG_DECK_GET_N_CARDS()) < 13)
+	    won = FALSE;
+    if (won) {
+	if (pself->GI_gameAttrs & GA_JUST_WON_A_GAME)
+	    return;
+	pself->GI_gameAttrs |= GA_JUST_WON_A_GAME;
+	@call UndoTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	SolitaireStopTimer(pself);
+	@call AutoFinishTrigger::MSG_GEN_SET_NOT_USABLE(
+				VUM_DELAYED_VIA_APP_QUEUE);
+	@call NewGameTrigger::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+	PLAY_SOUND(SS_GAME_WON);
+	Congratulate();
+	return;
+    }
+    if (pself->KI_timeStatus == TIME_WAITING_FOR_HOMEBOY_TO_STOP_DRAGGING) {
+	PLAY_SOUND(SS_OUT_OF_TIME);
+	pself->KI_timeStatus = TIME_EXPIRED;
+	@send OutOfTimeBox::MSG_GEN_INTERACTION_INITIATE();
+    }
+}
+
+/* a move registered: after a move from the talon the auto finish may be
+ * due, and the game may be won */
+@extern method SolitaireClass, MSG_GAME_SET_DONOR
+{
+    if (OptrToChunk(deck) == OptrToChunk(@MyTalon))
+	@send,forceQueue oself::MSG_SOLITAIRE_CHECK_AUTO_FINISH_ENABLE();
+    @callsuper();
+    @send,forceQueue oself::MSG_SOLITAIRE_CHECK_FOR_WINNER();
+}
+
+/***********************************************************************
+ *		the timer follows the game's target and focus
+ ***********************************************************************/
+static void
+PauseForInactive(SolitaireInstance *p)
+{
+    if (p->KI_timeStatus != TIME_ON)
+	return;
+    p->KI_timeStatus = TIME_NOT_ACTIVE;
+    StopTimerHandle(p);
+}
+
+static void
+ResumeForActive(optr oself, SolitaireInstance *p)
+{
+    if (p->KI_timeStatus != TIME_NOT_ACTIVE)
+	return;
+    p->KI_timeStatus = TIME_ON;
+    StartTimer(oself, p);
+}
+
+@extern method SolitaireClass, MSG_META_LOST_SYS_TARGET_EXCL
+{
+    PauseForInactive(pself);
+    @callsuper();
+}
+
+@extern method SolitaireClass, MSG_META_GAINED_SYS_TARGET_EXCL
+{
+    @callsuper();
+    ResumeForActive(oself, pself);
+}
+
+@extern method SolitaireClass, MSG_META_LOST_SYS_FOCUS_EXCL
+{
+    PauseForInactive(pself);
+    @callsuper();
+}
+
+@extern method SolitaireClass, MSG_META_GAINED_SYS_FOCUS_EXCL
+{
+    @callsuper();
+    ResumeForActive(oself, pself);
+}
+
+@extern method SolitaireClass, MSG_VIS_CLOSE
+{
+    if (pself->KI_timeStatus == TIME_ON)
+	SolitairePauseTimer(pself);
+    @callsuper();
+}
+
+@extern method SolitaireClass, MSG_VIS_OPEN
+{
+    @callsuper();
+    SolitaireUnpauseTimer(oself, pself);
+}
+
+@extern method SolitaireClass, MSG_GAME_DECK_SELECTED
+{
+    if (pself->GI_gameAttrs & GA_JUST_WON_A_GAME)
+	return;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		the user's changes of the options
+ ***********************************************************************
+ * With a game in progress (a donor registered) a change asks first
+ * whether to throw the game away; the lists are put back to the setting
+ * of the game if not.  After a won game or before the first move the
+ * change goes through.
+ ***********************************************************************/
+
+/* whether the game is thrown away for the change: TRUE for yes */
+static Boolean
+ConfirmReset(optr oself, SolitaireInstance *p)
+{
+    word response;
+
+    SolitairePauseTimer(p);
+    response = UserDoDialog(@ResetGameConfirmBox);
+    p = (SolitaireInstance *) ObjDeref2(oself);
+    SolitaireUnpauseTimer(oself, p);
+    return response == IC_YES;
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_RESET_SCORE
+{
+    if (pself->GI_gameAttrs & GA_JUST_WON_A_GAME) {
+	@call oself::MSG_SOLITAIRE_SET_SCORING_TYPE_AND_REDEAL();
+	return;
+    }
+    if (pself->GI_lastDonor == USER_HASNT_STARTED_PLAYING_YET) {
+	@call oself::MSG_SOLITAIRE_SET_SCORING_TYPE();
+	return;
+    }
+    if (pself->KI_scoringType == ST_NONE)
+	return;
+    if (ConfirmReset(oself, pself))
+	@call oself::MSG_SOLITAIRE_SET_SCORING_TYPE_AND_REDEAL();
+}
+
+@extern method SolitaireClass, MSG_GAME_NOTIFY_CARD_FLIPPED
+{
+    if (pself->KI_nFaceDownCardsInTableau)
+	pself->KI_nFaceDownCardsInTableau--;
+    if (!pself->KI_nFaceDownCardsInTableau)
+	@call oself::MSG_SOLITAIRE_CHECK_AUTO_FINISH_ENABLE();
+}
+
+/* all cards face up, the talon and the hand empty: the rest can be
+ * finished automatically */
+@extern method SolitaireClass, MSG_SOLITAIRE_CHECK_AUTO_FINISH_ENABLE
+{
+    if (pself->KI_nFaceDownCardsInTableau)
+	return;
+    if (@call MyTalon::MSG_DECK_GET_N_CARDS())
+	return;
+    if (@call MyHand::MSG_DECK_GET_N_CARDS())
+	return;
+    @send NewGameTrigger::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+    @send AutoFinishTrigger::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/* a double click on the tableau element's top card, if it has one */
+static Boolean
+DoubleClickIfPossible(optr te)
+{
+    if (!(@call te::MSG_DECK_GET_N_CARDS()))
+	return FALSE;
+    @call te::MSG_DECK_CARD_DOUBLE_CLICKED(0, 0, 0);
+    return TRUE;
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_AUTO_FINISH
+{
+    Boolean any;
+    word i;
+
+    (void) pself;
+    do {
+	any = FALSE;
+	for (i = 0; i < 7; i++)
+	    if (DoubleClickIfPossible(TableauElement(oself, i)))
+		any = TRUE;
+    } while (any);
+}
+
+/***********************************************************************
+ *		SolitaireUserRequests*Change
+ ***********************************************************************
+ * SYNOPSIS:	The apply of the scoring, draw number and user mode
+ *		lists.
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_SOLITAIRE_USER_REQUESTS_SCORING_TYPE_CHANGE
+{
+    (void) numSelections; (void) stateFlags;
+    @send ScoringList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(selection, 0);
+    if (pself->GI_gameAttrs & GA_JUST_WON_A_GAME) {
+	@call oself::MSG_SOLITAIRE_SET_SCORING_TYPE_AND_REDEAL();
+	return;
+    }
+    if (pself->GI_lastDonor == USER_HASNT_STARTED_PLAYING_YET ||
+	selection == ST_NONE) {
+	@call oself::MSG_SOLITAIRE_SET_SCORING_TYPE();
+	return;
+    }
+    if (ConfirmReset(oself, pself))
+	@call oself::MSG_SOLITAIRE_SET_SCORING_TYPE_AND_REDEAL();
+    else
+	@call oself::MSG_SOLITAIRE_FIXUP_SCORING_TYPE_LIST();
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_FIXUP_SCORING_TYPE_LIST
+{
+    @send ScoringList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+				pself->KI_scoringType, 0);
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_USER_REQUESTS_DRAW_NUMBER_CHANGE
+{
+    (void) selection; (void) numSelections; (void) stateFlags;
+    if (pself->GI_gameAttrs & GA_JUST_WON_A_GAME) {
+	@call oself::MSG_SOLITAIRE_SET_DRAW_NUMBER_AND_REDEAL();
+	return;
+    }
+    if (pself->GI_lastDonor == USER_HASNT_STARTED_PLAYING_YET) {
+	@call oself::MSG_SOLITAIRE_SET_DRAW_NUMBER();
+	return;
+    }
+    if (ConfirmReset(oself, pself))
+	@call oself::MSG_SOLITAIRE_SET_DRAW_NUMBER_AND_REDEAL();
+    else
+	@call oself::MSG_SOLITAIRE_FIXUP_DRAW_LIST();
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_FIXUP_DRAW_LIST
+{
+    @send DrawList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+				pself->KI_drawNumber, 0);
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_USER_REQUESTS_USER_MODE_CHANGE
+{
+    (void) selection; (void) numSelections; (void) stateFlags;
+    if (pself->GI_gameAttrs & GA_JUST_WON_A_GAME) {
+	@call oself::MSG_SOLITAIRE_SET_USER_MODE_AND_REDEAL();
+	return;
+    }
+    if (pself->GI_lastDonor == USER_HASNT_STARTED_PLAYING_YET) {
+	@call oself::MSG_GAME_SET_USER_MODE(0);
+	return;
+    }
+    if (ConfirmReset(oself, pself))
+	@call oself::MSG_SOLITAIRE_SET_USER_MODE_AND_REDEAL();
+    else
+	@call oself::MSG_SOLITAIRE_FIXUP_USER_MODE_LIST();
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_FIXUP_USER_MODE_LIST
+{
+    @send UserModeList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+				pself->GI_userMode, 0);
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_SET_SCORING_TYPE_AND_REDEAL
+{
+    @call oself::MSG_SOLITAIRE_SET_SCORING_TYPE();
+    if (pself->KI_scoringType == ST_VEGAS)
+	pself->GI_score = 0;
+    @call oself::MSG_SOLITAIRE_NEW_GAME();
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_SET_DRAW_NUMBER_AND_REDEAL
+{
+    (void) pself;
+    @call oself::MSG_SOLITAIRE_SET_DRAW_NUMBER();
+    @call oself::MSG_SOLITAIRE_NEW_GAME();
+}
+
+@extern method SolitaireClass, MSG_SOLITAIRE_SET_USER_MODE_AND_REDEAL
+{
+    (void) pself;
+    @call oself::MSG_GAME_SET_USER_MODE(0);
+    @call oself::MSG_SOLITAIRE_NEW_GAME();
+}
+
+/* a drop done while the countdown waited for it to end: the game ends */
+@extern method SolitaireClass, MSG_GAME_DROPPING_DRAG_CARDS
+{
+    Boolean r = @callsuper();
+
+    if (r)
+	return TRUE;
+    if (pself->KI_timeStatus == TIME_WAITING_FOR_HOMEBOY_TO_STOP_DRAGGING)
+	@call oself::MSG_SOLITAIRE_CHECK_FOR_WINNER();
+    return FALSE;
+}
+
+/* only the intermediate player sees where a card would go */
+@extern method SolitaireClass, MSG_GAME_CHECK_HILITES
+{
+    if (pself->GI_userMode == INTERMEDIATE_MODE)
+	@callsuper();
+}
+
+/* sounds of the transfers: the move, the failed drop */
+@extern method SolitaireClass, MSG_GAME_TRANSFERRING_CARDS
+{
+    (void) pself;
+    PLAY_SOUND(SS_CARD_MOVE_FLIP);
+}
+
+@extern method SolitaireClass, MSG_GAME_TRANSFER_FAILED
+{
+    (void) pself; (void) deck;
+    PLAY_SOUND(SS_DROP_BAD);
+}
+
+@extern method SolitaireDeckClass, MSG_CARD_FLIP_CARD
+{
+    (void) pself;
+    PLAY_SOUND(SS_CARD_MOVE_FLIP);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		SolitairePlaySound
+ ***********************************************************************
+ * SYNOPSIS:	MSG_SOLITAIRE_PLAY_SOUND: a sound of the game, not with
+ *		the sound muted; the dealing, the move and the bad drop
+ *		as notes, the won game and the out of time as wavs.
+ ***********************************************************************/
+@extern method SolitaireClass, MSG_SOLITAIRE_PLAY_SOUND
+{
+    GeodeToken token;
+    MemHandle sound = 0;
+    word wav = 0;
+
+    if (pself->KI_muteSound)
+	return;
+    switch (soundNumber) {
+    case SS_DEALING:
+	sound = dealingSoundHandle;
+	break;
+    case SS_CARD_MOVE_FLIP:
+	sound = cardMoveFlipSoundHandle;
+	break;
+    case SS_DROP_BAD:
+	sound = dropBadSoundHandle;
+	break;
+    case SS_OUT_OF_TIME:
+	wav = SWIS_OUT_OF_TIME + 1;
+	break;
+    case SS_GAME_WON:
+	wav = SWIS_GAME_WON + 1;
+	break;
+    default:
+	UserStandardSound(SST_WARNING);
+	return;
+    }
+    if (wav) {
+	GeodeGetInfo(GeodeGetProcessHandle(), GGIT_TOKEN_ID, &token);
+	WavPlayInitSound(&token, wav - 1);
+    } else if (sound) {
+	UserStandardSound(SST_CUSTOM_SOUND, sound, 1);
+    }
+}
