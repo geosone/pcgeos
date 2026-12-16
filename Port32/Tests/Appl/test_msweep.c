@@ -249,7 +249,7 @@ int main(int argc, char **argv)
 #define V(i)	(st->MNTS_vals[i])
 
     /* 1. up: the beginner's field, 10 mines in 100 tiles */
-    POLL(1, V(0) && V(8) && V(4));
+    POLL(1, V(0) && V(8) && V(4) == 100 && V(1) == 10 && V(6) == 1);
     printf("up: primary %u, field on screen %u, %ux%u, %u mines, array %u"
 	   " with %u mines, state %u, left %u\n", V(0), V(8), V(1), V(2),
 	   V(3), V(4), V(5), V(6), V(7));

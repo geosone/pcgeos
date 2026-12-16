@@ -513,4 +513,7 @@ if(TARGET geode_hearts AND TARGET geode_cards AND TARGET embed_deck)
                           hearts
                           heartest compress berkeley)
   geos_add_test(app.hearts test_hearts DISPLAY)
+  # a whole hand takes the computers' and the tricks' delays (about a
+  # minute on the host, three on qemu)
+  set_property(TEST app.hearts APPEND PROPERTY ENVIRONMENT DOSRUN_TIMEOUT=400)
 endif()

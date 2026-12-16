@@ -281,7 +281,7 @@ int main(int argc, char **argv)
 #define V(i)	(st->DXTS_vals[i])
 
     /* 1. up: the primary, the card, a document with its map */
-    POLL(1, V(0) && V(1) == 1 && V(2) && V(4));
+    POLL(1, V(0) && V(1) == 1 && V(2) && V(4) && V(5));
     printf("up: primary %u, documents %u, map %u, records %u, name field "
 	   "%u, letter tabs %u\n", V(0), V(1), V(2), V(3), V(4), V(5));
     CHECK(V(0) && V(1) == 1 && V(2) && V(3) == 0 && V(4) && V(5));
@@ -299,12 +299,12 @@ int main(int argc, char **argv)
     printf("second: name field \"%s\"\n", st->DXTS_text);
     /* 6.-9. Previous, Next: a record on the card */
     step(6);
-    POLL(7, V(0));
+    POLL(7, V(0) && V(1));
     printf("previous: \"%s\" (the last) %u\n", st->DXTS_text, V(1));
     CHECK(V(0) && V(1));
     Shot(7);
     step(8);
-    POLL(9, V(0));
+    POLL(9, V(0) && V(1));
     printf("next: \"%s\" (the first) %u\n", st->DXTS_text, V(1));
     CHECK(V(0) && V(1));
     /* 10.-11. View > Both: the name list, two records, the one on

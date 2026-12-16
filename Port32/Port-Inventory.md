@@ -38,7 +38,7 @@ are obsolete for Port32 by design (marked *obsolete*).
 |---|---|---|---|
 | socket | Library/Socket | 21086 | stage 2b C port (13cx): datagram + sequenced sockets, load-on-message, domain/medium queries, resolving; both |
 | loopback | Driver/Socket/Loopback | 1347 | stage 2b C port (13cx): datagrams, connections, info, resolve; UI controllers open; both |
-| tcpip | Driver/Socket/TCPIP | 17496 / 9526 C | C port stages 1-2 (13db): IP, UDP, ICMP, raw IP, TCP streams on amd64 + dos32; DHCP, address UI open |
+| tcpip | Driver/Socket/TCPIP | 17496 / 9526 C | C port stages 1-2 (13db, 13de): IP incl. fragments, UDP, ICMP, raw IP, TCP streams and retransmission on all five; DHCP, address UI open |
 | hsttcpip | Driver/Socket/HstTCPIP | 7035 | linux model for host sockets (GHAL-Concept §5) |
 | resolver | Library/Resolver | 11620 | C port (13da), both |
 | accpnt | Library/AccPnt | 8297 | C port (13cv), both |
@@ -57,7 +57,8 @@ are obsolete for Port32 by design (marked *obsolete*).
 | cookies | Library/Cookies | 0 / 1834 C | both |
 | mailhub, mailpop3, mailsmtp | Library/Mail/* | 0 / 9377 C | both |
 | inetmsg | Library/Breadbox/INetMsg | 0 / 3900 C | both |
-| ftplib, sitelist, flllib | Library/Breadbox/* | 0 / 9635 C | both |
+| ftplib | Library/Breadbox/ftplib | 2024 C | 13de, all five |
+| sitelist, flllib | Library/Breadbox/* | 0 / 7600 C | both |
 | wmg3http, wmg3ftp, wmg3ext | Library/Breadbox/UrlDrv/* | 22 / 7118 C | both |
 | html4par | Library/Breadbox/Html4Par | 284 / 30622 C | both (WebMagick, the dos32 browser) |
 | ibms | Library/Breadbox/Ibms | 0 / 1211 C | both |
@@ -532,9 +533,9 @@ Fixes in shared sources (under GEOS_PORT32 or neutral): `unsigned long` -> `dwor
   were right all along.
 - **Not ported (and why):** `radiolib` (FM radio chip over ISA ports,
   `FMOutportByte`), `CDAudio` (MSCDEX interrupts and 110 lines of asm),
-  `X10DRVR`/`CDADOS` (asm only). Still open, the big ones: flllib, ftplib,
+  `X10DRVR`/`CDADOS` (asm only). Still open, the big ones: flllib,
   INetMsg, Meta, UrlDrv, Html4Par, NViewLib, Impex/RTF, sitelist, ImpGraph,
-  VCImpex (ftplib, INetMsg and UrlDrv wait for the socket stack).
+  VCImpex (INetMsg: AEL has pointer-sized handles and inline asm; UrlDrv and TLounge not started).
 - **WFWLib and WinWord8** (Library/Breadbox/Impex): `wfwlib.geo` reads a
   Word 97 document (OLE2 docfile through sstor) into a VisText;
   `winword8.geo` is its translator (Manager.asm is `winword8Main.goc`:

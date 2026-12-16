@@ -175,7 +175,7 @@ UdpOutput (optr dataBuffer, dword laddr, word link)
      * so we don't overwrite it with other data.  Skip over link address
      * when getting destination address.
      */
-    uihdr->ui_dst = *((dword *)(mtoa(d) + 2 + *(word *)mtoa(d)));
+    uihdr->ui_dst = GetAddrDword(mtoa(d) + 2 + *(word *)mtoa(d));
     uihdr->ui_next = uihdr->ui_prev = 0;
     uihdr->ui_x1 = 0;
     uihdr->ui_pr = IPPROTO_UDP;

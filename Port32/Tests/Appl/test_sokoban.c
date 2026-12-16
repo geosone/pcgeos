@@ -244,7 +244,7 @@ int main(int argc, char **argv)
 #define V(i)	(st->SKTS_vals[i])
 
     /* 1. up: level 1, nothing moved, the map as the text says */
-    POLL(1, V(0));
+    POLL(1, V(0) && V(3) == 19 && V(4) == 11 && V(5) == 6);
     printf("up: level 1 %u, bad squares %u, bad counts %u, columns %u, rows"
 	   " %u, bags %u, man at %u,%u\n", V(0), V(1), V(2), V(3), V(4), V(5),
 	   V(6), V(7));

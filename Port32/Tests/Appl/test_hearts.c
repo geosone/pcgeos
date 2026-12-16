@@ -4,8 +4,9 @@
  * specific UI on the host video driver, "[ui] execOnStartup = hearts", on
  * the cards library and its default deck.  The test driver heartest
  * (Geode/heartest.goc) sends the game's objects what the user would and
- * looks at the decks (Port32/ABI.md 13dd).  No Yes/No dialog steps
- * (HEARTS_DIALOG_STEPS, TODO).
+ * looks at the decks (Port32/ABI.md 13dd).  The computers' play is random
+ * (TimerGetCount seeds it): the checks hold for every deal; the boxes of the
+ * game are answered through their IC_OK commands.
  *
  * HRT_SHOT=<file with %d>: the screen as a PPM at the steps of HRT_SHOT_AT.
  */
@@ -294,6 +295,128 @@ int main(int argc, char **argv)
 	   V(2), V(3), V(4));
     CHECK(V(1) == 12 && V(2) <= 12 && V(2) >= 11 && V(3) <= 12 &&
 	  V(3) >= 11 && V(4) <= 12 && V(4) >= 11);
+
+    /* 5b. the rest of the hand: the human plays the first card the rules
+     * accept whenever it is his turn; the computers' cards and the
+     * tricks take their time.  The hand has 16 points in all. */
+    {
+	word plays = 1, tries, before, dis, skipped = 0;
+
+	for (tries = 0; tries < 4000 && plays < 13; tries++) {
+	    TimerSleep(5);
+	    step(4);
+	    if (V(12)) {
+		/* all the points are played: skip to the end of the hand?
+		 * (yes or no, as the deal comes) */
+		printf("  all points played after %u cards: %s\n", plays,
+		       (plays & 1) ? "skip" : "play on");
+		step((plays & 1) ? 15 : 16);
+		if (plays & 1) {
+		    skipped = 1;
+		    break;
+		}
+		for (i = 0; i < 100; i++) {
+		    TimerSleep(5);
+		    step(4);
+		    if (!V(12))
+			break;
+		}
+		continue;
+	    }
+	    if (!V(10) || V(1) != 13 - plays || V(11) != V(0))
+		continue;
+	    before = V(1);
+	    dis = V(0);
+	    step(5);
+	    if (!V(0))
+		break;
+	    plays++;
+	    printf("  play %u: discard %u, cards played %d, tries %u, at %lu\n", plays, dis, (int) (sbyte) V(11), tries, (unsigned long) TimerGetCount());
+	    /* (his card is on the discard deck; the turn has passed when the
+	     * deck changes again) */
+	    for (i = 0; i < 200; i++) {
+		TimerSleep(5);
+		step(4);
+		if (V(1) != before && V(0) != dis + 1)
+		    break;
+	    }
+	}
+	step(4);
+	if (plays < 13 && !skipped)
+	    printf("stuck: discard %u, mine %u, computers %u %u %u, attrs %u, detectable %u, cards played %d, scores %d %d %d %d\n", V(0), V(1), V(2), V(3), V(4), V(5), V(10), (int) (sbyte) V(11), (short) V(6), (short) V(7), (short) V(8), (short) V(9));
+	printf("hand: the human played %u cards\n", plays);
+	CHECK(plays == 13 || skipped);
+	/* the last trick is taken, the next hand dealt */
+	for (i = 0; i < 1000; i++) {
+	    TimerSleep(20);
+	    step(4);
+	    if (V(1) == 13 && V(0) == 0 && V(6) + V(7) + V(8) + V(9))
+		break;
+	}
+	printf("scored: mine %d, computers %d %d %d, new hand %u %u %u %u\n",
+	       (short) V(6), (short) V(7), (short) V(8), (short) V(9),
+	       V(1), V(2), V(3), V(4));
+	/* 26 points less the 10 of the jack of diamonds, or the moon (the
+	 * others get 26 each, the shooter keeps what he had) */
+	CHECK(V(1) == 13 && V(2) == 13 && V(3) == 13 && V(4) == 13);
+	CHECK((short) V(6) + (short) V(7) + (short) V(8) + (short) V(9) == 16 ||
+	      (short) V(6) + (short) V(7) + (short) V(8) + (short) V(9) == 78);
+    }
+
+    /* 5c. the explanation of a wrong play: a box, answered */
+    step(8);
+    for (i = 0; i < 300; i++) { TimerSleep(10); step(9); if (V(0)) break; }
+    printf("explain: box up %u\n", V(0));
+    CHECK(V(0));
+    step(10);
+    for (i = 0; i < 300; i++) { TimerSleep(10); step(9); if (!V(0)) break; }
+    printf("explain: box gone %u\n", !V(0));
+    CHECK(!V(0));
+
+    /* 5d. the moon: the others get 26 each, the human keeps his score
+     * (the 16 of the hand and the 26 of all and 42 off) */
+    step(4);
+    {
+	short b[4];
+
+	for (i = 0; i < 4; i++)
+	    b[i] = (short) V(6 + i);
+	step(11);
+	for (i = 0; i < 300; i++) { TimerSleep(10); step(9); if (V(1)) break; }
+	printf("moon: box up %u\n", V(1));
+	CHECK(V(1));
+	step(14);
+	for (i = 0; i < 300; i++) { TimerSleep(10); step(9); if (!V(1)) break; }
+	for (i = 0; i < 300; i++) {
+	    TimerSleep(10);
+	    step(4);
+	    if ((short) V(7) == b[1] + 26)
+		break;
+	}
+	printf("moon: scores %d %d %d %d (before %d %d %d %d)\n",
+	       (short) V(6), (short) V(7), (short) V(8), (short) V(9),
+	       b[0], b[1], b[2], b[3]);
+	CHECK((short) V(6) == b[0] && (short) V(7) == b[1] + 26 &&
+	      (short) V(8) == b[2] + 26 && (short) V(9) == b[3] + 26);
+    }
+
+    /* 5e. the end of a game: the human has the most points, a box says he
+     * lost, its answer starts a new game */
+    step(12);
+    for (i = 0; i < 300; i++) { TimerSleep(10); step(9); if (V(2)) break; }
+    printf("game over: loser box up %u, winner %u, tied %u\n", V(2), V(3),
+	   V(4));
+    CHECK(V(2) && !V(3) && !V(4));
+    step(13);
+    for (i = 0; i < 600; i++) {
+	TimerSleep(10);
+	step(4);
+	if (V(1) == 13 && V(0) == 0 && !V(6) && !V(7) && !V(8) && !V(9))
+	    break;
+    }
+    printf("after: mine %u, scores %d %d %d %d, discard %u\n", V(1),
+	   (short) V(6), (short) V(7), (short) V(8), (short) V(9), V(0));
+    CHECK(V(1) == 13 && V(0) == 0 && !V(6) && !V(7) && !V(8) && !V(9));
 
     /* 6. a new game */
     step(6);

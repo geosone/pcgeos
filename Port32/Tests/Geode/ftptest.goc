@@ -1,0 +1,158 @@
+/*
+ * ftptest.goc -- a process geode for the ftplib test
+ * (Port32/Tests/Library/test_ftplib.c).  MSG_META_ATTACH runs on the
+ * process thread: an FtpClass object of the FTP library (Library/Breadbox/
+ * ftplib) logs in to the server of the test, changes directories, lists,
+ * downloads, uploads, renames and deletes, and records what it saw in
+ * ftState, which the test reads through ProcGetLibraryEntry.
+ */
+@include <stdapp.goh>
+@include <socket.goh>
+@include <Objects/ftpC.goh>
+#include <file.h>
+#include <string.h>
+#include <stdio.h>
+
+typedef struct {
+    word	FTS_attached, FTS_done;
+    word	FTS_checks, FTS_fails, FTS_failLines[8];
+    dword	FTS_codes[24];		/* the reply codes in order */
+    word	FTS_ncodes;
+    char	FTS_dir[80];		/* the working directory */
+    word	FTS_dlSize;		/* what the download wrote */
+    word	FTS_dlSum;
+    word	FTS_listSize;		/* the directory list */
+    char	FTS_list[200];
+    word	FTS_info[8];
+} FtState;
+
+FtState ftState;
+
+#define FTCHECK(c) \
+    do { ftState.FTS_checks++; if (!(c)) { \
+	if (ftState.FTS_fails < 8) \
+	    ftState.FTS_failLines[ftState.FTS_fails] = __LINE__; \
+	ftState.FTS_fails++; } } while (0)
+
+@class FtTestProcessClass, ProcessClass;
+@endc
+@classdecl FtTestProcessClass, neverSaved;
+
+@start FtObjects;
+@object FtpClass FtObj = {
+}
+@end FtObjects;
+
+#define CODE(a, b, c)	MAKEFOURCC(a, b, c, 0)
+
+static void Note(dword code)
+{
+    if (ftState.FTS_ncodes < 24)
+	ftState.FTS_codes[ftState.FTS_ncodes++] = code;
+}
+
+/* a file in the document directory with the contents, for an upload */
+static FileHandle MakeFile(const char *name, const char *data, word size)
+{
+    FileHandle f;
+
+    FilePushDir();
+    FileSetStandardPath(SP_DOCUMENT);
+    f = FileCreate(name, FILE_CREATE_TRUNCATE | FCF_NATIVE | FILE_ACCESS_RW |
+		   FILE_DENY_NONE, 0);
+    if (f && size) {
+	FileWrite(f, data, size, FALSE);
+	FilePos(f, 0, FILE_POS_START);
+    }
+    FilePopDir();
+    return f;
+}
+
+@method FtTestProcessClass, MSG_META_ATTACH
+{
+    FtpReplyCode rc;
+    MemHandle path;
+    FileHandle f;
+    char buf[300];
+    /* the library cuts the port off the host name in place */
+    char host[] = "127.0.0.1:2121";
+    word n, i, sum;
+
+    @callsuper();
+    ftState.FTS_attached = 1;
+
+    /* login: the server says 220, user 331, password 230 */
+
+    rc = @call FtObj::MSG_FTP_LOGIN(host, "mario", "secret");
+    Note(rc);
+    FTCHECK(rc == CODE('2', '3', '0'));
+    if (rc != CODE('2', '3', '0')) {
+	ftState.FTS_info[0] = @call FtObj::MSG_FTP_GET_SOCKET_ERROR();
+	ftState.FTS_info[1] = ftState.FTS_ncodes;
+	ftState.FTS_done = 1;
+	return;
+    }
+
+    /* the working directory: 257 "/" */
+    path = 0;
+    rc = @call FtObj::MSG_FTP_GET_WORKING_DIR(&path);
+    Note(rc);
+    FTCHECK(rc == CODE('2', '5', '7') && path);
+    if (path) {
+	char *p = MemLock(path);
+
+	strncpy(ftState.FTS_dir, p, sizeof(ftState.FTS_dir) - 1);
+	MemFree(path);
+    }
+
+    rc = @call FtObj::MSG_FTP_SEND_CWD("sub");
+    Note(rc);
+    FTCHECK(rc == CODE('2', '5', '0'));
+    rc = @call FtObj::MSG_FTP_SEND_MKD("newdir");
+    Note(rc);
+    FTCHECK(rc == CODE('2', '5', '7'));
+
+    /* a download: the file of the server arrives in a file here */
+    f = MakeFile("ftpdown.dat", NULL, 0);
+    FTCHECK(f != 0);
+    rc = @call FtObj::MSG_FTP_DOWNLOAD_FILE("data.bin", f);
+    Note(rc);
+    FTCHECK(rc == CODE('2', '2', '6'));
+    FilePos(f, 0, FILE_POS_START);
+    n = FileRead(f, buf, sizeof(buf), FALSE);
+    for (i = 0, sum = 0; i < n; i++)
+	sum += (byte) buf[i];
+    ftState.FTS_dlSize = FileSize(f) > 0xffff ? 0xffff : (word) FileSize(f);
+    ftState.FTS_dlSum = sum;
+    FileClose(f, FALSE);
+
+    /* the directory list */
+    f = MakeFile("ftplist.dat", NULL, 0);
+    rc = @call FtObj::MSG_FTP_DOWNLOAD_DIRECTORY(".", f);
+    Note(rc);
+    FTCHECK(rc == CODE('2', '2', '6'));
+    FilePos(f, 0, FILE_POS_START);
+    n = FileRead(f, ftState.FTS_list, sizeof(ftState.FTS_list) - 1, FALSE);
+    ftState.FTS_list[n < sizeof(ftState.FTS_list) ? n : 0] = 0;
+    ftState.FTS_listSize = n;
+    FileClose(f, FALSE);
+
+    /* an upload */
+    for (i = 0; i < sizeof(buf); i++)
+	buf[i] = (char) (i * 5 + 1);
+    f = MakeFile("ftpup.dat", buf, sizeof(buf));
+    rc = @call FtObj::MSG_FTP_UPLOAD_FILE("up.bin", f);
+    Note(rc);
+    FTCHECK(rc == CODE('2', '2', '6'));
+    FileClose(f, FALSE);
+
+    rc = @call FtObj::MSG_FTP_RENAME_FILE("up.bin", "moved.bin");
+    Note(rc);
+    FTCHECK(rc == CODE('2', '5', '0'));
+    rc = @call FtObj::MSG_FTP_DELETE_FILE("data.bin");
+    Note(rc);
+    FTCHECK(rc == CODE('2', '5', '0'));
+
+    @call FtObj::MSG_FTP_CLOSE_CONNECTION();
+    ftState.FTS_done = 1;
+}

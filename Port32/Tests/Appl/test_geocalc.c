@@ -376,7 +376,7 @@ int main(int argc, char **argv)
     /* 3. "New" in the dialog: an untitled document with its
      * spreadsheet, the dialog gone */
     Click(195, 145);
-    POLL(3, V(2) && V(3));
+    POLL(3, V(0) == 1 && V(2) && V(3));
     printf("new: documents %u, attrs %#x, spreadsheet %u, dialog gone "
 	   "%u\n", V(0), V(1), V(2), V(3));
     CHECK(V(0) == 1 && V(2) && V(3));

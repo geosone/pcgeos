@@ -396,6 +396,20 @@ extern struct	ipstat	ipstat;
 
 #endif /* LOG_STATS */
 
+/* a dword at an address that may be odd (the IP address follows a link
+ * address of any length in the address of a datagram) */
+#ifdef GEOS_PORT32
+static inline dword GetAddrDword(const void *p)
+{
+    dword v;
+
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+#else
+#define GetAddrDword(p)	(*((dword *) (p)))
+#endif
+
 #endif /* _IP_H_ */
 
 

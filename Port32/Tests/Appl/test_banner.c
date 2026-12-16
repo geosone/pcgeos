@@ -273,7 +273,7 @@ int main(int argc, char **argv)
 	   V(4), V(5), V(6))
 
     /* 1. up: the primary, the preview; no text, the default font */
-    POLL(1, V(0) && V(1));
+    POLL(1, V(0) && V(1) && V(2));
     printf("up: primary %u, preview %u, default font %u, width %u, "
 	   "effects %04x\n", V(0), V(1), V(2), V(3), V(4));
     CHECK(V(0) && V(1) && V(2) && V(3) == 0 && V(4) == 0);
@@ -283,7 +283,7 @@ int main(int argc, char **argv)
     step(2);
     printf("typed: text size %u\n", V(0));
     CHECK(V(0) == 4);
-    POLL(3, V(2) && !V(6));
+    POLL(3, V(2) && !V(6) && V(0) == 0 && V(1) > 0 && V(3) > 0 && V(4) == V(2) && V(5) > 0);
     SIZES("preview");
     CHECK(V(0) == 0 && V(1) > 0 && V(2) > 0 && V(3) > 0 && !V(6));
     /* the banner as wide as its width, as high as the preview */
@@ -294,7 +294,7 @@ int main(int argc, char **argv)
 
     /* 4. a thin border: the text smaller inside it */
     step(4);
-    POLL(4, !V(6));
+    POLL(4, !V(6) && V(0) == SE_THIN_BOX && V(1) < plainSize);
     SIZES("thin border");
     CHECK(V(0) == SE_THIN_BOX && V(1) < plainSize && V(3) > 0 && !V(6));
     borderSize = V(1);
@@ -302,27 +302,27 @@ int main(int argc, char **argv)
 
     /* 5. a large shadow: the border kept, the text smaller still */
     step(5);
-    POLL(5, !V(6));
+    POLL(5, !V(6) && V(0) == (SE_THIN_BOX | SE_LARGE_SHADOW) && V(1) < borderSize);
     SIZES("large shadow");
     CHECK(V(0) == (SE_THIN_BOX | SE_LARGE_SHADOW) && V(1) < borderSize);
     Shot(5);
 
     /* 6. 3D instead */
     step(6);
-    POLL(6, !V(6));
+    POLL(6, !V(6) && V(0) == (SE_THIN_BOX | SE_THREE_D) && V(1) < borderSize);
     SIZES("3D");
     CHECK(V(0) == (SE_THIN_BOX | SE_THREE_D) && V(1) < borderSize);
     Shot(6);
 
     /* 7. no effect: the border's size again */
     step(7);
-    POLL(7, !V(6));
+    POLL(7, !V(6) && V(0) == SE_THIN_BOX && V(1) == borderSize);
     SIZES("no effect");
     CHECK(V(0) == SE_THIN_BOX && V(1) == borderSize);
 
     /* 8. bold: the banner's styles and the text's */
     step(8);
-    POLL(8, !V(6));
+    POLL(8, !V(6) && V(0) == (SE_THIN_BOX | TS_BOLD) && (V(7) & TS_BOLD));
     SIZES("bold");
     printf("bold: text styles %02x\n", V(7));
     CHECK(V(0) == (SE_THIN_BOX | TS_BOLD) && (V(7) & TS_BOLD));
@@ -330,7 +330,7 @@ int main(int argc, char **argv)
 
     /* 9. URW Sans: the banner's font and the text's */
     step(9);
-    POLL(9, !V(6));
+    POLL(9, !V(6) && V(7) && V(8) && V(2) > 0);
     SIZES("URW Sans");
     printf("URW Sans: text %u, banner %u\n", V(7), V(8));
     CHECK(V(7) && V(8) && V(2) > 0);

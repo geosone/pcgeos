@@ -312,7 +312,7 @@ int main(int argc, char **argv)
 	n = Doc(name); } while (0)
 
     /* 1. up: the primary, the clipboard, the 24-bit formats on */
-    POLL(1, V(0));
+    POLL(1, V(0) && V(2));
     printf("up: primary %u, format %u, GIF/JPEG/BMP enabled %u, "
 	   "number %u\n", V(0), V(1), V(2), V(3));
     CHECK(V(0) && V(1) == 0 && V(2) && V(3) == 0);
@@ -320,7 +320,7 @@ int main(int argc, char **argv)
 
     /* 2.-3. Print Screen: the screen to the clipboard */
     step(2);
-    POLL(3, V(0));
+    POLL(3, V(0) == 1 && V(1) && V(2) == 640 && V(3) == 480 && V(4));
     printf("clipboard: formats %u, gstring %u, %ux%u, named %u\n", V(0),
 	   V(1), V(2), V(3), V(4));
     CHECK(V(0) == 1 && V(1) && V(2) == 640 && V(3) == 480 && V(4));

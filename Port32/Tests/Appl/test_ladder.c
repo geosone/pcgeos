@@ -250,7 +250,7 @@ int main(int argc, char **argv)
 #define V(i)	(st->LDTS_vals[i])
 
     /* 1. up: the menu waits for a key */
-    POLL(1, V(0) && V(6));
+    POLL(1, V(0) && V(6) && V(1) == 1 && V(2) == 1 && V(3) >= 1);
     printf("up: primary %u, execution %u, input %u, difficulty %u, sound %u,"
 	   " font height %u, menu %u\n", V(0), V(1), V(2), V(3), V(4), V(5),
 	   V(6));

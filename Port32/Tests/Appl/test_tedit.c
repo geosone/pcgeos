@@ -285,7 +285,7 @@ int main(int argc, char **argv)
 
     /* 2.-3. File > Open of the DOS file: its text in GEOS, clean */
     step(2);
-    POLL(3, V(0) && V(1));
+    POLL(3, V(0) && V(1) == sizeof(geosText) - 1);
     printf("opened: document %u, text size %u, dirty %u\n", V(0), V(1),
 	   V(2));
     CHECK(V(0) && V(1) == sizeof(geosText) - 1 &&

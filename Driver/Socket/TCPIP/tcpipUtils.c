@@ -24,7 +24,9 @@ TcpipAllocDataBuffer(word bufferSize, word link)
     MbufHeader *h;
 
     lcb = LinkTableGetEntry(link);
-    reserved = lcb->LCB_minHdr;
+    /* the IP header follows the reserved bytes: a multiple of four keeps
+     * its fields aligned (the C structures are not packed) */
+    reserved = (lcb->LCB_minHdr + 3) & ~3;
     clientHan = lcb->LCB_clientHan;
     LinkTableUnlock();
     if (HugeLMemAllocLock(Tcpip.hugeLMemBlock, reserved + bufferSize,

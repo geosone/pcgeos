@@ -1239,7 +1239,7 @@ int main(int argc, char **argv)
 	}
 	/* the PrintControl in the primary, its print dialog up */
 	step(500);
-	PC_POLL(501, st->UBS_pc & 2);
+	PC_POLL(501, (st->UBS_pc & 3) == 3 && st->UBS_pcDB[0] >= 1);
 	Shot(501);
 	PC_SHOW("up");
 	CHECK((st->UBS_pc & 3) == 3 && st->UBS_pcDB[0] >= 1);
@@ -1526,7 +1526,7 @@ int main(int argc, char **argv)
 	}
 	/* its "Printer Status" trigger in the field's express menu, an
 	 * EMTrigger set up by the spooler */
-	EMOM_POLL(530, st->UBS_emom & 1);
+	EMOM_POLL(530, (st->UBS_emom & 7) == 7);
 	EMOM_SHOW("trigger");
 	CHECK((st->UBS_emom & 7) == 7);
 	/* pressed: the panel up; closed again */

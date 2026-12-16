@@ -54,6 +54,13 @@ geos_geode(kgapp GP kgapp.gp GOC kgapp.goc)
 geos_geode(kgdrv kgdrv.c GP kgdrv.gp)
 # for the sound library's test: a sound driver that logs what it is told
 geos_geode(tsnddrv tsnddrv.c GP tsnddrv.gp PROTOCOL 3.0)
+# for the TCP/IP driver's test: a link driver that mirrors, loses and cuts packets
+geos_geode(lnkdrv lnkdrv.c GP lnkdrv.gp PROTOCOL 7.2
+           INCLUDES ${PROJECT_SOURCE_DIR}/Library/NetUtils)
+# for the ftplib test: a process with an FtpClass object
+if(TARGET geode_ftplib)
+  geos_geode(ftptest GP ftptest.gp GOC ftptest.goc)
+endif()
 # for the resolver's test: a socket data driver with an openable medium
 geos_geode(dnsdrv dnsdrv.c GP dnsdrv.gp PROTOCOL 7.2
            INCLUDES ${PROJECT_SOURCE_DIR}/Library/NetUtils)

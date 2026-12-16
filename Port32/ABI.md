@@ -14225,3 +14225,53 @@ cards library like Solitaire (13dc).
   (the computers pass too), the computers play until the human's turn, the
   human plays the first legal card (`TEST_SUIT_CONDITION`), a trick runs
   to its end, a new game, quit.  `HRT_SHOT` writes PPM shots.
+
+## 13de. TCP/IP over a link driver, ftplib (`Library/Breadbox/ftplib`)
+
+`library.tcplink` (`Tests/Library/test_tcplink.c`) runs the TCP/IP driver
+over a link driver (`Tests/Geode/lnkdrv.c`, `SDT_LINK`) that mirrors every
+IP packet back with the two IP addresses swapped, so a connection to
+10.0.0.2 meets a listener of its own.  The test calls its control function
+(`LNK_CONTROL`, 0x100, through the strategy routine): MTU (read when the
+link opens), drop the next TCP data segments, drop chosen fragments of the
+next fragmented packet, deliver two packets in reverse order, a delay.
+Covered on amd64, i686, arm64, armhf and djgpp: fragmentation of a
+3000 byte datagram at an MTU of 576 and its reassembly, reassembly with the
+first two fragments reversed, a lost fragment (no datagram, the next one
+whole), and TCP retransmission (two data segments lost, a delayed link).
+What this found in the port:
+
+* a link driver registers with `cx` = `(sizeof(SequencedHeader) << 8) |
+  sizeof(DatagramHeader)`; the driver reserves that many bytes in front
+  of the IP header (`TcpipAllocDataBuffer`: `MH_dataOffset`).  With less
+  the fragment buffers' headers overwrote their own `MbufHeader`.
+* the reserved bytes are rounded up to a multiple of four: the C
+  structures of IP/UDP/TCP are not packed, and a header at a 2 mod 4
+  address is a bus error on armhf (`UdpInput`, `save_ip = *iphdr`).
+* the address of a datagram (link size, link address, IP address) puts the
+  IP address at any byte offset: `GetAddrDword` (ip.h) reads it with
+  `memcpy` (rawIp.c, udp.c).
+* a datagram does not open the link (`SocketOpenDomainMedium` does; a link
+  that was idle may have closed again); `LinkSendData` answers
+  `SDE_DESTINATION_UNREACHABLE`, as the asm.
+* the MTU of a link is read once, when the link opens.
+
+ftplib (`Library/Breadbox/ftplib`, one 1954 line `FTP.goc`) builds from the
+original source: `SocketSend` had its flags and address swapped, a
+`&command` was passed for `command`, the `#pragma argsused` is for Watcom.
+`CInclude/sockmisc.h`: the TCP address structures (`TcpAccPntExtendedAddress`,
+`TcpAccPntResolvedAddress`, `TcpOnlyResolvedAddress`,
+`TcpNonAccPntExtendedAddress`) are the wire form of the address and are
+`GEOS_PACKED` now (the access point form has a byte before a word).
+`library.ftplib` (`Tests/Library/test_ftplib.c`, process geode
+`Tests/Geode/ftptest.goc` with an `FtpClass` object): the test runs a small
+FTP server on the loopback (control port 2121; passive data connections
+on 2200, accepted at once by a thread of its own because a GEOS connect
+waits for the accept).  The geode logs in, `PWD`, `CWD`, `MKD`, downloads a
+file (300 bytes, same sum), lists a directory, uploads a file, renames and
+deletes, and closes; the library always uses `PASV` (the `PORT` code is
+commented out in the original).  A link address of size 3 makes the driver
+call its link driver's `DR_SOCKET_RESOLVE_ADDR`, so the test configures
+`lnkdrv` as `[tcpip] link` (it returns the link address as it is).  The
+library cuts `:port` off the host name in place: the string must be
+writable.  amd64, i686, arm64, armhf, djgpp.

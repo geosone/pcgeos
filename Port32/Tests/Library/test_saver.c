@@ -233,7 +233,7 @@ int main(int argc, char **argv)
 
     /* 3. saved: the window drawn in */
     step(3);
-    POLL(4, V(0) && st->SVS_draws);
+    POLL(4, V(0) && V(1) && V(2) && st->SVS_draws);
     TimerSleep(60);
     step(4);
     printf("saved: window %u, gstate %u, draws %u; pixels faded %d "
@@ -254,12 +254,12 @@ int main(int argc, char **argv)
     /* 7. a password; Security Lock */
     step(7);
     printf("password loaded: length %u, can't lock %u\n", V(0), V(1));
-    POLL(8, V(0));
+    POLL(8, V(0) && V(1));
     printf("locked save: window %u, lock %u\n", V(0), V(1));
     CHECK(V(0) && V(1));
     TimerSleep(30);
     step(5);
-    POLL(9, V(0) && V(2));
+    POLL(9, V(0) && V(1) && V(2));
     TimerSleep(30);
     step(9);
     printf("woken locked: dialog %u, block %u, drawing in its view %u, "

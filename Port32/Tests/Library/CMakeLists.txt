@@ -610,3 +610,20 @@ if(TARGET geode_tcpip)
                           config color)
   geos_add_test(library.tcpip test_tcpip)
 endif()
+
+# the TCP/IP driver over a link driver that loses and cuts packets
+# (Tests/Geode/lnkdrv): fragments and retransmission
+if(TARGET geode_tcpip)
+  geos_test_program(test_tcplink
+                    EMBED socket netutils tcpip lnkdrv resolver accpnt ansic
+                          math ui config color)
+  geos_add_test(library.tcplink test_tcplink)
+endif()
+
+# the FTP client library (Library/Breadbox/ftplib) against a small server
+if(TARGET geode_ftplib AND TARGET geode_tcpip)
+  geos_test_program(test_ftplib
+                    EMBED socket netutils tcpip resolver accpnt ansic math ui
+                          config color ftplib ftptest lnkdrv)
+  geos_add_test(library.ftplib test_ftplib)
+endif()

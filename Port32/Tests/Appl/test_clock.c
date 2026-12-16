@@ -261,7 +261,7 @@ int main(int argc, char **argv)
 #define V(i)	(st->CKTS_vals[i])
 
     /* 1. up: the options and the digital clock, a minute interval */
-    POLL(1, V(0) && V(2));
+    POLL(1, V(0) && V(1) && V(2) && V(3) && V(4) > 0 && V(5) > 0 && V(6) == 3600);
     printf("up: primary %u, digital current %u, on screen %u, window %u,"
 	   " %ux%u, interval %u\n", V(0), V(1), V(2), V(3), V(4), V(5),
 	   V(6));

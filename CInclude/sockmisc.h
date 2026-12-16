@@ -174,7 +174,7 @@ typedef struct {
     word    TAPEA_linkSize; 	    	/* 3 */
     byte    TAPEA_linkType; 	    	/* LinkType (LT_ID) */
     word    TAPEA_accPntID; 	    	
-} TcpAccPntExtendedAddress;
+} GEOS_PACKED TcpAccPntExtendedAddress;
 
 
 /*
@@ -197,12 +197,12 @@ typedef struct {
     byte    TAPRA_linkType; 	    	/* LinkType (LT_ID) */
     word    TAPRA_accPntID; 	    	
     byte    TAPRA_ipAddr[4];     	/*  IP address */
-} TcpAccPntResolvedAddress;
+} GEOS_PACKED TcpAccPntResolvedAddress;
 
 typedef struct {
     word    TORA_linkSize;  	    	/* 0 */
     byte    TORA_ipAddr[4]; 	    	/* IP address  */
-} TcpOnlyResolvedAddress;
+} GEOS_PACKED TcpOnlyResolvedAddress;
 
 
 /*
@@ -213,7 +213,7 @@ typedef struct {
     word    TNAPEA_linkSize;	    
     byte    TNAPEA_linkType;	    	/* LinkType (LT_ADDR) */
 /*  label byte TNAPEA_addr;    	link address immed. followed by IP addr */
-} TcpNonAccPntExtendedAddress;
+} GEOS_PACKED TcpNonAccPntExtendedAddress;
 
 
 /*---------------------------------------------------------------------------

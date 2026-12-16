@@ -160,7 +160,7 @@ RawIpOutput (optr dataBuffer, word link)
 	struct ip *iphdr;
     	word len = d->DH_common.MH_dataSize;
 	    	/* skip link address part when getting IP address */
-	dword dstAddr = *((dword *)(mtoa(d) + 2 + *(word *)mtoa(d)));
+	dword dstAddr = GetAddrDword(mtoa(d) + 2 + *(word *)mtoa(d));
 
 	flags = 0;
 
