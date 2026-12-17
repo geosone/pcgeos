@@ -58,11 +58,21 @@
 #else
 #define APP_EXTRA7(X)
 #endif
+#ifdef APP_E8
+#define APP_EXTRA8(X) X(APP_E8)
+#else
+#define APP_EXTRA8(X)
+#endif
+#ifdef APP_E9
+#define APP_EXTRA9(X) X(APP_E9)
+#else
+#define APP_EXTRA9(X)
+#endif
 #define APPS_EMBEDDED(X) \
     X(ui) X(motif) X(hostvid) X(vidmem) X(styles) X(text) X(ruler) \
     X(color) X(spool) X(math) X(ansic) X(compress) X(apptest) \
     X(APP_NAME) APP_EXTRA1(X) APP_EXTRA2(X) APP_EXTRA3(X) APP_EXTRA4(X) APP_EXTRA5(X) \
-    APP_EXTRA6(X) APP_EXTRA7(X)
+    APP_EXTRA6(X) APP_EXTRA7(X) APP_EXTRA8(X) APP_EXTRA9(X)
 #define APPS_DECL(n) APPS_DECL_(n)
 #define APPS_DECL_(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
@@ -197,6 +207,14 @@ static void Shot(void)
 /* the TCP/IP domain, over the PPP driver */
 #define APP_INI_EXTRA "[socket]\r\ndomains = tcpip\r\ndriverCloseDelay = 1\r\n" \
     "[tcpip]\r\ndriver = tcpip\r\ndriverType = 0\r\nlink = ppp\r\n"
+#elif defined(APP_IDIALINI)
+/* the TCP/IP domain over the PPP driver, and the access points the dial-up
+ * application lists (accessPoint0001 is the one it protects) */
+#define APP_INI_EXTRA "[socket]\r\ndomains = tcpip\r\ndriverCloseDelay = 1\r\n" \
+    "[tcpip]\r\ndriver = tcpip\r\ndriverType = 0\r\nlink = ppp\r\n" \
+    "[accpnt]\r\ncontents = {\r\n00010001\r\n00020001\r\n}\r\nprevID = 2\r\n" \
+    "[accessPoint0001]\r\nname = Default\r\n" \
+    "[accessPoint0002]\r\nname = Home ISP\r\nphone = 5551234\r\n"
 #elif defined(APP_SOCKINI)
 /* the TCP/IP domain, over the test link driver (the images' names) */
 #define APP_INI_EXTRA "[socket]\r\ndomains = tcpip\r\ndriverCloseDelay = 1\r\n" \
@@ -259,7 +277,7 @@ int main(int argc, char **argv)
     }
     Put("SYSTEM", NULL, 0);
     Put("SYSTEM/VIDEO", NULL, 0);
-#if defined(APP_SOCKINI) || defined(APP_PPPINI)
+#if defined(APP_SOCKINI) || defined(APP_PPPINI) || defined(APP_IDIALINI)
     Put("SYSTEM/SOCKET", NULL, 0);	/* where the socket library loads drivers from */
 #endif
     Put("SYSTEM/VIDEO/vidmem.geo", vidmem_geode, vidmem_geode_size);

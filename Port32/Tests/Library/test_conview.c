@@ -18,7 +18,7 @@
 
 #define EMBEDDED(X) \
     X(ui) X(motif) X(hostvid) X(vidmem) X(styles) X(text) X(ruler) \
-    X(color) X(ansic) X(math) X(conview) X(cvobj)
+    X(color) X(ansic) X(math) X(compress) X(spool) X(conview) X(cvobj)
 
 #define DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
@@ -32,7 +32,7 @@ typedef struct {
     word	CVS_attached;
     word	CVS_checks, CVS_fails, CVS_failLine;
     word	CVS_failLines[8];
-    word	CVS_info[8];
+    word	CVS_info[12];
 } CVState;
 
 static int fails;
@@ -110,7 +110,10 @@ int main(int argc, char **argv)
 	"launchModel = 2\r\nlaunchLevel = 3\r\nwindowOptions = 2048\r\n"
 	"helpOptions = 0\r\n"
 	"[motif options]\r\ntaskBarEnabled = false\r\n";
-    static const word steps[] = { 10, 11, 12, 13, 14, 15, 20, 21, 22 };
+    static const word steps[] = { 10, 11, 12, 13, 14, 15, 20, 21, 22,
+				30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+				40, 41, 42, 43, 44, 45, 50, 51, 52, 53, 54,
+				60, 61, 62, 63, 64, 65, 66, 67 };
     GeodeLoadError e;
     char *slash;
     GeodeHandle ui, app;
@@ -176,19 +179,19 @@ int main(int argc, char **argv)
 
 	i = steps[si];
 	step((word) i);
-	if (i >= 10 && i < 30)
+	if (i >= 10 && i < 70)
 	    TimerSleep(40);		/* the queue of the UI */
 	printf("step %d: %u%s\n", i, st->CVS_info[0],
 	       st->CVS_fails != f ? "  (failed)" : "");
 	if (i >= 20)
-	    printf("  info: %x %x %x %x %x\n", st->CVS_info[1], st->CVS_info[2],
-		   st->CVS_info[3], st->CVS_info[4], st->CVS_info[5]);
+	    printf("  info: %x %x %x %x %x %x %x %x %x\n", st->CVS_info[1], st->CVS_info[2],
+		   st->CVS_info[3], st->CVS_info[4], st->CVS_info[5], st->CVS_info[6], st->CVS_info[7], st->CVS_info[8], st->CVS_info[9]);
 	for (j = 0; j < st->CVS_fails && j < 8; j++)
 	    printf("  failed: cvobj.goc line %u\n", st->CVS_failLines[j]);
     }
     printf("geode checks: %u, failed %u (first at cvobj.goc line %u)\n",
 	   st->CVS_checks, st->CVS_fails, st->CVS_failLine);
-    CHECK(st->CVS_checks >= 20 && !st->CVS_fails);
+    CHECK(st->CVS_checks >= 78 && !st->CVS_fails);
 
     /* quit: sent from here, the geode's code is not under the thread
      * that waits for it */
@@ -196,10 +199,22 @@ int main(int argc, char **argv)
 		 NULL, 0, NULL, 0);
     WAIT_FOR(!Find("cvobj   "));
     CHECK(!Find("cvobj   "));
+    /* the spooler (conview's print control) is a process: detached, it goes */
+    {
+	GeodeHandle sp = GeodeFind("spool", 5, GA_PROCESS, 0);
+	struct { word callerID; optr ackOD; } d = { 0, 0 };
+
+	if (sp) {
+	    CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(sp, 0),
+			 KMSG_META_DETACH, &d, sizeof(d), NULL, 0);
+	    for (i = 0; i < 300 && GeodeFind("spool", 5, GA_PROCESS, 0); i++)
+		TimerSleep(6);
+	}
+    }
     { int w_; for (w_ = 0; w_ < 6 && Find("ui      "); w_++) TimerSleep(500); }
     CHECK(!Find("ui      "));
     if (Find("ui      "))
-	printf("left: conview %d motif %d\n", Find("conview ") != 0, Find("motif   ") != 0);
+	printf("left: conview %d motif %d spool %d text %d\n", Find("conview ") != 0, Find("motif   ") != 0, Find("spool   ") != 0, Find("text    ") != 0);
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }

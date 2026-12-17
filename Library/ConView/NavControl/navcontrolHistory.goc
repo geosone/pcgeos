@@ -1,0 +1,371 @@
+/***********************************************************************
+ * navcontrolHistory.goc -- after navcontrolHistory.asm: the history
+ * list of the navigation controller.  The pages seen are an element
+ * array (ContentNavHistoryElement: the chunks of the file's and the
+ * context's names) in an LMem block of its own, CNCI_historyList, that
+ * is made when the first page is recorded, the app's state when it is
+ * saved, a copy of it when the app is restored.  CNCI_gobackIndex is
+ * the entry of the page that is shown (-1: none); a page that is
+ * followed from an earlier entry drops the entries after it.  The
+ * list of the dialog shows the entries last first.
+ * Port32/ABI.md 13dx.
+ ***********************************************************************/
+@include "conviewInt.goh"
+@include "navUI.goh"
+
+#define CNC(o)	((ContentNavControlInstance *) ObjDerefGen(o))
+
+/* the array is the first chunk of its block */
+#define CONTENT_NAV_HISTORY_CHUNK	((ChunkHandle) sizeof(LMemBlockHeader))
+
+#define NAV_NO_INDEX	((word) -1)
+
+/***********************************************************************
+ *		NCHLockHistoryArray, NCHUnlockHistoryArray
+ ***********************************************************************
+ * SYNOPSIS:	The history array locked (made if there is none); its
+ *		optr.
+ ***********************************************************************/
+static optr
+LockHistoryArray(optr nav)
+{
+    MemHandle mh = CNC(nav)->CNCI_historyList;
+
+    if (!mh) {
+	mh = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+	CNC(nav)->CNCI_historyList = mh;
+	MemLock(mh);
+	(void) ChunkArrayCreate(mh, sizeof(ContentNavHistoryElement), 0, 0);
+    } else
+	MemLock(mh);
+    return ConstructOptr(mh, CONTENT_NAV_HISTORY_CHUNK);
+}
+
+static void
+UnlockHistoryArray(optr array)
+{
+    MemUnlock(OptrToHandle(array));
+}
+
+/***********************************************************************
+ *		NCHGetGoBackIndex, NCHSetGoBackIndex
+ ***********************************************************************/
+word
+NCHGetGoBackIndex(optr nav)
+{
+    return CNC(nav)->CNCI_gobackIndex;
+}
+
+void
+NCHSetGoBackIndex(optr nav, word index)
+{
+    CNC(nav)->CNCI_gobackIndex = index;
+}
+
+/***********************************************************************
+ *		NCHFreeHistoryArray
+ ***********************************************************************/
+void
+NCHFreeHistoryArray(optr nav)
+{
+    MemHandle mh = CNC(nav)->CNCI_historyList;
+
+    CNC(nav)->CNCI_historyList = 0;
+    if (mh)
+	MemFree(mh);
+}
+
+static word
+GetHistoryCount(optr nav)
+{
+    optr array = LockHistoryArray(nav);
+    word count = ChunkArrayGetCount(array);
+
+    UnlockHistoryArray(array);
+    return count;
+}
+
+/***********************************************************************
+ *		MSG_CNC_INITIATE_HISTORY_LIST
+ ***********************************************************************/
+@extern method ContentNavControlClass, MSG_CNC_INITIATE_HISTORY_LIST
+{
+    if (pself->CNCI_historyBlock)
+	@send ConstructOptr(pself->CNCI_historyBlock,
+			    OptrToChunk(@ContentNavHistoryGroup))::
+	    MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *		MSG_CNC_FREE_HISTORY_LIST
+ ***********************************************************************
+ * SYNOPSIS:	The history is gone and so is the go back index.
+ ***********************************************************************/
+@extern method ContentNavControlClass, MSG_CNC_FREE_HISTORY_LIST
+{
+    (void) pself;
+    NCHSetGoBackIndex(oself, NAV_NO_INDEX);
+    NCHFreeHistoryArray(oself);
+}
+
+/***********************************************************************
+ *		MSG_CNC_GET_STATE_BLOCK
+ ***********************************************************************
+ * SYNOPSIS:	The history array for the app's state (it is needed when
+ *		the app is closed to DOS); the controller lets go of it,
+ *		so that it does not come back with a handle that is gone.
+ ***********************************************************************/
+@extern method ContentNavControlClass, MSG_CNC_GET_STATE_BLOCK
+{
+    MemHandle mh = pself->CNCI_historyList;
+
+    pself->CNCI_historyList = 0;
+    return mh;
+}
+
+/***********************************************************************
+ *		MSG_CNC_GET_HISTORY_LIST_MONIKER
+ ***********************************************************************
+ * SYNOPSIS:	The text of an entry of the list: the entry of that
+ *		position from the end (the latest is on top).  A list
+ *		of a history that is gone asks for entries that are not.
+ ***********************************************************************/
+@extern method ContentNavControlClass, MSG_CNC_GET_HISTORY_LIST_MONIKER
+{
+    optr array = LockHistoryArray(oself);
+    int index = (int) ChunkArrayGetCount(array) - 1 - (int) item;
+
+    (void) pself;
+    if (index >= 0) {
+	ContentNavHistoryElement *e = (ContentNavHistoryElement *)
+	    ChunkArrayElementToPtr(array, (word) index, NULL);
+	char *text = (char *) LMemDeref(ConstructOptr(OptrToHandle(array),
+						      e->CNHE_context));
+
+	@call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, text);
+    }
+    UnlockHistoryArray(array);
+}
+
+/***********************************************************************
+ *		MSG_CNC_PREVIOUS_PAGE, MSG_CNC_NEXT_PAGE, MSG_CNC_GOTO_TOC
+ ***********************************************************************
+ * SYNOPSIS:	The view is told to show the page, or the main page; it
+ *		sends a context change notification, from which the
+ *		history and the go back index are updated.
+ ***********************************************************************/
+static void
+GotoPage(optr nav, word type)
+{
+    struct {
+	word	gotoType;
+	word	page;
+    } p;
+
+    p.gotoType = type;
+    p.page = 0;
+    NCUSendToOutput(nav, MSG_CGV_GOTO_PAGE_FOR_NAV, &p, sizeof(p));
+}
+
+@extern method ContentNavControlClass, MSG_CNC_PREVIOUS_PAGE
+{
+    (void) pself;
+    GotoPage(oself, CNCGPT_PREVIOUS_PAGE);
+}
+
+@extern method ContentNavControlClass, MSG_CNC_NEXT_PAGE
+{
+    (void) pself;
+    GotoPage(oself, CNCGPT_NEXT_PAGE);
+}
+
+@extern method ContentNavControlClass, MSG_CNC_GOTO_TOC
+{
+    (void) pself;
+    NCUSendToOutput(oself, MSG_CGV_DISPLAY_TOC, NULL, 0);
+}
+
+/***********************************************************************
+ *		NCHGetHistoryEntry, NCHAskViewDisplayText, NCHGotoHistory
+ ***********************************************************************
+ * SYNOPSIS:	The view is asked to show the page of an entry: its
+ *		file and context (the path stays: it does not change when
+ *		a link is followed).  It knows what it shows, so the
+ *		notification that comes does not ask for a record.
+ ***********************************************************************/
+static void
+GotoHistory(optr nav, word index)
+{
+    struct {
+	ContentTextRequest *request;
+    } p;
+    ContentTextRequest request;
+    optr array = LockHistoryArray(nav);
+    ContentNavHistoryElement *e = (ContentNavHistoryElement *)
+	ChunkArrayElementToPtr(array, index, NULL);
+    MemHandle mh = OptrToHandle(array);
+
+    memset(&request, 0, sizeof(request));
+    strcpy(request.CTR_filename,
+	   (char *) LMemDeref(ConstructOptr(mh, e->CNHE_filename)));
+    strcpy(request.CTR_context,
+	   (char *) LMemDeref(ConstructOptr(mh, e->CNHE_context)));
+    UnlockHistoryArray(array);
+    p.request = &request;
+    NCUSendToOutput(nav, MSG_CGV_DISPLAY_TEXT, &p, sizeof(p));
+}
+
+/***********************************************************************
+ *		NCHDeleteHistory
+ ***********************************************************************
+ * SYNOPSIS:	If the page that is shown is not the last of the history
+ *		(the user went back), the entries after it go; if the
+ *		history is full the oldest entry goes to make room.
+ ***********************************************************************/
+static void
+DeleteHistory(optr nav)
+{
+    word back = NCHGetGoBackIndex(nav);
+    optr array = LockHistoryArray(nav);
+    MemHandle mh = OptrToHandle(array);
+    word count = ChunkArrayGetCount(array);
+
+    if (count) {
+	word last = count - 1, at = last, n = 0;
+
+	if (back < last)
+	    n = last - back;
+	else if (last >= MAXIMUM_HISTORY_ENTRIES - 1) {
+	    n = 1;
+	    at = 0;
+	}
+	while (n--) {
+	    ContentNavHistoryElement *e = (ContentNavHistoryElement *)
+		ChunkArrayElementToPtr(array, at, NULL);
+
+	    if (e->CNHE_filename)
+		LMemFree(ConstructOptr(mh, e->CNHE_filename));
+	    e = (ContentNavHistoryElement *) ChunkArrayElementToPtr(array, at,
+								    NULL);
+	    if (e->CNHE_context)
+		LMemFree(ConstructOptr(mh, e->CNHE_context));
+	    e = (ContentNavHistoryElement *) ChunkArrayElementToPtr(array, at,
+								    NULL);
+	    ChunkArrayDelete(array, e);
+	    at--;
+	}
+    }
+    UnlockHistoryArray(array);
+}
+
+/***********************************************************************
+ *		NCHRecordHistory, NCHUpdateHistoryForLink
+ ***********************************************************************
+ * SYNOPSIS:	The file and context of the locals are a new last entry
+ *		(room made first); it is the page that is shown.
+ ***********************************************************************/
+static ChunkHandle
+AllocCopy(MemHandle mh, const char *s)
+{
+    ChunkHandle ch = LMemAlloc(mh, strlen(s) + 1);
+
+    strcpy((char *) LMemDeref(ConstructOptr(mh, ch)), s);
+    return ch;
+}
+
+void
+NCHUpdateHistoryForLink(optr nav, NavLocals *l)
+{
+    optr array;
+    MemHandle mh;
+    word entry;
+    ChunkHandle file, context;
+    ContentNavHistoryElement *e;
+
+    DeleteHistory(nav);
+    array = LockHistoryArray(nav);
+    mh = OptrToHandle(array);
+    e = (ContentNavHistoryElement *)
+	ChunkArrayAppend(array, sizeof(ContentNavHistoryElement));
+    entry = ChunkArrayPtrToElement(array, e);
+    file = AllocCopy(mh, l->filename);
+    context = AllocCopy(mh, l->context);
+    e = (ContentNavHistoryElement *) ChunkArrayElementToPtr(array, entry,
+							    NULL);
+    e->CNHE_filename = file;
+    e->CNHE_context = context;
+    UnlockHistoryArray(array);
+    NCHSetGoBackIndex(nav, entry);
+}
+
+/***********************************************************************
+ *		NCHRedrawHistoryList
+ ***********************************************************************
+ * SYNOPSIS:	The dialog's list has the entries (at most as many as
+ *		it shows) and the page that is shown selected.
+ ***********************************************************************/
+void
+NCHRedrawHistoryList(optr nav)
+{
+    word count = GetHistoryCount(nav);
+    word back = NCHGetGoBackIndex(nav);
+    MemHandle hb = CNC(nav)->CNCI_historyBlock;
+    optr list;
+
+    if (!hb)
+	return;
+    list = ConstructOptr(hb, OptrToChunk(@ContentNavHistoryList));
+    @send list::MSG_GEN_DYNAMIC_LIST_INITIALIZE(
+		count > MAXIMUM_HISTORY_ENTRIES ? MAXIMUM_HISTORY_ENTRIES
+						: count);
+    if (back != NAV_NO_INDEX)
+	@send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+		count - back - 1, FALSE);
+}
+
+/***********************************************************************
+ *		MSG_CNC_GOTO_HISTORY
+ ***********************************************************************
+ * SYNOPSIS:	The page of the selected entry of the list is shown,
+ *		and is the last of the history: the entries after it go.
+ ***********************************************************************/
+@extern method ContentNavControlClass, MSG_CNC_GOTO_HISTORY
+{
+    optr list, group;
+    word sel, count;
+
+    if (!pself->CNCI_historyBlock)
+	return;
+    list = ConstructOptr(pself->CNCI_historyBlock,
+			 OptrToChunk(@ContentNavHistoryList));
+    group = ConstructOptr(pself->CNCI_historyBlock,
+			  OptrToChunk(@ContentNavHistoryGroup));
+    sel = @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    @send group::MSG_META_RELEASE_FOCUS_EXCL();
+    count = GetHistoryCount(oself);
+    if (sel >= count)
+	return;
+    sel = count - 1 - sel;
+    GotoHistory(oself, sel);
+    NCHSetGoBackIndex(oself, sel);
+    DeleteHistory(oself);
+    NCHRedrawHistoryList(oself);
+}
+
+/***********************************************************************
+ *		MSG_CNC_GO_BACK
+ ***********************************************************************
+ * SYNOPSIS:	The page before the one that is shown, in the history.
+ *		The view's special links send this too, so it may come
+ *		when there is no earlier entry.
+ ***********************************************************************/
+@extern method ContentNavControlClass, MSG_CNC_GO_BACK
+{
+    word back = pself->CNCI_gobackIndex;
+
+    if (back == 0 || back == NAV_NO_INDEX || back >= GetHistoryCount(oself))
+	return;
+    back--;
+    NCHSetGoBackIndex(oself, back);
+    GotoHistory(oself, back);
+}

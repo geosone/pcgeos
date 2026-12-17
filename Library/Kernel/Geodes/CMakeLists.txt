@@ -9,6 +9,7 @@
 #   geodesAccess.c <- GeodeGetInfo, GeodeGetProcessHandle, GeodeFind
 #   geodesPriv.c  <- geode private data of geodesPriv.asm
 #   geodesC.c     <- C interfaces of geodesC.asm (GeodeResolveOptrAt)
+#   geodesGetOptrNS.c <- GeodeGetOptrNS of geodesC.asm (apart: see the file)
 target_sources(geos_kernel_objs PRIVATE
   geodesEvent.c
   geodesResource.c
@@ -21,5 +22,6 @@ target_sources(geos_kernel_objs PRIVATE
   geodesHandle.c
   geodesPriv.c
   geodesC.c
+  geodesGetOptrNS.c
   geodesErrorCheck.c
   geodesVariable.c)

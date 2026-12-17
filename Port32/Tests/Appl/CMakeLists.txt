@@ -397,7 +397,7 @@ if(TARGET geode_apptest)
     mflash:mflash:treplib numbers:numbers: pvault:pvault: thinker:thinker:
     ttkr:ttkr:basicdb wsm:wsm: wsplay:wsplay: xwplay:xwplay: xwm:xwm:
     oliner:oliner:basicdb+treplib+spell ttype:ttype:treplib
-    tgen:tgen:basicdb+treplib bkrt:bkrt:bckrst bounce:bounce: cwrite:cwrite:spline+bitmap+grobj+impex arabicwp:arabicwp:spline+bitmap+grobj+impex+arabtool iconed:iconed:spline+bitmap+grobj+impex+bmptools+rsftool+icmtool picalbum:picalbum:extgraph+streamc+photopc cgtest:cgtest:cgadget gadgtest:gadgtest:ansic+gadgets h4ptest:h4ptest:ansic+extgraph+text+html4par dose:dose:ansic+gadgets+math+text ipactest:ipactest:ansic+socket+netutils+tcpip+lnkdrv+resolver+accpnt+config:sockini  pppactest:pppactest:ansic+socket+netutils+tcpip+ppp+resolver+accpnt+config:pppini sbutest:sbutest:sbarutil mktest:mktest:easyarr+plugcol+text+styles+ruler+color+ansic+math wwtest:wwtest:winword8+wfwlib+sstor+impex+ansic+math hstest:hstest:spline+bitmap+grobj+hotspot+ansic+math fontmgck:FontMgck:gsol taide:taide:basicdb+treplib+gridlib oliner_old:oliner:basicdb+extui)
+    tgen:tgen:basicdb+treplib bkrt:bkrt:bckrst bounce:bounce: cwrite:cwrite:spline+bitmap+grobj+impex arabicwp:arabicwp:spline+bitmap+grobj+impex+arabtool iconed:iconed:spline+bitmap+grobj+impex+bmptools+rsftool+icmtool picalbum:picalbum:extgraph+streamc+photopc cgtest:cgtest:cgadget gadgtest:gadgtest:ansic+gadgets h4ptest:h4ptest:ansic+extgraph+text+html4par dose:dose:ansic+gadgets+math+text ipactest:ipactest:ansic+socket+netutils+tcpip+lnkdrv+resolver+accpnt+config:sockini  pppactest:pppactest:ansic+socket+netutils+tcpip+ppp+resolver+accpnt+config:pppini dirlapp:dirls11:ansic+text ffind:ffind:ansic+text arabsrtest:arabsr:ansic+text+arabtool geozip:geozip:ansic+minizip+zlib+dirlist+extui geocon3:geocon3:ansic+color newsread:newsread:socket+netutils+inetmsg+extui+parentc+idialc+spool+spell+config+accpnt webbox:bw97:spool+spell bbxchat:bbxchat:socket+netutils+accpnt+config+parentc ftpc:ftpc:config+extui+socket+netutils+ftplib+flllib+sitelist+parentc sbarp:sbar:ansic+text+sbarutil hmbase:hmbase:ansic+text+spool+math hinv10:hinv10:ansic+text+spool mctest:mctest:ansic+extui+inetmsg idialup:IDialup:ansic+socket+netutils+tcpip+ppp+resolver+accpnt+config:idialini sbutest:sbutest:sbarutil mktest:mktest:easyarr+plugcol+text+styles+ruler+color+ansic+math wwtest:wwtest:winword8+wfwlib+sstor+impex+ansic+math hstest:hstest:spline+bitmap+grobj+hotspot+ansic+math fontmgck:FontMgck:gsol taide:taide:basicdb+treplib+gridlib oliner_old:oliner:basicdb+extui)
   foreach(_a IN LISTS _apps _apps_inst _apps_bb)
     string(REPLACE ":" ";" _p "${_a}")
     list(GET _p 0 _t)
@@ -458,7 +458,7 @@ set(_bbg_games
     vacman:vacman:vacman:32 battle:battle:battle:32 column:column:column:32
     follow:follow:follow:32 mine:mine:mine:32 treas:treas:treas:32
     blkbox:blkbox:blkbox:32 hiho:hiho:hiho:32 magic:magic:magic:32
-    row4:row4:row4:32 scode:scode:scode:32
+    row4:row4:row4:32 scode:scode:scode:32 snake:snake:snake:32
     maze:bbmaze:maze:32 frcell:frcell:frcell:32 spider:spider:spider:32,display=800x600)
 set(_bbg_list)
 set(_bbg_embed)

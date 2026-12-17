@@ -2062,6 +2062,9 @@ the caller's buffer. A message to optr 0 is ignored.
   same size. `QueuePeekLastMessage(queue)` is the last event waiting on
   a queue the caller alone posts to and empties (0: none). The two
   stand in for the combine routine of `MF_CUSTOM`.
+  `ObjQueueHasMessage(dest, messages, count)` says whether an event of
+  one of the messages waits on the queue that reaches `dest` (the asm's
+  `MF_CUSTOM` scan of ConView's check for a link being followed).
 
 **Method calls** (`ObjCallMethodTable`): from the object's class up the
 superclasses, through the thunks of section 5. `pself` is the chunk, or
@@ -14989,9 +14992,7 @@ Stage 2: `Main/` (`mainFile`, `mainBook`, `mainName`, `mainUtils`,
   count of 1, one more is taken for the direct send and dropped after.
 - The page neighbours (`MNGetPrevNextStatusGivenName`) and the book's next or
   previous file (`MLFindAdjacentBookFile`) are done; the text itself
-  (`MSG_CGV_DISPLAY_TEXT`, the tree, links, search, copy) is stage 3, so
-  loading a content file in this stage ends in the unhandled `DISPLAY_TEXT`
-  (no error).
+  (`MSG_CGV_DISPLAY_TEXT`, the tree, links) is stage 3a below.
 
 Test `library.conview` (DISPLAY, `cvobj` with `CVViewClass` as a
 `ContentGenView`): step 20 to 22 make a book file and two content files (one
@@ -14999,3 +15000,170 @@ with the page TOC, one without) in DOCUMENT, load a missing book (the error),
 the first book (vardata `CONTENT_BOOKNAME` and `CONTENT_MAIN_FILE`, features and
 tools kept, the notification: the title bar of the `ContextControl`) and the
 second (no main page), and delete the files. 24 checks on amd64 and djgpp.
+
+Stage 3a: the text (`mainStartEnd`, `mainText`, `mainLink`, `mainSpecialLink`).
+- `conview32.gp` has `library compress`: pages are uncompressed by calling
+  `CompressDecompress` directly. `CGVI_compressLib` is only the flag "the
+  pages of this file are compressed" (a non-zero `GeodeFind` handle, never
+  freed; `MSG_VIS_CLOSE` clears it).
+- The view hears `MSG_META_ATTACH` through the application's GCN list
+  `MGCNLT_ACTIVE_LIST` (the application object must have the view in it, as
+  Reader does): it builds the content (`MSG_CGV_CREATE_TREE`, a copy of
+  `ContentTemplate`) and the file selector, and loads the book from the launch
+  block or the state. `MSG_META_DETACH` frees both.
+- Threads: the view and the dialog are `ui-object`, the content is `object`
+  (the application's process thread). `ObjDuplicateResource(..., -1)` of a
+  library resource (a library has no thread of its own: Port32 runs its
+  resources on the global UI thread) now gives the new owner's UI thread for
+  a `ui-object` resource and its first thread for an `object` resource, as the
+  asm's "ui-run" and "process-run" tokens did. Before, view and dialog were on
+  different threads and `INIT_FILE_SELECTOR` deadlocked.
+- Messages from the view (UI thread) to the text (process thread) that the
+  asm sent without `MF_CALL` stay `@send` (`MSG_META_DELETE_VAR_DATA`,
+  `MSG_CT_FREE_STORAGE_AND_FILE`); a call both ways deadlocks.
+- A content file without an element array (char attrs, para attrs, graphics,
+  types: handle 0) keeps the text's own; Studio files always have them.
+- `MSG_CT_LOAD_FROM_DB_ITEM_FORMAT_*` take the buffer as `cx:dx`. Special
+  links `!0` to `!5` play a standard sound and follow the rest of the name,
+  `!a`/`!A` start an application through IACP (`A` quits afterwards), `!B`,
+  `!N`, `!P`, `!T` go to the navigation control, `!H` inverts the hotspots,
+  `!Q` quits.
+- A page the link names that is not there shows the error dialog (modal) and
+  the page that was shown is shown again.
+
+Stage 3c: the controllers. `ContentFindControlClass` (`findcontrolControl`: the Find trigger enabled and the tool added for a book with `BFF_FIND`, none for a book without, which also destroys its `SearchReplaceControl`; `MSG_CFC_INITIATE_SEARCH_CONTROL` duplicates the control's resource as a child with the controller's output, on the self-load-options list, usable and enabled), `ContentSendControlClass` (`sendcontrolControl`: menu and tool for `BFF_SEND`; the send dialog and the print control are duplicated from their templates on first use, destroyed with the controller or for a book without Send; `GWNT_SELECT_STATE_CHANGE` sets whether the dialog says page or selection; the dialog's Send trigger acts on the controller; copy by `MSG_META_CLIPBOARD_COPY` queued to the text), and the library imports `spool` (PrintControl), so a test that loads conview embeds spool and detaches the spooler process at its end. The navigation controller follows in stage 3d. Two controller objects in the test geode (`CVFind`, `CVSend`) are told of books and selections and checked for tools, dialog and search controller (45 + 6 more checks).
+
+Stage 3d: `ContentNavControlClass` (`navcontrolControl`, `navcontrolHistory`, `navcontrolUtils`, one C file per asm file; the UI is `navUI` from `navcontrolManager.ui`: `ContentNavUI`, `ContentNavToolUI`, `ContentNavTemplate`, the strings and monikers).
+  - It is on the active list of its application (as the viewer is), which is how it gets `MSG_META_ATTACH` (as `MSG_META_ATTACH_OBJECT`): it copies the state block it is passed (the history of the app that was saved: an LMem block of its own, the copy has `HF_LMEM` set and its own handle in `LMBH_handle`), duplicates the history dialog from `ContentNavTemplate` (output the controller, last child of the application object, usable by the UI queue). `MSG_META_DETACH` destroys the dialog's block and sets `TEMP_CONVIEW_DETACH_RECEIVED`, after which updates are ignored; the next attach removes it.
+  - `GCBI_dupBlock` and `GCBI_toolBlock` are the blocks of `ContentNavGoBackLinkTrigger` and `ContentNavToolGoBackLinkTrigger`; the child and feature tables are filled at run time (the DOS16 tables hold chunk handles), the features tables in the opposite order of the records, as in the asm.
+  - A context change (`GWNT_CONTENT_CONTEXT_CHANGE`) enables previous and next, the begin trigger (not on the main page, or if the book has none) and go back (a go back index above 0, and `BFF_BACK`) in the features and in the tools, records the page as the last entry of the history (the entries after the go back index go first, and the oldest if there are 30; only for a notification with `NNCCF_UPDATE_HISTORY` and not `NNCCF_RETN_WITH_STATE`; the flag is cleared in the block, so that a later controller does not record it again), redraws the dialog's list (the latest entry on top) and tells the controller itself, `MSG_CNC_ENABLE_DISABLE_FEATURES_AND_TOOLS(enable, disable)`, which features and tools it enabled and disabled (an application's subclass may follow with its menus). A book change adds and removes the tools of the book, frees the history (once per notification: `NCBCF_ALREADY_FREED_HISTORY_LIST`; not for `NCBCF_RETN_WITH_STATE`), enables the history trigger and dismisses the dialog for a book without `BFF_HISTORY`; a notification without data (no book) disables all.
+  - The history is an element array of `ContentNavHistoryElement` (the chunk handles of the file's and the context's names) that is the first chunk of an LMem block of its own (`CNCI_historyList`; `MSG_CNC_GET_STATE_BLOCK` hands it to the application and lets go of it); `CNCI_gobackIndex` is the entry of the page that is shown (-1: none).
+  - The messages to the view (`MSG_CGV_GOTO_PAGE_FOR_NAV`, `MSG_CGV_DISPLAY_TOC`, `MSG_CGV_DISPLAY_TEXT`) go through `GenControlSendToOutput` with the parameters as a structure; for `MSG_CGV_DISPLAY_TEXT` it is a structure with the pointer to the request (delivered at once, on the stack of the controller). `MSG_CNC_GET_HISTORY_LIST_MONIKER` has `list = cx:dx` and `item = bp` under `GEOS_PORT32` (the header of DOS16 declares none).
+  - Differences, all where the asm reads an undefined register or a bad index: a book change without data does not customize the tools or free the history (the asm tests a register nobody set); `MSG_CNC_GO_BACK` and `MSG_CNC_GOTO_HISTORY` do nothing for an index that is not in the history (the asm wraps around).
+  - The test geode has the controller (`CVNav`, a subclass that records the enable and disable bytes) with the book viewer as output: next page, go back, back to the main page, a revisit through the dialog's list (three entries, the second revisited: the third goes), the state block and its copy (27 more checks, 78 in all). The normal UI of the controller is not built in the test (no `GenControl` interactable), so the triggers' enabled states are seen in the enable and disable bytes.
+
+Stage 3b: hotspots (`mainHotspot`: the press over a link or hot spot remembers it and selects the text link, flashes the hot spot; the release over the same link sends `MSG_CGV_FOLLOW_LINK` to the block's output and queues a pointer event so the pointer follows the new page; the pointer over a link is the view's link pointer; a drag leaving the link goes on as a plain selection; hot spots are the `GR_ESCAPE` element of the hot spot graphic's graphics string with `GenHotSpotDataStruct` (copied aligned, spline points after it) and `MSG_CT_INVERT_HOTSPOTS`/`MSG_CT_TOGGLE_INVERT_AND_INVERT` invert them with the embedded graphic's offset from `MSG_VIS_TEXT_CONVERT_OFFSET_TO_COORDINATE`; the asm's check whether a link is already being followed (`MF_CUSTOM` over the text's queue) is the kernel call `ObjQueueHasMessage(dest, messages, count)`; a queued pointer event needs a `MouseReturnParams` to write to), search (`mainSearch`: `MSG_SEARCH` with a `ContentText` of its own in the view's block, one page at a time, the next page of the file, then the next file of the book, round to the start page; a match loads its page into the view and selects it; a second search after a match that finds nothing puts up the "no more matches" box, a first one sends the control its reply message; `MSG_ABORT_ACTIVE_SEARCH` frees the text, its file and the vardata; the search block's string follows `SearchReplaceStruct`, which has Port32's own layout), the pointer (`mainContentPointer`: `MSG_CGV_GET_POINTER_IMAGE`
+returns a `PointerImage` as `MSG_HELP_CONTROL_GET_POINTER_IMAGE` does, the
+link pointer in `PointerImages`), copy and print (`mainCopy`): quick-copy only
+with `BFF_SEND`, `MSG_CGV_CLIPBOARD_SEND`, the document name, printing page by
+page into the print controller's gstate (the selection in a temporary text).
+The test (`cvobj` steps 30 to 33) shows the first page of a text-only content
+file ('Hello book'), follows a link to the second page and copies it to the
+clipboard (38 checks, amd64 and djgpp); it clicks a link (text with a hyperlink set by `MSG_VIS_TEXT_SET_HYPERLINK`: the pointer, press, release follow it to the second page; the content file needs the character attribute array, or the text keeps its names in its own block); it also searches for "page" from the first page (the second shows) and for a string that is not there.
+## 13dy. PPP password dialog, IDialup, PAD/ECI, small Breadbox items
+
+**PPP password dialog** (`Driver/Socket/PPP`: `pppDriver.goc`, `pppInt.goh`,
+`pppUIClasses.goh`, `pppAddrCtrl.goc`).  `PPPSpecialTextClass` (cut and copy
+beep) and `PPPUIClass`, a process class whose thread the driver creates in the
+UI process (`MSG_PROCESS_CREATE_EVENT_THREAD`, `QuerySecret`); the dialog
+`PPPPasswordUI` (user name, provider, password in the asterisk font chunk
+`PPPPasswordStyle`) runs there with `UserDoDialog` and a one-shot 60 s timer
+that triggers Cancel.  `SetAccessInfo` no longer sets the secret; `DoOpen`
+calls `SetAccessSecret` with the `taskSem` released (the dialog may wait), as
+the asm did: cancel gives `SSDE_CANCEL`, no user name `SSDE_NO_USERNAME`, a
+close meanwhile `SDE_INTERRUPTED`.  `SocketOpenDomainMedium` reports every
+link error as one `SocketError`, so `app.pppactest` reads the cause from the
+PPP status notification (`GCNSLT_PPP_STATUS_NOTIFICATIONS`, `PPP_STATUS_CLOSED`,
+error bits `0x1fff`).  Test: `app.pppactest` (cancel and OK round, dialog
+contents and removal), five configs.
+
+**IDialup** (`Appl/IDialup`, new `CMakeLists.txt`, `IDialppp.goc` for
+`IDialppp.asm`): the Internet dial-up application, goc as is (CRLF kept) plus
+`#include <driver.h>`/`<geosdriver.h>`, `PUSHDS`/`POPDS` empty under
+`GEOS_PORT32`, no braces round scalar vardata.  `UserConfirmFieldChange`
+(ui library, `userUtils.goc`, exported in `ui32.gp`) was the missing import.
+Test: `app.idialup` (the generic test with `[accpnt]` entries, `idialini`):
+starts, lists the access points, quits; five configs.  The dial itself needs a
+modem: `library.pppsock` covers the driver over the pty modem.
+
+**Not portable:** PAD and ECI of the PPP driver exist only under `_PENELOPE`
+(non-PC hardware); the PAD and VP/ECI libraries are not in the tree.  Manual
+login (Term over UI/IACP) is not testable without a terminal peer.  NViewLib
+needs the libraries `foam`, `viewer` and `rtflib` (headers only in the tree)
+and its `nview.goh` is missing.
+
+**Tests added:** `app.mctest` (`MessageComposerClass`: UI of the control,
+typed header and content text, state by INIT/EXIT), `app.arabsrtest`
+(`ArabicSearchReplaceControlClass`: both fields right to left, font 0x1FCC,
+18 points, the plain controller stays left to right); amd64, djgpp, i686,
+arm64, armhf.
+
+**Breadbox apps built:** `snake` (test in `app.breadbox.snake`), `DirList`
+(target `dirlapp`, geode `dirls11`; `embed_dirls11` is its help file) and
+`FFind` (`FileSetCurrentPath(0,...)`, `FEP_cbData1` pointer-sized,
+`SearchThread(word)`).
+
+### 13dy addendum: more Breadbox applications (`Appl/Breadbox`, `geos_bb_app`)
+
+Built as they are, each with a smoke test (`app.<name>`: loaded, application
+object attached, quit; amd64, djgpp, i686, arm64, armhf): `geozip` (GeoZip
+on `minizip`, `dirlist`, `extui`; the zip round trip itself is
+`library.minizip`), `hmbase` (HomeBase; `-DGPC_ONLY` as its `local.mk`;
+`0xffff` for the byte `TextStyle` arguments is `0xff`), `hinv10`
+(`*fld1 == 0`), `sbarp` (Startbar, geode `sbar`; the module entries are
+called directly, `SB_CALL_OPTR`/`SB_CALL_ARG`, not through
+`ProcCallFixedOrMovable_pascal`).  `BreadboxApps.cmake` switches off
+`-Wunused-but-set-parameter`, `-Wdangling-pointer`, `-Wunused-variable` and
+`-Wcomment` for these sources (CInclude/zip.h had a nested comment, fixed).
+
+**GeoCon3** (`Appl/Breadbox/GeoCon3`, `app.geocon3`): builds without warnings
+(DOS names lower-cased under `build/lc`, `far` is `_far`, `_CS` is 0, the
+segment poke of `MyInitFileEnumStringSection` and `TokenListResult` for the
+64-bit `TokenListTokens` result are `GEOS_PORT32` conditionals, the static
+table of panels goes through `GOCR_RESOLVE` as Row4 does).  The load failure
+`CANNOT_RELOCATE` was not the kernel: `gpgeode` found the `@start MonikerArt...`
+resources only in .goh files beside the .goc files, so the resources of
+`art/buttons.goh` (the file is `ART/BUTTONS.GOH`) got no `GocResource` and the
+moniker list pointed at a resource without a block.  `FindCaseInsensitive`
+(Tools/gpres/gpscan.c) now matches every part of a name (`art/colorega.goh`).
+The earlier failure on arm64 and armhf (the quit asked "save changes?" and the
+app never ended) was a race of the generic test, not a port bug: the
+application object and its children are realized while
+`MSG_GEN_PROCESS_OPEN_APPLICATION` is still running, and GeoCon3 loads its
+guardians after `@callsuper()`; a quit in that window saw half-loaded
+guardians as changed.  (Which guardian came first varied from run to run, so
+it was not a width or sign bug.)  `apptest.goc` step 20 now makes a
+synchronous call into the application process before it sends the quit, so
+the quit follows the end of OPEN_APPLICATION.  This holds for every smoke
+test; amd64 and i686 run all 130 `app.*` tests green with it.
+
+**Not built, and why:**
+- `GPCBnkr`, `Bnkr30`: `bnkrdraw` (Library/TDraw) is not in the tree.
+- `Graphvwr`: `webplib` (Library/WebpLib, C plus asm) has no Port32 build.
+- `radio`: `radiolib` drives an FM chip over ISA ports.
+- `MacroR`: asm only (MACROENG, MACRODEM), no C to build.
+- `VConvert`: needs the library `meta` (Library/Breadbox/Meta, not a geode).
+- `bbxcd`: needs `cdaudio` (not built; a mock CD device first).
+- `NewsRead` builds without warnings but has no test: it needs `idialc`
+  (Library/IDialC, 1235 lines of asm: IDialControlClass, IDialTriggerClass,
+  moniker kerning, flashing timer, PPP hang-up, IACP launch of IDialup), not
+  ported yet.  `BbxBrow` (27k lines, plus `ASMTOOLS` asm) needs `idialc` and
+  `mailhub` too and was not started.
+
+
+### 13dy addendum 2: flllib, sitelist, ftpc, BbxChat, Webbox, NewsRead
+
+- `flllib` and `sitelist` (Library/Breadbox) are c-api libraries and use their
+  16-bit `.gp` as it is (as `ftplib`); no `*32.gp` was needed.  Both build
+  without warnings (one `child` initialised in `GenLocalFileList` where a
+  branch used it unset).
+- `ftpc` (Appl/Breadbox/ftpc, `app.ftpc`): builds with `geos_bb_app`
+  (`-DALLOW_SHOW_LOGGING` from local.mk).  It uses `GeodeGetOptrNS`, which was
+  declared in `resource.h` but had no Port32 body; `Library/Kernel/Geodes/geodesGetOptrNS.c` now has one (apart from `geodesC.c`, because `test_gocres.c` defines its own `GeodeResolveOptrAt`): a
+  relocated optr is returned as it is, an unrelocated one (static data) is
+  resolved with the resource handles of the calling process's geode.  The
+  smoke test starts and quits it; it does not talk to the `ftptest` server
+  (the client needs the UI to be driven for that).  `test_apps.c` now takes up
+  to nine extra geodes (`APP_E8`, `APP_E9`).
+- `BbxChat` (`app.bbxchat`, IRC client): `IsValidNick(char *)` (an array
+  parameter of 51 bytes was passed arrays of 16), no brace around a scalar
+  `ATTR_GEN_INTERACTION_GROUP_TYPE`, one pointer compared with `\0`.
+- `Webbox` (`bw97`, `app.webbox`): `\;`, `\|`, `\M`, `\-` in strings are the
+  plain character, `tCommon.h` is `#include`d (it was `@include`d, which
+  broke its line continuations), brace and signedness warnings.
+- `NewsRead` (Appl/Breadbox/NewsRead, builds, no test: see above).  Fixes:
+  `GrLoadGStringPtr` instead of the segment:offset `GST_PTR` call;
+  `sizeof(sender_name)` of a `char *` parameter was the pointer size (the
+  terminator was written at byte 3 or 7 instead of 31), now
+  `sizeof(NewsSenderName)`; `threadCount` was used unset when an article but
+  not the thread was discarded; pointers compared with `NullHandle`.

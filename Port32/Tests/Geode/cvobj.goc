@@ -23,7 +23,7 @@ typedef struct {
     word	CVS_attached;
     word	CVS_checks, CVS_fails, CVS_failLine;
     word	CVS_failLines[8];
-    word	CVS_info[8];		/* of the last step, to print */
+    word	CVS_info[12];		/* of the last step, to print */
 } CVState;
 
 CVState cvState;
@@ -41,6 +41,19 @@ CVState cvState;
 @endc
 @classdecl CVProcessClass, neverSaved;
 
+@class CVNavClass, ContentNavControlClass;
+@endc
+@classdecl CVNavClass, neverSaved;
+
+/* what the nav control said it enabled and disabled the last time */
+static byte navEnable, navDisable;
+
+@method CVNavClass, MSG_CNC_ENABLE_DISABLE_FEATURES_AND_TOOLS
+{
+    navEnable = enable;
+    navDisable = disable;
+}
+
 @class CVViewClass, ContentGenViewClass;
     @message dword MSG_CV_GET_FEATURES();
 @endc
@@ -56,17 +69,26 @@ CVState cvState;
     GI_visMoniker = "ConView Test";
     GI_comp = @CVPrimary;
     gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @CVPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, MGCNLT_ACTIVE_LIST) = @CVView, @CVNav;
 }
 @end AppResource;
 
 @start CVObjects;
 @object GenPrimaryClass CVPrimary = {
-    GI_comp = @CVView, @CVContext;
+    GI_comp = @CVView, @CVContext, @CVFind, @CVSend, @CVNav;
     HINT_SIZE_WINDOW_AS_DESIRED;
 }
 @object CVViewClass CVView = {
 }
 @object ContextControlClass CVContext = {
+}
+@object ContentFindControlClass CVFind = {
+}
+@object ContentSendControlClass CVSend = {
+    GCI_output = @CVView;
+}
+@object CVNavClass CVNav = {
+    GCI_output = @CVView;
 }
 @end CVObjects;
 
@@ -101,15 +123,20 @@ static word ToolFeatures(void)
     return r.GCSR_features;
 }
 
-static void Notify(MemHandle block)
+static void NotifyTo(optr controller, MemHandle block)
 {
     if (block)
 	MemIncRefCount(block);		/* one for the controller */
-    @call CVContext::MSG_META_NOTIFY_WITH_DATA_BLOCK(MANUFACTURER_ID_GEOWORKS,
+    @call controller::MSG_META_NOTIFY_WITH_DATA_BLOCK(MANUFACTURER_ID_GEOWORKS,
 						     GWNT_CONTENT_BOOK_CHANGE,
 						     block);
     if (block)
 	MemDecRefCount(block);
+}
+
+static void Notify(MemHandle block)
+{
+    NotifyTo(@CVContext, block);
 }
 
 static void Step1(word part)
@@ -143,6 +170,148 @@ static void Step1(word part)
     }
 }
 
+/* ---- 1b. FindControl ---- */
+
+static word FindTools(void)
+{
+    GenControlGetFeaturesReturn r;
+
+    @call CVFind::MSG_GEN_CONTROL_GET_TOOLBOX_FEATURES(&r);
+    return r.GCSR_features;
+}
+
+/* a book with the tools but no features */
+static MemHandle BookBlockNoFeatures(const char *name, BookFeatureFlags tools)
+{
+    MemHandle h = BookBlock(name, 0, tools);
+    NotifyContentBookChange *n = (NotifyContentBookChange *) MemLock(h);
+
+    n->NCBC_features = 0;
+    MemUnlock(h);
+    return h;
+}
+
+static optr SearchController(void)
+{
+    ContentFindControlInstance *c;
+    optr o;
+
+    ObjLockObjBlock(OptrToHandle(@CVFind));
+    c = (ContentFindControlInstance *) ObjDerefGen(@CVFind);
+    o = c->CFCI_searchController;
+    MemUnlock(OptrToHandle(@CVFind));
+    return o;
+}
+
+static void Step4(word part)
+{
+    switch (part) {
+    case 0:
+	cvState.CVS_info[1] = FindTools();
+	NotifyTo(@CVFind, BookBlock("Findable", 0, BFF_FIND));
+	break;
+    case 1:
+	cvState.CVS_info[2] = FindTools();
+	CVCHECK(FindTools() & CFCTF_FIND);
+	CVCHECK(SearchController() == NullOptr);
+	/* the Find trigger: the search controller is made */
+	@call CVFind::MSG_CFC_INITIATE_SEARCH_CONTROL();
+	break;
+    case 2:
+	cvState.CVS_info[3] = (SearchController() != NullOptr);
+	CVCHECK(SearchController() != NullOptr);
+	/* a book without Find: the tool and the controller go */
+	NotifyTo(@CVFind, BookBlockNoFeatures("Plain", BFF_BOOK_TITLE));
+	break;
+    case 3:
+	CVCHECK(!(FindTools() & CFCTF_FIND));
+	CVCHECK(SearchController() == NullOptr);
+	/* it can be made again */
+	@call CVFind::MSG_CFC_INITIATE_SEARCH_CONTROL();
+	break;
+    case 4:
+	CVCHECK(SearchController() != NullOptr);
+	NotifyTo(@CVFind, 0);
+	break;
+    case 5:
+	CVCHECK(!(FindTools() & CFCTF_FIND));
+	break;
+    }
+}
+
+/* ---- 1c. SendControl ---- */
+
+static word SendTools(void)
+{
+    GenControlGetFeaturesReturn r;
+
+    @call CVSend::MSG_GEN_CONTROL_GET_TOOLBOX_FEATURES(&r);
+    return r.GCSR_features;
+}
+
+/* what the send control has: 1 the dialog, 2 the print control; and the
+ * description of what it sends in the high byte */
+static word SendState(void)
+{
+    ContentSendControlInstance *c;
+    word r;
+
+    ObjLockObjBlock(OptrToHandle(@CVSend));
+    c = (ContentSendControlInstance *) ObjDerefGen(@CVSend);
+    r = (c->CSCI_sendDialog != NullOptr ? 1 : 0) |
+	(c->CSCI_printController != NullOptr ? 2 : 0) |
+	(c->CSCI_dialogDescription << 8);
+    MemUnlock(OptrToHandle(@CVSend));
+    return r;
+}
+
+static void SelectionNotify(Boolean selected)
+{
+    MemHandle h = MemAlloc(sizeof(NotifySelectStateChange),
+			   HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT | HAF_LOCK);
+    NotifySelectStateChange *n = (NotifySelectStateChange *) MemDeref(h);
+
+    n->NSSC_selectionType = SDT_TEXT;
+    n->NSSC_clipboardableSelection = selected ? TRUE : FALSE;
+    MemUnlock(h);
+    MemInitRefCount(h, 1);
+    MemIncRefCount(h);
+    @call CVSend::MSG_META_NOTIFY_WITH_DATA_BLOCK(MANUFACTURER_ID_GEOWORKS,
+						     GWNT_SELECT_STATE_CHANGE, h);
+    MemDecRefCount(h);
+}
+
+static void Step5(word part)
+{
+    switch (part) {
+    case 0:
+	NotifyTo(@CVSend, BookBlock("Sendable", 0, BFF_SEND));
+	break;
+    case 1:
+	cvState.CVS_info[1] = SendTools();
+	CVCHECK(SendTools() & CSCTF_SEND);
+	CVCHECK(SendState() == 0);
+	/* a selection of text: the dialog speaks of it */
+	SelectionNotify(TRUE);
+	break;
+    case 2:
+	cvState.CVS_info[2] = SendState();
+	CVCHECK(SendState() == (CSDDT_SELECTION << 8));
+	/* the Send tool: the dialog and the print control are made */
+	@call CVSend::MSG_CSC_INIT_SEND_DIALOG();
+	break;
+    case 3:
+	cvState.CVS_info[3] = SendState();
+	CVCHECK((SendState() & 3) == 3);
+	NotifyTo(@CVSend, BookBlockNoFeatures("Plain", BFF_BOOK_TITLE));
+	break;
+    case 4:
+	CVCHECK(!(SendTools() & CSCTF_SEND));
+	CVCHECK((SendState() & 3) == 0);
+	break;
+    }
+}
+
 /* ---- 2. the book files ---- */
 
 static void SetToken(VMFileHandle f, const char *token, const char *creator)
@@ -158,8 +327,11 @@ static void SetToken(VMFileHandle f, const char *token, const char *creator)
 
 /* a content file: its map item (a DB item) names the array of its
  * names: the page "TOC" in it if withToc */
-static void MakeContentFile(const char *name, Boolean withToc)
+static void MakeContentFile(const char *name, const char *page)
 {
+    static const byte txt[] = { 0x00, 0x80, 0x03, 0x00, 0x48, 0x69, 0x00 };
+    DBGroupAndItem ti;
+    byte *tp;
     VMFileHandle f = VMOpen((char *) name, VMAF_FORCE_READ_WRITE,
 			    VMO_CREATE_TRUNCATE, 0);
     DBGroupAndItem id;
@@ -172,18 +344,23 @@ static void MakeContentFile(const char *name, Boolean withToc)
     if (!f)
 	return;
     SetToken(f, "cntf", "cntf");
+    ti = DBAllocUngrouped(f, sizeof(txt));
+    tp = (byte *) DBLockUngrouped(f, ti);
+    memcpy(tp, txt, sizeof(txt));
+    DBDirty(tp);
+    DBUnlock(tp);
     names = VMAllocLMem(f, LMEM_TYPE_GENERAL, 0);
     VMLock(f, names, &mh);
     ch = NameArrayCreate(mh, sizeof(VisTextNameData), 0, 0);
     CVCHECK(ch == VM_ELEMENT_ARRAY_CHUNK);
-    if (withToc) {
+    if (page) {
 	VisTextNameData d;
 
 	memset(&d, 0, sizeof(d));
 	d.VTND_type = VTNT_CONTEXT;
 	d.VTND_file = VIS_TEXT_CURRENT_FILE_TOKEN;
-	d.VTND_helpText = DBCombineGroupAndItem(1, 1);
-	NameArrayAdd(ConstructOptr(mh, ch), "TOC", 0, 0, &d);
+	d.VTND_helpText = ti;
+	NameArrayAdd(ConstructOptr(mh, ch), page, 0, 0, &d);
     }
     VMDirty(mh);
     VMUnlock(mh);
@@ -232,7 +409,7 @@ static void MakeBookFile(const char *name, const char *first,
     h->BFH_count = 2;
     h->BFH_nameList = list;
     h->BFH_firstFile = 0;
-    strcpy(h->BFH_firstPage, "TOC");
+    strcpy(h->BFH_firstPage, strcmp(first, "cvpage2.cnt") ? "TOC" : "Start");
     strcpy(h->BFH_path, "cvbook");
     VMDirty(mh);
     VMUnlock(mh);
@@ -274,8 +451,8 @@ static void Step2(word part)
     case 0:
 	FilePushDir();
 	FileSetStandardPath(SP_DOCUMENT);
-	MakeContentFile("cvpage1.cnt", TRUE);
-	MakeContentFile("cvpage2.cnt", FALSE);
+	MakeContentFile("cvpage1.cnt", "TOC");
+	MakeContentFile("cvpage2.cnt", "Start");
 	MakeBookFile("cvbook1.bok", "cvpage1.cnt", "cvpage2.cnt",
 		     DEFAULT_VIEWER_FEATURES, DEFAULT_VIEWER_TOOLS | BFF_BOOK_TITLE);
 	MakeBookFile("cvbook2.bok", "cvpage2.cnt", "cvpage1.cnt",
@@ -324,6 +501,443 @@ static void Step2(word part)
     }
 }
 
+
+/* ---- 3. the text of the pages ---- */
+
+/* the name data of a page: the text and the neighbours */
+typedef struct GEOS_PACKED {
+    VisTextNameData d;
+    word next, prev, up, page;
+} PageData;
+
+/* a content file with two pages, "TOC" and "Two", of text only */
+/* a character attribute for the file's array (the default one of the text) */
+static VisTextCharAttr defCharAttr;
+static Boolean haveCharAttr;
+
+static void MakeTextFile(const char *name)
+{
+    static const byte toc[] = { 0x00, 0x80, 0x0b, 0x00,
+				'H','e','l','l','o',' ','b','o','o','k', 0 };
+    static const byte two[] = { 0x00, 0x80, 0x0c, 0x00,
+				'S','e','c','o','n','d',' ','p','a','g','e', 0 };
+    VMFileHandle f = VMOpen((char *) name, VMAF_FORCE_READ_WRITE,
+			    VMO_CREATE_TRUNCATE, 0);
+    DBGroupAndItem id, t1, t2;
+    ContentFileMapBlock *map;
+    VMBlockHandle names, charAttrs = 0;
+    MemHandle mh;
+    ChunkHandle ch;
+    PageData d;
+    byte *p;
+
+    CVCHECK(f != 0);
+    if (!f)
+	return;
+    SetToken(f, "cntf", "cntf");
+    t1 = DBAllocUngrouped(f, sizeof(toc));
+    p = (byte *) DBLockUngrouped(f, t1);
+    memcpy(p, toc, sizeof(toc));
+    DBDirty(p);
+    DBUnlock(p);
+    t2 = DBAllocUngrouped(f, sizeof(two));
+    p = (byte *) DBLockUngrouped(f, t2);
+    memcpy(p, two, sizeof(two));
+    DBDirty(p);
+    DBUnlock(p);
+    names = VMAllocLMem(f, LMEM_TYPE_GENERAL, 0);
+    VMLock(f, names, &mh);
+    ch = NameArrayCreate(mh, sizeof(PageData), 0, 0);
+    memset(&d, 0, sizeof(d));
+    d.d.VTND_type = VTNT_CONTEXT;
+    d.d.VTND_file = VIS_TEXT_CURRENT_FILE_TOKEN;
+    d.d.VTND_helpText = t1;
+    d.next = 1;
+    d.prev = 0xffff;
+    d.up = 0xffff;
+    d.page = 1;
+    NameArrayAdd(ConstructOptr(mh, ch), "TOC", 0, 0, &d);
+    d.d.VTND_helpText = t2;
+    d.next = 0xffff;
+    d.prev = 0;
+    d.page = 2;
+    NameArrayAdd(ConstructOptr(mh, ch), "Two", 0, 0, &d);
+    VMDirty(mh);
+    VMUnlock(mh);
+    if (haveCharAttr) {
+	/* the arrays of a file of Studio: the viewer's text takes its
+	 * names from the file only with those of the characters */
+	charAttrs = VMAllocLMem(f, LMEM_TYPE_GENERAL, 0);
+	VMLock(f, charAttrs, &mh);
+	ch = ElementArrayCreate(mh, sizeof(VisTextCharAttr), 0, 0);
+	ElementArrayAddElement(ConstructOptr(mh, ch), &defCharAttr, 0, NULL);
+	VMDirty(mh);
+	VMUnlock(mh);
+    }
+    id = DBAllocUngrouped(f, sizeof(ContentFileMapBlock));
+    map = (ContentFileMapBlock *) DBLockUngrouped(f, id);
+    memset(map, 0, sizeof(*map));
+    map->CFMB_protocolMajor = CONTENT_FILE_PROTO_MAJOR;
+    map->CFMB_protocolMinor = CONTENT_FILE_PROTO_MINOR;
+    map->CFMB_flags = HFF_CREATED_BY_STUDIO;
+    map->CFMB_names = names;
+    map->CFMB_charAttrs = charAttrs;
+    DBDirty(map);
+    DBUnlock(map);
+    DBSetMapUngrouped(f, id);
+    VMClose(f, FALSE);
+}
+
+static word TextSize(void)
+{
+    optr text;
+    char buf[40];
+
+    if (@call CVView::MSG_CGV_GET_TEXT_OD(&text))
+	return 0xffff;
+    buf[0] = 0;
+    (void) @call text::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    cvState.CVS_info[6] = (word) strlen(buf);
+    return (word) strlen(buf) | (buf[0] == 'H' ? 0x100 : buf[0] == 'S' ? 0x200 : 0);
+}
+
+/* a search of the view for a string */
+static void SearchFor(const char *str)
+{
+    MemHandle h = MemAlloc(sizeof(SearchReplaceStruct) + 64,
+			   HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT | HAF_LOCK);
+    SearchReplaceStruct *srs = (SearchReplaceStruct *) MemDeref(h);
+
+    srs->searchSize = strlen(str) + 1;
+    srs->replaceSize = 1;
+    srs->params = 0;
+    srs->replyObject = @CVView;
+    srs->replyMsg = MSG_META_DUMMY;
+    strcpy((char *) (srs + 1), str);
+    MemUnlock(h);
+    @call CVView::MSG_SEARCH(h);
+}
+
+static word linkX, linkY;
+
+static void Step3(word part)
+{
+    static ContentTextRequest req;
+    word r;
+
+    switch (part) {
+    case 0:
+	FilePushDir();
+	FileSetStandardPath(SP_DOCUMENT);
+	{
+	    optr text;
+	    VisTextCharAttrDiffs diffs;
+
+	    haveCharAttr = FALSE;
+	    if (!@call CVView::MSG_CGV_GET_TEXT_OD(&text)) {
+		(void) @call text::MSG_VIS_TEXT_GET_CHAR_ATTR(0, &diffs, &defCharAttr,
+						       TEXT_ADDRESS_PAST_END, 0);
+		haveCharAttr = TRUE;
+	    }
+	}
+	MakeTextFile("cvtext.cnt");
+	MakeBookFile("cvbook3.bok", "cvtext.cnt", "cvtext.cnt",
+		     DEFAULT_VIEWER_FEATURES, DEFAULT_VIEWER_TOOLS);
+	FilePopDir();
+	SetRequest(&req, "cvbook3.bok");
+	r = @call CVView::MSG_CGV_LOAD_BOOK_LOW(&req);
+	CVCHECK(r == LFE_NO_ERROR);
+	strcpy(req.CTR_filename, "cvtext.cnt");
+	strcpy(req.CTR_context, "TOC");
+	req.CTR_flags = CTRF_NEED_CONTEXT;
+	r = @call CVView::MSG_CGV_DISPLAY_TEXT(&req);
+	cvState.CVS_info[1] = r;
+	CVCHECK(r == FALSE);
+	break;
+    case 1:
+	cvState.CVS_info[2] = TextSize();
+	CVCHECK(TextSize() == (0x100 | 10));
+	/* a link to the second page */
+	strcpy(req.CTR_filename, "cvtext.cnt");
+	strcpy(req.CTR_context, "Two");
+	@call CVView::MSG_CGV_FOLLOW_LINK_LOW(&req);
+	break;
+    case 2:
+	cvState.CVS_info[3] = TextSize();
+	CVCHECK(TextSize() == (0x200 | 11));
+	/* the whole page copied to the clipboard */
+	{
+	    optr text;
+
+	    (void) @call CVView::MSG_CGV_GET_TEXT_OD(&text);
+	    @call text::MSG_VIS_TEXT_SELECT_ALL();
+	    @call CVView::MSG_CGV_CLIPBOARD_SEND();
+	}
+	break;
+    case 3:
+	{
+	    ClipboardQueryArgs q;
+
+	    ClipboardQueryItem(TIF_NORMAL, &q);
+	    cvState.CVS_info[4] = q.CQA_numFormats;
+	    CVCHECK(q.CQA_numFormats >= 1);
+	}
+	/* back to the first page, and a search for "page": it is on the
+	 * second */
+	strcpy(req.CTR_filename, "cvtext.cnt");
+	strcpy(req.CTR_context, "TOC");
+	req.CTR_flags = CTRF_NEED_CONTEXT;
+	(void) @call CVView::MSG_CGV_DISPLAY_TEXT(&req);
+	break;
+    case 4:
+	cvState.CVS_info[4] = TextSize();
+	CVCHECK(TextSize() == (0x100 | 10));
+	SearchFor("page");
+	break;
+    case 5:
+	cvState.CVS_info[5] = TextSize();
+	CVCHECK(TextSize() == (0x200 | 11));
+	/* a new search for something that is not there: the search control
+	 * is told (no box: no match before), the search is over */
+	@call CVView::MSG_ABORT_ACTIVE_SEARCH();
+	SearchFor("zzz");
+	break;
+    case 6:
+	{
+	    char buf[8];
+	    word r = @call CVView::MSG_META_GET_VAR_DATA(CONTENT_SEARCH_DATA,
+							 4, buf);
+
+	    cvState.CVS_info[6] = r;
+	    CVCHECK(r == 0xffff);
+	}
+	/* the first page again, its first word a link to the second */
+	strcpy(req.CTR_filename, "cvtext.cnt");
+	strcpy(req.CTR_context, "TOC");
+	req.CTR_flags = CTRF_NEED_CONTEXT;
+	(void) @call CVView::MSG_CGV_DISPLAY_TEXT(&req);
+	break;
+    case 7:
+	{
+	    optr text;
+	    VisTextConvertOffsetParams cp;
+
+	    CVCHECK(TextSize() == (0x100 | 10));
+	    (void) @call CVView::MSG_CGV_GET_TEXT_OD(&text);
+	    /* the link's clicks go to the view */
+	    ObjBlockSetOutput(OptrToHandle(text), @CVView);
+	    @call text::MSG_VIS_TEXT_SET_HYPERLINK(VTCF_TOKEN, VIS_TEXT_CURRENT_FILE_TOKEN,
+						  1, 5, 0);
+	    memset(&cp, 0, sizeof(cp));
+	    cp.VTCOP_offset = 0;
+	    @call text::MSG_VIS_TEXT_CONVERT_OFFSET_TO_COORDINATE(&cp);
+	    linkX = (word) cp.VTCOP_xPos + 30;
+	    linkY = (word) cp.VTCOP_yPos + 3;
+	    cvState.CVS_info[7] = linkX;
+	}
+	break;
+    case 8:
+	{
+	    optr text;
+	    MouseReturnParams mrp;
+	    LargeMouseData lmd;
+
+	    (void) @call CVView::MSG_CGV_GET_TEXT_OD(&text);
+	    /* the pointer over the link is the link's, elsewhere not */
+	    memset(&mrp, 0, sizeof(mrp));
+	    @call text::MSG_META_PTR(&mrp, linkX, linkY, 0);
+	    cvState.CVS_info[12] = mrp.flags;
+	    CVCHECK((mrp.flags & MRF_SET_POINTER_IMAGE) != 0);
+	    memset(&mrp, 0, sizeof(mrp));
+	    @call text::MSG_META_PTR(&mrp, 2000, 2000, 0);
+	    CVCHECK((mrp.flags & MRF_SET_POINTER_IMAGE) == 0);
+	    /* press and release on the link follow it */
+	    memset(&mrp, 0, sizeof(mrp));
+	    @call text::MSG_META_START_SELECT(&mrp, linkX, linkY, 0);
+	    memset(&lmd, 0, sizeof(lmd));
+	    lmd.LMD_location.PDF_x.DWF_int = linkX;
+	    lmd.LMD_location.PDF_y.DWF_int = linkY;
+	    memset(&mrp, 0, sizeof(mrp));
+	    @call text::MSG_META_LARGE_END_SELECT(&mrp, &lmd);
+	}
+	break;
+    case 9:
+	{
+	    optr text;
+
+	    cvState.CVS_info[9] = TextSize();
+	    CVCHECK(TextSize() == (0x200 | 11));
+	    (void) @call CVView::MSG_CGV_GET_TEXT_OD(&text);
+	    @call text::MSG_CT_TOGGLE_INVERT_AND_INVERT();
+	    @call text::MSG_CT_TOGGLE_INVERT_AND_INVERT();
+	}
+	FilePushDir();
+	FileSetStandardPath(SP_DOCUMENT);
+	FileDelete("cvtext.cnt");
+	FileDelete("cvbook3.bok");
+	FilePopDir();
+	break;
+    }
+}
+
+/* ---- 4. NavControl ---- */
+
+/* the history of the nav control: the entries high, the go back index low */
+static word NavState(void)
+{
+    ContentNavControlInstance *c;
+    word r = 0xffff;
+
+    ObjLockObjBlock(OptrToHandle(@CVNav));
+    c = (ContentNavControlInstance *) ObjDerefGen(@CVNav);
+    if (c->CNCI_historyList) {
+	MemHandle h = c->CNCI_historyList;
+	word back = c->CNCI_gobackIndex;
+	word count;
+
+	MemLock(h);
+	count = ChunkArrayGetCount(ConstructOptr(h, sizeof(LMemBlockHeader)));
+	MemUnlock(h);
+	r = (count << 8) | (back & 0xff);
+    } else
+	r = c->CNCI_gobackIndex & 0xff;
+    MemUnlock(OptrToHandle(@CVNav));
+    return r;
+}
+
+static MemHandle NavHistoryBlock(void)
+{
+    ContentNavControlInstance *c;
+    MemHandle h;
+
+    ObjLockObjBlock(OptrToHandle(@CVNav));
+    c = (ContentNavControlInstance *) ObjDerefGen(@CVNav);
+    h = c->CNCI_historyBlock;
+    MemUnlock(OptrToHandle(@CVNav));
+    return h;
+}
+
+static MemHandle navState;
+
+static void Step6(word part)
+{
+    static ContentTextRequest req;
+    word r;
+
+    switch (part) {
+    case 0:
+	FilePushDir();
+	FileSetStandardPath(SP_DOCUMENT);
+	MakeTextFile("cvtxt4.cnt");
+	MakeBookFile("cvbook4.bok", "cvtxt4.cnt", "cvtxt4.cnt",
+		     DEFAULT_VIEWER_FEATURES, DEFAULT_VIEWER_TOOLS);
+	FilePopDir();
+	SetRequest(&req, "cvbook4.bok");
+	r = @call CVView::MSG_CGV_LOAD_BOOK_LOW(&req);
+	CVCHECK(r == LFE_NO_ERROR);
+	break;
+    case 1:
+	/* the first page is the first entry; no page before, one after,
+	 * nothing to go back to */
+	cvState.CVS_info[1] = NavState();
+	cvState.CVS_info[2] = navEnable | (navDisable << 8);
+	CVCHECK(NavState() == 0x0100);
+	CVCHECK((navDisable & CNCFAT_PREV) && !(navEnable & CNCFAT_PREV));
+	CVCHECK(navEnable & CNCFAT_NEXT);
+	CVCHECK(navDisable & CNCFAT_BACK);
+	@call CVNav::MSG_CNC_NEXT_PAGE();
+	break;
+    case 2:
+	cvState.CVS_info[4] = NavState();
+	CVCHECK(TextSize() == (0x200 | 11));
+	CVCHECK(NavState() == 0x0201);
+	CVCHECK(navEnable & CNCFAT_PREV);
+	CVCHECK(navEnable & CNCFAT_BACK);
+	/* back: the first page again, the history stays */
+	@call CVNav::MSG_CNC_GO_BACK();
+	break;
+    case 3:
+	cvState.CVS_info[5] = NavState();
+	CVCHECK(TextSize() == (0x100 | 10));
+	CVCHECK(NavState() == 0x0200);
+	CVCHECK(navDisable & CNCFAT_BACK);
+	/* a page turned from here drops the entry after: it is the new one */
+	@call CVNav::MSG_CNC_NEXT_PAGE();
+	break;
+    case 4:
+	cvState.CVS_info[6] = NavState();
+	CVCHECK(TextSize() == (0x200 | 11));
+	CVCHECK(NavState() == 0x0201);
+	@call CVNav::MSG_CNC_GOTO_TOC();
+	break;
+    case 5:
+	cvState.CVS_info[7] = NavState();
+	CVCHECK(TextSize() == (0x100 | 10));
+	CVCHECK(NavState() == 0x0302);
+	/* the second entry (the list has the latest first) revisited: the
+	 * entry after it is dropped */
+	{
+	    MemHandle hb = NavHistoryBlock();
+	    word n;
+
+	    CVCHECK(hb != 0);
+	    if (hb) {
+		optr app = GeodeGetAppObject(cvState.CVS_process), dialog, list;
+		word kids = @call app::MSG_GEN_COUNT_CHILDREN();
+
+		{
+		    word k;
+
+		    dialog = NullOptr;
+		    for (k = 0; k < kids; k++) {
+			optr c = @call app::MSG_GEN_FIND_CHILD_AT_POSITION(k);
+
+			if (OptrToHandle(c) == hb)
+			    dialog = c;
+		    }
+		    cvState.CVS_info[10] = kids;
+		    CVCHECK(dialog != NullOptr);
+		    if (dialog == NullOptr)
+			break;
+		}
+		list = @call dialog::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+
+		n = @call list::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS();
+		cvState.CVS_info[8] = n;
+		CVCHECK(n == 3);
+		@call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(1, FALSE);
+		@call CVNav::MSG_CNC_GOTO_HISTORY();
+	    }
+	}
+	break;
+    case 6:
+	cvState.CVS_info[9] = NavState();
+	CVCHECK(TextSize() == (0x200 | 11));
+	CVCHECK(NavState() == 0x0201);
+	/* the history for the state of the app, and a copy of it for the
+	 * app that comes back */
+	navState = @call CVNav::MSG_CNC_GET_STATE_BLOCK();
+	CVCHECK(navState != 0);
+	@call CVNav::MSG_META_ATTACH_OBJECT(0, 0, navState);
+	break;
+    case 7:
+	cvState.CVS_info[10] = NavState();
+	CVCHECK(NavState() == 0x0201);
+	CVCHECK(NavHistoryBlock() != 0);
+	if (navState)
+	    MemFree(navState);
+	/* a new book: no history */
+	@call CVNav::MSG_CNC_FREE_HISTORY_LIST();
+	CVCHECK(NavState() == 0x00ff);
+	FilePushDir();
+	FileSetStandardPath(SP_DOCUMENT);
+	FileDelete("cvtxt4.cnt");
+	FileDelete("cvbook4.bok");
+	FilePopDir();
+	break;
+    }
+}
+
 void CVStep(word step)
 {
     cvState.CVS_info[0] = step;
@@ -331,4 +945,12 @@ void CVStep(word step)
 	Step1(step - 10);
     else if (step >= 20 && step < 30)
 	Step2(step - 20);
+    else if (step >= 30 && step < 40)
+	Step3(step - 30);
+    else if (step >= 40 && step < 50)
+	Step4(step - 40);
+    else if (step >= 50 && step < 60)
+	Step5(step - 50);
+    else if (step >= 60 && step < 70)
+	Step6(step - 60);
 }

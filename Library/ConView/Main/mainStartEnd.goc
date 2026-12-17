@@ -1,0 +1,232 @@
+/***********************************************************************
+ * mainStartEnd.goc -- after mainStartEnd.asm: the viewer comes up and
+ * goes away.  On attach it makes its content (a copy of the template:
+ * the document and its text), the book selector, joins the GCN list of
+ * search changes and loads the book it was started with (or restores
+ * the one it was showing); detaching undoes that.  The content
+ * document learns of a new size of the view.  Port32/ABI.md 13dx.
+ ***********************************************************************/
+@include "conviewInt.goh"
+@include "mainUI.goh"
+@include <alb.goh>
+
+#define CGV(v)	((ContentGenViewInstance *) ObjDerefGen(v))
+
+/***********************************************************************
+ *		MUAddOrRemoveGCNList
+ ***********************************************************************
+ * SYNOPSIS:	Add the object to the application's GCN list of the
+ *		type or take it off.
+ ***********************************************************************/
+void
+MUAddOrRemoveGCNList(Boolean add, word listType, optr obj)
+{
+    optr app = GeodeGetAppObject(0);
+
+    if (!app)
+	return;
+    if (add)
+	(void) @call app::MSG_META_GCN_LIST_ADD(obj, listType,
+					 MANUFACTURER_ID_GEOWORKS);
+    else
+	(void) @call app::MSG_META_GCN_LIST_REMOVE(obj, listType,
+					    MANUFACTURER_ID_GEOWORKS);
+}
+
+/***********************************************************************
+ *		MSG_META_DETACH
+ ***********************************************************************
+ * SYNOPSIS:	Off the search list, the text's runs and file gone, the
+ *		content (the document with the text) and the book
+ *		selector destroyed; then the superclass.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_META_DETACH
+{
+    optr content;
+    MemHandle selector;
+
+    MUAddOrRemoveGCNList(FALSE, GAGCNLT_APP_TARGET_NOTIFY_SEARCH_SPELL_CHANGE,
+			 oself);
+    @call oself::MSG_ABORT_ACTIVE_SEARCH();
+    MFSetFileCloseOld(oself, 0, FALSE);
+    /* the content is read before it is taken off the view */
+    content = pself->GVI_content;
+    @call oself::MSG_GEN_VIEW_SET_CONTENT(NullOptr);
+    selector = CGV(oself)->CGVI_fileSelector;
+    CGV(oself)->CGVI_fileSelector = 0;
+    if (content) {
+	optr doc = ConstructOptr(OptrToHandle(content),
+				 OptrToChunk(@ContentDocTemplate));
+
+	@send, forceQueue doc::MSG_VIS_REMOVE(VUM_DELAYED_VIA_APP_QUEUE);
+	@send, forceQueue doc::MSG_META_BLOCK_FREE();
+    }
+    if (selector) {
+	optr dialog = ConstructOptr(selector, OptrToChunk(@BookFileDialog));
+
+	@send dialog::MSG_GEN_DESTROY_AND_FREE_BLOCK();
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		LoadBookFromALB
+ ***********************************************************************
+ * SYNOPSIS:	The book (name, path and disk) the application was
+ *		started with, from its launch block; it is loaded and an
+ *		error reported.  TRUE if there was no book or an error.
+ ***********************************************************************/
+static Boolean
+LoadBookFromALB(optr view, MemHandle launchBlock)
+{
+    ContentTextRequest request;
+    AppLaunchBlock *alb;
+    word r;
+
+    memset(&request, 0, sizeof(request));
+    alb = (AppLaunchBlock *) MemLock(launchBlock);
+    if (!alb->ALB_dataFile[0]) {
+	MemUnlock(launchBlock);
+	return TRUE;
+    }
+    strcpy(request.CTR_bookname, alb->ALB_dataFile);
+    strcpy(request.CTR_pathname, alb->ALB_path);
+    request.CTR_diskhandle = (DiskHandle) alb->ALB_diskHandle;
+    MemUnlock(launchBlock);
+    request.CTR_flags = CTRF_NEED_CONTEXT;
+    r = @call view::MSG_CGV_LOAD_BOOK_LOW(&request);
+    if (!(r & LFR_FAILED))
+	return FALSE;
+    if ((r & ~LFR_FAILED) != LFE_NO_ERROR)
+	ReportLoadFileError(view, (LoadFileError) (r & ~LFR_FAILED), &request);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		LoadBookFromState
+ ***********************************************************************
+ * SYNOPSIS:	The book the viewer showed (its vardata): the controllers
+ *		are told, then its file and page are shown again; with no
+ *		page the book is loaded as if it had just been opened.
+ *		TRUE if there is no book or it could not be loaded.
+ ***********************************************************************/
+static Boolean
+LoadBookFromState(optr view)
+{
+    ContentTextRequest request;
+    word r;
+
+    memset(&request, 0, sizeof(request));
+    if (!ContentGetStringVardata(view, CONTENT_BOOKNAME, request.CTR_bookname))
+	return TRUE;
+    request.CTR_flags = CTRF_RESTORE_FROM_STATE;
+    ContentSendBookNotification(view, &request);
+    if (ContentGetStringVardata(view, CONTENT_FILENAME, request.CTR_filename) &&
+	ContentGetStringVardata(view, CONTENT_LINK, request.CTR_context)) {
+	/* the content files' path and disk are still in the vardata, and
+	 * MSG_CGV_DISPLAY_TEXT looks for them there; it reports its own
+	 * errors */
+	return @call view::MSG_CGV_DISPLAY_TEXT(&request);
+    }
+    request.CTR_pathname[0] = 0;
+    request.CTR_diskhandle = SP_DOCUMENT;
+    r = @call view::MSG_CGV_LOAD_BOOK_LOW(&request);
+    if (!(r & LFR_FAILED))
+	return FALSE;
+    if ((r & ~LFR_FAILED) != LFE_NO_ERROR)
+	ReportLoadFileError(view, (LoadFileError) (r & ~LFR_FAILED), &request);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		MSG_META_ATTACH
+ ***********************************************************************
+ * SYNOPSIS:	Make the content and the file selector, join the GCN
+ *		list of search changes (to be told to end a search) and
+ *		set the objects' output to the view; then the book: the
+ *		one of the launch block, the one of the state, or the
+ *		user is asked.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_META_ATTACH_OBJECT
+{
+    @callsuper();
+    MUAddOrRemoveGCNList(TRUE, GAGCNLT_APP_TARGET_NOTIFY_SEARCH_SPELL_CHANGE,
+			 oself);
+    @call oself::MSG_META_SET_OBJ_BLOCK_OUTPUT(oself);
+    @call oself::MSG_CGV_CREATE_TREE();
+    @call oself::MSG_CGV_CREATE_FILE_SELECTOR();
+    if (flags & (AAF_RESTORING_FROM_STATE | AAF_STATE_FILE_PASSED)) {
+	if (LoadBookFromState(oself))
+	    @call oself::MSG_CGV_INIT_FILE_SELECTOR();
+	return;
+    }
+    if (!(flags & AAF_DATA_FILE_PASSED) ||
+	LoadBookFromALB(oself, appLaunchBlock))
+	@call oself::MSG_CGV_INIT_FILE_SELECTOR();
+}
+
+/***********************************************************************
+ *		MSG_CGV_CREATE_TREE
+ ***********************************************************************
+ * SYNOPSIS:	A copy of the content template is the view's content; its
+ *		output is the view, and the text gets the target and
+ *		the focus (otherwise a click on a link scrolls back to
+ *		the top and the arrow keys are lost).  The first update
+ *		of the scrollbars is ignored: the content hears of the
+ *		view's size right before the first page is loaded.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_CREATE_TREE
+{
+    MemHandle block;
+    optr doc, text;
+
+    (void) pself;
+    @call oself::MSG_CGV_IGNORE_UPDATE_SCROLLBARS();
+    block = ObjDuplicateResource(OptrToHandle(@ContentDocTemplate), 0, -1);
+    doc = ConstructOptr(block, OptrToChunk(@ContentDocTemplate));
+    text = ConstructOptr(block, OptrToChunk(@ContentTextTemplate));
+    @call oself::MSG_GEN_VIEW_SET_CONTENT(doc);
+    @send doc::MSG_META_SET_OBJ_BLOCK_OUTPUT(oself);
+    @send text::MSG_META_GRAB_TARGET_EXCL();
+    @send text::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/***********************************************************************
+ *		MSG_CGV_CREATE_FILE_SELECTOR
+ ***********************************************************************
+ * SYNOPSIS:	A copy of the book selector template whose output is the
+ *		view; the view remembers its block and the dialog is a
+ *		child of the view's parent (so that it can come up) and
+ *		usable.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_CREATE_FILE_SELECTOR
+{
+    MemHandle block;
+    optr dialog;
+
+    (void) pself;
+    block = ObjDuplicateResource(OptrToHandle(@BookFileDialog), 0, -1);
+    dialog = ConstructOptr(block, OptrToChunk(@BookFileDialog));
+    @send dialog::MSG_META_SET_OBJ_BLOCK_OUTPUT(oself);
+    CGV(oself)->CGVI_fileSelector = block;
+    @call @genParent::MSG_GEN_ADD_CHILD(dialog, CCO_LAST);
+    @send dialog::MSG_GEN_SET_USABLE(VUM_NOW);
+}
+
+/***********************************************************************
+ *		MSG_META_CONTENT_VIEW_SIZE_CHANGED
+ ***********************************************************************
+ * SYNOPSIS:	The content document is as large as the text, which is
+ *		asked to tell the view to update its scrollbars.  (The
+ *		asm looked for another size change on the queue and
+ *		then did nothing: the ignore count it would have
+ *		raised was commented out.)
+ ***********************************************************************/
+@extern method ContentDocClass, MSG_META_CONTENT_VIEW_SIZE_CHANGED
+{
+    optr text = ConstructOptr(OptrToHandle(oself),
+			      OptrToChunk(@ContentTextTemplate));
+
+    @callsuper();
+    @call text::MSG_CT_TELL_VIEW_UPDATE_SCROLLBARS();
+}

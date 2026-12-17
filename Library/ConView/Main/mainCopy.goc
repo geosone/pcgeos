@@ -1,0 +1,262 @@
+/***********************************************************************
+ * mainCopy.goc -- after mainCopy.asm: quick-copy only for a book with
+ * the Send feature, copying the selection to the clipboard, and
+ * printing: the document's name, and the text drawn page by page into
+ * the print controller's gstate (the selection, if there is one, in a
+ * temporary text of its own).  Port32/ABI.md 13dx.
+ ***********************************************************************/
+@include "conviewInt.goh"
+@include <spool.goh>
+
+#define CGV(v)	((ContentGenViewInstance *) ObjDerefGen(v))
+
+/***********************************************************************
+ *		MSG_META_START_MOVE_COPY
+ ***********************************************************************
+ * SYNOPSIS:	Quick-copy only if the book has the Send feature.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_META_START_MOVE_COPY
+{
+    if (!(pself->CGVI_bookFeatures & BFF_SEND)) {
+	retVal->flags = MRF_PROCESSED;
+	retVal->ptrImage = NullOptr;
+	return;
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_CGV_CLIPBOARD_SEND
+ ***********************************************************************
+ * SYNOPSIS:	Copy the selected text to the clipboard.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_CLIPBOARD_SEND
+{
+    optr text = ContentGetText(oself, 0);
+
+    (void) pself;
+    if (text)
+	@send text::MSG_META_CLIPBOARD_COPY();
+}
+
+/***********************************************************************
+ *		MSG_PRINT_GET_DOC_NAME
+ ***********************************************************************
+ * SYNOPSIS:	The name of the document to be printed: the file.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_PRINT_GET_DOC_NAME
+{
+    char *name = (char *) ObjVarFindData(oself, CONTENT_FILENAME);
+    char buf[FILE_LONGNAME_BUFFER_SIZE];
+
+    (void) pself;
+    if (!name)
+	return;
+    strncpy(buf, name, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = 0;
+    @call printCtrlOD::MSG_PRINT_CONTROL_SET_DOC_NAME(buf);
+}
+
+/***********************************************************************
+ *		MSG_PRINT_START_PRINTING
+ ***********************************************************************
+ * SYNOPSIS:	The text prints itself (the view is in the UI thread, the
+ *		text in the process thread: a call would deadlock).
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_PRINT_START_PRINTING
+{
+    optr text = ContentGetText(oself, 0);
+
+    (void) pself;
+    if (text)
+	@send text::MSG_CT_PRINT_START_PRINTING(printCtrlOD, gstate);
+}
+
+/***********************************************************************
+ *		MSG_CT_PRINT_START_PRINTING
+ ***********************************************************************
+ * SYNOPSIS:	Print the whole text, or the selection: that is copied
+ *		(through a transfer item in the clipboard file) into a
+ *		temporary text of the same width, which prints itself
+ *		and is destroyed.
+ ***********************************************************************/
+@extern method ContentTextClass, MSG_CT_PRINT_START_PRINTING
+{
+    VisTextRange range;
+    VMFileHandle clip;
+    VMBlockHandle xfer;
+    optr temp;
+    word width;
+    VisInstance *vi;
+    SizeAsDWord size;
+
+    (void) pself;
+    @call oself::MSG_VIS_TEXT_GET_SELECTION_RANGE(&range);
+    if (range.VTR_start == range.VTR_end) {
+	@call oself::MSG_CT_PRINT_CONTENT_TEXT(printControl, gstate);
+	return;
+    }
+    clip = ClipboardGetClipboardFile();
+    xfer = @call oself::MSG_VIS_TEXT_CREATE_TRANSFER_FORMAT(0, clip, 0,
+							    range.VTR_end,
+							    range.VTR_start);
+    size = @call oself::MSG_VIS_GET_SIZE();
+    width = DWORD_WIDTH(size);
+    temp = ConstructOptr(OptrToHandle(oself),
+	ObjInstantiate(OptrToHandle(oself), (ClassStruct *) &ContentTextClass));
+    @call temp::MSG_VIS_TEXT_SET_VM_FILE(clip);
+    @call temp::MSG_VIS_TEXT_CREATE_STORAGE(
+		VTSF_MULTIPLE_CHAR_ATTRS | VTSF_MULTIPLE_PARA_ATTRS |
+		VTSF_GRAPHICS | VTSF_TYPES, 0);
+    /* its geometry is valid: it is sized by hand below */
+    vi = (VisInstance *) ObjDerefVis(temp);
+    vi->VI_optFlags &= ~VOF_GEOMETRY_INVALID;
+    @call temp::MSG_VIS_TEXT_REPLACE_WITH_TEXT_TRANSFER_FORMAT(xfer, clip, 0,
+							       0, 0);
+    VMFree(clip, xfer);
+    /* the width after the text is in it: that sets the height too */
+    MCChangeTextWidth(temp, width);
+    @call temp::MSG_CT_PRINT_CONTENT_TEXT(printControl, gstate);
+    @call temp::MSG_VIS_DESTROY(VUM_NOW);
+}
+
+/***********************************************************************
+ *		ChangeTextWidth
+ ***********************************************************************
+ * SYNOPSIS:	The text is this wide and as high as that makes it;
+ *		returns the new height.
+ ***********************************************************************/
+word
+MCChangeTextWidth(optr text, word width)
+{
+    word height = @call text::MSG_VIS_TEXT_CALC_HEIGHT(width, 0);
+
+    @call text::MSG_VIS_SET_SIZE(width, height);
+    @call text::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+    return height;
+}
+
+/* the print loop's variables (the asm's inherited stack frame) */
+typedef struct {
+    GStateHandle	PS_gstate;
+    optr		PS_control;
+    word		PS_width, PS_height;	/* printable size */
+    word		PS_top, PS_bottom;	/* of the page being printed */
+    word		PS_textHeight;
+    word		PS_oldWidth;
+    Boolean		PS_resized;
+    PCMarginParams	PS_margins;
+} PrintState;
+
+/* the height of a line (the ceiling of it) */
+static word
+GetLineHeight(optr text, dword line)
+{
+    VisTextGetLineInfoParameters params;
+    VisTextGetLineInfoReturnValues rv;
+    LineInfo info;
+
+    params.VTGLIP_buffer = &info;
+    params.VTGLIP_bsize = sizeof(info);
+    params.VTGLIP_line = line;
+    (void) @call text::MSG_VIS_TEXT_GET_LINE_INFO(&rv, &params);
+    return info.LI_hgt.WBF_int + (info.LI_hgt.WBF_frac ? 1 : 0);
+}
+
+/* Set the bottom of the page: a line that the bottom would cut is
+ * printed on the next page, unless it is higher than a page */
+static void
+CheckClippingTextAndSetPrintAreaBottom(optr text, PrintState *s)
+{
+    PointDWFixed pt;
+    dword pos, line;
+    word lineHeight;
+    sdword top;
+
+    s->PS_bottom = s->PS_top + s->PS_height;
+    memset(&pt, 0, sizeof(pt));
+    pt.PDF_y.DWF_int = s->PS_bottom;
+    pos = @call text::MSG_VIS_TEXT_GET_TEXT_POSITION_FROM_COORD(&pt);
+    top = pt.PDF_y.DWF_int;		/* the top of the line */
+    line = @call text::MSG_VIS_TEXT_GET_LINE_FROM_OFFSET(pos);
+    lineHeight = GetLineHeight(text, line);
+    if (lineHeight > s->PS_height)
+	return;
+    if ((sdword) lineHeight + top <= (sdword) s->PS_bottom)
+	return;
+    if (top > (sdword) s->PS_bottom)
+	return;
+    s->PS_bottom = (word) top;
+}
+
+/* the page margins and printable size; the text is as wide as that if
+ * it was wider */
+static void
+SetPageMarginsAndSize(optr text, PrintState *s)
+{
+    PaperDimensions paper;
+    PCMarginParams m;
+    SizeAsDWord size;
+    word width, height;
+
+    @call s->PS_control::MSG_PRINT_CONTROL_GET_PAPER_SIZE(&paper);
+    @call s->PS_control::MSG_PRINT_CONTROL_SET_DOC_SIZE(paper.PD_widthLow,
+							(word) paper.PD_height);
+    s->PS_width = paper.PD_widthLow;
+    s->PS_height = (word) paper.PD_height;
+    @call s->PS_control::MSG_PRINT_CONTROL_GET_PRINTER_MARGINS(&m, TRUE);
+    s->PS_margins = m;
+    s->PS_height -= m.PCMP_top + m.PCMP_bottom;
+    s->PS_width -= m.PCMP_left + m.PCMP_right;
+    size = @call text::MSG_VIS_GET_SIZE();
+    width = DWORD_WIDTH(size);
+    height = DWORD_HEIGHT(size);
+    s->PS_resized = FALSE;
+    s->PS_textHeight = height;
+    if (width <= s->PS_width)
+	return;
+    s->PS_resized = TRUE;
+    s->PS_oldWidth = width;
+    s->PS_textHeight = MCChangeTextWidth(text, s->PS_width);
+}
+
+/***********************************************************************
+ *		MSG_CT_PRINT_CONTENT_TEXT
+ ***********************************************************************
+ * SYNOPSIS:	Draw the text page by page: clipped to the page and
+ *		translated to it, then a form feed; the page range and
+ *		the end of the job go to the print controller.
+ ***********************************************************************/
+@extern method ContentTextClass, MSG_CT_PRINT_CONTENT_TEXT
+{
+    PrintState s;
+    word pages = 0;
+
+    (void) pself;
+    s.PS_gstate = gstate;
+    s.PS_control = printControl;
+    SetPageMarginsAndSize(oself, &s);
+    s.PS_bottom = (word) -1;
+    for (;;) {
+	s.PS_top = s.PS_bottom + 1;
+	CheckClippingTextAndSetPrintAreaBottom(oself, &s);
+	GrSaveState(gstate);
+	/* clipped to the page, before any translation */
+	GrSetClipRect(gstate, PCT_REPLACE, s.PS_margins.PCMP_left,
+		      s.PS_margins.PCMP_top,
+		      s.PS_margins.PCMP_left + s.PS_width,
+		      s.PS_bottom - s.PS_top + s.PS_margins.PCMP_top);
+	GrApplyTranslationDWord(gstate, s.PS_margins.PCMP_left,
+			(sdword) s.PS_margins.PCMP_top - (sdword) s.PS_top);
+	@call oself::MSG_VIS_DRAW(DF_PRINT, gstate);
+	GrRestoreState(gstate);
+	GrNewPage(gstate, PEC_FORM_FEED);
+	if (s.PS_bottom >= s.PS_textHeight)
+	    break;
+	pages++;
+    }
+    @call printControl::MSG_PRINT_CONTROL_SET_TOTAL_PAGE_RANGE(0, pages);
+    @call printControl::MSG_PRINT_CONTROL_PRINTING_COMPLETED();
+    if (s.PS_resized)
+	MCChangeTextWidth(oself, s.PS_oldWidth);
+}

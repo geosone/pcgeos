@@ -706,7 +706,7 @@ endif()
 # application
 geos_test_program(test_conview
                   EMBED ui motif hostvid vidmem styles text ruler color
-                        ansic math conview cvobj berkeley
+                        ansic math compress spool conview cvobj berkeley
                   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
                            ${GEOS_TESTS_SRC}/Geode)
 geos_add_test(library.conview test_conview DISPLAY)

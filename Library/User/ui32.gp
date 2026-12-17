@@ -288,6 +288,7 @@ export UserStoreDocFileName
 export UserGetRecentDocFileName
 export UserCreateIconTextMoniker
 export UserEncryptPassword
+export UserConfirmFieldChange
 # the floating keyboard (genAppMisc.goc, genAppCommonIACP.goc)
 export GenAppCloseKeyboard
 export UserGetFloatingKbdEnabledStatus

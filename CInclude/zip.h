@@ -154,7 +154,7 @@ typedef struct {
 typedef struct
 {
     FileDateAndTime fDaT;	/* date in Geos default format, 4 Bytes */
-/*unused:    uLong       flag;		/* general purpose bit flag  2 bytes */
+/*unused:    uLong       flag;		-- general purpose bit flag  2 bytes */
     uLong       internal_fa;    /* internal file attributes        2 bytes */
     uLong       external_fa;    /* external file attributes        4 bytes */
 } zip_fileinfo;

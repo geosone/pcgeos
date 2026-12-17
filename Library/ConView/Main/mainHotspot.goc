@@ -1,0 +1,811 @@
+/***********************************************************************
+ * mainHotspot.goc -- after mainHotspot.asm: the mouse in a content text:
+ * hyperlinks (a text run with a link name, a graphic of the text with
+ * hot spots) are found under the pointer, the pointer is the link's,
+ * the press selects the link (a graphic's hot spot is flashed), the
+ * release over the same link follows it (MSG_CGV_FOLLOW_LINK to the
+ * block's output).  Hot spots are variable graphics (VTVT_HOTSPOT) that
+ * follow the embedded graphic (VTGT_GSTRING) they are on, their data a
+ * GR_ESCAPE element of a graphics string (GenHotSpotDataStruct, for a
+ * spline the array of its points after it).
+ * Port32/ABI.md 13dx: the text library has
+ * MSG_VIS_TEXT_CONVERT_OFFSET_TO_COORDINATE, so the asm's way round it
+ * (calling TSL_ConvertOffsetToCoordinate) is gone; the check whether a
+ * link is already being followed (messages waiting on the text's own
+ * queue, the asm's MF_CUSTOM) is ObjQueueHasMessage.
+ ***********************************************************************/
+@include "conviewInt.goh"
+@include <hotspot.goh>
+#include <stdlib.h>
+#include <string.h>
+
+#define NO_TOKEN	((word) -1)
+#define TEXT_LINK_POS	((sword) 0x8000)	/* the "graphic" of a text link */
+#define FLASH_TICKS	3
+
+/* a spline point of the hot spot's array (contentConstant.def) */
+typedef struct GEOS_PACKED {
+    PointWBFixed	SPS_point;
+    byte		SPS_unused;
+} SplinePointStruct;
+
+/* what is under the pointer */
+typedef struct {
+    word	LAP_context;	/* link name token (-1: no link) */
+    word	LAP_file;
+    dword	LAP_pos;	/* text position (of the graphic char) */
+    sword	LAP_left;	/* of the graphic (0x8000: not a graphic) */
+    sword	LAP_top;
+} LinkAtPos;
+
+/***********************************************************************
+ *		The text's graphics
+ ***********************************************************************/
+static void
+GetGraphicElement(optr text, dword pos, VisTextGraphic *g)
+{
+    @call text::MSG_VIS_TEXT_GET_GRAPHIC_AT_POSITION(g, pos);
+}
+
+typedef struct {
+    dword	FG_pos;
+    Boolean	FG_found;
+} FindGraphicEnum;
+
+static Boolean _pascal
+FindGraphicRunCallback(void *element, void *enumData)
+{
+    FindGraphicEnum *e = (FindGraphicEnum *) enumData;
+    TextRunArrayElement *run = (TextRunArrayElement *) element;
+    dword pos;
+
+    if (run->TRAE_token == NO_TOKEN)
+	return FALSE;
+    pos = ((dword) (byte) run->TRAE_position.WAAH_high << 16) |
+	  (word) run->TRAE_position.WAAH_low;
+    if (pos != e->FG_pos)
+	return FALSE;
+    e->FG_found = TRUE;
+    return TRUE;
+}
+
+/* a graphic run begins at pos: TRUE (and the graphic if g) */
+static Boolean
+GetGraphicIfThereIsOne(optr text, dword pos, VisTextGraphic *g)
+{
+    ContentTextInstance *t = (ContentTextInstance *) ObjDerefVis(text);
+    word *runsChunk;
+    optr runs;
+    FindGraphicEnum e;
+
+    if (!t->VTI_vmFile)
+	return FALSE;
+    runsChunk = (word *) ObjVarFindData(text, ATTR_VIS_TEXT_GRAPHIC_RUNS);
+    if (!runsChunk)
+	return FALSE;
+    runs = ConstructOptr(OptrToHandle(text), *runsChunk);
+    e.FG_pos = pos;
+    e.FG_found = FALSE;
+    ChunkArrayEnum(runs, &e, FindGraphicRunCallback);
+    if (!e.FG_found)
+	return FALSE;
+    if (g)
+	GetGraphicElement(text, pos, g);
+    return TRUE;
+}
+
+/* the hotspot's graphic is a variable graphic of this type */
+static Boolean
+IsHotspotGraphic(const VisTextGraphic *g)
+{
+    return g->VTG_type == VTGT_VARIABLE &&
+	   g->VTG_data.VTGD_variable.VTGV_type == VTVT_HOTSPOT;
+}
+
+/***********************************************************************
+ *		GetHotspotInstanceData
+ ***********************************************************************
+ * SYNOPSIS:	The hot spot's data of the escape element of its graphics
+ *		string (without the element's 5 bytes of header): a block
+ *		the caller frees (NULL on error).
+ ***********************************************************************/
+static GenHotSpotDataStruct *
+GetHotspotInstanceData(optr text, dword vmChain)
+{
+    ContentTextInstance *t = (ContentTextInstance *) ObjDerefVis(text);
+    GStateHandle gs;
+    word size = 0;
+    byte *buf, *data;
+    GenHotSpotDataStruct *hs;
+
+    gs = GrLoadGString(t->VTI_vmFile, GST_VMEM, (word) (vmChain >> 16));
+    if (GrGetGStringElement(NullHandle, gs, 0, NULL, &size) != GR_ESCAPE) {
+	GrDestroyGString(gs, NullHandle, GSKT_LEAVE_DATA);
+	return NULL;
+    }
+    buf = (byte *) malloc(size);
+    if (!buf) {
+	GrDestroyGString(gs, NullHandle, GSKT_LEAVE_DATA);
+	return NULL;
+    }
+    GrGetGStringElement(NullHandle, gs, size, buf, &size);
+    GrDestroyGString(gs, NullHandle, GSKT_LEAVE_DATA);
+    /* (aligned, without the escape's opcode, code and size) */
+    data = buf;
+    memmove(data, buf + 5, size - 5);
+    hs = (GenHotSpotDataStruct *) data;
+    return hs;
+}
+
+/***********************************************************************
+ *		GetHotspotUpperleftCorner
+ ***********************************************************************
+ * SYNOPSIS:	If the graphic at pos is a hot spot: TRUE, its graphic
+ *		chain, and its upper left corner (that of the graphic
+ *		the rectangle's left, top plus the hot spot's offset)
+ *		in right, bottom of the rectangle.
+ ***********************************************************************/
+/* the hot spot's offset from its graphic (two sword of the private data) */
+static void
+HotspotOffset(const VisTextGraphic *g, sword *x, sword *y)
+{
+    sword v[2];
+
+    memcpy(v, g->VTG_data.VTGD_variable.VTGV_privateData, sizeof(v));
+    *x = v[0];
+    *y = v[1];
+}
+
+static Boolean
+GetHotspotUpperleftCorner(optr text, dword pos, RectDWord *rd, dword *chain)
+{
+    VisTextGraphic g;
+    sword ox, oy;
+
+    GetGraphicElement(text, pos, &g);
+    if (!IsHotspotGraphic(&g))
+	return FALSE;
+    HotspotOffset(&g, &ox, &oy);
+    rd->RD_right = (dword) (word) ox + rd->RD_left;
+    rd->RD_bottom = (dword) (word) oy + rd->RD_top;
+    *chain = g.VTG_vmChain;
+    return TRUE;
+}
+
+/***********************************************************************
+ *		MouseClickWithinSpline
+ ***********************************************************************
+ * SYNOPSIS:	Is the point in the polygon the spline's points make,
+ *		moved to the hot spot's corner?
+ ***********************************************************************/
+static Point *
+SplinePoints(GenHotSpotDataStruct *hs, sword dx, sword dy, word *count)
+{
+    ChunkArrayHeader *h = (ChunkArrayHeader *) (hs + 1);
+    byte *p = (byte *) h + h->CAH_offset;
+    Point *pts = (Point *) malloc((h->CAH_count + 1) * sizeof(Point));
+    word i;
+
+    *count = 0;
+    if (!pts)
+	return NULL;
+    for (i = 0; i < h->CAH_count; i++, p += h->CAH_elementSize) {
+	SplinePointStruct *s = (SplinePointStruct *) p;
+
+	pts[i].P_x = s->SPS_point.PWBF_x.WBF_int + dx;
+	pts[i].P_y = s->SPS_point.PWBF_y.WBF_int + dy;
+    }
+    *count = h->CAH_count;
+    return pts;
+}
+
+static Boolean
+MouseClickWithinSpline(optr text, GenHotSpotDataStruct *hs, const RectDWord *rd,
+		       word x, word y)
+{
+    GStateHandle gs = @call text::MSG_VIS_VUP_CREATE_GSTATE();
+    Point *pts;
+    word n;
+    Boolean in;
+
+    pts = SplinePoints(hs, (sword) rd->RD_right, (sword) rd->RD_bottom, &n);
+    if (!pts) {
+	GrDestroyState(gs);
+	return FALSE;
+    }
+    GrBeginPath(gs, PCT_REPLACE);
+    GrDrawPolyline(gs, pts, n);
+    GrEndPath(gs);
+    free(pts);
+    in = GrTestPointInPath(gs, x, y, ODD_EVEN);
+    GrDestroyState(gs);
+    return in;
+}
+
+/***********************************************************************
+ *		MouseClickWithinHotspot, GetHotspotAtMouseClick
+ ***********************************************************************
+ * SYNOPSIS:	Is the mouse in the hot spot at pos of a graphic whose
+ *		corner is rd (left, top)?  (the hot spot's corner is put
+ *		in right, bottom)
+ ***********************************************************************/
+static Boolean
+MouseClickWithinHotspot(optr text, dword chain, const RectDWord *rd,
+			word x, word y)
+{
+    GenHotSpotDataStruct *hs;
+    dword width, height;
+    Boolean in = FALSE;
+
+    if ((dword) x < (dword) rd->RD_right || (dword) y < (dword) rd->RD_bottom)
+	return FALSE;
+    hs = GetHotspotInstanceData(text, chain);
+    if (!hs)
+	return FALSE;
+    width = (word) hs->GHSDS_parentWidth.WWF_int;
+    height = (word) hs->GHSDS_parentHeight.WWF_int;
+    if ((sdword) y <= (sdword) (height + rd->RD_bottom) &&
+	(sdword) x <= (sdword) (width + rd->RD_right)) {
+	in = TRUE;
+	if (hs->GHSDS_type == HST_SPLINE)
+	    in = MouseClickWithinSpline(text, hs, rd, x, y);
+    }
+    free(hs);
+    return in;
+}
+
+static Boolean
+GetHotspotAtMouseClick(optr text, dword pos, RectDWord *rd, word x, word y)
+{
+    dword chain;
+
+    if (!GetHotspotUpperleftCorner(text, pos, rd, &chain))
+	return FALSE;
+    return MouseClickWithinHotspot(text, chain, rd, x, y);
+}
+
+/***********************************************************************
+ *		CTGetTextPosFromCoord
+ ***********************************************************************
+ * SYNOPSIS:	The character nearest to the point; TRUE if it is
+ *		outside the text (the position is that after the last
+ *		character, or 0 with no text).
+ ***********************************************************************/
+static Boolean
+CTGetTextPosFromCoord(optr text, word x, word y, dword *pos)
+{
+    dword size = @call text::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    PointDWFixed coord;
+
+    if (!size) {
+	*pos = 0;
+	return TRUE;
+    }
+    memset(&coord, 0, sizeof(coord));
+    coord.PDF_x.DWF_int = x;
+    coord.PDF_y.DWF_int = y;
+    *pos = @call text::MSG_VIS_TEXT_GET_TEXT_POSITION_FROM_COORD(&coord);
+    return *pos == size;
+}
+
+/***********************************************************************
+ *		WithinGraphicBound, GetGraphicAtMouseClick
+ ***********************************************************************
+ * SYNOPSIS:	The embedded graphic under the point (it or the one
+ *		before or after the nearest character), its position
+ *		and its upper left corner.
+ ***********************************************************************/
+static Boolean
+WithinGraphicBound(optr text, dword pos, word x, RectDWord *corner)
+{
+    VisTextGraphic g;
+    VisTextConvertOffsetParams params;
+
+    if (!GetGraphicIfThereIsOne(text, pos, &g))
+	return FALSE;
+    if (g.VTG_type != VTGT_GSTRING)
+	return FALSE;
+    memset(&params, 0, sizeof(params));
+    params.VTCOP_offset = pos;
+    @call text::MSG_VIS_TEXT_CONVERT_OFFSET_TO_COORDINATE(&params);
+    if (params.VTCOP_xPos > (sdword) x ||
+	(sdword) x > params.VTCOP_xPos + (sdword) g.VTG_size.XYS_width)
+	return FALSE;
+    corner->RD_left = params.VTCOP_xPos;
+    corner->RD_top = params.VTCOP_yPos;
+    return TRUE;
+}
+
+static Boolean
+GetGraphicAtMouseClick(optr text, word x, word y, dword *pos, RectDWord *corner)
+{
+    Boolean outside = CTGetTextPosFromCoord(text, x, y, pos);
+
+    (void) y;
+    if (outside && *pos == 0)
+	return FALSE;
+    if (WithinGraphicBound(text, *pos, x, corner))
+	return TRUE;
+    (*pos)--;
+    if (WithinGraphicBound(text, *pos, x, corner))
+	return TRUE;
+    *pos += 2;
+    return WithinGraphicBound(text, *pos, x, corner);
+}
+
+/***********************************************************************
+ *		HotspotHitDetect
+ ***********************************************************************
+ * SYNOPSIS:	Is the point in a hot spot (the last created of
+ *		overlapping ones counts)?  Its graphic char position and
+ *		the graphic's corner.
+ ***********************************************************************/
+static Boolean
+HotspotHitDetect(optr text, word x, word y, dword *pos, sword *left, sword *top)
+{
+    RectDWord corner;
+    VisTextGraphic g;
+    sword count = -1;
+
+    memset(&corner, 0, sizeof(corner));
+    if (!GetGraphicAtMouseClick(text, x, y, pos, &corner))
+	return FALSE;
+    /* past the hot spots after the graphic */
+    do {
+	(*pos)++;
+	count++;
+    } while (GetGraphicIfThereIsOne(text, *pos, &g) && IsHotspotGraphic(&g));
+    for (; count > 0; count--) {
+	(*pos)--;
+	if (GetHotspotAtMouseClick(text, *pos, &corner, x, y)) {
+	    *left = (sword) corner.RD_left;
+	    *top = (sword) corner.RD_top;
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		CTGetLinkForPos
+ ***********************************************************************
+ * SYNOPSIS:	The link (name, file) of the range of text.
+ ***********************************************************************/
+static void
+GetLinkForPos(optr text, dword start, dword end, word *name, word *file)
+{
+    VisTextType type;
+    VisTextTypeDiffs diffs = 0;
+
+    memset(&type, 0, sizeof(type));
+    (void) @call text::MSG_VIS_TEXT_GET_TYPE(0, &diffs, &type, end, start);
+    *name = type.VTT_hyperlinkName;
+    *file = type.VTT_hyperlinkFile;
+}
+
+/***********************************************************************
+ *		CTGetLinkAtMousePos
+ ***********************************************************************
+ * SYNOPSIS:	The link under the point: a hot spot, else the link of
+ *		the text at the nearest character.
+ ***********************************************************************/
+static void
+GetLinkAtMousePos(optr text, word x, word y, LinkAtPos *r)
+{
+    dword pos = 0, end;
+    sword left = TEXT_LINK_POS, top = TEXT_LINK_POS;
+    Boolean hotspot;
+
+    r->LAP_file = 0;
+    hotspot = HotspotHitDetect(text, x, y, &pos, &left, &top);
+    if (!hotspot) {
+	Boolean outside = CTGetTextPosFromCoord(text, x, y, &pos);
+
+	left = top = TEXT_LINK_POS;
+	if (outside && pos == 0) {
+	    r->LAP_context = NO_TOKEN;
+	    r->LAP_pos = pos;
+	    r->LAP_left = left;
+	    r->LAP_top = top;
+	    return;
+	}
+    }
+    end = pos + (hotspot ? 1 : 0);
+    GetLinkForPos(text, pos, end, &r->LAP_context, &r->LAP_file);
+    r->LAP_pos = pos;
+    r->LAP_left = left;
+    r->LAP_top = top;
+}
+
+/***********************************************************************
+ *		CTGetLinkBounds, CTSelectRunAtPosition
+ ***********************************************************************
+ * SYNOPSIS:	The hyperlink run at pos; select it (the run before the
+ *		position if that is not a link).  Returns the start of
+ *		the first run looked at.
+ ***********************************************************************/
+static void
+GetLinkBounds(optr text, dword pos, VisTextRange *range)
+{
+    @call text::MSG_VIS_TEXT_GET_RUN_BOUNDS(range, OFFSET_FOR_TYPE_RUNS, pos);
+}
+
+static dword
+SelectRunAtPosition(optr text, dword pos)
+{
+    VisTextRange range;
+    dword start;
+    word name, file;
+
+    GetLinkBounds(text, pos, &range);
+    start = range.VTR_start;
+    GetLinkForPos(text, range.VTR_start, range.VTR_end, &name, &file);
+    if (name == NO_TOKEN)
+	GetLinkBounds(text, range.VTR_start - 1, &range);
+    @call text::MSG_VIS_TEXT_SELECT_RANGE(range.VTR_end, range.VTR_start);
+    return start;
+}
+
+/***********************************************************************
+ *		CTFeedbackForSelectingLink
+ ***********************************************************************
+ * SYNOPSIS:	The press on a link shows it: a text link is selected
+ *		for a moment, a hot spot is inverted for a moment.
+ ***********************************************************************/
+static void
+FeedbackForSelectingLink(optr text, dword pos, sword left, sword top)
+{
+    RectDWord rd;
+    dword chain, start;
+    GenHotSpotDataStruct *hs;
+    GStateHandle gs;
+    sword l, t;
+
+    if (left == TEXT_LINK_POS && top == TEXT_LINK_POS) {
+	TimerSleep(FLASH_TICKS);
+	start = SelectRunAtPosition(text, pos);
+	TimerSleep(FLASH_TICKS);
+	@call text::MSG_VIS_TEXT_SELECT_RANGE(start, start);
+	return;
+    }
+    memset(&rd, 0, sizeof(rd));
+    rd.RD_left = (word) left;
+    rd.RD_top = (word) top;
+    if (!GetHotspotUpperleftCorner(text, pos, &rd, &chain))
+	return;
+    hs = GetHotspotInstanceData(text, chain);
+    if (!hs)
+	return;
+    gs = @call text::MSG_VIS_VUP_CREATE_GSTATE();
+    GrSetMixMode(gs, MM_INVERT);
+    l = (sword) rd.RD_right;
+    t = (sword) rd.RD_bottom;
+    if (hs->GHSDS_type == HST_SPLINE) {
+	word n;
+	Point *pts = SplinePoints(hs, l, t, &n);
+
+	if (pts) {
+	    GrFillPolygon(gs, ODD_EVEN, pts, n);
+	    TimerSleep(FLASH_TICKS);
+	    GrFillPolygon(gs, ODD_EVEN, pts, n);
+	    free(pts);
+	}
+    } else {
+	sword r = l + hs->GHSDS_parentWidth.WWF_int;
+	sword b = t + hs->GHSDS_parentHeight.WWF_int;
+
+	GrFillRect(gs, l, t, r, b);
+	TimerSleep(FLASH_TICKS);
+	GrFillRect(gs, l, t, r, b);
+    }
+    GrDestroyState(gs);
+    free(hs);
+}
+
+/***********************************************************************
+ *		CheckAlreadyFollowingHyperlink
+ ***********************************************************************
+ * SYNOPSIS:	A page is being loaded (the messages of loading are
+ *		waiting on the text's queue): a second press and release
+ *		must not follow the link again.
+ ***********************************************************************/
+static Boolean
+CheckAlreadyFollowingHyperlink(optr text)
+{
+    Message loading[4];
+
+    loading[0] = MSG_CT_FREE_STORAGE_AND_FILE;
+    loading[1] = MSG_CT_LOAD_FROM_DB_ITEM_FORMAT_AND_FREE_BLOCK;
+    loading[2] = MSG_CT_LOAD_FROM_DB_ITEM_AND_UPDATE_SCROLLBARS;
+    loading[3] = MSG_CT_TELL_VIEW_UPDATE_SCROLLBARS;
+    return ObjQueueHasMessage(text, loading, 4);
+}
+
+/***********************************************************************
+ *		EndSelectFollowLink
+ ***********************************************************************
+ * SYNOPSIS:	The release: follow the link the press selected (the
+ *		vardata); TRUE if it was followed.
+ ***********************************************************************/
+/* where the queued pointer event puts what it returns (nobody waits) */
+static MouseReturnParams unwanted;
+
+static Boolean
+EndSelectFollowLink(optr text)
+{
+    ContentTextLinkSelection *s;
+    ContentTextLinkSelection sel;
+    Boolean followed = FALSE;
+
+    if (!CheckAlreadyFollowingHyperlink(text) &&
+	(s = (ContentTextLinkSelection *)
+		ObjVarFindData(text, TEMP_CONTENT_TEXT_LINK_SELECTION)) !=
+	NULL) {
+	sel = *s;
+	if (sel.CTLS_graphicTopLeft.P_y == TEXT_LINK_POS)
+	    @call text::MSG_VIS_TEXT_SELECT_RANGE(sel.CTLS_selectStart,
+						  sel.CTLS_selectStart);
+	FeedbackForSelectingLink(text, sel.CTLS_selectStart,
+				 sel.CTLS_graphicTopLeft.P_x,
+				 sel.CTLS_graphicTopLeft.P_y);
+	{
+	    optr out = ObjBlockGetOutput(OptrToHandle(text));
+
+	    @send out::MSG_CGV_FOLLOW_LINK(sel.CTLS_contextToken,
+					   sel.CTLS_fileToken);
+	}
+	followed = TRUE;
+    }
+    ObjVarDeleteData(text, TEMP_CONTENT_TEXT_LINK_SELECTION);
+    return followed;
+}
+
+/***********************************************************************
+ *		GrabOrReleaseMouse
+ ***********************************************************************
+ * SYNOPSIS:	A text that can not be selected does not grab the mouse
+ *		itself, so it does it to get the release.
+ ***********************************************************************/
+static Boolean
+IsSelectable(optr text)
+{
+    return (@call text::MSG_VIS_TEXT_GET_STATE()) & VTS_SELECTABLE;
+}
+
+/***********************************************************************
+ *		MSG_VIS_DRAW
+ ***********************************************************************/
+@extern method ContentTextClass, MSG_VIS_DRAW
+{
+    (void) pself;
+    /* a book is being deleted: the text library may loop */
+    if (ObjVarFindData(oself, TEMP_CONTENT_TEXT_NO_DRAW))
+	return;
+    if (!(dword) @call oself::MSG_VIS_TEXT_GET_TEXT_SIZE())
+	return;
+    @callsuper();
+    if (drawFlags & DF_PRINT)
+	return;
+    if (ObjVarFindData(oself, TEMP_CONTENT_TEXT_INVERT_HOTSPOTS))
+	@call oself::MSG_CT_INVERT_HOTSPOTS(gstate);
+}
+
+/***********************************************************************
+ *		MSG_CT_INVERT_HOTSPOTS
+ ***********************************************************************
+ * SYNOPSIS:	Invert the area of every hot spot into the gstate.  The
+ *		graphics come in text order, so the offset of the last
+ *		embedded graphic is known for the hot spots after it.
+ ***********************************************************************/
+typedef struct {
+    optr			IH_text;
+    GStateHandle		IH_gstate;
+    VisTextConvertOffsetParams	IH_params;
+} InvertHotspotsEnum;
+
+static Boolean _pascal
+InvertHotspotsCallback(void *element, void *enumData)
+{
+    InvertHotspotsEnum *e = (InvertHotspotsEnum *) enumData;
+    TextRunArrayElement *run = (TextRunArrayElement *) element;
+    VisTextGraphic g;
+    dword pos;
+    GenHotSpotDataStruct *hs;
+    sword ox, oy, l, t;
+
+    if (run->TRAE_token == NO_TOKEN)
+	return FALSE;
+    pos = ((dword) (byte) run->TRAE_position.WAAH_high << 16) |
+	  (word) run->TRAE_position.WAAH_low;
+    GetGraphicElement(e->IH_text, pos, &g);
+    if (g.VTG_type != VTGT_VARIABLE) {
+	/* an embedded graphic: where it is, for the hot spots after it */
+	e->IH_params.VTCOP_offset = pos;
+	@call e->IH_text::MSG_VIS_TEXT_CONVERT_OFFSET_TO_COORDINATE(
+							    &e->IH_params);
+	return FALSE;
+    }
+    if (g.VTG_data.VTGD_variable.VTGV_type != VTVT_HOTSPOT)
+	return FALSE;
+    hs = GetHotspotInstanceData(e->IH_text, g.VTG_vmChain);
+    if (!hs)
+	return FALSE;
+    HotspotOffset(&g, &ox, &oy);
+    l = ox + (sword) e->IH_params.VTCOP_xPos;
+    t = oy + (sword) e->IH_params.VTCOP_yPos;
+    if (hs->GHSDS_type == HST_SPLINE) {
+	word n;
+	Point *pts = SplinePoints(hs, l, t, &n);
+
+	if (pts) {
+	    GrFillPolygon(e->IH_gstate, ODD_EVEN, pts, n);
+	    free(pts);
+	}
+    } else
+	GrFillRect(e->IH_gstate, l, t, l + hs->GHSDS_parentWidth.WWF_int,
+		   t + hs->GHSDS_parentHeight.WWF_int);
+    free(hs);
+    return FALSE;
+}
+
+@extern method ContentTextClass, MSG_CT_INVERT_HOTSPOTS
+{
+    word *runsChunk;
+    InvertHotspotsEnum e;
+
+    (void) pself;
+    runsChunk = (word *) ObjVarFindData(oself, ATTR_VIS_TEXT_GRAPHIC_RUNS);
+    if (!runsChunk)
+	return;
+    GrSaveState(gstate);
+    GrSetMixMode(gstate, MM_INVERT);
+    e.IH_text = oself;
+    e.IH_gstate = gstate;
+    memset(&e.IH_params, 0, sizeof(e.IH_params));
+    ChunkArrayEnum(ConstructOptr(OptrToHandle(oself), *runsChunk), &e,
+		   InvertHotspotsCallback);
+    GrRestoreState(gstate);
+}
+
+/***********************************************************************
+ *		MSG_CT_TOGGLE_INVERT_AND_INVERT
+ ***********************************************************************
+ * SYNOPSIS:	Flip whether the hot spots are shown inverted, and draw
+ *		them (again) now.
+ ***********************************************************************/
+@extern method ContentTextClass, MSG_CT_TOGGLE_INVERT_AND_INVERT
+{
+    GStateHandle gs;
+
+    (void) pself;
+    if (ObjVarFindData(oself, TEMP_CONTENT_TEXT_INVERT_HOTSPOTS))
+	ObjVarDeleteData(oself, TEMP_CONTENT_TEXT_INVERT_HOTSPOTS);
+    else
+	ObjVarAddData(oself, TEMP_CONTENT_TEXT_INVERT_HOTSPOTS, 0);
+    gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    @call oself::MSG_CT_INVERT_HOTSPOTS(gs);
+    GrDestroyState(gs);
+}
+
+/***********************************************************************
+ *		MSG_META_START_SELECT
+ ***********************************************************************
+ * SYNOPSIS:	The press over a link remembers it (vardata) and, for a
+ *		text link, selects it so that it shows.
+ ***********************************************************************/
+@extern method ContentTextClass, MSG_META_START_SELECT
+{
+    LinkAtPos l;
+    ContentTextLinkSelection *s;
+
+    (void) pself;
+    @callsuper();
+    /* not selectable: grab the mouse for the release */
+    if (!IsSelectable(oself))
+	@call oself::MSG_VIS_GRAB_LARGE_MOUSE();
+    GetLinkAtMousePos(oself, (word) xPosition, (word) yPosition, &l);
+    if (l.LAP_context != NO_TOKEN) {
+	s = (ContentTextLinkSelection *)
+	    ObjVarAddData(oself, TEMP_CONTENT_TEXT_LINK_SELECTION,
+			  sizeof(ContentTextLinkSelection));
+	s->CTLS_contextToken = l.LAP_context;
+	s->CTLS_fileToken = l.LAP_file;
+	s->CTLS_selectStart = l.LAP_pos;
+	s->CTLS_graphicTopLeft.P_x = l.LAP_left;
+	s->CTLS_graphicTopLeft.P_y = l.LAP_top;
+	if (l.LAP_left == TEXT_LINK_POS && l.LAP_top == TEXT_LINK_POS)
+	    (void) SelectRunAtPosition(oself, l.LAP_pos);
+    }
+    retVal->flags = MRF_PROCESSED;
+    retVal->ptrImage = NullOptr;
+}
+
+/***********************************************************************
+ *		MSG_META_LARGE_END_SELECT
+ ***********************************************************************
+ * SYNOPSIS:	The release follows the link; as the page changes, the
+ *		pointer is asked again (a PTR event from where it is).
+ ***********************************************************************/
+@extern method ContentTextClass, MSG_META_LARGE_END_SELECT
+{
+    (void) pself;
+    if (EndSelectFollowLink(oself))
+	@send, forceQueue oself::MSG_META_PTR(
+				&unwanted,
+				(sword) (word) largeMouseDataStruct->
+						    LMD_location.PDF_x.DWF_int,
+				(sword) (word) largeMouseDataStruct->
+						    LMD_location.PDF_y.DWF_int,
+				0);
+    if (!IsSelectable(oself))
+	@call oself::MSG_VIS_RELEASE_MOUSE();
+    @callsuper();
+    retVal->flags |= MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		MSG_META_PTR
+ ***********************************************************************
+ * SYNOPSIS:	The pointer over a link is the view's link pointer.
+ ***********************************************************************/
+@extern method ContentTextClass, MSG_META_PTR
+{
+    LinkAtPos l;
+    PointerImage pi;
+    optr view;
+
+    (void) pself;
+    (void) inputState;
+    GetLinkAtMousePos(oself, (word) xPosition, (word) yPosition, &l);
+    view = MUCallView(oself);
+    memset(&pi, 0, sizeof(pi));
+    @call view::MSG_CGV_GET_POINTER_IMAGE(&pi, l.LAP_context);
+    retVal->flags = pi.PI_mouseFlags | MRF_PROCESSED;
+    retVal->ptrImage = pi.PI_pointerImage;
+}
+
+/***********************************************************************
+ *		MSG_META_LARGE_PTR
+ ***********************************************************************
+ * SYNOPSIS:	A drag selection that leaves the link it started on
+ *		goes on as a plain selection from the start of the link
+ *		to the pointer.
+ ***********************************************************************/
+@extern method ContentTextClass, MSG_META_LARGE_PTR
+{
+    ContentTextInstance *t = (ContentTextInstance *) ObjDerefVis(oself);
+    word x = (word) largeMouseDataStruct->LMD_location.PDF_x.DWF_int;
+    word y = (word) largeMouseDataStruct->LMD_location.PDF_y.DWF_int;
+    LinkAtPos l;
+    ContentTextLinkSelection *s;
+
+    (void) pself;
+    GetLinkAtMousePos(oself, x, y, &l);
+    t = (ContentTextInstance *) ObjDerefVis(oself);
+    if (t->VTI_intSelFlags & VTISF_DOING_DRAG_SELECTION) {
+	s = (ContentTextLinkSelection *)
+	    ObjVarFindData(oself, TEMP_CONTENT_TEXT_LINK_SELECTION);
+	if (s &&
+	    (l.LAP_context != s->CTLS_contextToken ||
+	     l.LAP_file != s->CTLS_fileToken)) {
+	    dword start = s->CTLS_selectStart, end = l.LAP_pos;
+
+	    if (end < start) {
+		dword tmp = start;
+
+		start = end;
+		end = tmp;
+	    }
+	    @call oself::MSG_VIS_TEXT_SELECT_RANGE(end, start);
+	    ObjVarDeleteData(oself, TEMP_CONTENT_TEXT_LINK_SELECTION);
+	} else if (!s) {
+	    optr view = MUCallView(oself);
+	    PointerImage pi;
+
+	    memset(&pi, 0, sizeof(pi));
+	    @call view::MSG_CGV_GET_POINTER_IMAGE(&pi, NO_TOKEN);
+	}
+    }
+    @callsuper();
+    retVal->flags |= MRF_PROCESSED;
+}

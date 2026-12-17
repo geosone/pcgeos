@@ -293,6 +293,9 @@ extern const void *ObjGetMessageParams(EventHandle event, dword *size);
 extern Boolean ObjSetMessageParams(EventHandle event, const void *params,
 				   dword size);
 extern EventHandle QueuePeekLastMessage(QueueHandle qh);
+/* an event of one of the messages waits on the queue that reaches dest */
+extern Boolean ObjQueueHasMessage(optr dest, const Message *messages,
+				  word count);
 #endif
 
 extern dword

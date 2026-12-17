@@ -1,0 +1,183 @@
+/*
+ * IDialppp.goc -- after IDialppp.asm: the dial-up application's use of the
+ * PPP driver: loading and unloading it, calling its functions, and the
+ * phone string of a number with the dialing options applied.
+ */
+@include <stdapp.goh>
+@include <accpnt.goh>
+#include <driver.h>
+#include <geosdriver.h>
+#include <file.h>
+#include <Ansi/string.h>
+#include "IDialppp.h"
+
+#define PREAMBLE_LEN	32
+
+static GeodeHandle pppDr;
+
+/* LoadPPPDriver: ppp.geo of SYSTEM/SOCKET */
+void _pascal
+LoadPPPDriver(void)
+{
+    GeodeLoadError err;
+
+    FilePushDir();
+    if (FileSetCurrentPath(SP_SYSTEM, "socket")) {
+	/* (the asm tested the carry of FileSetCurrentPath, the disk handle
+	 * is 0 when it failed) */
+	pppDr = GeodeUseDriver("ppp.geo", 0, 0, &err);
+    }
+    FilePopDir();
+}
+
+/* UnloadPPPDriver */
+void _pascal
+UnloadPPPDriver(void)
+{
+    GeodeHandle dr = pppDr;
+
+    pppDr = 0;
+    if (dr)
+	GeodeFreeDriver(dr);
+}
+
+/* CallPPPDriver: a function of the driver, dx:ax of its answer */
+unsigned long _pascal
+CallPPPDriver(int func, word data)
+{
+    DriverRegs r;
+
+    if (!pppDr)
+	return 0;
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = data;
+    (void) DriverCall(GeodeInfoDriver(pppDr), func, &r);
+    return ((unsigned long) (word) r.DR_dx << 16) | (word) r.DR_ax;
+}
+
+/* a text with a pause after it (one comma at least) */
+static char *
+CopyWithPause(char *d, const char *s)
+{
+    int commas = 0;
+
+    while (*s) {
+	if (*s == ',')
+	    commas++;
+	*d++ = *s++;
+    }
+    if (!commas)
+	*d++ = ',';
+    return d;
+}
+
+/* GetPhoneStringWithOptions: the phone number (a block with a string)
+ * with the dial method in front, the preamble, the outside line, the
+ * call waiting and the area code when it is needed or wanted, in a
+ * new block; the number as it is if it cannot be made sense of */
+MemHandle _pascal
+GetPhoneStringWithOptions(MemHandle phoneHan,
+			  AccessPointLocalDialingOptions local)
+{
+    MemHandle ret;
+    char *src, *dst, *d;
+    const char *s;
+    char preamble[PREAMBLE_LEN], areaCode[4], prefix[4], extension[5];
+    AccessPointDialingOptions opts;
+    int bl = 0, bh = 0, cl = 0, ch = 0;
+    int ac = 0, pc = 0, ec = 0;
+
+    ret = MemAlloc(112, 0, HAF_STANDARD_NO_ERR);
+    src = MemLock(phoneHan);
+    dst = MemLock(ret);
+    d = dst;
+
+    /* what is in the number */
+    for (s = src; *s; s++) {
+	char c = *s;
+
+	if (c == '#' || c == '*') {
+	    bh++;			/* a digit, but no phone number */
+	    bl++;
+	} else if (c >= '0' && c <= '9') {
+	    if (!bl && c == '1')
+		cl++;
+	    bl++;
+	} else if (c == '-' || c == '(' || c == ')') {
+	    continue;
+	} else if (!bl && ch < PREAMBLE_LEN) {
+	    preamble[ch++] = c;
+	} else {
+	    bh++;
+	}
+    }
+    AccessPointGetDialingOptions(&opts);
+    *d++ = (char) opts.APDO_dialMethod;
+    if (bh || (cl ? bl != 11 : (bl != 7 && bl != 10))) {
+	/* it is left alone */
+	strcpy(d, src);
+	d += strlen(src);
+	goto done;
+    }
+
+    /* the digits: area code (when 10), prefix (3), extension (4) */
+    bh = 0;
+    for (s = src; *s; s++) {
+	char c = *s;
+
+	if (c < '0' || c > '9')
+	    continue;
+	if (!bh && cl) {
+	    cl = 0;
+	    continue;
+	}
+	if (bl >= 10 && ac <= 2)
+	    areaCode[ac++] = c;
+	else if (pc <= 2)
+	    prefix[pc++] = c;
+	else if (ec <= 3)
+	    extension[ec++] = c;
+	else
+	    break;
+	bh++;
+    }
+    {
+	const char *area = NULL;
+
+	memcpy(d, preamble, ch);
+	d += ch;
+	if (opts.APDO_outsideLine[0])
+	    d = CopyWithPause(d, opts.APDO_outsideLine);
+	if (opts.APDO_callWaiting[0])
+	    d = CopyWithPause(d, opts.APDO_callWaiting);
+	if ((local & APLDO_ALWAYS_ADD_AREA_CODE) || opts.APDO_tenDigit) {
+	    if (bh == 10)
+		area = areaCode;
+	    else if (opts.APDO_areaCode[0])
+		area = opts.APDO_areaCode;
+	} else if (bh == 10) {
+	    if (!opts.APDO_areaCode[0] ||
+		memcmp(opts.APDO_areaCode, areaCode, 3))
+		area = areaCode;
+	}
+	if (area) {
+	    if (!(local & APLDO_OMIT_ONE_FOR_LONG_DISTANCE)) {
+		*d++ = '1';
+		*d++ = '-';
+	    }
+	    memcpy(d, area, 3);
+	    d += 3;
+	    *d++ = '-';
+	}
+	memcpy(d, prefix, 3);
+	d += 3;
+	*d++ = '-';
+	memcpy(d, extension, 4);
+	d += 4;
+    }
+done:
+    *d = 0;
+    MemUnlock(ret);
+    MemUnlock(phoneHan);
+    return ret;
+}

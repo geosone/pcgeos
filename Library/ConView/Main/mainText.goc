@@ -1,0 +1,641 @@
+/***********************************************************************
+ * mainText.goc -- after mainText.asm: the text of a page and its view.
+ * The viewer's text object has the attribute arrays (names, character
+ * and paragraph attributes, graphics, types) of the content file,
+ * loads a page from a DB item (compressed or not), tells the view how
+ * large it is so that the scrollbars follow, copies and takes keys.
+ * Port32/ABI.md 13dx.
+ ***********************************************************************/
+@include "conviewInt.goh"
+@include "mainUI.goh"
+#include <compress.h>
+#include <dbase.h>
+
+#define CGV(v)	((ContentGenViewInstance *) ObjDerefGen(v))
+
+/***********************************************************************
+ *		MTCreateTextStorage, MTConnectTextAttributes
+ ***********************************************************************
+ * SYNOPSIS:	Storage for the text (character and paragraph attributes,
+ *		graphics and types) whose element arrays are those of the
+ *		content file, which it is connected to; the names first
+ *		(vTextC.def).  The VM handle of the names is returned.
+ ***********************************************************************/
+static void
+ChangeArray(optr text, VisTextStorageFlags which, word array)
+{
+    VisTextChangeElementArrayParams p;
+
+    /* a file with no such array (the Studio always makes them) keeps the
+     * text's own */
+    if (!array)
+	return;
+    p.VTCEAP_storageFlags = which;
+    p.VTCEAP_blockOrChunk = TRUE;
+    @send text::MSG_VIS_TEXT_CHANGE_ELEMENT_ARRAY(p, array, 0);
+}
+
+word
+MTConnectTextAttributes(optr view, word flags)
+{
+    optr text = ContentGetText(view, flags);
+    VMFileHandle file = MFGetFile(view, flags);
+    ContentFileMapBlock *map;
+    word names, charAttrs, paraAttrs, graphics, types;
+
+    @send text::MSG_VIS_TEXT_CREATE_STORAGE(
+		VTSF_MULTIPLE_CHAR_ATTRS | VTSF_MULTIPLE_PARA_ATTRS |
+		VTSF_GRAPHICS | VTSF_TYPES, 0);
+    map = (ContentFileMapBlock *) DBLockMap(file);
+    names = map->CFMB_names;
+    charAttrs = map->CFMB_charAttrs;
+    paraAttrs = map->CFMB_paraAttrs;
+    graphics = map->CFMB_graphics;
+    types = map->CFMB_types;
+    DBUnlock(map);
+    @send text::MSG_VIS_TEXT_SET_VM_FILE(file);
+    ChangeArray(text, VTSF_NAMES, names);
+    ChangeArray(text, VTSF_MULTIPLE_CHAR_ATTRS, charAttrs);
+    ChangeArray(text, VTSF_MULTIPLE_PARA_ATTRS, paraAttrs);
+    ChangeArray(text, VTSF_GRAPHICS, graphics);
+    ChangeArray(text, VTSF_TYPES, types);
+    return names;
+}
+
+/***********************************************************************
+ *		MTFindNameForContext
+ ***********************************************************************
+ * SYNOPSIS:	The name entry of a context (in the file that is open);
+ *		TRUE if there is none.
+ ***********************************************************************/
+Boolean
+MTFindNameForContext(optr view, const char *context, ContentFileNameData *data)
+{
+    optr array = MNLockNameArray(view, 0);
+    word elt = NameArrayFind(array, context, 0, data);
+
+    MNUnlockNameArray(array);
+    return elt == CA_NULL_ELEMENT;
+}
+
+/***********************************************************************
+ *		MTUncompressText
+ ***********************************************************************
+ * SYNOPSIS:	A page's text from a compressed DB item (its first word
+ *		is the size when uncompressed) into a block of its own,
+ *		which the caller frees; TRUE if it could not be done.
+ ***********************************************************************/
+Boolean
+MTUncompressText(VMFileHandle file, DBGroupAndItem item, MemHandle *block,
+		 void **data)
+{
+    byte *src = (byte *) DBLock(file, DBGroupFromGroupAndItem(item),
+				DBItemFromGroupAndItem(item));
+    word size = *(word *) src;
+    word csize = LMemGetChunkSizePtr(src) - sizeof(word);
+    MemHandle mh;
+    void *buf;
+    word got;
+
+    mh = MemAlloc(size, HF_DYNAMIC, HAF_LOCK);
+    if (!mh) {
+	DBUnlock(src);
+	return TRUE;
+    }
+    buf = MemDeref(mh);
+    got = CompressDecompress(CLF_SOURCE_IS_BUFFER | CLF_DEST_IS_BUFFER |
+			     CLF_DECOMPRESS | CLF_MOSTLY_ASCII, 0,
+			     src + sizeof(word), csize, 0, buf);
+    DBUnlock(src);
+    if (!got) {
+	MemFree(mh);
+	return TRUE;
+    }
+    *block = mh;
+    *data = buf;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		MTGetTextForContext
+ ***********************************************************************
+ * SYNOPSIS:	The text of the context in the file that is open is put
+ *		in the text display; TRUE if the context does not exist
+ *		(or has no text).
+ ***********************************************************************/
+Boolean
+MTGetTextForContext(optr view, const char *context)
+{
+    ContentFileNameData data;
+    optr text = ContentGetText(view, 0);
+    DBGroupAndItem item;
+    ContentGenViewInstance *cgv;
+
+    if (MTFindNameForContext(view, context, &data))
+	return TRUE;
+    item = data.CFND_text.VTND_helpText;
+    if (!DBItemFromGroupAndItem(item))
+	return TRUE;
+    cgv = CGV(view);
+    if (!cgv->CGVI_compressLib) {
+	@send text::MSG_CT_LOAD_FROM_DB_ITEM_AND_UPDATE_SCROLLBARS(item, 0);
+    } else {
+	MemHandle block;
+	void *buf;
+
+	if (MTUncompressText(cgv->CGVI_curFile, item, &block, &buf))
+	    return TRUE;
+	@send text::MSG_CT_LOAD_FROM_DB_ITEM_FORMAT_AND_FREE_BLOCK(block, buf);
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		MSG_CT_FREE_STORAGE_AND_FILE
+ ***********************************************************************
+ * SYNOPSIS:	Free the text storage without destroying the element
+ *		arrays (the next DELETE_ALL does not delete the text),
+ *		forget the file and close it; the view is told (with
+ *		the message) if there is one.
+ ***********************************************************************/
+@extern method ContentTextClass, MSG_CT_FREE_STORAGE_AND_FILE
+{
+    VisTextSuspendData *sd;
+    optr view;
+
+    (void) ObjVarAddData(oself, TEMP_CONTENT_TEXT_NO_DELETE, 0);
+    /* so that the DELETE_ALL does not look for runs that are gone */
+    @call oself::MSG_META_SUSPEND();
+    @call oself::MSG_VIS_TEXT_FREE_STORAGE(FALSE);
+    @call oself::MSG_VIS_TEXT_DELETE_ALL();
+    /* nothing that could deadlock with the UI thread while a new book
+     * is opened (a selection change could) */
+    sd = (VisTextSuspendData *) ObjVarFindData(oself, ATTR_VIS_TEXT_SUSPEND_DATA);
+    if (sd) {
+	sd->VTSD_needsRecalc = FALSE;
+	sd->VTSD_showSelectionPos = 0xffffffff;
+    }
+    /* the view is invalid so that it clears itself (when a book is
+     * deleted the screen is cleared without drawing the text) */
+    if (ObjVarFindData(oself, TEMP_CONTENT_TEXT_NO_DRAW)) {
+	view = MUCallView(oself);
+	@call view::MSG_VIS_MARK_INVALID(VOF_WINDOW_INVALID, VUM_NOW);
+    }
+    @call oself::MSG_META_UNSUSPEND();
+    ((ContentTextInstance *) ObjDerefVis(oself))->VTI_vmFile = 0;
+    if (file)
+	VMClose(file, FALSE);
+    if (notifyMessage) {
+	view = MUCallView(oself);
+	@call view::{MSG_META_DUMMY}(notifyMessage)();
+    }
+}
+
+/***********************************************************************
+ *		MSG_VIS_TEXT_DELETE_ALL
+ ***********************************************************************
+ * SYNOPSIS:	While the storage is freed the text is not deleted yet.
+ ***********************************************************************/
+@extern method ContentTextClass, MSG_VIS_TEXT_DELETE_ALL
+{
+    (void) pself;
+    if (ObjVarDeleteData(oself, TEMP_CONTENT_TEXT_NO_DELETE))
+	@callsuper();
+}
+
+/***********************************************************************
+ *		MSG_CT_LOAD_FROM_DB_ITEM_FORMAT_AND_FREE_BLOCK
+ ***********************************************************************/
+@extern method ContentTextClass,
+	MSG_CT_LOAD_FROM_DB_ITEM_FORMAT_AND_FREE_BLOCK
+{
+    (void) pself;
+    @call oself::MSG_CT_LOAD_FROM_DB_ITEM_FORMAT_AND_UPDATE_SCROLLBARS(data);
+    MemFree(block);
+}
+
+/***********************************************************************
+ *		CTSelectStartAndMakeUndrawable
+ ***********************************************************************
+ * SYNOPSIS:	The start of the text is selected (so that the start of
+ *		a new page is visible) and the text is not drawable until
+ *		the scrollbars are known.
+ ***********************************************************************/
+static void
+CTSelectStartAndMakeUndrawable(optr text)
+{
+    @call text::MSG_VIS_INVALIDATE();
+    @call text::MSG_VIS_SET_ATTRS(0, VA_DRAWABLE, VUM_NOW);
+    @call text::MSG_VIS_TEXT_SELECT_START();
+}
+
+/***********************************************************************
+ *		MSG_CT_LOAD_FROM_DB_ITEM_FORMAT_AND_UPDATE_SCROLLBARS
+ *		MSG_CT_LOAD_FROM_DB_ITEM_AND_UPDATE_SCROLLBARS
+ ***********************************************************************
+ * SYNOPSIS:	A new page is loaded and the view told (queued, so that
+ *		the content has its view) to update its scrollbars.
+ ***********************************************************************/
+@extern method ContentTextClass,
+	MSG_CT_LOAD_FROM_DB_ITEM_FORMAT_AND_UPDATE_SCROLLBARS
+{
+    (void) pself;
+    CTSelectStartAndMakeUndrawable(oself);
+    ObjVarDeleteData(oself, TEMP_CONTENT_TEXT_INVERT_HOTSPOTS);
+    @call oself::MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_FORMAT(data);
+    @send, forceQueue oself::MSG_CT_TELL_VIEW_UPDATE_SCROLLBARS();
+}
+
+@extern method ContentTextClass, MSG_CT_LOAD_FROM_DB_ITEM_AND_UPDATE_SCROLLBARS
+{
+    (void) pself;
+    CTSelectStartAndMakeUndrawable(oself);
+    ObjVarDeleteData(oself, TEMP_CONTENT_TEXT_INVERT_HOTSPOTS);
+    @call oself::MSG_VIS_TEXT_LOAD_FROM_DB_ITEM(item, file);
+    @send, forceQueue oself::MSG_CT_TELL_VIEW_UPDATE_SCROLLBARS();
+}
+
+/***********************************************************************
+ *		CTMakeDrawableAndResetSelection
+ ***********************************************************************
+ * SYNOPSIS:	The text drawable again and told it is hilited (a search
+ *		match may have been selected while it was not drawable);
+ *		the view has the target (so that the match shows) and
+ *		the start of the selection is made visible.
+ ***********************************************************************/
+static void
+CTMakeDrawableAndResetSelection(optr text)
+{
+    ContentTextInstance *t;
+    VisTextConvertOffsetParams cp;
+    sdword x, y;
+
+    @call text::MSG_VIS_SET_ATTRS(VA_DRAWABLE, 0, VUM_DELAYED_VIA_UI_QUEUE);
+    VisMarkInvalid(text, VOF_IMAGE_INVALID, VUM_NOW);
+    t = (ContentTextInstance *) ObjDerefVis(text);
+    t->VTI_intFlags |= VTIF_HILITED;
+    {
+	optr view = MUCallView(text);
+
+	@call view::MSG_META_GRAB_TARGET_EXCL();
+    }
+    t = (ContentTextInstance *) ObjDerefVis(text);
+    cp.VTCOP_offset = t->VTI_selectStart;
+    @call text::MSG_VIS_TEXT_CONVERT_OFFSET_TO_COORDINATE(&cp);
+    x = cp.VTCOP_xPos;
+    y = cp.VTCOP_yPos;
+    /* MRVM_100_PERCENT makes search matches visible; the selection
+     * itself is not shown (it does not work here) */
+    @call text::MSG_VIS_TEXT_SHOW_SELECTION(0, 0, MRVM_100_PERCENT, 0,
+					    MRVM_100_PERCENT, y + 1, x + 1,
+					    y, x);
+}
+
+/***********************************************************************
+ *		CTGetWidestGraphicWidth
+ ***********************************************************************
+ * SYNOPSIS:	The width of the widest graphic in the text plus the
+ *		margins on both sides (0 without text).
+ ***********************************************************************/
+typedef struct {
+    optr	WGE_graphics;	/* the element array */
+    word	WGE_widest;
+} WidestGraphicEnum;
+
+static Boolean _pascal
+WidestGraphicCallback(void *element, void *enumData)
+{
+    WidestGraphicEnum *e = (WidestGraphicEnum *) enumData;
+    TextRunArrayElement *run = (TextRunArrayElement *) element;
+    word size;
+    VisTextGraphic *g;
+
+    if (run->TRAE_token == (word) -1)
+	return FALSE;
+    g = (VisTextGraphic *) ChunkArrayElementToPtr(e->WGE_graphics,
+						  run->TRAE_token, &size);
+    if (g->VTG_size.XYS_width > e->WGE_widest)
+	e->WGE_widest = g->VTG_size.XYS_width;
+    return FALSE;
+}
+
+static word
+CTGetWidestGraphicWidth(optr text)
+{
+    ContentTextInstance *t = (ContentTextInstance *) ObjDerefVis(text);
+    word margin = t->VTI_lrMargin;
+    VMFileHandle file = t->VTI_vmFile;
+    word *runsChunk;
+    TextRunArrayHeader *h;
+    WidestGraphicEnum e;
+    MemHandle mh;
+    optr runs;
+
+    if (!file)
+	return 0;
+    runsChunk = (word *) ObjVarFindData(text, ATTR_VIS_TEXT_GRAPHIC_RUNS);
+    if (!runsChunk)
+	return 0;
+    runs = ConstructOptr(OptrToHandle(text), *runsChunk);
+    h = (TextRunArrayHeader *) LMemDeref(runs);
+    if (!h->TRAH_elementVMBlock)
+	return 0;
+    (void) VMLock(file, h->TRAH_elementVMBlock, &mh);
+    e.WGE_graphics = ConstructOptr(mh, VM_ELEMENT_ARRAY_CHUNK);
+    e.WGE_widest = 0;
+    ChunkArrayEnum(runs, &e, WidestGraphicCallback);
+    VMUnlock(mh);
+    return e.WGE_widest + 2 * margin;
+}
+
+/***********************************************************************
+ *		MSG_CT_TELL_VIEW_UPDATE_SCROLLBARS
+ ***********************************************************************
+ * SYNOPSIS:	Give the view the sizes it needs for its scrollbars and
+ *		set the sizes of the text and the document: the text is
+ *		as wide as the view or its widest graphic, whichever is
+ *		more, and as high as that makes it.  Adding a scrollbar
+ *		changes the view's size, so this goes on until the state
+ *		of the scrollbars has settled.  The text itself asks
+ *		(not the view) to avoid a deadlock.
+ ***********************************************************************/
+@extern method ContentTextClass, MSG_CT_TELL_VIEW_UPDATE_SCROLLBARS
+{
+    optr view = MUCallView(oself);
+    optr doc = ConstructOptr(OptrToHandle(oself),
+			     OptrToChunk(@ContentDocTemplate));
+    word viewWidth, viewHeight, textWidth, textHeight = 0, widest;
+    word currentDimAttrs = 0, newDimAttrs = (word) -1;
+    UpdateScrollbarParams usp;
+    DimensionAttrs dim;
+
+    (void) pself;
+    if (!@call view::MSG_CGV_GET_UPDATE_SCROLLBARS_STATE())
+	return;
+    @call view::MSG_GEN_VIEW_SET_ORIGIN(0, 0);
+    widest = CTGetWidestGraphicWidth(oself);
+    textWidth = widest;
+    @call view::MSG_CGV_GET_DOC_SIZE(&viewWidth, &viewHeight);
+    for (;;) {
+	if (viewWidth > textWidth)
+	    textWidth = viewWidth;
+	if (newDimAttrs == currentDimAttrs)
+	    break;
+	currentDimAttrs = newDimAttrs;
+	textHeight = @call oself::MSG_VIS_TEXT_CALC_HEIGHT(textWidth, FALSE);
+	usp.USP_viewWidth = viewWidth;
+	usp.USP_viewHeight = viewHeight;
+	usp.USP_textWidth = textWidth;
+	usp.USP_textHeight = textHeight;
+	@call view::MSG_CGV_UPDATE_SCROLLBARS(&usp);
+	dim = @call view::MSG_GEN_VIEW_GET_DIMENSION_ATTRS();
+	newDimAttrs = (word) (dim.DA_horizAttrs & GVDA_SCROLLABLE) |
+		      ((word) (dim.DA_verAttrs & GVDA_SCROLLABLE) << 8);
+	@call view::MSG_CGV_GET_DOC_SIZE(&viewWidth, &viewHeight);
+	textWidth = widest;
+    }
+    @call view::MSG_CGV_SET_SIMPLE_BOUNDS(textWidth, textHeight);
+    @call oself::MSG_VIS_SET_SIZE(textWidth, textHeight);
+    @call doc::MSG_VIS_SET_SIZE(textWidth, textHeight);
+    @call oself::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+    CTMakeDrawableAndResetSelection(oself);
+    @call view::MSG_GEN_VIEW_REDRAW_CONTENT();
+}
+
+/***********************************************************************
+ *		MSG_META_CLIPBOARD_COPY
+ ***********************************************************************
+ * SYNOPSIS:	Copy the selected text, or all of it with none selected;
+ *		the text has no type information while it is copied (the
+ *		viewer changes the name array, which would do harm if the
+ *		text were copied back into the editor).
+ ***********************************************************************/
+@extern method ContentTextClass, MSG_META_CLIPBOARD_COPY
+{
+    VisTextRange range, saved;
+    Boolean none;
+
+    (void) pself;
+    @call oself::MSG_VIS_TEXT_GET_SELECTION_RANGE(&range);
+    saved = range;
+    none = range.VTR_start == range.VTR_end;
+    if (none)
+	@call oself::MSG_VIS_TEXT_SELECT_ALL();
+    ((ContentTextInstance *) ObjDerefVis(oself))->VTI_storageFlags &= ~VTSF_TYPES;
+    @callsuper();
+    ((ContentTextInstance *) ObjDerefVis(oself))->VTI_storageFlags |= VTSF_TYPES;
+    /* with nothing selected the selection is what it was */
+    if (none)
+	@call oself::MSG_VIS_TEXT_SELECT_RANGE(saved.VTR_end, saved.VTR_start);
+}
+
+/***********************************************************************
+ *		MSG_VIS_TEXT_GRAPHIC_VARIABLE_DRAW / _SIZE
+ ***********************************************************************
+ * SYNOPSIS:	No variable graphics: no width and a height of one (it
+ *		can not be 0 by 0).
+ ***********************************************************************/
+@extern method ContentTextClass, MSG_VIS_TEXT_GRAPHIC_VARIABLE_SIZE
+{
+    (void) pself;
+    (void) gstate;
+    (void) graphic;
+    (void) oself;
+    return MAKE_SIZE_DWORD(0, 1);
+}
+
+@extern method ContentTextClass, MSG_VIS_TEXT_GRAPHIC_VARIABLE_DRAW
+{
+    (void) pself;
+    (void) gstate;
+    (void) graphic;
+    (void) oself;
+    return MAKE_SIZE_DWORD(0, 1);
+}
+
+/***********************************************************************
+ *		MSG_CT_UNSELECT_TEXT
+ ***********************************************************************
+ * SYNOPSIS:	Back to a caret at the start of the selection.
+ ***********************************************************************/
+@extern method ContentTextClass, MSG_CT_UNSELECT_TEXT
+{
+    VisTextRange range;
+
+    (void) pself;
+    @call oself::MSG_VIS_TEXT_GET_SELECTION_RANGE(&range);
+    @send, forceQueue oself::MSG_VIS_TEXT_SELECT_RANGE(range.VTR_start,
+						       range.VTR_start);
+}
+
+/***********************************************************************
+ *		MSG_META_KBD_CHAR
+ ***********************************************************************
+ * SYNOPSIS:	Keys that scroll or turn the page (the shortcuts of
+ *		VisText's keyboard are the same); the releases of
+ *		extended characters and the rest go up.
+ ***********************************************************************/
+static const KeyboardShortcut CTKbdShortcuts[] = {
+    GOC_KeyboardShortcut(0, 0, 0, 0, 0xf, VC_PREV_BUTTON),
+    GOC_KeyboardShortcut(0, 0, 0, 0, 0xf, VC_NEXT_BUTTON),
+    GOC_KeyboardShortcut(0, 0, 0, 0, 0xf, VC_HOME),
+    GOC_KeyboardShortcut(0, 0, 0, 0, 0xf, VC_END),
+    GOC_KeyboardShortcut(1, 0, 1, 0, 0xf, VC_LEFT),
+    GOC_KeyboardShortcut(1, 0, 1, 0, 0xf, VC_RIGHT),
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_LEFT),
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_RIGHT),
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_DOWN),
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0xf, VC_UP),
+    GOC_KeyboardShortcut(1, 0, 1, 0, 0xf, VC_DOWN),
+    GOC_KeyboardShortcut(1, 0, 1, 0, 0xf, VC_UP)
+};
+#define NUM_CT_KBD_SHORTCUTS	(sizeof(CTKbdShortcuts) / sizeof(KeyboardShortcut))
+
+static const word CTKbdFunctions[] = {
+    MSG_CGV_GOTO_PAGE_FOR_NAV,		/* previous */
+    MSG_CGV_GOTO_PAGE_FOR_NAV,		/* next */
+    MSG_GEN_VIEW_SCROLL_TOP,		/* home */
+    MSG_GEN_VIEW_SCROLL_BOTTOM,		/* end */
+    MSG_GEN_VIEW_SCROLL_TOP,		/* ctrl left */
+    MSG_GEN_VIEW_SCROLL_BOTTOM,		/* ctrl right */
+    MSG_GEN_VIEW_SCROLL_LEFT,
+    MSG_GEN_VIEW_SCROLL_RIGHT,
+    MSG_GEN_VIEW_SCROLL_DOWN,
+    MSG_GEN_VIEW_SCROLL_UP,
+    MSG_GEN_VIEW_SCROLL_PAGE_DOWN,
+    MSG_GEN_VIEW_SCROLL_PAGE_UP
+};
+
+@extern method ContentTextClass, MSG_META_KBD_CHAR
+{
+    word off, index, msg;
+    optr view;
+
+    (void) pself;
+    if ((byte) flags & CF_RELEASE) {
+	/* extended characters (and some control ones) go up */
+	if ((byte) character >= 0x80)
+	    @callsuper();
+	return;
+    }
+    off = FlowCheckKbdShortcut((KeyboardShortcut *) CTKbdShortcuts,
+			       NUM_CT_KBD_SHORTCUTS, character, flags, state);
+    if (off == (word) -1) {
+	@callsuper();
+	return;
+    }
+    index = off / sizeof(KeyboardShortcut);
+    msg = CTKbdFunctions[index];
+    view = MUCallView(oself);
+    if (msg == MSG_CGV_GOTO_PAGE_FOR_NAV) {
+	/* only if the book allows previous and next */
+	if (!(@call view::MSG_CGV_GET_BOOK_FEATURE_FLAGS() & BFF_PREV_NEXT))
+	    return;
+	@call view::MSG_CGV_GOTO_PAGE_FOR_NAV(
+		index == 0 ? CNCGPT_PREVIOUS_PAGE : CNCGPT_NEXT_PAGE, 0);
+	return;
+    }
+    @call view::{MSG_META_DUMMY}(msg)();
+    /* the beginning or end of the text, not just its first or last line */
+    if (msg == MSG_GEN_VIEW_SCROLL_TOP)
+	@call view::MSG_GEN_VIEW_SCROLL_LEFT_EDGE();
+    else if (msg == MSG_GEN_VIEW_SCROLL_BOTTOM)
+	@call view::MSG_GEN_VIEW_SCROLL_RIGHT_EDGE();
+}
+
+/***********************************************************************
+ *		MSG_CGV_UPDATE_SCROLLBARS
+ ***********************************************************************
+ * SYNOPSIS:	Scrollbars for the text that does not fit in the view
+ *		(if the view scrolls: it does not when it scales to fit):
+ *		vertical if the text is higher than the view, horizontal
+ *		if it is wider; only what changes is set or cleared.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_UPDATE_SCROLLBARS
+{
+    GenViewAttrs attrs = @call oself::MSG_GEN_VIEW_GET_ATTRS();
+    DimensionAttrs cur = @call oself::MSG_GEN_VIEW_GET_DIMENSION_ATTRS();
+    byte scroll = (attrs & GVA_SCALE_TO_FIT) ? 0 : GVDA_SCROLLABLE;
+    byte wantV = 0, wantH = 0;
+    DimensionAttrsToSetClear h, v;
+
+    (void) pself;
+    if (params->USP_textHeight > params->USP_viewHeight)
+	wantV |= scroll;
+    if (params->USP_textWidth > params->USP_viewWidth)
+	wantH |= scroll;
+    h.DATSC_attrsToSet = wantH & ~cur.DA_horizAttrs;
+    h.DATSC_attrsToClear = cur.DA_horizAttrs & ~wantH;
+    v.DATSC_attrsToSet = wantV & ~cur.DA_verAttrs;
+    v.DATSC_attrsToClear = cur.DA_verAttrs & ~wantV;
+    if (h.DATSC_attrsToSet | h.DATSC_attrsToClear |
+	v.DATSC_attrsToSet | v.DATSC_attrsToClear)
+	{
+	VisUpdateModeAsWord now = { VUM_NOW, 0 };
+
+	@call oself::MSG_GEN_VIEW_SET_DIMENSION_ATTRS(h, v, now);
+    }
+}
+
+/***********************************************************************
+ *		MSG_CGV_GET_DOC_SIZE
+ ***********************************************************************
+ * SYNOPSIS:	The width and height of the view window (its initial
+ *		size when it scales to fit).
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_GET_DOC_SIZE
+{
+    GenViewAttrs attrs = @call oself::MSG_GEN_VIEW_GET_ATTRS();
+    RectDWord visible;
+
+    (void) pself;
+    if (attrs & GVA_SCALE_TO_FIT) {
+	*width = CONTENT_GEN_VIEW_INITIAL_WIDTH;
+	*height = CONTENT_GEN_VIEW_INITIAL_HEIGHT;
+	return;
+    }
+    @call oself::MSG_GEN_VIEW_GET_VISIBLE_RECT(&visible);
+    *width = (word) visible.RD_right;
+    *height = (word) visible.RD_bottom;
+}
+
+/***********************************************************************
+ *		MSG_CGV_SET_SIMPLE_BOUNDS
+ ***********************************************************************
+ * SYNOPSIS:	The document bounds of the view are 0 by 0 to the size.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_SET_SIMPLE_BOUNDS
+{
+    (void) pself;
+    @call oself::MSG_GEN_VIEW_SET_DOC_BOUNDS(height, width, 0, 0);
+}
+
+/***********************************************************************
+ *		MSG_CGV_GET_UPDATE_SCROLLBARS_STATE
+ *		MSG_CGV_IGNORE_UPDATE_SCROLLBARS
+ ***********************************************************************
+ * SYNOPSIS:	Each ignore is counted off by one update of the
+ *		scrollbars; non-zero if the update is to be done.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_GET_UPDATE_SCROLLBARS_STATE
+{
+    byte *count = (byte *) ObjVarFindData(oself,
+				TEMP_CONTENT_IGNORE_UPDATE_SCROLLBARS_COUNT);
+
+    (void) pself;
+    if (!count)
+	return (word) -1;
+    if (!--*count)
+	ObjVarDeleteData(oself, TEMP_CONTENT_IGNORE_UPDATE_SCROLLBARS_COUNT);
+    return 0;
+}
+
+@extern method ContentGenViewClass, MSG_CGV_IGNORE_UPDATE_SCROLLBARS
+{
+    byte *count = (byte *) ObjVarAddData(oself,
+				TEMP_CONTENT_IGNORE_UPDATE_SCROLLBARS_COUNT,
+				sizeof(byte));
+
+    (void) pself;
+    ++*count;
+}

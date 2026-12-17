@@ -1,10 +1,13 @@
 /***********************************************************************
- * mainLink.goc -- after mainLink.asm (following links comes with the
- * text): the names of the pages (MLGetContextElementNumber) and the
- * file of the book that comes before or after the one that is open
- * (MLFindAdjacentBookFile), which the notifications need.
+ * mainLink.goc -- after mainLink.asm: the names of the pages
+ * (MLGetContextElementNumber), the file of the book that comes before or
+ * after the one that is open (MLFindAdjacentBookFile), the pages and the
+ * links: showing a page, following links, the page buttons.  Port32/ABI.md 13dx.
  ***********************************************************************/
 @include "conviewInt.goh"
+@include "mainUI.goh"
+#include <dbase.h>
+
 
 /***********************************************************************
  *		MLGetContextElementNumber
@@ -85,4 +88,534 @@ MLFindAdjacentBookFile(optr view, ContentTextRequest *request, sword direction)
     }
     BookClose(&book);
     return none;
+}
+
+/***********************************************************************
+ * Following links: the page that is shown, the links, the pages in
+ * order (the book's files too), the special links and the busy cursor.
+ ***********************************************************************/
+#define CGV(v)	((ContentGenViewInstance *) ObjDerefGen(v))
+#define EA_FREE_ELEMENT		0xff
+
+/***********************************************************************
+ *		MLDisplayText helpers: the compress library
+ ***********************************************************************
+ * SYNOPSIS:	The library that uncompresses the pages of a file is
+ *		needed when the file's pages are compressed and is
+ *		freed when they are not.  The library is imported by
+ *		conview itself (Port32/ABI.md 13dx), so what is kept is
+ *		its handle: non-zero for "the pages are compressed".
+ *		TRUE if it could not be had.
+ ***********************************************************************/
+Boolean
+LoadOrFreeCompressLib(optr view, word flags)
+{
+    VMFileHandle file = MFGetFile(view, flags);
+    ContentFileMapBlock *map = (ContentFileMapBlock *) DBLockMap(file);
+    HelpCompressType type = map->CFMB_compressType;
+    GeodeHandle *lib;
+    ContentSearchData *s = NULL;
+
+    DBUnlock(map);
+    if (flags & CTRF_SEARCH_TEXT) {
+	s = (ContentSearchData *) ObjVarFindData(view, CONTENT_SEARCH_DATA);
+	lib = &s->CSD_compressLib;
+    } else {
+	lib = &CGV(view)->CGVI_compressLib;
+    }
+    if (type == HCT_NONE) {
+	*lib = 0;
+	return FALSE;
+    }
+    if (!*lib)
+	*lib = GeodeFind("compress ", GEODE_NAME_SIZE, 0, 0);
+    return *lib == 0;
+}
+
+/***********************************************************************
+ *		MLDisplayText
+ ***********************************************************************
+ * SYNOPSIS:	Show the page of the request (a context of a file): the
+ *		file is opened (the old one closed) if it is not the
+ *		one that is open, and its attributes are connected to
+ *		the text.  An error is reported and the old file is
+ *		closed; TRUE if there was one.
+ ***********************************************************************/
+Boolean
+MLDisplayText(optr view, ContentTextRequest *request)
+{
+    ChunkHandle error;
+
+    if (!(request->CTR_flags & CTRF_SEARCH_MATCH))
+	@call view::MSG_ABORT_ACTIVE_SEARCH();
+    if (!SameFile(view, request)) {
+	VMFileHandle file;
+	ContentFileMapBlock *map;
+	word names;
+
+	MFSetFileCloseOld(view, 0, FALSE);
+	if (MFOpenFile(view, request, &file, &error))
+	    goto reportError;
+	map = (ContentFileMapBlock *) DBLockMap(file);
+	MUSetFileFlags(view, map->CFMB_flags);
+	DBUnlock(map);
+	MFSetFileCloseOld(view, file, FALSE);
+	names = MTConnectTextAttributes(view, 0);
+	MNSetNameArray(view, 0, names);
+    }
+    if (LoadOrFreeCompressLib(view, 0)) {
+	error = OptrToChunk(@noCompressLibrary);
+	goto reportError;
+    }
+    if (MTGetTextForContext(view, request->CTR_context)) {
+	error = OptrToChunk(@contextNotFound);
+	goto reportError;
+    }
+    return FALSE;
+reportError:
+    MUReportError(view, error, request);
+    MFSetFileCloseOld(view, 0, FALSE);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		UpdateStateDataWithLocals
+ ***********************************************************************
+ * SYNOPSIS:	The file and context of the request are the ones the
+ *		view keeps (and saves to state); only the context if it
+ *		is a link to the same file (fileToken is -1).
+ ***********************************************************************/
+static void
+UpdateStateDataWithLocals(optr view, const ContentTextRequest *request,
+			  word fileToken)
+{
+    if (fileToken != (word) -1)
+	ContentAddStringVardata(view, CONTENT_FILENAME | VDF_SAVE_TO_STATE,
+				request->CTR_filename);
+    ContentAddStringVardata(view, CONTENT_LINK | VDF_SAVE_TO_STATE,
+			    request->CTR_context);
+}
+
+/***********************************************************************
+ *		MLSetFlagsForSpecialContext
+ ***********************************************************************
+ * SYNOPSIS:	NNCCF_DISPLAY_MAIN is added if the request is the book's
+ *		first page: the "TOC" of the main file.
+ ***********************************************************************/
+static word
+SetFlagsForSpecialContext(optr view, const ContentTextRequest *request,
+			  word flags)
+{
+    char *main = (char *) ObjVarFindData(view, CONTENT_MAIN_FILE);
+    MemHandle strings = OptrToHandle(@tocString);
+    Boolean toc;
+
+    if (!main || strcmp(request->CTR_filename, main))
+	return flags;
+    MemLock(strings);
+    toc = !strcmp(request->CTR_context,
+		  LMemDerefHandles(strings, OptrToChunk(@tocString)));
+    MemUnlock(strings);
+    if (toc)
+	flags |= NNCCF_DISPLAY_MAIN;
+    return flags;
+}
+
+/***********************************************************************
+ *		MLRedisplayCurrentPage
+ ***********************************************************************
+ * SYNOPSIS:	The page asked for could not be shown: the page that was
+ *		shown is shown again and the controllers told (a null
+ *		notification if that fails too).
+ ***********************************************************************/
+static void
+RedisplayCurrentPage(optr view, ContentTextRequest *request)
+{
+    word flags, page;
+
+    if (!ContentGetStringVardata(view, CONTENT_FILENAME,
+				 request->CTR_filename) ||
+	!ContentGetStringVardata(view, CONTENT_LINK, request->CTR_context)) {
+	ContentSendNullNotification(view);
+	return;
+    }
+    /* the file name is deleted so that it is not taken for the file that
+     * is open: it was closed before the new file was tried */
+    MFSetFileCloseOld(view, 0, FALSE);
+    ObjVarDeleteData(view, CONTENT_FILENAME);
+    if (MLDisplayText(view, request)) {
+	ContentSendNullNotification(view);
+	return;
+    }
+    UpdateStateDataWithLocals(view, request, 0);
+    flags = MNGetPrevNextStatusGivenName(view, request->CTR_context, &page);
+    if (request->CTR_flags & CTRF_NEED_CONTEXT)
+	flags |= NNCCF_UPDATE_HISTORY;
+    if (request->CTR_flags & CTRF_RESTORE_FROM_STATE) {
+	flags &= ~NNCCF_UPDATE_HISTORY;
+	flags |= NNCCF_RETN_WITH_STATE;
+    }
+    MUSetPage(view, page);
+    flags = SetFlagsForSpecialContext(view, request, flags);
+    ContentSendNotification(view, flags, page);
+}
+
+/***********************************************************************
+ *		MSG_CGV_GET_BOOK_FEATURE_FLAGS
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_GET_BOOK_FEATURE_FLAGS
+{
+    (void) oself;
+    return pself->CGVI_bookFeatures;
+}
+
+/***********************************************************************
+ *		MSG_CGV_DISPLAY_TOC
+ ***********************************************************************
+ * SYNOPSIS:	The main page: "TOC" of the main file; the navigation
+ *		control needs to be told the context.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_DISPLAY_TOC
+{
+    ContentTextRequest request;
+    MemHandle strings = OptrToHandle(@tocString);
+
+    (void) pself;
+    memset(&request, 0, sizeof(request));
+    ContentGetStringVardata(oself, CONTENT_MAIN_FILE, request.CTR_filename);
+    MemLock(strings);
+    strcpy(request.CTR_context,
+	   LMemDerefHandles(strings, OptrToChunk(@tocString)));
+    MemUnlock(strings);
+    request.CTR_flags = CTRF_NEED_CONTEXT;
+    (void) @call oself::MSG_CGV_DISPLAY_TEXT(&request);
+}
+
+/***********************************************************************
+ *		MLGetNamesForLink
+ ***********************************************************************
+ * SYNOPSIS:	The file and context names of the tokens of a link; the
+ *		file of the view for a link to the same file.
+ ***********************************************************************/
+static void
+GetNamesForLink(optr view, word linkToken, word fileToken, char *fileName,
+		char *linkName)
+{
+    optr array;
+
+    if (fileToken == (word) -1)
+	ContentGetStringVardata(view, CONTENT_FILENAME, fileName);
+    array = MNLockNameArray(view, 0);
+    if (fileToken != (word) -1)
+	MNGetName(array, fileToken, fileName);
+    MNGetName(array, linkToken, linkName);
+    MNUnlockNameArray(array);
+}
+
+@extern method ContentGenViewClass, MSG_CGV_GET_LINK_NAME
+{
+    (void) pself;
+    GetNamesForLink(oself, params->CGVGLNP_linkToken,
+		    params->CGVGLNP_fileToken, params->CGVGLNP_fileName,
+		    params->CGVGLNP_linkName);
+}
+
+/***********************************************************************
+ *		MSG_CGV_FOLLOW_LINK, MSG_CGV_FOLLOW_LINK_LOW
+ ***********************************************************************
+ * SYNOPSIS:	Follow a link of a content file: its tokens are names,
+ *		then the request.  The page is shown (the special links
+ *		do their thing instead), the view keeps the file and
+ *		context, and the controllers are told, with the history
+ *		to be updated.  If the page can not be shown the one
+ *		that was shown is shown again.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_FOLLOW_LINK
+{
+    ContentTextRequest request;
+
+    (void) pself;
+    AppMarkBusy();
+    memset(&request, 0, sizeof(request));
+    GetNamesForLink(oself, linkToken, fileToken, request.CTR_filename,
+		    request.CTR_context);
+    @call oself::MSG_CGV_FOLLOW_LINK_LOW(&request);
+    AppMarkNotBusy();
+}
+
+@extern method ContentGenViewClass, MSG_CGV_FOLLOW_LINK_LOW
+{
+    word flags, page;
+
+    (void) pself;
+    if (!MSLHandleSpecialLink(oself, request))
+	return;
+    request->CTR_flags = 0;
+    if (MLDisplayText(oself, request)) {
+	request->CTR_flags &= ~CTRF_NEED_CONTEXT;
+	RedisplayCurrentPage(oself, request);
+	return;
+    }
+    UpdateStateDataWithLocals(oself, request, 0);
+    flags = MNGetPrevNextStatusGivenName(oself, request->CTR_context, &page);
+    flags = SetFlagsForSpecialContext(oself, request, flags);
+    MUSetPage(oself, page);
+    flags |= NNCCF_UPDATE_HISTORY;
+    ContentSendNotification(oself, flags, page);
+}
+
+/***********************************************************************
+ *		MSG_CGV_DISPLAY_TEXT
+ ***********************************************************************
+ * SYNOPSIS:	Show a context unless it is the one that is shown (a
+ *		restore from state always shows it); the controllers are
+ *		told the status of the page buttons and page (and the
+ *		context, if they need it for the history).  TRUE if the
+ *		page could not be shown: the old page is shown again.
+ ***********************************************************************/
+static Boolean
+SameContext(optr view, const ContentTextRequest *request)
+{
+    char *link;
+
+    if (request->CTR_flags & CTRF_RESTORE_FROM_STATE)
+	return FALSE;
+    if (!SameFile(view, request))
+	return FALSE;
+    link = (char *) ObjVarFindData(view, CONTENT_LINK);
+    return link && !strcmp(link, request->CTR_context);
+}
+
+@extern method ContentGenViewClass, MSG_CGV_DISPLAY_TEXT
+{
+    word flags, page;
+
+    (void) pself;
+    if (!SameContext(oself, request)) {
+	if (MLDisplayText(oself, request)) {
+	    request->CTR_flags |= CTRF_NEED_CONTEXT;
+	    RedisplayCurrentPage(oself, request);
+	    return TRUE;
+	}
+	UpdateStateDataWithLocals(oself, request, 0);
+    }
+    flags = MNGetPrevNextStatusGivenName(oself, request->CTR_context, &page);
+    if (request->CTR_flags & CTRF_NEED_CONTEXT)
+	flags |= NNCCF_UPDATE_HISTORY;
+    if (request->CTR_flags & CTRF_RESTORE_FROM_STATE) {
+	flags &= ~NNCCF_UPDATE_HISTORY;
+	flags |= NNCCF_RETN_WITH_STATE;
+    }
+    MUSetPage(oself, page);
+    flags = SetFlagsForSpecialContext(oself, request, flags);
+    ContentSendNotification(oself, flags, page);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		MSG_VIS_CLOSE
+ ***********************************************************************
+ * SYNOPSIS:	When the viewer goes off screen the library that
+ *		uncompresses is let go of: the user will not change
+ *		pages for a while.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_VIS_CLOSE
+{
+    pself->CGVI_compressLib = 0;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MLGetTokenForPage
+ ***********************************************************************
+ * SYNOPSIS:	The element of the name array whose page number is page;
+ *		CA_NULL_ELEMENT if there is none.
+ ***********************************************************************/
+typedef struct {
+    optr	GTP_array;
+    word	GTP_page;
+    word	GTP_element;
+} GetTokenForPageEnum;
+
+static Boolean _pascal
+GetTokenForPageCallback(void *element, void *enumData)
+{
+    GetTokenForPageEnum *e = (GetTokenForPageEnum *) enumData;
+    PageNameArrayElement *p = (PageNameArrayElement *) element;
+
+    if (p->PNAE_pageNumber != e->GTP_page)
+	return FALSE;
+    e->GTP_element = ChunkArrayPtrToElement(e->GTP_array, element);
+    return TRUE;
+}
+
+static word
+GetTokenForPage(optr array, word page)
+{
+    GetTokenForPageEnum e;
+
+    e.GTP_array = array;
+    e.GTP_page = page;
+    e.GTP_element = CA_NULL_ELEMENT;
+    ChunkArrayEnum(array, &e, GetTokenForPageCallback);
+    return e.GTP_element;
+}
+
+/***********************************************************************
+ *		MLIsPageElement
+ ***********************************************************************
+ * SYNOPSIS:	A numbered page of this file: not a free element, a file
+ *		name, a context of another file, a context applied to no
+ *		page (its page fields can be stale) or one with no text.
+ ***********************************************************************/
+static Boolean
+IsPageElement(const PageNameArrayElement *e)
+{
+    return (byte) e->PNAE_meta.VTNAE_meta.NAE_meta.REH_refCount.WAAH_high !=
+	       EA_FREE_ELEMENT &&
+	   e->PNAE_meta.VTNAE_data.VTND_type == VTNT_CONTEXT &&
+	   e->PNAE_meta.VTNAE_data.VTND_file ==
+	       (word) VIS_TEXT_CURRENT_FILE_TOKEN &&
+	   e->PNAE_pageNumber != 0 &&
+	   DBItemFromGroupAndItem(e->PNAE_meta.VTNAE_data.VTND_helpText) != 0;
+}
+
+/***********************************************************************
+ *		MLGetBoundaryPageOfFile
+ ***********************************************************************
+ * SYNOPSIS:	The first page (direction 1) or the last page (-1) of
+ *		the content file of the request that is not the one
+ *		shown, in CTR_context: the file is opened read-only for
+ *		its name array and closed again.  TRUE if it can not be
+ *		opened or has no numbered page.
+ ***********************************************************************/
+typedef struct {
+    optr	BP_array;
+    sword	BP_direction;
+    word	BP_page;	/* 1, or the highest so far */
+    word	BP_element;
+} BoundaryPageEnum;
+
+static Boolean _pascal
+BoundaryPageCallback(void *element, void *enumData)
+{
+    BoundaryPageEnum *e = (BoundaryPageEnum *) enumData;
+    PageNameArrayElement *p = (PageNameArrayElement *) element;
+
+    if (!IsPageElement(p))
+	return FALSE;
+    if (e->BP_direction > 0) {
+	if (p->PNAE_pageNumber != 1)
+	    return FALSE;
+	e->BP_element = ChunkArrayPtrToElement(e->BP_array, element);
+	return TRUE;
+    }
+    if (p->PNAE_pageNumber > e->BP_page) {
+	e->BP_page = p->PNAE_pageNumber;
+	e->BP_element = ChunkArrayPtrToElement(e->BP_array, element);
+    }
+    return FALSE;
+}
+
+static Boolean
+GetBoundaryPageOfFile(optr view, ContentTextRequest *request, sword direction)
+{
+    VMFileHandle file;
+    ChunkHandle error;
+    ContentFileMapBlock *map;
+    MemHandle mh;
+    BoundaryPageEnum e;
+    word names;
+
+    if (MFOpenFile(view, request, &file, &error))
+	return TRUE;
+    map = (ContentFileMapBlock *) DBLockMap(file);
+    names = map->CFMB_names;
+    DBUnlock(map);
+    (void) VMLock(file, names, &mh);
+    e.BP_array = ConstructOptr(mh, VM_ELEMENT_ARRAY_CHUNK);
+    e.BP_direction = direction;
+    e.BP_page = 0;
+    e.BP_element = CA_NULL_ELEMENT;
+    ChunkArrayEnum(e.BP_array, &e, BoundaryPageCallback);
+    if (e.BP_element != CA_NULL_ELEMENT)
+	MNGetName(e.BP_array, e.BP_element, request->CTR_context);
+    VMUnlock(mh);
+    VMClose(file, FALSE);
+    return e.BP_element == CA_NULL_ELEMENT;
+}
+
+/***********************************************************************
+ *		MSG_CGV_GOTO_PAGE_FOR_NAV
+ ***********************************************************************
+ * SYNOPSIS:	Go to a page as the navigation control says: by number,
+ *		or the previous or next of the one that is shown.  At
+ *		the first or last page of a file of a book it goes on
+ *		with the last page of the file before or the first page
+ *		of the file after.  A page number stays in the file.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_GOTO_PAGE_FOR_NAV
+{
+    ContentTextRequest request;
+    optr array;
+    word token;
+
+    (void) pself;
+    memset(&request, 0, sizeof(request));
+    array = MNLockNameArray(oself, 0);
+    if (gotoType == CNCGPT_SPECIFIC_PAGE) {
+	token = GetTokenForPage(array, page);
+	if (token == CA_NULL_ELEMENT) {
+	    MNUnlockNameArray(array);
+	    return;
+	}
+    } else {
+	char *context = (char *) ObjVarFindData(oself, CONTENT_LINK);
+	PageNameArrayElement e;
+	word elt = MLGetContextElementNumber(array, context);
+
+	ChunkArrayGetElement(array, elt, &e);
+	token = (gotoType == CNCGPT_NEXT_PAGE) ? e.PNAE_nextPage :
+						e.PNAE_prevPage;
+	if (token == (word) -1) {
+	    /* the first or last page: the file before or after */
+	    MNUnlockNameArray(array);
+	    if (MLFindAdjacentBookFile(oself, &request,
+				       gotoType == CNCGPT_NEXT_PAGE ? 1 : -1) ||
+		GetBoundaryPageOfFile(oself, &request,
+				      gotoType == CNCGPT_NEXT_PAGE ? 1 : -1))
+		return;
+	    request.CTR_flags = CTRF_NEED_CONTEXT;
+	    (void) @call oself::MSG_CGV_DISPLAY_TEXT(&request);
+	    return;
+	}
+    }
+    MNGetName(array, token, request.CTR_context);
+    ContentGetStringVardata(oself, CONTENT_FILENAME, request.CTR_filename);
+    MNUnlockNameArray(array);
+    request.CTR_flags = CTRF_NEED_CONTEXT;
+    (void) @call oself::MSG_CGV_DISPLAY_TEXT(&request);
+}
+
+/***********************************************************************
+ *		AppMarkBusy, AppMarkNotBusy
+ ***********************************************************************
+ * SYNOPSIS:	The application's busy cursor while a link is followed.
+ ***********************************************************************/
+void
+AppMarkBusy(void)
+{
+    optr app = GeodeGetAppObject(0);
+
+    if (app)
+	@call app::MSG_GEN_APPLICATION_MARK_BUSY();
+}
+
+void
+AppMarkNotBusy(void)
+{
+    optr app = GeodeGetAppObject(0);
+
+    if (app)
+	@call app::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
 }

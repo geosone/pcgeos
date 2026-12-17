@@ -1,0 +1,208 @@
+/***********************************************************************
+ * findcontrolControl.goc -- after findcontrolControl.asm:
+ * ContentFindControlClass, the controller with the Find trigger (a
+ * feature and a tool) that brings up a SearchReplaceControl of its own
+ * for the book's viewer.  It is told of the book that is open by a
+ * GWNT_CONTENT_BOOK_CHANGE notification: with BFF_FIND the trigger is
+ * enabled and the tool added; without, the tool goes and so does the
+ * search controller.  Port32/ABI.md 13dx.
+ ***********************************************************************/
+@include "conviewInt.goh"
+@include "findUI.goh"
+
+static const GCNListType cfcGcnList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_NOTIFY_CONTENT_BOOK_CHANGE }
+};
+
+static const NotificationType cfcNotifyTypeList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_CONTENT_BOOK_CHANGE }
+};
+
+/* the tables hold chunks of the UI resources: filled in at run time */
+static GenControlChildInfo cfcChildList[1];
+static GenControlFeaturesInfo cfcFeaturesList[1];
+static GenControlChildInfo cfcToolList[1];
+static GenControlFeaturesInfo cfcToolFeaturesList[1];
+
+@extern method ContentFindControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    static Boolean done;
+
+    (void) pself;
+    if (!done) {
+	done = TRUE;
+	cfcChildList[0].GCCI_object = OptrToChunk(@ContentFindFindTrigger);
+	cfcChildList[0].GCCI_featureMask = CFCF_FIND;
+	cfcChildList[0].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+	cfcFeaturesList[0].GCFI_object = OptrToChunk(@ContentFindFindTrigger);
+	cfcFeaturesList[0].GCFI_name = @FindTriggerName;
+	cfcFeaturesList[0].GCFI_flags = 0;
+	cfcToolList[0].GCCI_object = OptrToChunk(@ContentFindToolFindTrigger);
+	cfcToolList[0].GCCI_featureMask = CFCTF_FIND;
+	cfcToolList[0].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+	cfcToolFeaturesList[0].GCFI_object =
+	    OptrToChunk(@ContentFindToolFindTrigger);
+	cfcToolFeaturesList[0].GCFI_name = @FindToolTriggerName;
+	cfcToolFeaturesList[0].GCFI_flags = 0;
+    }
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_ALWAYS_UPDATE | GCBF_ALWAYS_ON_GCN_LIST |
+		       GCBF_IS_ON_ACTIVE_LIST | GCBF_ALWAYS_INTERACTABLE;
+    info->GCBI_initFileKey = "content find";
+    info->GCBI_gcnList = cfcGcnList;
+    info->GCBI_gcnCount = 1;
+    info->GCBI_notificationList = cfcNotifyTypeList;
+    info->GCBI_notificationCount = 1;
+    info->GCBI_controllerName = @ContentFindName;
+    info->GCBI_dupBlock = OptrToHandle(@ContentFindFindTrigger);
+    info->GCBI_childList = cfcChildList;
+    info->GCBI_childCount = 1;
+    info->GCBI_featuresList = cfcFeaturesList;
+    info->GCBI_featuresCount = 1;
+    info->GCBI_features = CFC_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@ContentFindToolFindTrigger);
+    info->GCBI_toolList = cfcToolList;
+    info->GCBI_toolCount = 1;
+    info->GCBI_toolFeaturesList = cfcToolFeaturesList;
+    info->GCBI_toolFeaturesCount = 1;
+    info->GCBI_toolFeatures = CFC_DEFAULT_TOOLBOX_FEATURES;
+}
+
+/***********************************************************************
+ *		CFCDestroySearchControl
+ ***********************************************************************
+ * SYNOPSIS:	The search controller is the only object of its block,
+ *		which goes with it; off the list of self-loaded options.
+ ***********************************************************************/
+static void
+DestroySearchControl(optr oself)
+{
+    ContentFindControlInstance *c = (ContentFindControlInstance *)
+	ObjDerefGen(oself);
+    optr sc = c->CFCI_searchController;
+
+    if (!sc)
+	return;
+    c->CFCI_searchController = NullOptr;
+    MUAddOrRemoveGCNList(FALSE, GAGCNLT_SELF_LOAD_OPTIONS, sc);
+    @send sc::MSG_GEN_DESTROY_AND_FREE_BLOCK();
+}
+
+/***********************************************************************
+ *		CFCCustomizeToolUI
+ ***********************************************************************
+ * SYNOPSIS:	Add the tools that are wanted and not there, remove the
+ *		ones there and not wanted (by the queue).
+ ***********************************************************************/
+static void
+CustomizeToolUI(optr oself, WordFlags want)
+{
+    GenControlGetFeaturesReturn cur;
+
+    @call oself::MSG_GEN_CONTROL_GET_TOOLBOX_FEATURES(&cur);
+    if (want & ~cur.GCSR_features)
+	@send,forceQueue oself::MSG_GEN_CONTROL_ADD_TOOLBOX_FEATURE(
+					want & ~cur.GCSR_features);
+    if (cur.GCSR_features & ~want)
+	@send,forceQueue oself::MSG_GEN_CONTROL_REMOVE_TOOLBOX_FEATURE(
+					cur.GCSR_features & ~want);
+}
+
+/***********************************************************************
+ *		MSG_GEN_CONTROL_UPDATE_UI
+ ***********************************************************************
+ * SYNOPSIS:	The book's features and tools: the Find trigger enabled
+ *		if the book has BFF_FIND (when the normal UI is there),
+ *		the tool added or removed; a book with neither has no
+ *		search controller.  No notification data: the book is
+ *		closed, nothing is wanted.
+ ***********************************************************************/
+@extern method ContentFindControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    WordFlags wantFeatures = 0, wantTools = 0;
+
+    (void) pself; (void) toolBlock; (void) toolboxFeatures; (void) manufID;
+    if (changeID != GWNT_CONTENT_BOOK_CHANGE)
+	return;
+    if (data) {
+	NotifyContentBookChange *n = (NotifyContentBookChange *) MemLock(data);
+
+	if (n->NCBC_features & BFF_FIND)
+	    wantFeatures = CFCF_FIND;
+	if (n->NCBC_tools & BFF_FIND)
+	    wantTools = CFCTF_FIND;
+	MemUnlock(data);
+	if (!wantFeatures && !wantTools)
+	    DestroySearchControl(oself);
+    }
+    if ((features & CFCF_FIND) && childBlock) {
+	optr trigger = ConstructOptr(childBlock,
+				     OptrToChunk(@ContentFindToolFindTrigger));
+
+	if (wantFeatures)
+	    @send trigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+	else
+	    @send trigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+    CustomizeToolUI(oself, wantTools);
+}
+
+/***********************************************************************
+ *		MSG_GEN_CONTROL_DESTROY_UI, MSG_META_DETACH
+ ***********************************************************************/
+@extern method ContentFindControlClass, MSG_GEN_CONTROL_DESTROY_UI
+{
+    (void) pself;
+    DestroySearchControl(oself);
+    @callsuper();
+}
+
+@extern method ContentFindControlClass, MSG_META_DETACH
+{
+    (void) pself;
+    DestroySearchControl(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		CFCCreateSearchReplaceController
+ ***********************************************************************
+ * SYNOPSIS:	A copy of the SearchReplaceControl's resource, a child of
+ *		this controller whose output is this controller's, on the
+ *		list of self-loaded options, usable and enabled.
+ ***********************************************************************/
+static optr
+CreateSearchReplaceController(optr oself)
+{
+    MemHandle block = ObjDuplicateResource(
+		OptrToHandle(@ContentFindSearchControl), 0, -1);
+    optr sc = ConstructOptr(block, OptrToChunk(@ContentFindSearchControl));
+    ContentFindControlInstance *c;
+    optr output;
+
+    c = (ContentFindControlInstance *) ObjDerefGen(oself);
+    c->CFCI_searchController = sc;
+    @call oself::MSG_GEN_ADD_CHILD(sc, CCF_MARK_DIRTY | CCO_LAST);
+    c = (ContentFindControlInstance *) ObjDerefGen(oself);
+    output = c->GCI_output;
+    @call sc::MSG_META_SET_OBJ_BLOCK_OUTPUT(output);
+    MUAddOrRemoveGCNList(TRUE, GAGCNLT_SELF_LOAD_OPTIONS, sc);
+    @call sc::MSG_GEN_SET_USABLE(VUM_NOW);
+    @call sc::MSG_GEN_SET_ENABLED(VUM_NOW);
+    return sc;
+}
+
+/***********************************************************************
+ *		MSG_CFC_INITIATE_SEARCH_CONTROL
+ ***********************************************************************
+ * SYNOPSIS:	The search controller's dialog on screen (the controller
+ *		made first if there is none).
+ ***********************************************************************/
+@extern method ContentFindControlClass, MSG_CFC_INITIATE_SEARCH_CONTROL
+{
+    optr sc = pself->CFCI_searchController;
+
+    if (!sc)
+	sc = CreateSearchReplaceController(oself);
+    @call sc::MSG_GEN_INTERACTION_INITIATE();
+}

@@ -10,14 +10,14 @@ if(NOT GEOS_BUILD_GEODES)
 endif()
 
 set(pp ${CMAKE_CURRENT_SOURCE_DIR})
-# the address controller's box (pppAddrCtrl.ui; the password dialog, with the
-# PPPSpecialText class, is not made yet)
+# the address controller's box and the password dialog (pppAddrCtrl.ui; the
+# PPPSpecialText class is in pppAddrCtrl.goc)
 geos_uic(pppUI ${pp}/pppAddrCtrl.ui
          PROLOG ${pp}/pppUIClasses.goh
          INCLUDES ${pp}
          DEFINITIONS MAX_PHONE_NUMBER_LENGTH=99 MAX_PASSWORD_LENGTH=50
                      MAX_PASSWORD_TEXT_WIDTH=25 MAX_TEXT_OBJ_WIDTH=29
-         RESOURCES PPPAddrCtrlUI CHUNKS PhoneTextFilter)
+         RESOURCES PPPAddrCtrlUI PPPPasswordUI CHUNKS PhoneTextFilter PPPPasswordStyle)
 geos_geode(ppp TREE SYSTEM/SOCKET
            data.c lcp.c ipcp.c pap.c chap.c chap_ms.c des.c md4.c md5.c ip.c slcompress.c ccp.c c_predictor.c
            pppGlue.c pppEntry.c

@@ -219,6 +219,40 @@ Boolean ObjSetMessageParams(EventHandle event, const void *params,
     return TRUE;
 }
 
+static void Route(optr dest, ThreadHandle *thread, QueueHandle *queue);
+
+/* TRUE if an event for `dest' with one of the `count' messages waits on
+ * the queue that reaches it: the asm's MF_CUSTOM scan of the queue
+ * (ConView's check whether a link is already being followed). */
+Boolean ObjQueueHasMessage(optr dest, const Message *messages, word count)
+{
+    ThreadHandle th;
+    QueueHandle qh;
+    KQueue *q;
+    Handle ev;
+    Boolean found = FALSE;
+    word i;
+
+    Route(dest, &th, &qh);
+    if (!qh)
+	return FALSE;
+    q = QueueOf(qh);
+    ghal_crit_enter();
+    for (ev = q->Q_head; ev && !found; ev = HandleEntryOf(ev)->HE_next) {
+	KEvent *e = HandleEntryOf(ev)->HE_addr;
+
+	if (e->E_done)
+	    continue;
+	for (i = 0; i < count; i++)
+	    if (e->E_msg == messages[i]) {
+		found = TRUE;
+		break;
+	    }
+    }
+    ghal_crit_leave();
+    return found;
+}
+
 /* ---------------------------------------------------------------------
  * Queues
  * ------------------------------------------------------------------- */

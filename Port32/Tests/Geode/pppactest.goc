@@ -12,6 +12,8 @@
 @include <sac.goh>
 @include <socket.goh>
 @include <accpnt.goh>
+@include <gcnlist.goh>
+@include <Objects/gInterC.goh>
 @include <Objects/vTextC.goh>
 #include <initfile.h>
 #define LT_ADDR 0x00
@@ -21,10 +23,16 @@
 #include <geosdriver.h>
 #include <Ansi/string.h>
 #include <Ansi/stdio.h>
+#include <thread.h>
+#include <timer.h>
 
 @class PPATProcessClass, GenProcessClass;
 @endc
 @classdecl PPATProcessClass, neverSaved;
+
+@class PPATNotifyClass, ProcessClass;
+@endc
+@classdecl PPATNotifyClass, neverSaved;
 
 @class PpaAppClass, GenApplicationClass;
 @endc
@@ -48,6 +56,179 @@
 @end Interface;
 
 static optr theCtl;
+
+/* ---- the password dialog (PPPUIClass of the driver): an access point that
+ * asks for the password each time; the open waits for the dialog, which
+ * the test finds as a child of the application object of the UI, fills
+ * and answers ---- */
+
+#define MANUF_16BIT MANUFACTURER_ID_SOCKET_16BIT_PORT
+
+typedef struct {
+    SocketAddress a;
+    byte bytes[16];
+} PpaFullAddr;
+
+static volatile int openDone;
+static volatile word closedErr;
+static volatile int closedSeen;
+static volatile int openResult;
+static word openAccpnt;
+
+static word
+OpenThread(word arg)
+{
+    PpaFullAddr fa;
+
+    (void) arg;
+    memset(&fa, 0, sizeof(fa));
+    fa.a.SA_port.SP_port = 1;
+    fa.a.SA_port.SP_manuf = MANUF_16BIT;
+    fa.a.SA_domain = "tcpip";
+    fa.a.SA_domainSize = 6;
+    fa.bytes[0] = 3;
+    fa.bytes[1] = 0;
+    fa.bytes[2] = LT_ID;
+    fa.bytes[3] = (byte) openAccpnt;
+    fa.bytes[4] = (byte) (openAccpnt >> 8);
+    fa.bytes[5] = 10;
+    fa.bytes[8] = 1;
+    fa.a.SA_addressSize = 9;
+    openResult = SocketOpenDomainMedium(&fa.a, 600);
+    openDone = 1;
+    return 0;
+}
+
+/* the password dialog: a properties box among the children of the UI's
+ * application object with the provider, the user name, the password and
+ * the two triggers */
+static optr
+FindPasswordBox(void)
+{
+    GeodeHandle ui = GeodeFind("ui      ", GEODE_NAME_SIZE, 0, 0);
+    optr app, child;
+    word n, i;
+
+    if (!ui)
+	return 0;
+    app = GeodeGetAppObject(ui);
+    if (!app)
+	return 0;
+    n = @call app::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++) {
+	child = @call app::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	if (OptrToHandle(child) &&
+	    ObjIsObjectInClass(child, &GenInteractionClass) &&
+	    @call child::MSG_GEN_INTERACTION_GET_TYPE() == GIT_PROPERTIES &&
+	    @call child::MSG_GEN_COUNT_CHILDREN() == 5)
+	    return child;
+    }
+    return 0;
+}
+
+static optr
+WaitPasswordBox(void)
+{
+    optr box = 0;
+    word i;
+
+    for (i = 0; i < 200 && !box; i++) {
+	TimerSleep(6);
+	box = FindPasswordBox();
+    }
+    return box;
+}
+
+static void
+Round(Boolean ok)
+{
+    optr box, t;
+    char buf[64];
+    int seen;
+
+    openDone = 0;
+    seen = closedSeen;
+    if (!ThreadCreate(PRIORITY_STANDARD, 0, OpenThread, 8192,
+		      GeodeGetProcessHandle()))
+	CFatalError(40);
+    box = WaitPasswordBox();
+    if (!box)
+	CFatalError(41);
+    /* the provider and the user name are shown; the password is empty */
+    t = @call box::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+    (void) @call t::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    if (strcmp(buf, "Prompt ISP"))
+	CFatalError(42);
+    t = @call box::MSG_GEN_FIND_CHILD_AT_POSITION(1);
+    (void) @call t::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    if (strcmp(buf, "alice"))
+	CFatalError(43);
+    t = @call box::MSG_GEN_FIND_CHILD_AT_POSITION(2);
+    (void) @call t::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    if (buf[0])
+	CFatalError(44);
+    if (ok) {
+	@call t::MSG_VIS_TEXT_REPLACE_ALL_PTR("wonderland", 0);
+	@send box::MSG_GEN_GUP_INTERACTION_COMMAND(IC_APPLY);
+    } else {
+	@send box::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    }
+    { word i;
+
+	for (i = 0; i < 300 && (!openDone || closedSeen == seen); i++)
+	    TimerSleep(6);
+    }
+    if (!openDone || closedSeen == seen)
+	CFatalError(45);
+}
+
+
+static void
+PasswordTest(void)
+{
+    ThreadHandle nt = 0;
+    int cancelled, answered;
+    word cancelErr, answerErr;
+
+    /* the notifications come to a thread of their own: this one waits */
+    { optr me = ConstructOptr(GeodeGetProcessHandle(), 0);
+
+	(void) @call me::MSG_PROCESS_CREATE_EVENT_THREAD(&nt, &PPATNotifyClass, 2000); }
+    if (!nt)
+	CFatalError(51);
+    GCNListAdd(ConstructOptr(nt, 0), MANUFACTURER_ID_GEOWORKS,
+	       GCNSLT_PPP_STATUS_NOTIFICATIONS);
+
+    openAccpnt = AccessPointCreateEntry(0, APT_INTERNET);
+    AccessPointSetStringProperty(openAccpnt, (char *) (unsigned long) APSP_NAME,
+				 "Prompt ISP");
+    AccessPointSetStringProperty(openAccpnt, (char *) (unsigned long) APSP_USER,
+				 "alice");
+    AccessPointSetIntegerProperty(openAccpnt,
+				  (char *) (unsigned long) APSP_PROMPT_SECRET, 1);
+    Round(FALSE);
+    cancelled = openResult;
+    cancelErr = closedErr;
+    /* the box is gone */
+    TimerSleep(30);
+    if (FindPasswordBox())
+	CFatalError(46);
+    Round(TRUE);
+    answered = openResult;
+    answerErr = closedErr;
+    /* the user cancelled: SSDE_CANCEL; with a password typed the open goes
+     * on and fails for the serial line (there is no serial driver here) */
+    if (!cancelled || !answered || (cancelErr & 0x1f00) != 0x1400 ||
+	(answerErr & 0x1f00) == 0x1400 || !(answerErr & 0x1f00))
+	CFatalError(47);
+    TimerSleep(30);
+    if (FindPasswordBox())
+	CFatalError(48);
+    AccessPointDestroyEntry(openAccpnt);
+    GCNListRemove(ConstructOptr(nt, 0), MANUFACTURER_ID_GEOWORKS,
+		  GCNSLT_PPP_STATUS_NOTIFICATIONS);
+    @send ConstructOptr(nt, 0)::MSG_META_DETACH(0, NullOptr);
+}
 
 /* the readable part and the opaque bytes of an address array's element */
 static void
@@ -224,6 +405,18 @@ Generate(optr ctl)
     LMemFree(arr);
     AccessPointDestroyEntry(id);
     AccessPointDestroyEntry(id2);
+    PasswordTest();
+}
+
+/* the closing of the link tells its error (PPPStatus and the error bits) */
+@method PPATNotifyClass, MSG_META_NOTIFY
+{
+    (void) manufID;
+    if (notificationType == GWNT_PPP_STATUS_NOTIFICATION &&
+	(data & 0xe000) == 0xa000) {
+	closedErr = data & 0x1fff;
+	closedSeen++;
+    }
 }
 
 /* the controller goes with the application: it gives back its reference

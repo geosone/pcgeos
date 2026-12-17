@@ -129,11 +129,11 @@ void GeodeDupFlags(word resf, HeapFlags *hf, HeapAllocFlags *haf)
  * 0 the running thread; -1 the source's: its process's first thread
  * becomes the new owner's, its process's UI thread the new owner's UI
  * thread (the asm's -2 without one; Port32: its first thread) */
-static ThreadHandle BurdenThread(MemHandle src, GeodeHandle owner,
+static ThreadHandle BurdenThread(MemHandle src, word resf, GeodeHandle owner,
 				 ThreadHandle burden)
 {
     GeodeCore *sc, *oc;
-    ThreadHandle t;
+    ThreadHandle t, first;
 
     if (!burden)
 	return KernelThisThread();
@@ -144,7 +144,20 @@ static ThreadHandle BurdenThread(MemHandle src, GeodeHandle owner,
     oc = GeodeCoreOf(owner);
     if (!sc || !oc)
 	return t;
-    if (t == (ThreadHandle) MemGetInfo(MemOwner(src), MGIT_OTHER_INFO))
+    first = (ThreadHandle) MemGetInfo(MemOwner(src), MGIT_OTHER_INFO);
+    /* a resource of a library (it has no thread: the asm has "process-run"
+     * and "ui-run" for those, which Port32 runs on the global UI thread):
+     * the new owner's UI thread or first thread */
+    if (!first) {
+	ThreadHandle o1 = (ThreadHandle) MemGetInfo(owner, MGIT_OTHER_INFO);
+
+	if ((resf & RESF_UI) && oc->GC_uiThread)
+	    return oc->GC_uiThread;
+	if (!(resf & RESF_UI) && o1)
+	    return o1;
+	return t;
+    }
+    if (t == first)
 	t = (ThreadHandle) MemGetInfo(owner, MGIT_OTHER_INFO);
     else if (sc->GC_uiThread && t == sc->GC_uiThread)
 	t = oc->GC_uiThread ? oc->GC_uiThread
@@ -185,7 +198,7 @@ MemHandle ObjDuplicateResource(MemHandle blockToDup, GeodeHandle owner,
 	owner = GeodeGetProcessHandle();
     else if (owner == (GeodeHandle) -1)
 	owner = srcOwner;
-    burdenThread = BurdenThread(blockToDup, owner, burdenThread);
+    burdenThread = BurdenThread(blockToDup, resf, owner, burdenThread);
 
     /* relocated for the template's owner, or the new one if it runs the
      * same geode */

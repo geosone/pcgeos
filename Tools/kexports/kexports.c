@@ -51,6 +51,8 @@ static const char *const port32LateExports[] = {
     /* a driver file's device table without loading it (the TOC:
      * CInclude/geosdriver.h) */
     "DriverFileDeviceTable",
+    /* a message of a list waits on the queue of an object (ConView) */
+    "ObjQueueHasMessage",
     NULL
 };
 /* GHAL host services the drivers on the GHAL use (Port32/GHAL-Concept.md

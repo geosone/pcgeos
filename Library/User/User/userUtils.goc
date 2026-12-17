@@ -1074,3 +1074,127 @@ UserRemoveAutoExec(const char *appName)
     if (AutoExecEnum(appName, &d))
 	InitFileDeleteStringSection("ui", "execOnStartup", d.AED_number);
 }
+
+/* ---------------------------------------------------------------------
+ *		UserConfirmFieldChange
+ * --------------------------------------------------------------------- */
+
+/*
+ * UserConfirmFieldChange: before a field changes, every application on the
+ * GCNSLT_FIELD_CHANGE_NOTIFICATIONS list is asked (GWNT_CONFIRM_FIELD_CHANGE)
+ * and answers with CFCT_CONFIRM_START and CFCT_CONFIRM_COMPLETE (TRUE: the
+ * change may go on).  The caller of CFCT_BEGIN_FIELD_CHANGE gets its message
+ * (cx = TRUE if all agreed) when the last answer is in.  fcCount counts the
+ * answers that are due (10000 more than the notified, until the count of
+ * those is known: an application of a higher priority may answer before the
+ * caller has the number).
+ */
+#include <sem.h>
+@include <gcnlist.goh>
+
+static SemaphoreHandle fcBroadcastSem, fcConfirmSem;
+static word fcCount;
+static optr fcAckOD;
+static word fcAckMsg;
+static Boolean fcOK = TRUE;
+
+void
+UserFieldChangeInit(void)
+{
+    fcBroadcastSem = ThreadAllocSem(1);
+    fcConfirmSem = ThreadAllocSem(1);
+    HandleModifyOwner(fcBroadcastSem, GeodeGetCodeProcessHandle());
+    HandleModifyOwner(fcConfirmSem, GeodeGetCodeProcessHandle());
+    fcCount = 0;
+    fcOK = TRUE;
+}
+
+void
+UserFieldChangeExit(void)
+{
+    ThreadFreeSem(fcBroadcastSem);
+    ThreadFreeSem(fcConfirmSem);
+}
+
+/* confirmComplete: the semaphore of CONFIRM_START (or BEGIN) is given back,
+ * the answer counted; the last one sends the caller its message */
+static void
+FieldChangeComplete(Boolean allow)
+{
+    if (!allow)
+	fcOK = FALSE;
+    ThreadVSem(fcConfirmSem);
+    ThreadPSem(fcBroadcastSem);
+    if (!--fcCount) {
+	word ok = fcOK;
+
+	fcOK = TRUE;
+	/* forced to the queue, in case the caller is the one sending */
+	CObjMessageP(MF_FORCE_QUEUE, fcAckOD, fcAckMsg, &ok, sizeof(ok),
+		     NULL, 0);
+    }
+    ThreadVSem(fcBroadcastSem);
+}
+
+Boolean _cdecl
+UserConfirmFieldChange(ConfirmFieldChangeType type, ...)
+{
+    va_list ap;
+    Boolean error = FALSE;
+
+    va_start(ap, type);
+    switch (type) {
+    case CFCT_BEGIN_FIELD_CHANGE: {
+	optr ack = va_arg(ap, optr);
+	word msg = (word) va_arg(ap, int);
+
+	if (!OptrToHandle(ack) || !msg) {
+	    error = TRUE;
+	    break;
+	}
+	ThreadPSem(fcBroadcastSem);
+	if (fcCount) {
+	    ThreadVSem(fcBroadcastSem);
+	    error = TRUE;
+	    break;
+	}
+	fcAckOD = ack;
+	fcAckMsg = msg;
+	fcCount = 10001;
+	ThreadVSem(fcBroadcastSem);
+	{
+	    optr none = NullOptr;
+	    EventHandle ev;
+	    word sent;
+
+	    ev = @record none::MSG_META_NOTIFY(MANUFACTURER_ID_GEOWORKS,
+					      GWNT_CONFIRM_FIELD_CHANGE, 0);
+	    sent = GCNListSend(MANUFACTURER_ID_GEOWORKS,
+			       GCNSLT_FIELD_CHANGE_NOTIFICATIONS, ev, 0, 0);
+	    fcCount += sent;
+	    fcCount -= 10000;
+	}
+	/* our own positive answer: with nobody notified the caller's
+	 * message goes out now */
+	ThreadPSem(fcConfirmSem);
+	FieldChangeComplete(TRUE);
+	break;
+    }
+    case CFCT_CONFIRM_START:
+	ThreadPSem(fcConfirmSem);
+	if (!fcOK) {
+	    /* someone has already refused: this caller need not do more */
+	    FieldChangeComplete(FALSE);
+	    error = TRUE;
+	}
+	break;
+    case CFCT_CONFIRM_COMPLETE:
+	FieldChangeComplete((Boolean) va_arg(ap, int));
+	break;
+    default:
+	error = TRUE;
+	break;
+    }
+    va_end(ap);
+    return error;
+}

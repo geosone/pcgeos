@@ -1,0 +1,307 @@
+/***********************************************************************
+ * sendcontrolControl.goc -- after sendcontrolControl.asm:
+ * ContentSendControlClass, the controller with the Send menu (a
+ * feature) and the Send trigger (a tool) of the book viewer.  The menu
+ * sends the page, or the selected text, to the printer or the clipboard;
+ * the tool brings up a dialog that asks which.  The dialog and the
+ * print control are made (duplicated from their templates) when first
+ * wanted and go when a book without Send comes.  It is told of the
+ * book by GWNT_CONTENT_BOOK_CHANGE and of the text selection by
+ * GWNT_SELECT_STATE_CHANGE (the dialog says "page" or "selected text").
+ * Port32/ABI.md 13dx.
+ ***********************************************************************/
+@include "conviewInt.goh"
+@include <spool.goh>
+@include "sendUI.goh"
+
+static const GCNListType cscGcnList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_NOTIFY_CONTENT_BOOK_CHANGE }
+};
+
+static const NotificationType cscNotifyTypeList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_SELECT_STATE_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_CONTENT_BOOK_CHANGE }
+};
+
+/* the tables hold chunks of the UI resources: filled in at run time */
+static GenControlChildInfo cscChildList[1];
+static GenControlFeaturesInfo cscFeaturesList[1];
+static GenControlChildInfo cscToolList[1];
+static GenControlFeaturesInfo cscToolFeaturesList[1];
+
+@extern method ContentSendControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    static Boolean done;
+
+    (void) pself;
+    if (!done) {
+	done = TRUE;
+	cscChildList[0].GCCI_object = OptrToChunk(@ContentSendControlMenu);
+	cscChildList[0].GCCI_featureMask = CSCF_SEND;
+	cscChildList[0].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+	cscFeaturesList[0].GCFI_object = OptrToChunk(@ContentSendControlMenu);
+	cscFeaturesList[0].GCFI_name = @SendMenuName;
+	cscFeaturesList[0].GCFI_flags = 0;
+	cscToolList[0].GCCI_object = OptrToChunk(@ContentSendToolSendTrigger);
+	cscToolList[0].GCCI_featureMask = CSCTF_SEND;
+	cscToolList[0].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+	cscToolFeaturesList[0].GCFI_object =
+	    OptrToChunk(@ContentSendToolSendTrigger);
+	cscToolFeaturesList[0].GCFI_name = @SendToolTriggerName;
+	cscToolFeaturesList[0].GCFI_flags = 0;
+    }
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_ALWAYS_UPDATE | GCBF_ALWAYS_ON_GCN_LIST |
+		       GCBF_IS_ON_ACTIVE_LIST | GCBF_ALWAYS_INTERACTABLE |
+		       GCBF_DO_NOT_DESTROY_CHILDREN_WHEN_CLOSED;
+    info->GCBI_initFileKey = "content send";
+    info->GCBI_gcnList = cscGcnList;
+    info->GCBI_gcnCount = 2;
+    info->GCBI_notificationList = cscNotifyTypeList;
+    info->GCBI_notificationCount = 2;
+    info->GCBI_controllerName = @ContentSendName;
+    info->GCBI_dupBlock = OptrToHandle(@ContentSendControlMenu);
+    info->GCBI_childList = cscChildList;
+    info->GCBI_childCount = 1;
+    info->GCBI_featuresList = cscFeaturesList;
+    info->GCBI_featuresCount = 1;
+    info->GCBI_features = CSC_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@ContentSendToolSendTrigger);
+    info->GCBI_toolList = cscToolList;
+    info->GCBI_toolCount = 1;
+    info->GCBI_toolFeaturesList = cscToolFeaturesList;
+    info->GCBI_toolFeaturesCount = 1;
+    info->GCBI_toolFeatures = CSC_DEFAULT_TOOLBOX_FEATURES;
+}
+
+#define CSC(o)	((ContentSendControlInstance *) ObjDerefGen(o))
+
+/***********************************************************************
+ *		CSCDestroySendDialogAndPrintControl
+ ***********************************************************************
+ * SYNOPSIS:	The send dialog and the print control (always made and
+ *		destroyed together, each the only object of its block) go.
+ ***********************************************************************/
+static void
+DestroySendDialogAndPrintControl(optr oself)
+{
+    optr dialog = CSC(oself)->CSCI_sendDialog;
+    optr print = CSC(oself)->CSCI_printController;
+
+    if (dialog) {
+	CSC(oself)->CSCI_sendDialog = NullOptr;
+	@send dialog::MSG_GEN_DESTROY_AND_FREE_BLOCK();
+    }
+    if (print) {
+	CSC(oself)->CSCI_printController = NullOptr;
+	MUAddOrRemoveGCNList(FALSE, GAGCNLT_SELF_LOAD_OPTIONS, print);
+	@send print::MSG_GEN_DESTROY_AND_FREE_BLOCK();
+    }
+}
+
+/***********************************************************************
+ *		DuplicateAndAdd
+ ***********************************************************************
+ * SYNOPSIS:	A copy of a template resource, its output this
+ *		controller's, its object a child of this controller.
+ ***********************************************************************/
+static optr
+DuplicateAndAdd(optr oself, MemHandle template, ChunkHandle object)
+{
+    MemHandle block = ObjDuplicateResource(template, 0, -1);
+    optr obj = ConstructOptr(block, object);
+    optr output = CSC(oself)->GCI_output;
+
+    @send obj::MSG_META_SET_OBJ_BLOCK_OUTPUT(output);
+    @call oself::MSG_GEN_ADD_CHILD(obj, CCF_MARK_DIRTY | CCO_LAST);
+    return obj;
+}
+
+/***********************************************************************
+ *		CSCCreateSendDialogAndPrintControl
+ ***********************************************************************
+ * SYNOPSIS:	Both made; the send dialog's trigger acts on this
+ *		controller; the print control is on the list of self-loaded
+ *		options; both usable and enabled.  The print control's
+ *		outputs are the block output, the view that is this
+ *		controller's output.
+ ***********************************************************************/
+static void
+CreateSendDialogAndPrintControl(optr oself)
+{
+    optr print, dialog, trigger;
+
+    print = DuplicateAndAdd(oself, OptrToHandle(@ContentSendPrintControl),
+			    OptrToChunk(@ContentSendPrintControl));
+    CSC(oself)->CSCI_printController = print;
+    dialog = DuplicateAndAdd(oself, OptrToHandle(@ContentSendDialog),
+			     OptrToChunk(@ContentSendDialog));
+    CSC(oself)->CSCI_sendDialog = dialog;
+    trigger = ConstructOptr(OptrToHandle(dialog),
+			    OptrToChunk(@ContentSendDialogApplyTrigger));
+    @send trigger::MSG_GEN_TRIGGER_SET_DESTINATION(oself);
+    MUAddOrRemoveGCNList(TRUE, GAGCNLT_SELF_LOAD_OPTIONS, print);
+    @send print::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    @send print::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    @send dialog::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    @send dialog::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/***********************************************************************
+ *		CSCCustomizeToolUI
+ ***********************************************************************/
+static void
+CustomizeToolUI(optr oself, WordFlags want)
+{
+    GenControlGetFeaturesReturn cur;
+
+    @call oself::MSG_GEN_CONTROL_GET_TOOLBOX_FEATURES(&cur);
+    if (want & ~cur.GCSR_features)
+	@send,forceQueue oself::MSG_GEN_CONTROL_ADD_TOOLBOX_FEATURE(
+					want & ~cur.GCSR_features);
+    if (cur.GCSR_features & ~want)
+	@send,forceQueue oself::MSG_GEN_CONTROL_REMOVE_TOOLBOX_FEATURE(
+					cur.GCSR_features & ~want);
+}
+
+/***********************************************************************
+ *		MSG_GEN_CONTROL_UPDATE_UI
+ ***********************************************************************
+ * SYNOPSIS:	A selection change says whether the dialog speaks of the
+ *		page or of the selected text (a selection of text that
+ *		may go to the clipboard).  A book change: the menu enabled
+ *		if the book has BFF_SEND (when the normal UI is there), the
+ *		tool added or removed, the dialog and print control gone
+ *		for a book with neither.
+ ***********************************************************************/
+@extern method ContentSendControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    WordFlags wantFeatures = 0, wantTools = 0;
+
+    (void) pself; (void) toolBlock; (void) toolboxFeatures; (void) manufID;
+    if (changeID == GWNT_SELECT_STATE_CHANGE) {
+	if (data) {
+	    NotifySelectStateChange *n =
+		(NotifySelectStateChange *) MemLock(data);
+
+	    CSC(oself)->CSCI_dialogDescription =
+		(n->NSSC_clipboardableSelection == (byte) TRUE &&
+		 n->NSSC_selectionType == SDT_TEXT) ? CSDDT_SELECTION
+						    : CSDDT_PAGE;
+	    MemUnlock(data);
+	}
+	return;
+    }
+    if (data) {
+	NotifyContentBookChange *n = (NotifyContentBookChange *) MemLock(data);
+
+	if (n->NCBC_features & BFF_SEND)
+	    wantFeatures = CSCF_SEND;
+	if (n->NCBC_tools & BFF_SEND)
+	    wantTools = CSCTF_SEND;
+	MemUnlock(data);
+	if (!wantFeatures && !wantTools)
+	    DestroySendDialogAndPrintControl(oself);
+    }
+    if ((features & CSCF_SEND) && childBlock) {
+	optr menu = ConstructOptr(childBlock,
+				  OptrToChunk(@ContentSendControlMenu));
+
+	if (wantFeatures)
+	    @send menu::MSG_GEN_SET_ENABLED(VUM_NOW);
+	else
+	    @send menu::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+    CustomizeToolUI(oself, wantTools);
+}
+
+@extern method ContentSendControlClass, MSG_GEN_CONTROL_DESTROY_UI
+{
+    (void) pself;
+    DestroySendDialogAndPrintControl(oself);
+    @callsuper();
+}
+
+@extern method ContentSendControlClass, MSG_META_DETACH
+{
+    (void) pself;
+    DestroySendDialogAndPrintControl(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_CSC_INIT_SEND_DIALOG
+ ***********************************************************************
+ * SYNOPSIS:	The dialog (made first if there is none) says what it
+ *		sends, the page or the selection, and comes up.
+ ***********************************************************************/
+@extern method ContentSendControlClass, MSG_CSC_INIT_SEND_DIALOG
+{
+    optr dialog = pself->CSCI_sendDialog, msg;
+    word description = pself->CSCI_dialogDescription;
+    MemHandle strings = OptrToHandle(@SendPageString);
+    ChunkHandle str;
+
+    if (!dialog) {
+	CreateSendDialogAndPrintControl(oself);
+	dialog = CSC(oself)->CSCI_sendDialog;
+    }
+    str = description == CSDDT_PAGE ? OptrToChunk(@SendPageString)
+				    : OptrToChunk(@SendSelectionString);
+    msg = ConstructOptr(OptrToHandle(dialog),
+			OptrToChunk(@ContentSendDialogMessage));
+    MemLock(strings);
+    (void) @call msg::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(
+			LMemDerefHandles(strings, str), VUM_NOW);
+    MemUnlock(strings);
+    @call dialog::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *		MSG_CSC_SEND_TEXT
+ ***********************************************************************
+ * SYNOPSIS:	The dialog's choice: the clipboard or the printer.
+ ***********************************************************************/
+@extern method ContentSendControlClass, MSG_CSC_SEND_TEXT
+{
+    optr list = ConstructOptr(OptrToHandle(pself->CSCI_sendDialog),
+			      OptrToChunk(@ContentSendDialogOptionList));
+    word sel = @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+
+    if (sel == CSOIT_CLIPBOARD)
+	@call oself::MSG_CSC_COPY_TEXT();
+    else
+	@call oself::MSG_CSC_PRINT_TEXT();
+}
+
+/***********************************************************************
+ *		MSG_CSC_COPY_TEXT
+ ***********************************************************************
+ * SYNOPSIS:	The selection, or the page, to the clipboard: by the
+ *		queue of the text (no call to a process thread's object).
+ ***********************************************************************/
+@extern method ContentSendControlClass, MSG_CSC_COPY_TEXT
+{
+    optr view = pself->GCI_output, text;
+
+    if (@call view::MSG_CGV_GET_TEXT_OD(&text))
+	return;
+    @send,forceQueue text::MSG_META_CLIPBOARD_COPY();
+}
+
+/***********************************************************************
+ *		MSG_CSC_PRINT_TEXT
+ ***********************************************************************
+ * SYNOPSIS:	The print control (made first if there is none) comes up.
+ ***********************************************************************/
+@extern method ContentSendControlClass, MSG_CSC_PRINT_TEXT
+{
+    optr print = pself->CSCI_printController;
+
+    if (!print) {
+	CreateSendDialogAndPrintControl(oself);
+	print = CSC(oself)->CSCI_printController;
+    }
+    @send print::MSG_PRINT_CONTROL_INITIATE_PRINT();
+}

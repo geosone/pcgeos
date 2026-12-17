@@ -313,24 +313,46 @@ FileExists(const char *path)
 static char *
 FindCaseInsensitive(const char *dir, const char *name)
 {
-    DIR		    *d = opendir(dir);
-    struct dirent   *e;
-    char	    *p = NULL;
+    char	    *cur = GpStrNDup(dir, strlen(dir));
+    const char	    *s = name;
 
-    if (d == NULL) {
-	return NULL;
-    }
-    while (p == NULL && (e = readdir(d)) != NULL) {
-	if (strcasecmp(e->d_name, name) == 0) {
-	    size_t n = strlen(dir);
+    /* (a name of several parts, "art\\\\buttons.goh" or "Source/x.goh": each
+     * part up to the case) */
+    while (*s != '\0') {
+	const char  *e = s;
+	char	    *part, *next = NULL;
+	DIR	    *d;
+	struct dirent *de;
 
-	    p = (char *) GpAlloc(n + strlen(e->d_name) + 2);
-	    sprintf(p, "%s%s%s", dir, n > 0 && IsSep(dir[n - 1]) ? "" : "/",
-		    e->d_name);
+	while (*e != '\0' && !IsSep(*e)) {
+	    e++;
 	}
+	part = GpStrNDup(s, e - s);
+	d = opendir(cur);
+	if (d == NULL) {
+	    free(part);
+	    free(cur);
+	    return NULL;
+	}
+	while (next == NULL && (de = readdir(d)) != NULL) {
+	    if (strcasecmp(de->d_name, part) == 0) {
+		size_t n = strlen(cur);
+
+		next = (char *) GpAlloc(n + strlen(de->d_name) + 2);
+		sprintf(next, "%s%s%s", cur,
+			n > 0 && IsSep(cur[n - 1]) ? "" : "/", de->d_name);
+	    }
+	}
+	closedir(d);
+	free(part);
+	free(cur);
+	if (next == NULL) {
+	    return NULL;
+	}
+	cur = next;
+	s = *e != '\0' ? e + 1 : e;
     }
-    closedir(d);
-    return p;
+    return cur;
 }
 #endif
 

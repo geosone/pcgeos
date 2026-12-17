@@ -21,10 +21,13 @@
 #include <ppp.h>
 #include <initfile.h>
 @include <accpnt.goh>
+@include "pppInt.goh"
+@include "pppUI.goh"
 @include <gcnlist.goh>
 #include <stdarg.h>
 #include <sem.h>
 #include <thread.h>
+#include <sysstats.h>
 #include <timer.h>
 #include <geode.h>
 #include <driver.h>
@@ -761,6 +764,129 @@ SetAccessInfo(const byte *addr, word size)
     h = AccString(id, APSP_USER, &len);
     if (h)
 	PPPSetUsername(0, h, len);
+    /* the secret is set by SetAccessSecret, without the access (it may
+     * have to ask the user) */
+    return 0;
+}
+
+/* ---- the password dialog (pppUtils.asm: PPPUIClass) ---- */
+
+@classdecl PPPUIClass, neverSaved;
+
+#define PPP_STACK_SIZE	8192
+#define PPP_PASSWORD_PROMPT_TIMEOUT	(60 * 60)	/* 1 minute */
+
+/* PPPUIPromptPassword: put up the dialog (in the thread that
+ * PPPQuerySecret made), fill in the user name and the provider's name, and
+ * wait for the answer; the timer ends the dialog like Cancel if the user
+ * does not answer */
+@method PPPUIClass, MSG_PPP_UI_PROMPT_PASSWORD
+{
+    optr dlg, text, cancel;
+    MemHandle blk, name;
+    int nameLen;
+    word timerId, response;
+    TimerHandle timer;
+    Boolean cancelled = TRUE;
+
+    info->PPI_password = 0;
+    info->PPI_passwordLen = 0;
+    dlg = UserCreateDialog(@PasswordDialog);
+    blk = OptrToHandle(dlg);
+    /* the user name, read only */
+    text = ConstructOptr(blk, OptrToChunk(@UsernameText));
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_BLOCK(info->PPI_username,
+					       info->PPI_usernameLen);
+    /* the name of the provider (the access point) */
+    if (!AccessPointGetStringPropertyBlock(info->PPI_accpnt,
+					   (char *) (unsigned long) APSP_NAME,
+					   &name, &nameLen) && name) {
+	text = ConstructOptr(blk, OptrToChunk(@ProviderText));
+	@call text::MSG_VIS_TEXT_REPLACE_ALL_BLOCK(name, 0);
+	MemFree(name);
+    }
+    /* the timer presses Cancel */
+    cancel = ConstructOptr(blk, OptrToChunk(@PasswordCancelTrigger));
+    timer = TimerStart(TIMER_EVENT_ONE_SHOT, cancel,
+		       PPP_PASSWORD_PROMPT_TIMEOUT,
+		       MSG_GEN_TRIGGER_SEND_ACTION, 0, &timerId);
+    response = UserDoDialog(dlg);
+    TimerStop(timer, timerId);
+    if (response == IC_APPLY) {
+	/* the password the user typed, in a block of the driver's */
+	text = ConstructOptr(blk, OptrToChunk(@PasswordText));
+	info->PPI_password = @call text::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+	if (info->PPI_password) {
+	    info->PPI_passwordLen = strlen((char *) MemLock(info->PPI_password));
+	    MemUnlock(info->PPI_password);
+	}
+	cancelled = FALSE;
+    }
+    UserDestroyDialog(dlg);
+    /* the thread ends itself */
+    @send,forceQueue ConstructOptr(ThreadGetInfo(0, TGIT_THREAD_HANDLE), 0)::
+	MSG_META_DETACH(0, NullOptr);
+    return cancelled;
+}
+
+/* PPPQuerySecret: a new thread of PPPUIClass owned by the UI process asks
+ * the user; TRUE if the user cancelled, else the secret */
+static Boolean
+QuerySecret(word id, MemHandle user, word userLen, Handle *secret, int *len)
+{
+    PppPromptInfo info;
+    ThreadHandle uiThread = 0;
+    Boolean cancelled;
+
+    info.PPI_accpnt = id;
+    info.PPI_username = user;
+    info.PPI_usernameLen = userLen;
+    @call ConstructOptr(SysGetInfo(SGIT_UI_PROCESS), 0)::
+	MSG_PROCESS_CREATE_EVENT_THREAD(&uiThread, &PPPUIClass, PPP_STACK_SIZE);
+    if (!uiThread)
+	return TRUE;
+    cancelled = @call ConstructOptr(uiThread, 0)::
+	MSG_PPP_UI_PROMPT_PASSWORD(&info);
+    if (cancelled || !info.PPI_password)
+	return TRUE;
+    HandleModifyOwner(info.PPI_password, GeodeGetCodeProcessHandle());
+    *secret = info.PPI_password;
+    *len = info.PPI_passwordLen;
+    return FALSE;
+}
+
+/* PPPSetAccessSecret: the secret of the access point, or what the user
+ * types if the access point asks for a password each time.  Without the
+ * access (taskSem), as the asm.  No secret is no error; the error is the
+ * user's Cancel (SSDE_CANCEL), no user name to ask for (SSDE_NO_USERNAME)
+ * or an interruption of the open */
+static word
+SetAccessSecret(word id)
+{
+    int prompt = 0, len;
+    Handle h;
+
+    if (!AccessPointGetIntegerProperty(id, (char *) (unsigned long)
+				       APSP_PROMPT_SECRET, &prompt) &&
+	prompt) {
+	Boolean interrupted, cancelled;
+	MemHandle user;
+
+	ThreadPSem(taskSem);
+	interrupted = clientInfo.linkState <= PLS_CLOSING;
+	ThreadVSem(taskSem);
+	if (interrupted)
+	    return SDE_INTERRUPTED;
+	user = AccString(id, APSP_USER, &len);
+	if (!user)
+	    return SSDE_NO_USERNAME;
+	cancelled = QuerySecret(id, user, len, &h, &prompt);
+	MemFree(user);
+	if (cancelled)
+	    return SSDE_CANCEL;
+	PPPSetSecret(0, h, prompt);
+	return 0;
+    }
     h = AccString(id, APSP_SECRET, &len);
     if (h)
 	PPPSetSecret(0, h, len);
@@ -844,6 +970,15 @@ DoOpen(const PppMsg *m)
 	return;
     }
     e = SetAccessInfo(m->addr, m->size);
+    if (!e && m->size >= 3 && m->addr[0] == LT_ID_TYPE) {
+	/* the secret, maybe from the user: not with the access, so that
+	 * the user can cancel the open meanwhile */
+	ThreadVSem(taskSem);
+	e = SetAccessSecret(m->addr[1] | (m->addr[2] << 8));
+	ThreadPSem(taskSem);
+	if (!e && clientInfo.linkState <= PLS_CLOSING)
+	    e = SDE_INTERRUPTED;
+    }
     if (!e)
 	e = DeviceOpen(m->addr, m->size);
     if (e) {

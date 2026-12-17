@@ -1,0 +1,712 @@
+/***********************************************************************
+ * mainSearch.goc -- after mainSearch.asm: MSG_SEARCH of the search
+ * control.  A text object of its own (in the view's block, no part of
+ * the screen) holds one page at a time, the page after the selection;
+ * when a page has no match the next page is loaded, and the next file
+ * of the book after the last page of a file; the search wraps round to
+ * the page it started on.  A match is shown by loading its page into
+ * the view (MSG_CGV_LOAD_CONTENT_FILE) and selecting it there.
+ * Port32/ABI.md 13dx.
+ ***********************************************************************/
+@include "conviewInt.goh"
+@include "mainUI.goh"
+
+#define CSD(view)	((ContentSearchData *) \
+			 ObjVarFindData((view), CONTENT_SEARCH_DATA))
+#define FREE_ELEMENT	0xff
+
+/* SEARCH_LOCALS: the search's own variables (the asm's stack frame) */
+typedef struct {
+    optr		S_view;
+    sword		S_direction;	/* 1 forward, -1 backward */
+    ContentTextRequest	S_params;
+    OpenBook		S_book;
+    Boolean		S_bookOpen;
+} Search;
+
+static Boolean GetTextForContext(Search *s, const char *context,
+				 LoadFileError *err);
+
+/***********************************************************************
+ *		AppHoldUpInput, AppResumeInput
+ ***********************************************************************
+ * SYNOPSIS:	The application takes no input while the search goes on,
+ *		and is busy.
+ ***********************************************************************/
+static void
+HoldUpInput(void)
+{
+    optr app = GeodeGetAppObject(0);
+
+    if (app)
+	@call app::MSG_GEN_APPLICATION_HOLD_UP_INPUT();
+    AppMarkBusy();
+}
+
+static void
+ResumeInput(void)
+{
+    optr app = GeodeGetAppObject(0);
+
+    AppMarkNotBusy();
+    if (app)
+	@call app::MSG_GEN_APPLICATION_RESUME_INPUT();
+}
+
+/* a message to the search text object, to be called */
+#define SEARCH_TEXT(s)	(CSD((s)->S_view)->CSD_searchObject)
+
+/* the text of the search object and its length */
+static word
+GetTextSize(Search *s)
+{
+    optr t = SEARCH_TEXT(s);
+
+    return (word) @call t::MSG_VIS_TEXT_GET_TEXT_SIZE();
+}
+
+/***********************************************************************
+ *		MSGetSearchStartOffset
+ ***********************************************************************
+ * SYNOPSIS:	Where the search starts: past the last match, or before
+ *		it for a backward search.  The end of the page before
+ *		the start makes the search load the next page first.
+ ***********************************************************************/
+static word
+GetSearchStartOffset(Search *s, word flags)
+{
+    VisTextRange range;
+    optr t = SEARCH_TEXT(s);
+    word off, limit;
+
+    @call t::MSG_VIS_TEXT_GET_SELECTION_RANGE(&range);
+    off = (word) range.VTR_end;
+    if (off == (word) range.VTR_start)
+	return off;
+    if (flags & (SO_BACKWARD_SEARCH << 8)) {
+	off = (word) range.VTR_start + s->S_direction;
+	limit = (word) -1;
+    } else {
+	limit = GetTextSize(s);
+	off = (word) range.VTR_end;
+    }
+    if (off == limit)
+	CSD(s->S_view)->CSD_flags |= CSF_GET_NEXT_PAGE;
+    return off;
+}
+
+/***********************************************************************
+ *		MSFindString
+ ***********************************************************************
+ * SYNOPSIS:	The offset of the next match from start to stop in the
+ *		page; TRUE if there is none.
+ ***********************************************************************/
+static Boolean
+FindString(Search *s, word start, word stop, word *match)
+{
+    optr t = SEARCH_TEXT(s);
+    MemHandle block, sb = CSD(s->S_view)->CSD_searchStruct;
+    SearchReplaceStruct *srs;
+    char *text, *found;
+    word len, matchLen;
+
+    block = @call t::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+    text = (char *) MemLock(block);
+    len = strlen(text);
+    srs = (SearchReplaceStruct *) MemLock(sb);
+    found = TextSearchInString(text, text + start, text + stop, len,
+			       (const char *) (srs + 1), 0, srs->params,
+			       &matchLen);
+    MemUnlock(sb);
+    MemFree(block);
+    if (!found)
+	return TRUE;
+    *match = (word) (found - text);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		MSOpenBook, MSCloseBook
+ ***********************************************************************
+ * SYNOPSIS:	The book file of the view's vardata; no book is an
+ *		error.
+ ***********************************************************************/
+static LoadFileError
+OpenTheBook(Search *s)
+{
+    ContentTextRequest *r = &s->S_params;
+    DiskHandle *disk;
+    LoadFileError e;
+
+    s->S_bookOpen = FALSE;
+    if (!ContentGetStringVardata(s->S_view, CONTENT_BOOKNAME, r->CTR_bookname))
+	return LFE_ERROR_NO_BOOK_SELECTED;
+    ContentGetStringVardata(s->S_view, CONTENT_BOOK_PATHNAME, r->CTR_pathname);
+    disk = (DiskHandle *) ObjVarFindData(s->S_view, CONTENT_BOOK_DISK_HANDLE);
+    r->CTR_diskhandle = disk ? *disk : 0;
+    e = BookOpen(r, &s->S_book);
+    s->S_bookOpen = (e == LFE_NO_ERROR);
+    return e;
+}
+
+static void
+CloseTheBook(Search *s)
+{
+    if (s->S_bookOpen) {
+	BookClose(&s->S_book);
+	s->S_bookOpen = FALSE;
+    }
+}
+
+/***********************************************************************
+ *		MSGetCurrentFileNumber
+ ***********************************************************************
+ * SYNOPSIS:	The number of the displayed file in the book's list (0
+ *		for a book with no files); TRUE (and the error) if the
+ *		book can not be opened.
+ ***********************************************************************/
+static Boolean
+GetCurrentFileNumber(Search *s, word *number, LoadFileError *err)
+{
+    LoadFileError e;
+    word i;
+    char name[FILE_LONGNAME_BUFFER_SIZE];
+
+    ContentGetStringVardata(s->S_view, CONTENT_FILENAME,
+			    s->S_params.CTR_filename);
+    e = OpenTheBook(s);
+    if (e) {
+	*number = 0;
+	*err = e;
+	return e != LFE_ERROR_BOOK_HAS_NO_FILES;
+    }
+    for (i = 0; i < s->S_book.BK_header->BFH_count; i++) {
+	if (!BookGetContentFile(&s->S_book, i, name) &&
+	    !strcmp(name, s->S_params.CTR_filename))
+	    break;
+    }
+    *number = i;
+    CloseTheBook(s);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		MSOpenContentFile
+ ***********************************************************************
+ * SYNOPSIS:	Open the file of S_params for the search text and connect
+ *		its attributes; TRUE if it can not be opened (reported).
+ ***********************************************************************/
+static Boolean
+OpenContentFile(Search *s)
+{
+    VMFileHandle file;
+    ChunkHandle error;
+    word names;
+
+    s->S_params.CTR_flags = 0;
+    if (MFOpenFile(s->S_view, &s->S_params, &file, &error)) {
+	ReportLoadFileError(s->S_view, LFE_ERROR_LOADING_SEARCH_FILE,
+			    &s->S_params);
+	return TRUE;
+    }
+    CSD(s->S_view)->CSD_curFile = file;
+    names = MTConnectTextAttributes(s->S_view, CTRF_SEARCH_TEXT);
+    MNSetNameArray(s->S_view, CTRF_SEARCH_TEXT, names);
+    (void) LoadOrFreeCompressLib(s->S_view, CTRF_SEARCH_TEXT);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		MSGetNextContentFile
+ ***********************************************************************
+ * SYNOPSIS:	Close the search text's file and open the next (or
+ *		previous) one of the book; past the last file the search
+ *		wraps to the first, and when it is back to the file it
+ *		started in it is in it for the second time.  TRUE if the
+ *		search is complete or the file can not be had.
+ ***********************************************************************/
+static Boolean
+IsFileFirstFile(Search *s, word number)
+{
+    return !BookGetContentFile(&s->S_book, number, s->S_params.CTR_filename) &&
+	   !strcmp(s->S_params.CTR_filename, CSD(s->S_view)->CSD_startFile);
+}
+
+static void
+DestroyTextStorage(Search *s, VMFileHandle file)
+{
+    optr t = SEARCH_TEXT(s);
+
+    if (file)
+	@send t::MSG_CT_FREE_STORAGE_AND_FILE(file, 0);
+}
+
+static Boolean
+GetNextContentFile(Search *s)
+{
+    ContentSearchData *c = CSD(s->S_view);
+    VMFileHandle old = c->CSD_curFile;
+    sword number;
+    LoadFileError e;
+
+    c->CSD_curFile = 0;
+    DestroyTextStorage(s, old);
+    number = (sword) CSD(s->S_view)->CSD_fileNumber + s->S_direction;
+    e = OpenTheBook(s);
+    if (e) {
+	CloseTheBook(s);
+	return TRUE;
+    }
+    for (;;) {
+	if (number == -1 || number == (sword) s->S_book.BK_header->BFH_count) {
+	    CSD(s->S_view)->CSD_flags |= CSF_SEARCH_WRAPPED;
+	    number = (s->S_direction == 1) ? 0 :
+			(sword) s->S_book.BK_header->BFH_count - 1;
+	    continue;
+	}
+	if (!IsFileFirstFile(s, number))
+	    break;
+	/* the file the search started in: when all the others are done
+	 * (the search wrapped) only the part before the start is left */
+	if (CSD(s->S_view)->CSD_flags & CSF_SEARCH_WRAPPED) {
+	    CSD(s->S_view)->CSD_flags |= CSF_IN_START_FILE;
+	    break;
+	}
+	number += s->S_direction;
+    }
+    CSD(s->S_view)->CSD_fileNumber = number;
+    CloseTheBook(s);
+    return OpenContentFile(s);
+}
+
+/***********************************************************************
+ *		MSGetTextForContext
+ ***********************************************************************
+ * SYNOPSIS:	The text of a context of the search file into the search
+ *		text; TRUE if there is none.
+ ***********************************************************************/
+static Boolean
+GetTextForContext(Search *s, const char *context, LoadFileError *err)
+{
+    ContentFileNameData data;
+    optr array, t;
+    word token;
+    ContentSearchData *c;
+    DBGroupAndItem item;
+
+    array = MNLockNameArray(s->S_view, CTRF_SEARCH_TEXT);
+    token = NameArrayFind(array, context, 0, &data);
+    MNUnlockNameArray(array);
+    *err = LFE_ERROR_LOADING_CONTEXT;
+    if (token == CA_NULL_ELEMENT ||
+	data.CFND_text.VTND_type != VTNT_CONTEXT)
+	return TRUE;
+    item = data.CFND_text.VTND_helpText;
+    if (!DBItemFromGroupAndItem(item))
+	return TRUE;
+    c = CSD(s->S_view);
+    t = c->CSD_searchObject;
+    c->CSD_pageNumber = token;
+    if (!c->CSD_compressLib) {
+	@call t::MSG_VIS_TEXT_LOAD_FROM_DB_ITEM(item, 0);
+    } else {
+	MemHandle block;
+	void *buf;
+
+	if (MTUncompressText(c->CSD_curFile, item, &block, &buf))
+	    return TRUE;
+	@call t::MSG_VIS_TEXT_LOAD_FROM_DB_ITEM_FORMAT(buf);
+	MemFree(block);
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		MSGetPageFromToken
+ ***********************************************************************
+ * SYNOPSIS:	Show the page of a name token; -1 is the first (last)
+ *		page of the next file.  TRUE if the search is done (it is
+ *		back at the page it started on) or there is no page.
+ ***********************************************************************/
+typedef struct {
+    optr	FP_array;
+    sword	FP_direction;
+    word	FP_page;	/* the highest so far (backward) */
+    word	FP_element;
+} FindPageEnum;
+
+static Boolean _pascal
+FindPageCallback(void *element, void *enumData)
+{
+    FindPageEnum *e = (FindPageEnum *) enumData;
+    PageNameArrayElement *p = (PageNameArrayElement *) element;
+
+    if ((byte) p->PNAE_meta.VTNAE_meta.NAE_meta.REH_refCount.WAAH_high ==
+	    FREE_ELEMENT ||
+	p->PNAE_meta.VTNAE_data.VTND_type != VTNT_CONTEXT ||
+	p->PNAE_meta.VTNAE_data.VTND_file != (word) VIS_TEXT_CURRENT_FILE_TOKEN)
+	return FALSE;
+    if (e->FP_direction == 1) {
+	if (p->PNAE_pageNumber != 1)
+	    return FALSE;
+	e->FP_element = ChunkArrayPtrToElement(e->FP_array, element);
+	return TRUE;
+    }
+    /* (a context still named but applied to no page has page 0) */
+    if (p->PNAE_pageNumber > e->FP_page) {
+	e->FP_page = p->PNAE_pageNumber;
+	e->FP_element = ChunkArrayPtrToElement(e->FP_array, element);
+    }
+    return FALSE;
+}
+
+static Boolean
+GetPageFromToken(Search *s, word token)
+{
+    LoadFileError err;
+    optr array;
+    char context[sizeof(ContextName)];
+
+    for (;;) {
+	if (token == (word) -1) {
+	    FindPageEnum e;
+
+	    /* every page of this file is done: the next file */
+	    if (GetNextContentFile(s))
+		return TRUE;
+	    array = MNLockNameArray(s->S_view, CTRF_SEARCH_TEXT);
+	    e.FP_array = array;
+	    e.FP_direction = s->S_direction;
+	    e.FP_page = 0;
+	    e.FP_element = (word) -1;
+	    ChunkArrayEnum(array, &e, FindPageCallback);
+	    MNUnlockNameArray(array);
+	    token = e.FP_element;
+	    if (token == (word) -1)
+		return TRUE;
+	    continue;
+	}
+	if ((CSD(s->S_view)->CSD_flags & CSF_IN_START_FILE) &&
+	    token == CSD(s->S_view)->CSD_startContext)
+	    return TRUE;
+	break;
+    }
+    array = MNLockNameArray(s->S_view, CTRF_SEARCH_TEXT);
+    MNGetName(array, token, context);
+    MNUnlockNameArray(array);
+    return GetTextForContext(s, context, &err);
+}
+
+/***********************************************************************
+ *		MSGetNextPage
+ ***********************************************************************
+ * SYNOPSIS:	Load the next (previous) page of the search; TRUE if the
+ *		search is complete.
+ ***********************************************************************/
+static Boolean
+GetNextPage(Search *s)
+{
+    ContentSearchData *c = CSD(s->S_view);
+    optr array = MNLockNameArray(s->S_view, CTRF_SEARCH_TEXT);
+    PageNameArrayElement e;
+    word token;
+
+    ChunkArrayGetElement(array, c->CSD_pageNumber, &e);
+    MNUnlockNameArray(array);
+    token = (c->CSD_flags & (SO_BACKWARD_SEARCH << 8)) ? e.PNAE_prevPage :
+							 e.PNAE_nextPage;
+    return GetPageFromToken(s, token);
+}
+
+/***********************************************************************
+ *		MSSearchText
+ ***********************************************************************
+ * SYNOPSIS:	Search the page, then the pages after it round to the
+ *		start; the offset of the match, or TRUE for none.
+ ***********************************************************************/
+static Boolean
+SearchText(Search *s, word *match)
+{
+    ContentSearchData *c = CSD(s->S_view);
+    word start, stop, size;
+
+    c->CSD_currentOffset = GetSearchStartOffset(s, c->CSD_flags);
+    for (;;) {
+	c = CSD(s->S_view);
+	if (!(c->CSD_flags & CSF_GET_NEXT_PAGE)) {
+	    size = GetTextSize(s);
+	    stop = size ? size - 1 : 0;
+	    if (c->CSD_currentOffset == TEXT_ADDRESS_PAST_END_LOW)
+		c->CSD_currentOffset = stop;
+	    start = c->CSD_currentOffset;
+	    if (c->CSD_flags & (SO_BACKWARD_SEARCH << 8))
+		stop = 0;
+	    if (!FindString(s, start, stop, match))
+		return FALSE;
+	}
+	/* the start of the next page in the chain */
+	c = CSD(s->S_view);
+	c->CSD_flags &= ~CSF_GET_NEXT_PAGE;
+	c->CSD_currentOffset =
+	    (c->CSD_flags & (SO_BACKWARD_SEARCH << 8)) ?
+		TEXT_ADDRESS_PAST_END_LOW : 0;
+	if (GetNextPage(s))
+	    return TRUE;
+    }
+}
+
+/***********************************************************************
+ *		MSG_ABORT_ACTIVE_SEARCH
+ ***********************************************************************
+ * SYNOPSIS:	The search is over: its text object and its vardata go.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_ABORT_ACTIVE_SEARCH
+{
+    ContentSearchData *c = CSD(oself);
+    optr t;
+    VMFileHandle file;
+
+    (void) pself;
+    if (!c)
+	return;
+    if (c->CSD_searchStruct) {
+	MemFree(c->CSD_searchStruct);
+	c->CSD_searchStruct = 0;
+    }
+    t = c->CSD_searchObject;
+    file = c->CSD_curFile;
+    if (OptrToHandle(t)) {
+	@call t::MSG_CT_FREE_STORAGE_AND_FILE(file, 0);
+	@send t::MSG_VIS_DESTROY(VUM_NOW);
+    }
+    ObjVarDeleteData(oself, CONTENT_SEARCH_DATA);
+}
+
+/***********************************************************************
+ *		MSFailSearch
+ ***********************************************************************
+ * SYNOPSIS:	The search found nothing (more): after some matches the
+ *		user is told there are no more; with none the search
+ *		control gets its string-not-found message.
+ ***********************************************************************/
+static void
+FailSearch(Search *s)
+{
+    ContentSearchData *c = CSD(s->S_view);
+
+    if (c->CSD_flags & CSF_MATCH_FOUND) {
+	MemHandle strings = OptrToHandle(@NoMoreMatchesString);
+	optr text = ContentGetText(s->S_view, 0);
+
+	if (text)
+	    @send, forceQueue text::MSG_CT_UNSELECT_TEXT();
+	@call s->S_view::MSG_ABORT_ACTIVE_SEARCH();
+	MemLock(strings);
+	UserStandardDialog(0, 0, 0, 0,
+			   LMemDerefHandles(strings,
+					    OptrToChunk(@NoMoreMatchesString)),
+			   (CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) |
+			   (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET) |
+			   CDBF_SYSTEM_MODAL);
+	MemUnlock(strings);
+    } else {
+	SearchReplaceStruct *srs = (SearchReplaceStruct *)
+	    MemLock(c->CSD_searchStruct);
+	optr reply = srs->replyObject;
+	Message msg = srs->replyMsg;
+
+	MemUnlock(c->CSD_searchStruct);
+	@call s->S_view::MSG_ABORT_ACTIVE_SEARCH();
+	@send reply::{MSG_META_DUMMY}(msg)();
+    }
+}
+
+/***********************************************************************
+ *		MSDisplayMatch
+ ***********************************************************************
+ * SYNOPSIS:	Show the page of the match in the view, unless it is the
+ *		one that is shown.
+ ***********************************************************************/
+static void
+DisplayMatch(Search *s)
+{
+    ContentSearchData *c = CSD(s->S_view);
+    ContentTextRequest *r = &s->S_params;
+    optr array;
+    char *shown;
+    ContentGenViewInstance *cgv;
+
+    c->CSD_flags |= CSF_MATCH_FOUND;
+    if (OpenTheBook(s)) {
+	r->CTR_bookname[0] = 0;
+	ContentGetStringVardata(s->S_view, CONTENT_FILENAME, r->CTR_filename);
+    } else {
+	(void) IsFileFirstFile(s, c->CSD_fileNumber);
+	CloseTheBook(s);
+    }
+    array = MNLockNameArray(s->S_view, CTRF_SEARCH_TEXT);
+    MNGetName(array, CSD(s->S_view)->CSD_pageNumber, r->CTR_context);
+    MNUnlockNameArray(array);
+    shown = (char *) ObjVarFindData(s->S_view, CONTENT_FILENAME);
+    if (shown && !strcmp(shown, r->CTR_filename)) {
+	shown = (char *) ObjVarFindData(s->S_view, CONTENT_LINK);
+	if (shown && !strcmp(shown, r->CTR_context))
+	    return;
+    }
+    cgv = (ContentGenViewInstance *) ObjDerefGen(s->S_view);
+    r->CTR_featureFlags = cgv->CGVI_bookFeatures;
+    r->CTR_toolFlags = cgv->CGVI_bookTools;
+    (void) @call s->S_view::MSG_GEN_PATH_GET(r->CTR_pathname,
+					     sizeof(r->CTR_pathname));
+    r->CTR_diskhandle = @call s->S_view::MSG_GEN_PATH_GET_DISK_HANDLE();
+    r->CTR_flags = CTRF_SEARCH_MATCH | CTRF_NEED_CONTEXT;
+    (void) @call s->S_view::MSG_CGV_LOAD_CONTENT_FILE(r);
+}
+
+/***********************************************************************
+ *		MSSelectTextAndMakeTarget
+ ***********************************************************************
+ * SYNOPSIS:	Select the match in the displayed text and show it, in the
+ *		search text too (the next search starts from there); the
+ *		view gets the focus and the text the target.
+ ***********************************************************************/
+static void
+SelectTextAndMakeTarget(Search *s, word offset)
+{
+    MemHandle sb = CSD(s->S_view)->CSD_searchStruct;
+    SearchReplaceStruct *srs = (SearchReplaceStruct *) MemLock(sb);
+    word size = srs->searchSize;
+    optr text = ContentGetText(s->S_view, 0);
+    optr st = SEARCH_TEXT(s);
+
+    MemUnlock(sb);
+    @send, forceQueue text::MSG_VIS_TEXT_SELECT_RANGE(offset + size - 1,
+						      offset);
+    @send, forceQueue text::MSG_VIS_TEXT_SHOW_POSITION(offset);
+    @call st::MSG_VIS_TEXT_SELECT_RANGE(offset + size - 1, offset);
+    @send, forceQueue s->S_view::MSG_META_GRAB_FOCUS_EXCL();
+    @send, forceQueue text::MSG_META_GRAB_TARGET_EXCL();
+}
+
+/***********************************************************************
+ *		MSGetStartContextInfo
+ ***********************************************************************
+ * SYNOPSIS:	The file and context the search starts on.
+ ***********************************************************************/
+static void
+GetStartContextInfo(Search *s)
+{
+    ContentFileNameData data;
+    optr array;
+    word token;
+    ContentTextRequest *r = &s->S_params;
+
+    ContentGetStringVardata(s->S_view, CONTENT_FILENAME,
+			    CSD(s->S_view)->CSD_startFile);
+    ContentGetStringVardata(s->S_view, CONTENT_LINK, r->CTR_context);
+    array = MNLockNameArray(s->S_view, CTRF_SEARCH_TEXT);
+    token = NameArrayFind(array, r->CTR_context, 0, &data);
+    MNUnlockNameArray(array);
+    CSD(s->S_view)->CSD_startContext = (token == CA_NULL_ELEMENT) ? 0 : token;
+}
+
+/***********************************************************************
+ *		MSPrepareForSearch
+ ***********************************************************************
+ * SYNOPSIS:	A new search gets its vardata and a text object that has
+ *		the displayed page; one that is going on only changes
+ *		the strings and, when the direction changed, its start.
+ *		TRUE if it can not start (reported).
+ ***********************************************************************/
+static Boolean
+PrepareForSearch(Search *s, MemHandle searchInfo)
+{
+    SearchReplaceStruct *srs;
+    word flags;
+    ContentSearchData *c;
+    optr t;
+    word number;
+    LoadFileError err = LFE_NO_ERROR;
+    optr view = s->S_view;
+
+    /* matches inside words, any case */
+    srs = (SearchReplaceStruct *) MemLock(searchInfo);
+    srs->params |= SO_IGNORE_CASE | SO_PARTIAL_WORD;
+    flags = (word) srs->params << 8;
+    MemUnlock(searchInfo);
+    s->S_direction = (flags & (SO_BACKWARD_SEARCH << 8)) ? -1 : 1;
+    c = CSD(view);
+    if (c) {
+	c->CSD_searchStruct = searchInfo;
+	if ((flags ^ c->CSD_flags) & (SO_BACKWARD_SEARCH << 8)) {
+	    c->CSD_flags = flags;
+	    GetStartContextInfo(s);
+	}
+	return FALSE;
+    }
+    t = ConstructOptr(OptrToHandle(view),
+	ObjInstantiate(OptrToHandle(view), (ClassStruct *) &ContentTextClass));
+    c = (ContentSearchData *) ObjVarAddData(view, CONTENT_SEARCH_DATA,
+					    sizeof(ContentSearchData));
+    memset(c, 0, sizeof(*c));
+    c->CSD_searchObject = t;
+    c->CSD_flags = flags;
+    c->CSD_searchStruct = searchInfo;
+    if (GetCurrentFileNumber(s, &number, &err))
+	goto error;
+    /* (one less: the next file is opened below) */
+    CSD(view)->CSD_fileNumber = number - 1;
+    s->S_direction = 1;
+    err = LFE_ERROR_LOADING_SEARCH_FILE;
+    if (GetNextContentFile(s)) {
+	s->S_direction = (flags & (SO_BACKWARD_SEARCH << 8)) ? -1 : 1;
+	goto reported;
+    }
+    s->S_direction = (flags & (SO_BACKWARD_SEARCH << 8)) ? -1 : 1;
+    GetStartContextInfo(s);
+    if (GetTextForContext(s, s->S_params.CTR_context, &err))
+	goto error;
+    /* the page is searched from its start (end) */
+    if (CSD(view)->CSD_flags & (SO_BACKWARD_SEARCH << 8))
+	@call t::MSG_VIS_TEXT_SELECT_END();
+    else
+	@call t::MSG_VIS_TEXT_SELECT_START();
+    return FALSE;
+error:
+    ReportLoadFileError(view, err, &s->S_params);
+reported:
+    @call view::MSG_ABORT_ACTIVE_SEARCH();
+    return TRUE;
+}
+
+/***********************************************************************
+ *		MSG_SEARCH
+ ***********************************************************************
+ * SYNOPSIS:	Search for the string of the block after the selection of
+ *		the page that is shown: show the match, or say there is
+ *		none.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_SEARCH
+{
+    Search s;
+    word match;
+
+    (void) pself;
+    memset(&s, 0, sizeof(s));
+    s.S_view = oself;
+    HoldUpInput();
+    if (!PrepareForSearch(&s, searchInfo)) {
+	if (!SearchText(&s, &match)) {
+	    MemHandle sb;
+
+	    DisplayMatch(&s);
+	    SelectTextAndMakeTarget(&s, match);
+	    /* the strings are done with */
+	    sb = CSD(oself)->CSD_searchStruct;
+	    CSD(oself)->CSD_searchStruct = 0;
+	    MemFree(sb);
+	} else
+	    FailSearch(&s);
+    }
+    ResumeInput();
+}

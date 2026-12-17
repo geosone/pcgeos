@@ -396,3 +396,9 @@ geos_geode(ipactest GP ipactest.gp GOC ipactest.goc)
 # the application of app.pppactest: the PPP driver's address controller
 # (Driver/Socket/PPP), as the link controller of the TCP/IP controller
 geos_geode(pppactest GP pppactest.gp GOC pppactest.goc)
+# the application of app.mctest: the message composer of the Internet
+# message library (Library/Breadbox/INetMsg)
+geos_geode(mctest GP mctest.gp GOC mctest.goc)
+# the application of app.arabsr: the Arabic search/replace controller
+# (Library/Breadbox/arabtool)
+geos_geode(arabsrtest GP arabsrtest.gp GOC arabsrtest.goc)

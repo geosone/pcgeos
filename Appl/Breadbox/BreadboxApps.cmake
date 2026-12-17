@@ -49,6 +49,8 @@ function(geos_bb_app name)
                      -Wno-unused-value -Wno-implicit-fallthrough
                      -Wno-missing-field-initializers
                      -Wno-unused-but-set-variable -Wno-int-conversion -Wno-unterminated-string-initialization
+                     -Wno-unused-but-set-parameter -Wno-dangling-pointer -Wno-unused-variable -Wno-comment
+                     -Wno-incompatible-pointer-types
              GOC ${B_GOC}
              GOC_DEPENDS ${_goh}
              DEFINITIONS ${B_DEFINITIONS}

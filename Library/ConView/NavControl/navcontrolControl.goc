@@ -1,0 +1,394 @@
+/***********************************************************************
+ * navcontrolControl.goc -- after navcontrolControl.asm:
+ * ContentNavControlClass, the controller with the page buttons (previous
+ * and next page), the go-back, begin and history triggers of the book
+ * viewer, as features and as tools.  It is told of the page that is
+ * shown (GWNT_CONTENT_CONTEXT_CHANGE: the buttons enabled, the page a new
+ * entry of the history) and of the book (GWNT_CONTENT_BOOK_CHANGE: the
+ * tools, the history gone).  The history dialog is a copy of its
+ * template that is a child of the application.
+ * Port32/ABI.md 13dx.
+ ***********************************************************************/
+@include "conviewInt.goh"
+@include "navUI.goh"
+
+#define CNC(o)	((ContentNavControlInstance *) ObjDerefGen(o))
+
+static const GCNListType cncGcnList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_NOTIFY_CONTENT_CONTEXT_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_NOTIFY_CONTENT_BOOK_CHANGE }
+};
+
+static const NotificationType cncNotifyTypeList[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_CONTENT_CONTEXT_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_CONTENT_BOOK_CHANGE }
+};
+
+/* the tables hold chunks of the UI resources: filled in at run time.
+ * The child tables are in the order of the records' bits, the features
+ * tables in the opposite order (as in the asm). */
+static GenControlChildInfo cncChildList[4];
+static GenControlFeaturesInfo cncFeaturesList[4];
+static GenControlChildInfo cncToolList[4];
+static GenControlFeaturesInfo cncToolFeaturesList[4];
+
+static void
+SetChild(GenControlChildInfo *c, ChunkHandle object, word mask)
+{
+    c->GCCI_object = object;
+    c->GCCI_featureMask = mask;
+    c->GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+}
+
+static void
+SetFeature(GenControlFeaturesInfo *f, ChunkHandle object, ChunkHandle name)
+{
+    f->GCFI_object = object;
+    f->GCFI_name = name;
+    f->GCFI_flags = 0;
+}
+
+@extern method ContentNavControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    static Boolean done;
+
+    (void) pself;
+    if (!done) {
+	done = TRUE;
+	SetChild(&cncChildList[0], OptrToChunk(@ContentNavGoBackLinkTrigger),
+		 CNCF_BACK);
+	SetChild(&cncChildList[1], OptrToChunk(@ContentNavMainPageTrigger),
+		 CNCF_MAIN_PAGE);
+	SetChild(&cncChildList[2], OptrToChunk(@ContentNavHistoryTrigger),
+		 CNCF_HISTORY);
+	SetChild(&cncChildList[3], OptrToChunk(@ContentNavPageTurnGroup),
+		 CNCF_PREV_NEXT);
+	SetFeature(&cncFeaturesList[0],
+		   OptrToChunk(@ContentNavGoBackLinkTrigger),
+		   OptrToChunk(@GoBackLinkTriggerName));
+	SetFeature(&cncFeaturesList[1], OptrToChunk(@ContentNavPageTurnGroup),
+		   OptrToChunk(@NextPrevPageTriggerName));
+	SetFeature(&cncFeaturesList[2], OptrToChunk(@ContentNavHistoryTrigger),
+		   OptrToChunk(@HistoryGroupName));
+	SetFeature(&cncFeaturesList[3], OptrToChunk(@ContentNavMainPageTrigger),
+		   OptrToChunk(@MainPageTriggerName));
+	SetChild(&cncToolList[0], OptrToChunk(@ContentNavToolGoBackLinkTrigger),
+		 CNCTF_BACK);
+	SetChild(&cncToolList[1], OptrToChunk(@ContentNavToolMainPageTrigger),
+		 CNCTF_MAIN_PAGE);
+	SetChild(&cncToolList[2], OptrToChunk(@ContentNavToolHistoryTrigger),
+		 CNCTF_HISTORY);
+	SetChild(&cncToolList[3], OptrToChunk(@ContentNavToolPageTurnGroup),
+		 CNCTF_PREV_NEXT);
+	SetFeature(&cncToolFeaturesList[0],
+		   OptrToChunk(@ContentNavToolGoBackLinkTrigger),
+		   OptrToChunk(@GoBackLinkTriggerName));
+	SetFeature(&cncToolFeaturesList[1],
+		   OptrToChunk(@ContentNavToolPageTurnGroup),
+		   OptrToChunk(@NextPrevPageTriggerName));
+	SetFeature(&cncToolFeaturesList[2],
+		   OptrToChunk(@ContentNavToolHistoryTrigger),
+		   OptrToChunk(@HistoryGroupName));
+	SetFeature(&cncToolFeaturesList[3],
+		   OptrToChunk(@ContentNavToolMainPageTrigger),
+		   OptrToChunk(@MainPageTriggerName));
+    }
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_ALWAYS_UPDATE | GCBF_ALWAYS_ON_GCN_LIST |
+		       GCBF_IS_ON_ACTIVE_LIST | GCBF_ALWAYS_INTERACTABLE;
+    info->GCBI_initFileKey = "content nav";
+    info->GCBI_gcnList = cncGcnList;
+    info->GCBI_gcnCount = 2;
+    info->GCBI_notificationList = cncNotifyTypeList;
+    info->GCBI_notificationCount = 2;
+    info->GCBI_controllerName = @ContentNavName;
+    info->GCBI_dupBlock = OptrToHandle(@ContentNavGoBackLinkTrigger);
+    info->GCBI_childList = cncChildList;
+    info->GCBI_childCount = 4;
+    info->GCBI_featuresList = cncFeaturesList;
+    info->GCBI_featuresCount = 4;
+    info->GCBI_features = CNC_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@ContentNavToolGoBackLinkTrigger);
+    info->GCBI_toolList = cncToolList;
+    info->GCBI_toolCount = 4;
+    info->GCBI_toolFeaturesList = cncToolFeaturesList;
+    info->GCBI_toolFeaturesCount = 4;
+    info->GCBI_toolFeatures = CNC_DEFAULT_TOOLBOX_FEATURES;
+}
+
+/***********************************************************************
+ *		CNCDuplicateStateBlock
+ ***********************************************************************
+ * SYNOPSIS:	A copy of the state block (the history array of the app
+ *		that was saved) is the history list; it is an LMem block
+ *		that has the handle of its own.
+ ***********************************************************************/
+static void
+DuplicateStateBlock(optr oself, MemHandle state)
+{
+    MemHandle copy;
+    byte *from, *to;
+    dword size = MemGetInfo(state, MGIT_SIZE);
+
+    copy = MemAlloc(size, HF_DYNAMIC, HAF_NO_ERR | HAF_LOCK);
+    MemModifyFlags(copy, HF_LMEM, 0);		/* a block with chunks */
+    to = (byte *) MemDeref(copy);
+    from = (byte *) MemLock(state);
+    memcpy(to, from, size);
+    MemUnlock(state);
+    ((LMemBlockHeader *) to)->LMBH_handle = copy;
+    MemUnlock(copy);
+    CNC(oself)->CNCI_historyList = copy;
+}
+
+/***********************************************************************
+ *		MSG_META_ATTACH
+ ***********************************************************************
+ * SYNOPSIS:	A detach that was received is forgotten (the application
+ *		comes back); the history of the state is copied; the
+ *		history dialog is a copy of the template, a last child
+ *		of the application, that is made usable.
+ ***********************************************************************/
+@extern method ContentNavControlClass, MSG_META_ATTACH_OBJECT
+{
+    MemHandle block;
+    optr dialog, app;
+
+    (void) pself;
+    if (ObjVarFindData(oself, TEMP_CONVIEW_DETACH_RECEIVED)) {
+	ObjVarDeleteData(oself, TEMP_CONVIEW_DETACH_RECEIVED);
+	ObjVarDeleteData(oself, HINT_INITIATED);
+    }
+    if (extraState)
+	DuplicateStateBlock(oself, extraState);
+    block = ObjDuplicateResource(OptrToHandle(@ContentNavHistoryGroup), 0, -1);
+    CNC(oself)->CNCI_historyBlock = block;
+    dialog = ConstructOptr(block, OptrToChunk(@ContentNavHistoryGroup));
+    @send dialog::MSG_META_SET_OBJ_BLOCK_OUTPUT(oself);
+    app = GeodeGetAppObject(0);
+    @send app::MSG_GEN_ADD_CHILD(dialog, CCO_LAST);
+    @send dialog::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_META_DETACH
+ ***********************************************************************
+ * SYNOPSIS:	The history dialog goes; the controller notes that it
+ *		was told to detach (updates that come later are not
+ *		wanted).
+ ***********************************************************************/
+@extern method ContentNavControlClass, MSG_META_DETACH
+{
+    MemHandle block = pself->CNCI_historyBlock;
+
+    pself->CNCI_historyBlock = 0;
+    if (block)
+	@send ConstructOptr(block, OptrToChunk(@ContentNavHistoryGroup))::
+	    MSG_GEN_DESTROY_AND_FREE_BLOCK();
+    ObjVarAddData(oself, TEMP_CONVIEW_DETACH_RECEIVED, 0);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_GEN_CONTROL_UPDATE_UI
+ ***********************************************************************/
+static void
+SetState(MemHandle block, ChunkHandle object, Boolean enabled)
+{
+    optr o;
+
+    if (!block)
+	return;
+    o = ConstructOptr(block, object);
+    if (enabled)
+	@send o::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@send o::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/* the buttons of the tools and the features, enabled as the flags say */
+static void
+UpdatePrevNextLow(MemHandle block, ChunkHandle prev, ChunkHandle next,
+		  word flags)
+{
+    SetState(block, prev, (flags & NNCCF_PREV_ENABLED) != 0);
+    SetState(block, next, (flags & NNCCF_NEXT_ENABLED) != 0);
+}
+
+/* the features and tools that are enabled and disabled, so that others
+ * (the app's menus) can follow */
+static void
+SetFlags(NavLocals *l, byte bit, Boolean enable)
+{
+    if (enable)
+	l->enableFeatures |= bit;
+    else
+	l->disableFeatures |= bit;
+}
+
+static void
+UpdatePrevNext(NavLocals *l, word flags)
+{
+    if (!(l->bookFeatures & BFF_PREV_NEXT))
+	flags &= ~(NNCCF_PREV_ENABLED | NNCCF_NEXT_ENABLED);
+    SetFlags(l, CNCFAT_PREV, (flags & NNCCF_PREV_ENABLED) != 0);
+    SetFlags(l, CNCFAT_NEXT, (flags & NNCCF_NEXT_ENABLED) != 0);
+    if (l->features & CNCF_PREV_NEXT)
+	UpdatePrevNextLow(l->childBlock,
+			  OptrToChunk(@ContentNavPreviousPageTrigger),
+			  OptrToChunk(@ContentNavNextPageTrigger), flags);
+    if (l->toolFeatures & CNCTF_PREV_NEXT)
+	UpdatePrevNextLow(l->toolBlock,
+			  OptrToChunk(@ContentNavToolPreviousPageTrigger),
+			  OptrToChunk(@ContentNavToolNextPageTrigger), flags);
+}
+
+static void
+UpdateMainPageTrigger(NavLocals *l, word flags)
+{
+    if (!(l->bookFeatures & BFF_MAIN_PAGE))
+	flags |= NNCCF_DISPLAY_MAIN;
+    SetFlags(l, CNCFAT_MAIN_PAGE, !(flags & NNCCF_DISPLAY_MAIN));
+    if (l->features & CNCF_MAIN_PAGE)
+	SetState(l->childBlock, OptrToChunk(@ContentNavMainPageTrigger),
+		 !(flags & NNCCF_DISPLAY_MAIN));
+    if (l->toolFeatures & CNCTF_MAIN_PAGE)
+	SetState(l->toolBlock, OptrToChunk(@ContentNavToolMainPageTrigger),
+		 !(flags & NNCCF_DISPLAY_MAIN));
+}
+
+static void
+UpdateGoBackTriggers(optr nav, NavLocals *l)
+{
+    word index = 0;
+    Boolean enabled;
+
+    if (l->bookFeatures & BFF_BACK) {
+	index = NCHGetGoBackIndex(nav);
+	if (index == (word) -1)
+	    index = 0;
+    }
+    enabled = index != 0;
+    if (l->features & CNCF_BACK)
+	SetState(l->childBlock, OptrToChunk(@ContentNavGoBackLinkTrigger),
+		 enabled);
+    if (l->toolFeatures & CNCTF_BACK)
+	SetState(l->toolBlock, OptrToChunk(@ContentNavToolGoBackLinkTrigger),
+		 enabled);
+    SetFlags(l, CNCFAT_BACK, enabled);
+}
+
+static void
+NotifyEnableDisable(optr nav, byte enable, byte disable)
+{
+    if (enable || disable)
+	@call nav::MSG_CNC_ENABLE_DISABLE_FEATURES_AND_TOOLS(enable, disable);
+}
+
+static void
+UpdateNormalUI(optr nav, MemHandle toolBlock, MemHandle childBlock,
+	       word toolboxFeatures, word features, MemHandle data)
+{
+    NavLocals l;
+    NotifyNavContextChange *n;
+    word flags;
+
+    if (!data)
+	return;
+    memset(&l, 0, sizeof(l));
+    l.toolBlock = toolBlock;
+    l.childBlock = childBlock;
+    l.toolFeatures = toolboxFeatures;
+    l.features = features;
+    /* the history is updated once per notification: the flag is cleared
+     * for those that see it later */
+    n = (NotifyNavContextChange *) MemLock(data);
+    flags = n->NNCC_flags;
+    n->NNCC_flags &= ~NNCCF_UPDATE_HISTORY;
+    l.bookFeatures = n->NNCC_bookFeatures;
+    if (flags & NNCCF_UPDATE_HISTORY) {
+	strcpy(l.filename, n->NNCC_filename);
+	strcpy(l.context, n->NNCC_context);
+    }
+    MemUnlock(data);
+    UpdatePrevNext(&l, flags);
+    UpdateMainPageTrigger(&l, flags);
+    if (!(flags & NNCCF_RETN_WITH_STATE) && (flags & NNCCF_UPDATE_HISTORY))
+	NCHUpdateHistoryForLink(nav, &l);
+    NCHRedrawHistoryList(nav);
+    UpdateGoBackTriggers(nav, &l);
+    NotifyEnableDisable(nav, l.enableFeatures, l.disableFeatures);
+}
+
+static void
+CustomizeToolUI(optr oself, WordFlags want)
+{
+    GenControlGetFeaturesReturn cur;
+
+    @call oself::MSG_GEN_CONTROL_GET_TOOLBOX_FEATURES(&cur);
+    if (want & ~cur.GCSR_features)
+	@send,forceQueue oself::MSG_GEN_CONTROL_ADD_TOOLBOX_FEATURE(
+					want & ~cur.GCSR_features);
+    if (cur.GCSR_features & ~want)
+	@send,forceQueue oself::MSG_GEN_CONTROL_REMOVE_TOOLBOX_FEATURE(
+					cur.GCSR_features & ~want);
+}
+
+/* a book: the tools it asks for, the history of the book before gone
+ * (once per notification: the flag is set for those that see it later),
+ * the history trigger enabled if the book has the history, the dialog
+ * closed if not.  A null notification (no book) disables everything. */
+static void
+UpdateBookRelatedUI(optr nav, MemHandle childBlock, word features,
+		    MemHandle data)
+{
+    word want = CNCF_MAIN_PAGE | CNCF_HISTORY | CNCF_PREV_NEXT | CNCF_BACK;
+    word tools = want;
+    word flags = NCBCF_ALREADY_FREED_HISTORY_LIST;
+    word enableDisable;
+
+    if (data) {
+	NotifyContentBookChange *n = (NotifyContentBookChange *) MemLock(data);
+
+	flags = n->NCBC_flags;
+	n->NCBC_flags |= NCBCF_ALREADY_FREED_HISTORY_LIST;
+	want = n->NCBC_features & 0x000f;
+	tools = n->NCBC_tools & 0x000f;
+	MemUnlock(data);
+    }
+    if (!(flags & (NCBCF_ALREADY_FREED_HISTORY_LIST | NCBCF_RETN_WITH_STATE))) {
+	CustomizeToolUI(nav, tools);
+	NCHSetGoBackIndex(nav, (word) -1);
+	NCHFreeHistoryArray(nav);
+    }
+    /* the history trigger and the dialog */
+    if (features & CNCF_HISTORY)
+	SetState(childBlock, OptrToChunk(@ContentNavHistoryTrigger),
+		 (want & CNCF_HISTORY) != 0);
+    if (want & CNCF_HISTORY)
+	enableDisable = CNCFAT_HISTORY;
+    else {
+	MemHandle hb = CNC(nav)->CNCI_historyBlock;
+
+	enableDisable = CNCFAT_HISTORY << 8;
+	if (hb)
+	    (void) @call ConstructOptr(hb, OptrToChunk(@ContentNavHistoryGroup))::
+		MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    }
+    if (!data)
+	enableDisable = 0xff00;		/* all disabled, none enabled */
+    NotifyEnableDisable(nav, enableDisable & 0xff, enableDisable >> 8);
+}
+
+@extern method ContentNavControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    (void) pself; (void) manufID;
+    if (ObjVarFindData(oself, TEMP_CONVIEW_DETACH_RECEIVED))
+	return;
+    if (changeID == GWNT_CONTENT_CONTEXT_CHANGE)
+	UpdateNormalUI(oself, toolBlock, childBlock, toolboxFeatures,
+		       features, data);
+    else if (changeID == GWNT_CONTENT_BOOK_CHANGE)
+	UpdateBookRelatedUI(oself, childBlock, features, data);
+}
