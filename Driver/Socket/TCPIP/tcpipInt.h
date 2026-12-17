@@ -222,9 +222,16 @@ typedef struct {
     TcpSocket		*sockets;
     word		numSockets;
     word		lastHandle;
-    /* DHCP (tcpipDhcp.c) */
+    /* DHCP (tcpipDhcp.goc) */
     ThreadHandle	dhcpThread;
     DriverStrategy	*dhcpStrategy;
+    dword		dhcpCookie;
+    dword		dhcpRenewTime, dhcpRebindTime, dhcpExpireTime;
+    dword		dhcpTimerDeadline;	/* ticks, 0: no timer */
+    dword		dhcpTimerPeriod;	/* ticks, 0: one shot */
+    word		dhcpTimerMsg;
+    byte		dhcpServerIp[4];
+    SemaphoreHandle	dhcpLock;
 #ifdef ERROR_CHECK
     word		dropCount;
 #endif
@@ -325,8 +332,15 @@ extern void TcpSetOption(word connection, word optionType, word optionValue);
 extern word TcpGetOption(word connection, word optionType);
 extern word TcpOutput(optr tp, word socket);
 
-/* tcpipDhcp.c: the DHCP client (not yet ported) */
+/* tcpipDhcp.goc: the DHCP client */
 extern void TcpipStartDhcp(word link, word domain);
+extern void TcpipDhcpTimerCheck(void);
+extern void TcpipDhcpStop(void);
+/* tcpipEntry.c: what the DHCP client tells the links */
+extern void TcpipDhcpLinkOpened(word domain, const byte *addr);
+extern void TcpipDhcpLinkClosed(word domain, word error);
+extern dword TcpipDhcpLocalAddr(word domain, word *connection);
+extern word TcpipDhcpLinkAddr(word domain, byte *buf, word max);
 
 /* tcpipUtils.c: the input queue */
 extern Boolean TcpipEnqueuePacket(optr buffer, Boolean *full);

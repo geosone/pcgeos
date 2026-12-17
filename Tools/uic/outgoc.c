@@ -389,6 +389,15 @@ EspExprTo(Str *out, const char *in, int len)
 		StrAdd(out, "0xff", -1);
 		continue;
 	    }
+	    if (pending == 0 && WordIs(start, n, "bw_false")) {
+		/* BooleanWord (geos.def) */
+		StrAdd(out, "FALSE", -1);
+		continue;
+	    }
+	    if (pending == 0 && WordIs(start, n, "bw_true")) {
+		StrAdd(out, "0xffff", -1);
+		continue;
+	    }
 	    if (pending == 1) {
 		if (ChunkSym(start, n) != NullSymbol) {
 		    StrAdd(out, "OptrToChunk(@", -1);

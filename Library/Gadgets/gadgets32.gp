@@ -20,8 +20,17 @@ tokenchars	"EXGD"
 tokenid		0
 
 resource GadgetsStrings			lmem read-only shared
+resource ControlStrings			lmem
+resource TimeInputUI			ui-object read-only shared
+resource DateInputUI			ui-object read-only shared
+resource DateSelectorUI		ui-object read-only shared
+resource TimerUI			ui-object read-only shared
 
 export RepeatTriggerClass
+export TimeInputClass
+export DateInputClass
+export DateSelectorClass
+export TimerClass
 
 # the shared routines of uiCommon.goc that the test (gadgtest) calls; the
 # asm ones are "global" within the geode only
@@ -41,6 +50,8 @@ export GetWeekNumber
 export StrCopy
 export StrCat
 export GetSystemTimeSeparator
+export GetSystemDateSeparator
+export GetSystemDateSeparator
 export TimeInputParseString
 export TimeInputTextClass
 export DateInputTextClass

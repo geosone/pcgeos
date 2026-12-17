@@ -1,0 +1,278 @@
+/*
+ * ipactest.goc -- the application of the app.ipactest test: the address
+ * controller of the TCP/IP driver (Driver/Socket/TCPIP/tcpipAddrCtrl.goc,
+ * its box tcpipAddrCtrl.ui) as a program uses it: the class the driver
+ * hands out (SocketGetAddressController), an object of it with its box
+ * made, the address the user typed with the link driver's own address
+ * controller (the test's, below, which the test link driver hands out)
+ * added, and an address set into it again.  A wrong answer is a fatal
+ * error (the test fails).
+ */
+@include <stdapp.goh>
+@include <sac.goh>
+@include <socket.goh>
+@include <Objects/vTextC.goh>
+#include <initfile.h>
+#include <chunkarr.h>
+#include <driver.h>
+#include <geosdriver.h>
+#include <Ansi/string.h>
+#include <Ansi/stdio.h>
+
+@class IPATProcessClass, GenProcessClass;
+@prototype void IPAT_VALID_ACTION(Boolean valid = cx);
+@message (IPAT_VALID_ACTION) MSG_IPAT_VALID;
+@endc
+@classdecl IPATProcessClass, neverSaved;
+
+/* the link driver's address controller: a readable address "dial 5" with
+ * the opaque part "LK"; what it is told to set is kept */
+@class IpaLinkCtlClass, SocketAddressControlClass;
+@endc
+@classdecl IpaLinkCtlClass;
+
+@class IpaAppClass, GenApplicationClass;
+@endc
+@classdecl IpaAppClass;
+
+@start AppResource;
+@object IpaAppClass IpaApp = {
+    GI_visMoniker = "IP Address Test";
+    GI_comp = @IpaPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @IpaPrimary;
+}
+@end AppResource;
+
+@start Interface;
+@object GenPrimaryClass IpaPrimary = {
+    GI_comp = @IpaGroup;
+    HINT_SIZE_WINDOW_AS_DESIRED;
+}
+@object GenInteractionClass IpaGroup = {
+}
+@end Interface;
+
+static char linkSet[80];
+static word validCount, lastValid;
+
+@method IpaLinkCtlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_NOT_REQUIRED_TO_BE_ON_SELF_LOAD_OPTIONS_LIST;
+}
+
+@method IpaLinkCtlClass, MSG_SOCKET_ADDRESS_CONTROL_GET_ADDRESSES
+{
+    MemHandle blk = OptrToHandle(oself);
+    word arr = ChunkArrayCreate(blk, 0, 0, 0);
+    SACAddress *a;
+    byte *p;
+
+    a = ChunkArrayAppend(ConstructOptr(blk, arr), sizeof(SACAddress) + 2 + 7);
+    a->SACA_opaqueSize = 2;
+    p = (byte *) (a + 1);
+    p[0] = 'L';
+    p[1] = 'K';
+    strcpy((char *) p + 2, "dial 5");
+    return arr;
+}
+
+@method IpaLinkCtlClass, MSG_SOCKET_ADDRESS_CONTROL_SET_ADDRESSES
+{
+    word size;
+    SACAddress *a;
+
+    ObjLockObjBlock(OptrToHandle(addr));
+    a = ChunkArrayElementToPtr(addr, 0, &size);
+    strcpy(linkSet, (char *) (a + 1) + a->SACA_opaqueSize);
+    MemUnlock(OptrToHandle(addr));
+}
+
+static optr theCtl;
+
+@method IPATProcessClass, MSG_IPAT_VALID
+{
+    validCount++;
+    lastValid = valid;
+}
+
+/* an address array (one element) in the block of the group */
+static optr
+MakeArray(const char *readable)
+{
+    MemHandle blk = OptrToHandle(@IpaGroup);
+    word arr;
+    SACAddress *a;
+
+    ObjLockObjBlock(blk);
+    arr = ChunkArrayCreate(blk, 0, 0, 0);
+    a = ChunkArrayAppend(ConstructOptr(blk, arr),
+			 sizeof(SACAddress) + strlen(readable) + 1);
+    a->SACA_opaqueSize = 0;
+    strcpy((char *) (a + 1), readable);
+    MemUnlock(blk);
+    return ConstructOptr(blk, arr);
+}
+
+/* the readable part and the opaque size of an address array's element */
+static void
+Look(optr arr, word *opaque, char *readable, byte *opaqueBytes)
+{
+    MemHandle blk = OptrToHandle(arr);
+    word size;
+    SACAddress *a;
+
+    ObjLockObjBlock(blk);
+    a = ChunkArrayElementToPtr(arr, 0, &size);
+    *opaque = a->SACA_opaqueSize;
+    memcpy(opaqueBytes, a + 1, a->SACA_opaqueSize);
+    strcpy(readable, (char *) (a + 1) + a->SACA_opaqueSize);
+    MemUnlock(blk);
+}
+
+static void
+Text(optr text, const char *s)
+{
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+}
+
+@method IPATProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    ClassStruct *cls;
+    GeodeLoadError le;
+    GeodeHandle lnk;
+    DriverRegs r;
+    optr ctl, dialog, text, arr;
+    word opaque, n;
+    char readable[300];
+    byte ob[300];
+
+    @callsuper();
+
+    /* the link driver, with the class of its address controller */
+    FilePushDir();
+    FileSetCurrentPath(SP_SYSTEM, "socket");
+    lnk = GeodeUseDriver("lnkdrv", 7, 2, &le);
+    FilePopDir();
+    if (!lnk)
+	CFatalError(1);
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = 12;		/* LC_ADDRCTRL */
+    r.DR_farPtr = (void *) &IpaLinkCtlClass;
+    ((DriverStrategy *) (void *) GeodeInfoDriver(lnk)->DIS_strategy)(0x100, &r);
+
+    cls = SocketGetAddressController("tcpip");
+    if (!cls) {
+	CFatalError(100 + ThreadGetError());
+	CFatalError(2);
+    }
+    ctl = ObjInstantiate(OptrToHandle(@IpaGroup), cls);
+    theCtl = ctl;
+    { optr grp = @IpaGroup;
+	@call grp::MSG_GEN_ADD_CHILD(ctl, CCO_LAST); }
+    @call ctl::MSG_GEN_SET_USABLE(VUM_NOW);
+    /* made when it is set usable (on the screen), else now */
+    {
+	TempGenControlInstance *t;
+
+	ObjLockObjBlock(OptrToHandle(ctl));
+	t = ObjVarFindData(ctl, TEMP_GEN_CONTROL_INSTANCE);
+	n = t ? t->TGCI_childBlock : 0;
+	MemUnlock(OptrToHandle(ctl));
+	if (!n)
+	    @call ctl::MSG_GEN_CONTROL_GENERATE_UI();
+    }
+    @call ctl::MSG_SOCKET_ADDRESS_CONTROL_SET_ACTION(oself, MSG_IPAT_VALID);
+
+    /* the box: the dialog, the text object in it, the link's controller
+     * after the dialog */
+    n = @call ctl::MSG_GEN_COUNT_CHILDREN();
+    if (n != 2)
+	CFatalError(3);
+    dialog = @call ctl::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+    text = @call dialog::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+    if (!dialog || !text)
+	CFatalError(4);
+
+    /* nothing typed: the link's address in parentheses */
+    arr = ConstructOptr(OptrToHandle(ctl),
+			@call ctl::MSG_SOCKET_ADDRESS_CONTROL_GET_ADDRESSES());
+    if (!OptrToChunk(arr))
+	CFatalError(5);
+    Look(arr, &opaque, readable, ob);
+    if (opaque != 4 || ob[0] != 2 || ob[1] != 0 || ob[2] != 'L' ||
+	ob[3] != 'K' || strcmp(readable, "(dial 5)") != 0)
+	CFatalError(6);
+    LMemFree(arr);
+
+    /* an address typed: it, the link's in parentheses; opaque: the link's
+     * size, its opaque address, the typed address */
+    Text(text, "10.1.2.3");
+    arr = ConstructOptr(OptrToHandle(ctl),
+			@call ctl::MSG_SOCKET_ADDRESS_CONTROL_GET_ADDRESSES());
+    if (!OptrToChunk(arr))
+	CFatalError(7);
+    Look(arr, &opaque, readable, ob);
+    if (opaque != 2 + 2 + 8 || ob[0] != 2 || ob[1] != 0 || ob[2] != 'L' ||
+	ob[3] != 'K' || memcmp(ob + 4, "10.1.2.3", 8))
+	CFatalError(8);
+    if (strcmp(readable, "10.1.2.3 (dial 5)"))
+	CFatalError(9);
+    LMemFree(arr);
+
+    /* an address set: the IP part goes to the text, all of it to the link
+     * controller */
+    arr = MakeArray("192.168.0.9 (other)");
+    @call ctl::MSG_SOCKET_ADDRESS_CONTROL_SET_ADDRESSES(arr);
+    LMemFree(arr);
+    if (strcmp(linkSet, "192.168.0.9 (other)"))
+	CFatalError(10);
+    arr = ConstructOptr(OptrToHandle(ctl),
+			@call ctl::MSG_SOCKET_ADDRESS_CONTROL_GET_ADDRESSES());
+    Look(arr, &opaque, readable, ob);
+    if (opaque != 2 + 2 + 11 || memcmp(ob + 4, "192.168.0.9", 11) ||
+	strcmp(readable, "192.168.0.9 (dial 5)"))
+	CFatalError(11);
+    LMemFree(arr);
+
+    /* no IP address in it: the text stays */
+    arr = MakeArray("(only link)");
+    @call ctl::MSG_SOCKET_ADDRESS_CONTROL_SET_ADDRESSES(arr);
+    LMemFree(arr);
+    arr = ConstructOptr(OptrToHandle(ctl),
+			@call ctl::MSG_SOCKET_ADDRESS_CONTROL_GET_ADDRESSES());
+    Look(arr, &opaque, readable, ob);
+    if (strcmp(readable, "192.168.0.9 (dial 5)"))
+	CFatalError(12);
+    LMemFree(arr);
+
+    /* the text empty and not empty: the valid state goes to the action */
+    n = validCount;
+    Text(text, "");
+    if (validCount == n || lastValid)
+	CFatalError(13);
+    n = validCount;
+    Text(text, "10.0.0.1");
+    if (validCount == n || !lastValid)
+	CFatalError(14);
+
+    /* the link driver is let go; the controller goes with the application
+     * (it gives back its reference to the TCP/IP driver then) */
+    GeodeFreeDriver(lnk);
+}
+
+/* the controller goes with the application: it gives back its reference
+ * to the TCP/IP driver, which the socket library unloads then */
+@method IPATProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    if (theCtl) {
+	optr c = theCtl;
+
+	theCtl = 0;
+	@call c::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@call c::MSG_GEN_DESTROY(VUM_NOW, 0);
+	TimerSleep(30);
+    }
+    return @callsuper();
+}

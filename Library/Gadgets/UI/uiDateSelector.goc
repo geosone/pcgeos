@@ -1,0 +1,652 @@
+/***********************************************************************
+ *
+ * FILE:	uiDateSelector.goc (uiDateSelector.asm in C)
+ *
+ * DESCRIPTION:
+ *	DateSelectorClass: shows a date in one of 15 forms in a read-only
+ *	text object between two repeat triggers.  The triggers move the
+ *	date by a day, a week, a month or a year, as the form says; the
+ *	action message DSI_actionMsg goes to the output when they do.
+ *	The selector can have the focus (a dotted frame round the text),
+ *	and the keys control-left/right and next/previous button are the
+ *	triggers.
+ *
+ * (Copyright (c) Geoworks 1994 -- All Rights Reserved.)
+ *
+ ***********************************************************************/
+@include <stdapp.goh>
+@include <Objects/gadgets.goh>
+@include <Objects/gCtrlC.goh>
+@include <Objects/gTextC.goh>
+@include <Objects/vTextC.goh>
+@include <ui.goh>
+@include "gadgetsObjs.goh"
+#include <Ansi/string.h>
+#include <localize.h>
+#include <timedate.h>
+#include <initfile.h>
+#include <system.h>
+#include "gadgetsConst.goh"
+#include "gadgetsCommon.h"
+
+@classdecl DateSelectorClass;
+
+/* the parameters of the action message (DATE_SELECTOR_ACTION) */
+typedef struct {
+    DateActionStruct	date;
+    word		dayOfWeek;
+} DateSelActionParams;
+
+/* the parameters of MSG_DATE_SELECTOR_REPLACE_YEAR_TEXT */
+typedef struct {
+    optr	dateSelector;
+    word	year;
+} ReplaceYearParams;
+
+#define DSI(o)	((DateSelectorInstance *) ObjDerefGen(o))
+
+/* the chunk in the child block (0: there is none, nothing built out) */
+static optr
+ChildObj(optr self, ChunkHandle child)
+{
+    TempGenControlInstance *t = ObjVarFindData(self, TEMP_GEN_CONTROL_INSTANCE);
+
+    if (t == NULL || t->TGCI_childBlock == 0) {
+	return 0;
+    }
+    return ConstructOptr(t->TGCI_childBlock, child);
+}
+
+#define DateTextObj(self)	ChildObj(self, OptrToChunk(@DateText))
+#define IncTriggerObj(self)	ChildObj(self, OptrToChunk(@IncTrigger))
+#define DecTriggerObj(self)	ChildObj(self, OptrToChunk(@DecTrigger))
+
+/* the width in characters of the text for each form of the date */
+static const word dateSelectorTextWidthTable[] = {
+    DS_CONDENSED_SIZE, DS_LONG_SIZE, DS_SHORT_SIZE, DS_ZP_SHORT_SIZE,
+    DS_WEEK_SIZE, DS_WEEK_YEAR_SIZE, DS_MONTH_SIZE, DS_SHORT_MONTH_SIZE,
+    DS_MONTH_YEAR_SIZE, DS_SHORT_MONTH_YEAR_SIZE,
+    DS_SHORT_MONTH_SHORT_YEAR_SIZE, DS_YEAR_SIZE, DS_YEAR_TEXT_SIZE,
+    DS_WEEKDAY_SIZE, DS_SHORT_WEEKDAY_SIZE
+};
+
+/***********************************************************************
+ *	the build info
+ ***********************************************************************/
+
+/* a press on the selector is never ink */
+@method DateSelectorClass, MSG_META_QUERY_IF_PRESS_IS_INK
+{
+    (void) pself;
+    (void) xPosition;
+    (void) yPosition;
+    retVal->inkType = IRV_NO_INK;
+}
+
+@method DateSelectorClass, MSG_GEN_CONTROL_GET_INFO
+{
+    static GenControlChildInfo DSC_childList[1];
+    static GenControlFeaturesInfo DSC_featuresList[1];
+
+    (void) pself;
+    DSC_childList[0].GCCI_object = OptrToChunk(@DateSelectorGroup);
+    DSC_childList[0].GCCI_featureMask = DSF_DATE;
+    DSC_childList[0].GCCI_flags = GCCF_ALWAYS_ADD;
+    DSC_featuresList[0].GCFI_object = OptrToChunk(@DateSelectorGroup);
+    DSC_featuresList[0].GCFI_name = @DateSelectorName;
+    DSC_featuresList[0].GCFI_flags = 0;
+
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_NOT_REQUIRED_TO_BE_ON_SELF_LOAD_OPTIONS_LIST;
+    info->GCBI_dupBlock = OptrToHandle(@DateSelectorGroup);
+    info->GCBI_childList = DSC_childList;
+    info->GCBI_childCount = ARRAY_LEN(DSC_childList, GenControlChildInfo);
+    info->GCBI_featuresList = DSC_featuresList;
+    info->GCBI_featuresCount = ARRAY_LEN(DSC_featuresList,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = DS_DEFAULT_FEATURES;
+}
+
+/***********************************************************************
+ *	the text
+ ***********************************************************************/
+
+static void
+ReplaceDateText(optr self, const char *str)
+{
+    optr text = DateTextObj(self);
+
+    if (text) {
+	@call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(str, 0);
+    }
+}
+
+/* the date with a DateTimeFormat (or a format string of tokens) */
+static void
+UpdateDateText(optr self, DateTimeFormat fmt, const char *format)
+{
+    TimerDateAndTime dt;
+    DateTimeBuffer buf;
+    DateStruct *d = &DSI(self)->DSI_date;
+
+    memset(&dt, 0, sizeof(dt));
+    dt.TDAT_year = d->DT_year;
+    dt.TDAT_month = d->DT_month;
+    dt.TDAT_day = d->DT_day;
+    dt.TDAT_dayOfWeek = (DayOfTheWeek) d->DT_weekday;
+    if (format != NULL) {
+	LocalCustomFormatDateTime(buf, format, &dt);
+    } else {
+	LocalFormatDateTime(buf, fmt, &dt);
+    }
+    ReplaceDateText(self, buf);
+}
+
+/* "Week 16", "Week 16, 1994" */
+static void
+UpdateWeekText(optr self, Boolean withYear)
+{
+    DateTimeBuffer buf;
+    DateStruct *d = &DSI(self)->DSI_date;
+    word week = GetWeekNumber(d->DT_year, d->DT_month, d->DT_day);
+    word year = d->DT_year;
+    const char *s;
+    word n;
+    char digits[8];
+    word len, i;
+
+    buf[0] = C_NULL;
+    s = LockStringResource(OptrToChunk(@JS_Week));
+    StrCat(buf, s, 0);
+    UnlockStringResource();
+    StrCat(buf, " ", 0);
+    for (len = 0; week > 0 || len == 0; week /= 10) {
+	digits[len++] = (char) ('0' + week % 10);
+    }
+    n = (word) strlen(buf);
+    for (i = 0; i < len; i++) {
+	buf[n + i] = digits[len - 1 - i];
+    }
+    buf[n + len] = C_NULL;
+    if (withYear) {
+	n = (word) strlen(buf);
+	buf[n++] = C_COMMA;
+	buf[n++] = C_SPACE;
+	buf[n++] = (char) ('0' + (year / 1000) % 10);
+	buf[n++] = (char) ('0' + (year / 100) % 10);
+	buf[n++] = (char) ('0' + (year / 10) % 10);
+	buf[n++] = (char) ('0' + year % 10);
+	buf[n] = C_NULL;
+    }
+    ReplaceDateText(self, buf);
+}
+
+/* the date with the format string of a string of the library */
+static void
+UpdateShortMonthText(optr self, ChunkHandle formatChunk)
+{
+    const char *format = LockStringResource(formatChunk);
+
+    UpdateDateText(self, DTF_SHORT, format);
+    UnlockStringResource();
+}
+
+/* the output is asked for the text of the year */
+static void
+UpdateYearText(optr self)
+{
+    ReplaceYearParams p;
+
+    p.dateSelector = self;
+    p.year = DSI(self)->DSI_date.DT_year;
+    GenControlSendToOutput(self, MSG_DATE_SELECTOR_REPLACE_YEAR_TEXT, &p,
+			   sizeof(p), NULL);
+}
+
+/* the focus box: the bounds of the text, one less, the dotted lines */
+static void
+DSDrawFocus(optr self, GStateHandle gstate)
+{
+    optr text = DateTextObj(self);
+    Rectangle r;
+    sword l, t, rt, b;
+
+    if (text == 0) {
+	return;
+    }
+    @call text::MSG_VIS_GET_BOUNDS(&r);
+    l = r.R_left;
+    t = r.R_top;
+    rt = r.R_right - 1;
+    b = r.R_bottom - 1;
+    if (ObjVarFindData(self, HINT_DATE_SELECTOR_DRAW_FRAME)) {
+	/* the frame is there: the focus box a pixel in */
+	l++;
+	t++;
+	rt--;
+	b--;
+    }
+    GrSaveState(gstate);
+    GrSetLineMaskSys(gstate, SDM_50);
+    GrDrawRect(gstate, l, t, rt, b);
+    GrRestoreState(gstate);
+}
+
+static void
+DSDrawFocusNoGState(optr oself, MixMode mode)
+{
+    GStateHandle gstate = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+
+    if (gstate == 0) {
+	return;
+    }
+    GrSetMixMode(gstate, mode);
+    DSDrawFocus(oself, gstate);
+    GrDestroyState(gstate);
+}
+
+/* the text for the date type; the focus is drawn again */
+static void
+UpdateDateSelectorText(optr self)
+{
+    switch (DSI(self)->DSI_dateType) {
+    case DST_LONG_CONDENSED_DATE:
+	UpdateDateText(self, DTF_LONG_CONDENSED, NULL);
+	break;
+    case DST_LONG_DATE:
+	UpdateDateText(self, DTF_LONG, NULL);
+	break;
+    case DST_SHORT_DATE:
+	UpdateDateText(self, DTF_SHORT, NULL);
+	break;
+    case DST_ZPADDED_SHORT_DATE:
+	UpdateDateText(self, DTF_ZERO_PADDED_SHORT, NULL);
+	break;
+    case DST_WEEK:
+	UpdateWeekText(self, FALSE);
+	break;
+    case DST_WEEK_YEAR:
+	UpdateWeekText(self, TRUE);
+	break;
+    case DST_MONTH:
+	UpdateDateText(self, DTF_MONTH, NULL);
+	break;
+    case DST_SHORT_MONTH:
+	UpdateShortMonthText(self, OptrToChunk(@JS_ShortMonth));
+	break;
+    case DST_MONTH_YEAR:
+	UpdateDateText(self, DTF_MY_LONG, NULL);
+	break;
+    case DST_SHORT_MONTH_YEAR:
+	UpdateShortMonthText(self, OptrToChunk(@JS_ShortMonthYear));
+	break;
+    case DST_SHORT_MONTH_SHORT_YEAR:
+	UpdateShortMonthText(self, OptrToChunk(@JS_ShortMonthShortYear));
+	break;
+    case DST_YEAR:
+	UpdateDateText(self, DTF_YEAR, NULL);
+	break;
+    case DST_YEAR_TEXT:
+	UpdateYearText(self);
+	break;
+    case DST_WEEKDAY:
+	UpdateDateText(self, DTF_WEEKDAY, NULL);
+	break;
+    case DST_SHORT_WEEKDAY:
+	{
+	    char format[5];
+
+	    format[0] = TOKEN_DELIMITER;
+	    format[1] = TOKEN_SHORT_WEEKDAY[0];
+	    format[2] = TOKEN_SHORT_WEEKDAY[1];
+	    format[3] = TOKEN_DELIMITER;
+	    format[4] = C_NULL;
+	    UpdateDateText(self, DTF_SHORT, format);
+	}
+	break;
+    }
+    if (ObjVarFindData(self, TEMP_DATE_SELECTOR_HAS_FOCUS)) {
+	DSDrawFocusNoGState(self, MM_COPY);
+    }
+}
+
+/***********************************************************************
+ *	setting up
+ ***********************************************************************/
+
+/* the text gets a frame if the hint says so */
+static void
+SetTextFrame(optr self)
+{
+    optr text;
+
+    if (!ObjVarFindData(self, HINT_DATE_SELECTOR_DRAW_FRAME)) {
+	return;
+    }
+    text = DateTextObj(self);
+    if (text) {
+	ObjVarAddData(text, HINT_TEXT_FRAME, 0);
+    }
+}
+
+/* a read-only selector has no triggers */
+static void
+SetIncDecTriggersNotUsable(optr oself)
+{
+    optr trigger;
+
+    if (!((byte) @call oself::MSG_GEN_GET_ATTRIBUTES() & GA_READ_ONLY)) {
+	return;
+    }
+    trigger = IncTriggerObj(oself);
+    if (trigger) {
+	@call trigger::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    }
+    trigger = DecTriggerObj(oself);
+    if (trigger) {
+	@call trigger::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    }
+}
+
+/* the fixed width of the text: the one of the instance, or of the type */
+static void
+SetGenTextDefaultWidth(optr self)
+{
+    word width = DSI(self)->DSI_textWidth;
+    optr text = DateTextObj(self);
+
+    if (width == 0) {
+	width = dateSelectorTextWidthTable[DSI(self)->DSI_dateType];
+    }
+    if (text) {
+	@call text::MSG_GEN_SET_FIXED_SIZE(VUM_DELAYED_VIA_UI_QUEUE, 0, 0,
+					   width | SST_AVG_CHAR_WIDTHS);
+    }
+}
+
+@method DateSelectorClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    MemHandle block;
+    word features;
+
+    (void) pself;
+    @callsuper();
+    features = GetChildBlockAndFeatures(oself, &block);
+    if (!(features & DSF_DATE)) {
+	return;
+    }
+    /* a year of -1 is the current date */
+    if (DSI(oself)->DSI_date.DT_year == (word) -1) {
+	TimerDateAndTime now;
+
+	TimerGetDateAndTime(&now);
+	SetDate(&DSI(oself)->DSI_date, now.TDAT_year, (byte) now.TDAT_month,
+		(byte) now.TDAT_day, (byte) now.TDAT_dayOfWeek);
+    }
+    SetTextFrame(oself);
+    SetIncDecTriggersNotUsable(oself);
+    SetGenTextDefaultWidth(oself);
+    UpdateDateSelectorText(oself);
+}
+
+@method DateSelectorClass, MSG_GEN_CONTROL_ADD_TO_GCN_LISTS
+{
+    (void) pself;
+    AddSelfToDateTimeGCNLists(oself);
+    @callsuper();
+}
+
+@method DateSelectorClass, MSG_GEN_CONTROL_REMOVE_FROM_GCN_LISTS
+{
+    (void) pself;
+    RemoveSelfFromDateTimeGCNLists(oself);
+    @callsuper();
+}
+
+/* the date/time format changed */
+@method DateSelectorClass, MSG_META_NOTIFY
+{
+    (void) pself;
+    if (manufID != MANUFACTURER_ID_GEOWORKS ||
+	notificationType != GWNT_INIT_FILE_CHANGE)
+    {
+	@callsuper();
+	return;
+    }
+    if (data == IFE_DATE_TIME_FORMAT) {
+	UpdateDateSelectorText(oself);
+    }
+}
+
+/***********************************************************************
+ *	the action message
+ ***********************************************************************/
+
+static void
+SendDSActionMessage(optr self)
+{
+    DateSelectorInstance *pself = DSI(self);
+    DateSelActionParams a;
+
+    a.date.DA_year = pself->DSI_date.DT_year;
+    a.date.DA_month = pself->DSI_date.DT_month;
+    a.date.DA_day = pself->DSI_date.DT_day;
+    a.dayOfWeek = pself->DSI_date.DT_weekday;
+    GadgetOutputActionRegs(self, pself->DSI_actionMsg, &a, sizeof(a));
+}
+
+/***********************************************************************
+ *	incrementing, decrementing
+ ***********************************************************************/
+
+/* by what the date type moves: a day, a week, a month, a year */
+typedef enum { DSMOVE_DAY, DSMOVE_WEEK, DSMOVE_MONTH, DSMOVE_YEAR } DSMove;
+
+static const byte dsMoveTable[] = {
+    DSMOVE_DAY, DSMOVE_DAY, DSMOVE_DAY, DSMOVE_DAY,		/* the dates */
+    DSMOVE_WEEK, DSMOVE_WEEK,					/* the weeks */
+    DSMOVE_MONTH, DSMOVE_MONTH, DSMOVE_MONTH, DSMOVE_MONTH, DSMOVE_MONTH,
+    DSMOVE_YEAR, DSMOVE_YEAR,					/* the years */
+    DSMOVE_DAY, DSMOVE_DAY					/* the weekdays */
+};
+
+@method DateSelectorClass, MSG_DS_DATE_INC
+{
+    DateStruct *d = &pself->DSI_date;
+
+    switch (dsMoveTable[pself->DSI_dateType]) {
+    case DSMOVE_DAY:
+	IncrementDate(d);
+	break;
+    case DSMOVE_WEEK:
+	IncrementWeek(d);
+	break;
+    case DSMOVE_MONTH:
+	IncrementMonth(d);
+	break;
+    default:
+	IncrementYear(d);
+	break;
+    }
+    UpdateDateSelectorText(oself);
+    SendDSActionMessage(oself);
+}
+
+@method DateSelectorClass, MSG_DS_DATE_DEC
+{
+    DateStruct *d = &pself->DSI_date;
+
+    switch (dsMoveTable[pself->DSI_dateType]) {
+    case DSMOVE_DAY:
+	DecrementDate(d);
+	break;
+    case DSMOVE_WEEK:
+	DecrementWeek(d);
+	break;
+    case DSMOVE_MONTH:
+	DecrementMonth(d);
+	break;
+    default:
+	DecrementYear(d);
+	break;
+    }
+    UpdateDateSelectorText(oself);
+    SendDSActionMessage(oself);
+}
+
+/***********************************************************************
+ *	the date
+ ***********************************************************************/
+
+/* the date (a year the gadget can't do is ignored); no action message */
+static void
+DSSetDateForReal(optr self, word year, byte month, byte day)
+{
+    if (year < MIN_YEAR || year > MAX_YEAR) {
+	return;
+    }
+    SetDate(&DSI(self)->DSI_date, year, month, day,
+	    (byte) LocalCalcDayOfWeek(year, month, day));
+    UpdateDateSelectorText(self);
+}
+
+@method DateSelectorClass, MSG_DATE_SELECTOR_SET_DATE
+{
+    (void) pself;
+    DSSetDateForReal(oself, year, month, day);
+}
+
+/* a weekday is a day of a week: May 3, 1970 was a Sunday */
+@method DateSelectorClass, MSG_DATE_SELECTOR_SET_WEEKDAY
+{
+    (void) pself;
+    DSSetDateForReal(oself, 1970, 5, (byte) (3 + weekday));
+}
+
+@method DateSelectorClass, MSG_DATE_SELECTOR_GET_WEEKDAY
+{
+    return pself->DSI_date.DT_weekday;
+}
+
+@method DateSelectorClass, MSG_DATE_SELECTOR_GET_DATE
+{
+    retValue->_DP_unused = 0;
+    retValue->DP_year = pself->DSI_date.DT_year;
+    retValue->DP_month = pself->DSI_date.DT_month;
+    retValue->DP_day = pself->DSI_date.DT_day;
+    retValue->DP_weekday = pself->DSI_date.DT_weekday;
+}
+
+/* the text of the year is the one of the output, with the year */
+@method DateSelectorClass, MSG_DATE_SELECTOR_SET_YEAR_TEXT
+{
+    DateTimeBuffer buf;
+    word year = pself->DSI_date.DT_year;
+    char digits[6];
+
+    digits[0] = (char) ('0' + (year / 1000) % 10);
+    digits[1] = (char) ('0' + (year / 100) % 10);
+    digits[2] = (char) ('0' + (year / 10) % 10);
+    digits[3] = (char) ('0' + year % 10);
+    digits[4] = C_NULL;
+    buf[0] = C_NULL;
+    if (format == DSYTF_APPEND) {
+	/* the year, then the text */
+	StrCat(buf, digits, 0);
+	StrCat(buf, " ", 0);
+	StrCat(buf, text, 0);
+    } else {
+	StrCat(buf, text, 0);
+	StrCat(buf, " ", 0);
+	StrCat(buf, digits, 0);
+    }
+    ReplaceDateText(oself, buf);
+}
+
+@method DateSelectorClass, MSG_DATE_SELECTOR_SET_DATE_TYPE
+{
+    if (type == pself->DSI_dateType) {
+	return;
+    }
+    pself->DSI_dateType = type;
+    SetGenTextDefaultWidth(oself);
+    UpdateDateSelectorText(oself);
+}
+
+/***********************************************************************
+ *	focus and keys
+ ***********************************************************************/
+
+@method DateSelectorClass, MSG_SPEC_ACTIVATE_OBJECT_WITH_MNEMONIC
+{
+    (void) pself;
+    (void) character;
+    (void) flags;
+    (void) state;
+    if (!@callsuper()) {
+	return FALSE;
+    }
+    @call oself::MSG_META_GRAB_FOCUS_EXCL();
+    return TRUE;
+}
+
+/* focusable, unless the hint says it is not */
+@method DateSelectorClass, MSG_SPEC_NAVIGATION_QUERY
+{
+    NavigateCommonFlags f = NCF_IS_FOCUSABLE;
+
+    (void) pself;
+    if (ObjVarFindData(oself, HINT_DATE_SELECTOR_NOT_FOCUSABLE)) {
+	f = 0;
+    }
+    return VisNavigateCommon(oself, retValue, queryOrigin, navFlags, f,
+			     ChunkOf(oself));
+}
+
+@method DateSelectorClass, MSG_META_GAINED_SYS_FOCUS_EXCL
+{
+    (void) pself;
+    DSDrawFocusNoGState(oself, MM_COPY);
+    ObjVarAddData(oself, TEMP_DATE_SELECTOR_HAS_FOCUS, 0);
+    @callsuper();
+}
+
+@method DateSelectorClass, MSG_META_LOST_SYS_FOCUS_EXCL
+{
+    (void) pself;
+    DSDrawFocusNoGState(oself, MM_CLEAR);
+    ObjVarDeleteData(oself, TEMP_DATE_SELECTOR_HAS_FOCUS);
+    @callsuper();
+}
+
+@method DateSelectorClass, MSG_VIS_DRAW
+{
+    (void) pself;
+    @callsuper();
+    if (ObjVarFindData(oself, TEMP_DATE_SELECTOR_HAS_FOCUS)) {
+	GrSaveState(gstate);
+	GrSetMixMode(gstate, MM_COPY);
+	DSDrawFocus(oself, gstate);
+	GrRestoreState(gstate);
+    }
+}
+
+/* control-left/right and the next and previous button are the triggers */
+@method DateSelectorClass, MSG_META_KBD_CHAR
+{
+    word msg;
+
+    (void) pself;
+    if (!((byte) flags & CF_RELEASE) &&
+	KeyToMsg(dsKeymap, 4, character, (byte) (flags >> 8), (byte) state,
+		 &msg))
+    {
+	if (msg == MSG_DS_DATE_INC) {
+	    @call oself::MSG_DS_DATE_INC();
+	} else {
+	    @call oself::MSG_DS_DATE_DEC();
+	}
+	return;
+    }
+    @callsuper();
+}

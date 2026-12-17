@@ -4,7 +4,7 @@
 # 13db): the parameters of tcpip.gp for gpgeode.  The 16-bit build keeps
 # tcpip.gp.  The strategy is the driver table's.  The resolver is linked
 # statically (STATIC_LINK_RESOLVER of local.mk); IPAddressControlClass is
-# not exported yet (tcpipAddrCtrl.c).
+# the driver table's class (tcpipAddrCtrl.goc).
 #
 ##############################################################################
 
@@ -17,6 +17,7 @@ library netutils
 library socket noload
 library ansic
 library accpnt
+library ui
 library resolver
 
 longname "TCP/IP Driver"

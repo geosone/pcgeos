@@ -193,6 +193,10 @@ static void Shot(void)
 /* the installers of Ensemble 4.01 products look at [system] version */
 #ifdef APP_SYSVER
 #define APP_INI_EXTRA "[system]\r\nversion = 4.010\r\n"
+#elif defined(APP_SOCKINI)
+/* the TCP/IP domain, over the test link driver (the images' names) */
+#define APP_INI_EXTRA "[socket]\r\ndomains = tcpip\r\ndriverCloseDelay = 1\r\n" \
+    "[tcpip]\r\ndriver = tcpip\r\ndriverType = 0\r\nlink = lnkdrv\r\n"
 #else
 #define APP_INI_EXTRA ""
 #endif
@@ -251,6 +255,9 @@ int main(int argc, char **argv)
     }
     Put("SYSTEM", NULL, 0);
     Put("SYSTEM/VIDEO", NULL, 0);
+#ifdef APP_SOCKINI
+    Put("SYSTEM/SOCKET", NULL, 0);	/* where the socket library loads drivers from */
+#endif
     Put("SYSTEM/VIDEO/vidmem.geo", vidmem_geode, vidmem_geode_size);
     Put("SYSTEM/compress.geo", compress_geode, compress_geode_size);
     Put("SYSTEM/spool.geo", spool_geode, spool_geode_size);

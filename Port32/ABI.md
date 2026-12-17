@@ -14275,3 +14275,145 @@ call its link driver's `DR_SOCKET_RESOLVE_ADDR`, so the test configures
 `lnkdrv` as `[tcpip] link` (it returns the link address as it is).  The
 library cuts `:port` off the host name in place: the string must be
 writable.  amd64, i686, arm64, armhf, djgpp.
+
+## 13dk. Interface Gadgets: TimeInput, DateInput, DateSelector, Timer (`Library/Gadgets`)
+
+C ports of `uiTimeInput.asm`, `uiDateInput.asm`, `uiDateSelector.asm` and
+`uiTimer.asm` (one `.goc` per asm file) and of their `.ui` files, which
+uic -g now writes into `gadgetsObjs` (`UI/uiManager.ui`; the 16-bit build
+is unchanged: the `GADGETS_SKIP_x` macros are undefined there).
+`uiStopwatch` is `if 0` in the original ("no longer used") and is not ported.
+`uiBatteryIndicator` is still asm only.
+
+- Build info tables (child list, features list) are filled in at run time in
+  `MSG_GEN_CONTROL_GET_INFO`; the child block comes from
+  `TEMP_GEN_CONTROL_INSTANCE`, no child block means "nothing to do" as the
+  asm's `ObjCallControlChild` did.
+- Action messages carry the register parameters as a struct in message order
+  (`TIME_INPUT_ACTION`: 3 bytes; `DATE_INPUT_ACTION`/`DATE_SELECTOR_ACTION`:
+  year, month, day, day of week; `TIMER_ACTION`: one word) through
+  `GadgetOutputActionRegs` / `GenControlSendToOutput`.
+- goc takes no VisText vardata on a GenText: `ATTR_VIS_TEXT_DONT_BEEP_ON_INSERTION_ERROR`
+  is `OMIT_VARDATA` in CMake and added with `ObjVarAddData` in GENERATE_UI.
+- `uic -g` maps `BB_FALSE/BB_TRUE` and now `BW_FALSE/BW_TRUE` class defaults.
+- Differences from the asm, deliberate: the weekday of dates set by
+  `MSG_DATE_INPUT_SET_DATE` and by typed dates is computed (the asm stored a
+  register); `DST_WEEK_YEAR` shows the year (the asm used a leftover register);
+  the Timer measures the elapsed ticks in 32 bits. `IncrementMonth/Year` leave
+  the weekday invalid, as in the asm.
+- Test: `app.gadgtest` (`Port32/Tests/Geode/gadgtest.goc`), stages 5-9; the
+  application's quit waits for the timed steps (`GadAppClass`).
+
+## 13df. DHCP in the TCP/IP driver (`Driver/Socket/TCPIP/tcpipDhcp.goc`)
+
+`tcpipDhcp.c` (the stage-1 stub) became `tcpipDhcp.goc`: the whole lease,
+tested by `library.dhcp` (`Port32/Tests/Library/test_dhcp.c`) against a DHCP
+server that `Port32/Tests/Geode/lnkdrv.c` plays on the mirror link
+(control codes 8-11: server on, lease/T1/T2, behaviour flags, statistics).
+Scenarios: lease with an ignored DISCOVER, an offered address that is in use
+(DECLINE) and a refused REQUEST (NAK); renewal at T1; a lease that runs out
+(the link closes); a NAK on renewal.
+
+Differences from the asm, all deliberate:
+
+- **Timers.** The asm used system timer events; the driver thread (it wakes
+  every half second anyway) polls one deadline (`dhcpTimerDeadline`,
+  `dhcpTimerPeriod`, `dhcpTimerMsg` in `TcpipState`) in
+  `TcpipDhcpTimerCheck()`, called from `MSG_TCPIP_TIMEOUT_OCCURRED_ASM`.
+  `TcpipDhcpStop()` clears it when the thread is destroyed.
+- **The socket library is used through `GeodeUseLibrary("socket.geo")` and
+  `ProcGetLibraryEntry`** (`SocketApi`), not through imports: the Port32
+  loader does not resolve imports of a `noload` library, and the driver
+  would fail to load.  Entry numbers come from `socket32.gp`.
+- **The link is opened after the ACK** (`TcpipDhcpLinkOpened`); the asm has
+  that call under `if 0`, so its link stayed "opening".  Errors close the
+  link with `SDE_LINK_OPEN_FAILED` (`TcpipDhcpLinkClosed`).
+- After a DECLINE a new DISCOVER goes out at once with the current xid; every
+  DISCOVER carries the current cookie.  Options are stepped by their length
+  (the asm's CopyServerID/router loop could run off the end).  The expire
+  stage decrements the expire time (the asm decremented the rebind time).
+- Socket address of the DHCP datagrams: link address of the main link
+  (`TcpipDhcpLinkAddr`) + IP address, instead of a hand-built
+  `TcpAccPntResolvedAddress`.
+- Ini key `[tcpip] dhcpTimeout` (ticks) for the query timeout, for tests.
+- The socket library: `SocketRecvLow` looks the socket up again after the
+  wait (a socket closed by another thread meanwhile gave a fatal
+  `NON_SEMAPHORE_PASSED_TO_SEM_ROUTINE`).
+
+A test that expects a lease to run for seconds sets `[socket]
+driverCloseDelay`: the socket library unloads an unused driver after that
+delay, which ends the lease.
+
+Not done yet: `AddrCtrl` (the address UI) and the PPP driver.
+
+## 13dg. Sokoban, stage 3: document control and high scores (`Appl/Games/Sokoban`)
+
+`sokobanDocument.goc` (after `sokobanDocument.asm`) and `sokobanScores.goc`
+(after `sokobanScores.asm`) are ported; `DOCUMENT_CONTROL=1` and
+`HIGH_SCORES=1` are on in `CMakeLists.txt`.  `LEVEL_EDITOR` and
+`EXTERNAL_LEVELS` stay 0 (`sokobanEditor.asm`, `sokobanLevels.asm` not
+ported yet).
+
+- **Feature flags.**  `sokoFeatures` goes to uic (`DEFINITIONS`), to goc
+  (`GOC_DEFINES`) and now also to `geos_geode(... DEFINITIONS ...)` for the
+  C compile.  Before, a flag at 0 was seen as 1 by the C compile (the
+  default in `sokobanInt.goh`).  `target_compile_definitions` on the geode
+  target does not work on djgpp (a custom target).
+- **Document control.**  The process is the output of the
+  `GenDocumentGroup`.  Methods: `INITIALIZE_DOCUMENT_FILE`,
+  `READ_CACHED_DATA_FROM_FILE`, `ATTACH_UI_TO_DOCUMENT`,
+  `WRITE_CACHED_DATA_TO_FILE`, `DETACH_UI_FROM_DOCUMENT`,
+  `PHYSICAL_SAVE_AS_FILE_HANDLE`, `SAVE_AS_COMPLETED`,
+  `UPDATE_EARLIER_INCOMPATIBLE_DOCUMENT`, `GEN_PROCESS_INSTALL_TOKEN`; each
+  one has to be listed as `@extern method` in `sokobanManager.goc`, or goc
+  builds no table entry and it is never called.  Boolean methods return
+  FALSE for success.
+- **File layout.**  `SokobanMapBlock` is the DOS16 layout (packed, the
+  `VMBlockHandle`s are words).  `InitializeGameFile` fills the *game* block
+  (`SMB_map`) with the level-1 map; the saved-position block only gets
+  allocated.  A level advance sends `MSG_GEN_DOCUMENT_UPDATE` to the
+  document (an auto-save).  Moves and pushes call `DirtyTheSavedGame`.
+- **High scores.**  `SokobanScore(level, moves, pushes)` =
+  10,000 * level + (10,000 - 9,000 * moves / 8192) + (1,000 - 1,000 *
+  pushes / 4096), moves capped at 8192, pushes at 4096 (exported: the
+  test checks the formula).  `UpdateScoreList` makes the extra string
+  "level/moves/pushes" and sends `MSG_HIGH_SCORE_ADD_SCORE` to
+  `SokobanHighScoreControl` (a subclass of `HighScoreClass` of the `game`
+  library: `library game` in `sokoban32.gp`), then `CongratsDialog` if it
+  made the list.  The player's name comes from the map block
+  (`SokobanHighScoreGetName` = `MSG_HIGH_SCORE_GET_NAME`), asked once with
+  `EnterNameDialog` when a new game is made.  The list is written when
+  the document is closed (`DETACH_UI_FROM_DOCUMENT`) with the stats of the
+  last finished level.  `.ui`: the `creator = { <'SOKO'>, ...; }` of the
+  16-bit file has a `;` that uic -g copies into the goc, so it is dropped.
+- **Test** (`app.sokoban`, amd64, arm64, djgpp): New game through
+  `INITIATE_NEW_DOC` and the name box (typed, OK); play; Save As to
+  `DOCUMENT/SOKOSAVE`; close; open: level, counts, map, saved position
+  and state as before; a level done: auto-save (polled: the doc is clean);
+  close: the Congratulations box, OK; the score formula.
+  The test clears `DOCUMENT` first: `VMO_CREATE_ONLY` on an existing file
+  raises a modal overwrite dialog, which hangs a test.  Quit saves a
+  dirty document first (a Save/Discard box would block).
+
+## 13dh. Sokoban, stage 4: external levels (`Appl/Games/Sokoban/sokobanLevels.goc`)
+
+`EXTERNAL_LEVELS=1`.  `LoadUserLevel(level, &map)` reads
+`SP_DOCUMENT\Sokoban Levels\levelNNN.sok` (1..999): rows of map characters,
+each ended by CR LF (the last one too), at most `MAX_ROWS` rows of
+`MAX_COLUMNS` squares; `ParseMap` puts them in a `Map` (the rest grass) and
+`ReadMapCommon` (now extern in `sokoban.goc`) makes the squares.  A bad
+level or file raises a `UserStandardDialog` with the level number (the
+messages of `sokobanStrings.ui` as C strings: that .ui is only included with
+`LEVEL_EDITOR`).  `MSG_SOKOBAN_ADVANCE_LEVEL` returns a Boolean (carry,
+TRUE = failed): with `SGS_EXTERNAL_LEVEL` it loads the file instead of an
+internal screen (no score, no end of game) and restores the level on a
+failure.  `MSG_SOKOBAN_PLAY_EXTERNAL_LEVEL` reads `ExternalLevelValue`
+(`MSG_GEN_VALUE_GET_INTEGER_VALUE`; the dword `GET_VALUE` gives the
+fraction in the low word), keeps the internal level, sets the flag and
+advances; `PLAY_INTERNAL_LEVEL` goes back.  Test (`app.sokoban`, 5
+targets): a file with a bag and a goal is played as level 3 (size, bag,
+man, squares as the file), then the internal level 2 is back.
+
+Not done in Sokoban: the level editor (`sokobanEditor.asm`, 1519 lines:
+`SokobanSaveUserLevel`, `FillGrass`, `ValidateCounts` of
+`sokobanLevels.asm` belong to it).  CWord and conview are not started.

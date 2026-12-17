@@ -29,7 +29,7 @@
 #define TP_EMBEDDED(X) \
     X(ui) X(motif) X(hostvid) X(vidmem) X(styles) X(text) X(ruler) \
     X(color) X(spool) X(math) X(ansic) X(sound) X(stream) \
-    X(sokoban) X(sokotest) X(compress)
+    X(game) X(wav) X(sokoban) X(sokotest) X(compress)
 #define TP_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 TP_EMBEDDED(TP_DECL)
@@ -216,6 +216,7 @@ int main(int argc, char **argv)
     Put("USERDATA/FONT/Berkeley.fnt", berkeley_fnt, berkeley_fnt_size);
     Put("WORLD", NULL, 0);
     Put("DOCUMENT", NULL, 0);
+    ClearDir("DOCUMENT");
     Put("geos.ini", ini, sizeof(ini) - 1);
 #define TP_REG(n) GeodeRegisterImage(#n, n##_geode, n##_geode_size);
     TP_EMBEDDED(TP_REG)
@@ -242,6 +243,17 @@ int main(int argc, char **argv)
     do { for (i = 0; i < 200 && !(cond); i++) { \
 	TimerSleep(5); step(s); } } while (0)
 #define V(i)	(st->SKTS_vals[i])
+
+    /* 0. the New/Open dialog is up: a new game; the name box asks for the
+     * name of the player (the high score list), then the document is made */
+    step(10);
+    POLL(40, V(0));
+    printf("new game: name box %u\n", V(0));
+    CHECK(V(0));
+    step(41);
+    POLL(42, V(0));
+    printf("new game: document %u\n", V(0));
+    CHECK(V(0));
 
     /* 1. up: level 1, nothing moved, the map as the text says */
     POLL(1, V(0) && V(3) == 19 && V(4) == 11 && V(5) == 6);
@@ -291,11 +303,26 @@ int main(int argc, char **argv)
     CHECK(V(0) && V(1) && V(2));
     Shot(7);
 
+    /* 7b. the game saved as DOCUMENT/SOKOSAVE, closed, opened again */
+    step(11);
+    printf("saved: file written %u, clean %u\n", V(0), V(1));
+    CHECK(V(0) && V(1));
+    step(12);
+    printf("closed: closed %u, no document %u\n", V(0), V(1));
+    CHECK(V(0) && V(1));
+    step(13);
+    POLL(14, V(0) && V(1) && V(2) && V(3) && V(4));
+    printf("reopened: document %u, level and counts %u, map %u, saved position %u, state %u\n", V(0), V(1), V(2), V(3), V(4));
+    CHECK(V(0) && V(1) && V(2) && V(3) && V(4));
+
     /* 8. a level finished: the next one begins */
     step(8);
     printf("level done: level 2 %u, the level's text %u, bad squares %u,"
 	   " bad counts %u\n", V(0), V(1), V(2), V(3));
     CHECK(V(0) && V(1) && V(2) == 0 && V(3) == 0);
+    POLL(15, V(0) && V(1));
+    printf("game saved at the advance: document %u, clean %u\n", V(0), V(1));
+    CHECK(V(0) && V(1));
     Shot(8);
 
     /* 9. the sound option: the selector, off and on reach the game */
@@ -303,6 +330,31 @@ int main(int argc, char **argv)
     printf("sound: selector as the game %u, default %u, off applied %u, on"
 	   " applied %u\n", V(0), V(1), V(2), V(3));
     CHECK(V(0) && V(1) && V(2) && V(3));
+
+    /* 10. the game closed: it is on the high score list */
+    step(16);
+    POLL(17, V(0));
+    printf("closed: the congratulations box %u\n", V(0));
+    CHECK(V(0));
+    step(18);
+    POLL(19, V(0) && V(1));
+    printf("congratulated: box gone %u, document gone %u\n", V(0), V(1));
+    CHECK(V(0) && V(1));
+    step(21);
+    printf("score: formula %u %u %u %u\n", V(0), V(1), V(2), V(3));
+    CHECK(V(0) && V(1) && V(2) && V(3));
+
+    /* an external level: the file of the player (rows end with CR LF) */
+    Put("DOCUMENT/Sokoban Levels", NULL, 0);
+    Put("DOCUMENT/Sokoban Levels/level003.sok", "#####\r\n#@$.#\r\n#####\r\n", 21);
+    step(22);
+    POLL(23, V(0) && V(1) && V(2) && V(3) && V(4) && V(5));
+    printf("external level: flag %u, level %u, size %u, bag %u, man %u, squares %u\n", V(0), V(1), V(2), V(3), V(4), V(5));
+    CHECK(V(0) && V(1) && V(2) && V(3) && V(4) && V(5));
+    step(24);
+    POLL(25, V(0) && V(1) && V(2));
+    printf("internal level again: flag cleared %u, level %u, map %u\n", V(0), V(1), V(2));
+    CHECK(V(0) && V(1) && V(2));
 
 quit:
     /* 20. quit: the game goes and the UI with it */

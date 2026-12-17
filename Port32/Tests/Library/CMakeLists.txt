@@ -618,6 +618,10 @@ if(TARGET geode_tcpip)
                     EMBED socket netutils tcpip lnkdrv resolver accpnt ansic
                           math ui config color)
   geos_add_test(library.tcplink test_tcplink)
+  geos_test_program(test_dhcp
+                    EMBED socket netutils tcpip lnkdrv resolver accpnt ansic
+                          math ui config color)
+  geos_add_test(library.dhcp test_dhcp)
 endif()
 
 # the FTP client library (Library/Breadbox/ftplib) against a small server

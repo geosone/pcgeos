@@ -1,0 +1,441 @@
+/***********************************************************************
+ *
+ * FILE:	uiTimer.goc (uiTimer.asm in C)
+ *
+ * DESCRIPTION:
+ *	TimerClass: a countdown timer / stopwatch.  It shows the time
+ *	(hours:minutes:seconds.tenths, the time separator of the system)
+ *	in a read-only text object; started, it counts the tenths of
+ *	seconds with a timer that sends MSG_TIMER_UPDATE every 6 ticks:
+ *	down from the countdown time to zero (TS_COUNTDOWN) or up from
+ *	where it was (TS_STOPWATCH).  The action message TI_actionMsg
+ *	tells the output that the timer started, stopped, was reset or
+ *	reached zero.
+ *
+ * (Copyright (c) Geoworks 1994 -- All Rights Reserved.)
+ *
+ ***********************************************************************/
+@include <stdapp.goh>
+@include <Objects/gadgets.goh>
+@include <Objects/gCtrlC.goh>
+@include <Objects/gTextC.goh>
+@include <Objects/vTextC.goh>
+@include "gadgetsObjs.goh"
+#include <Ansi/string.h>
+#include <localize.h>
+#include <timedate.h>
+#include <timer.h>
+#include <initfile.h>
+#include <system.h>
+#include "gadgetsConst.goh"
+#include "gadgetsCommon.h"
+
+@classdecl TimerClass;
+
+/* the parameters of the action message (TIMER_ACTION) */
+typedef struct {
+    word	actionType;
+} TimerActionParams;
+
+#define TMI(o)	((TimerInstance *) ObjDerefGen(o))
+
+/* the text in the child block (0: there is none, nothing built out) */
+static optr
+TMTextObj(optr self)
+{
+    TempGenControlInstance *t = ObjVarFindData(self, TEMP_GEN_CONTROL_INSTANCE);
+
+    if (t == NULL || t->TGCI_childBlock == 0) {
+	return 0;
+    }
+    return ConstructOptr(t->TGCI_childBlock, OptrToChunk(@TMText));
+}
+
+/***********************************************************************
+ *	the build info
+ ***********************************************************************/
+
+@method TimerClass, MSG_GEN_CONTROL_GET_INFO
+{
+    static GenControlChildInfo TMC_childList[1];
+    static GenControlFeaturesInfo TMC_featuresList[1];
+
+    (void) pself;
+    TMC_childList[0].GCCI_object = OptrToChunk(@TimerGroup);
+    TMC_childList[0].GCCI_featureMask = TMF_TIME;
+    TMC_childList[0].GCCI_flags = GCCF_ALWAYS_ADD;
+    TMC_featuresList[0].GCFI_object = OptrToChunk(@TimerGroup);
+    TMC_featuresList[0].GCFI_name = @TimerName;
+    TMC_featuresList[0].GCFI_flags = 0;
+
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_NOT_REQUIRED_TO_BE_ON_SELF_LOAD_OPTIONS_LIST;
+    info->GCBI_dupBlock = OptrToHandle(@TimerGroup);
+    info->GCBI_childList = TMC_childList;
+    info->GCBI_childCount = ARRAY_LEN(TMC_childList, GenControlChildInfo);
+    info->GCBI_featuresList = TMC_featuresList;
+    info->GCBI_featuresCount = ARRAY_LEN(TMC_featuresList,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = TMF_TIME;
+}
+
+/***********************************************************************
+ *	the time
+ ***********************************************************************/
+
+static Boolean
+TimerIsTimeZero(const StopwatchStruct *t)
+{
+    return t->SW_tenths == 0 && t->SW_seconds == 0 && t->SW_minutes == 0 &&
+	   t->SW_hours == 0;
+}
+
+/* a tenth of a second less (not under zero) */
+static void
+TimerDec(StopwatchStruct *t)
+{
+    if (t->SW_tenths-- != 0) {
+	return;
+    }
+    t->SW_tenths = 9;
+    if (t->SW_seconds-- != 0) {
+	return;
+    }
+    t->SW_seconds = 59;
+    if (t->SW_minutes-- != 0) {
+	return;
+    }
+    t->SW_minutes = 59;
+    if (t->SW_hours-- != 0) {
+	return;
+    }
+    t->SW_hours = 0;
+}
+
+/* a tenth of a second more (a day is over at 24 hours) */
+static void
+TimerIncStopwatch(StopwatchStruct *t)
+{
+    if (++t->SW_tenths != 10) {
+	return;
+    }
+    t->SW_tenths = 0;
+    if (++t->SW_seconds != 60) {
+	return;
+    }
+    t->SW_seconds = 0;
+    if (++t->SW_minutes != 60) {
+	return;
+    }
+    t->SW_minutes = 0;
+    if (++t->SW_hours != 24) {
+	return;
+    }
+    t->SW_hours = 0;
+}
+
+static void
+TimerCopyCountdownTimeToTime(TimerInstance *p)
+{
+    p->TI_time.SW_hours = p->TI_countdownTime.SW_hours;
+    p->TI_time.SW_minutes = p->TI_countdownTime.SW_minutes;
+    p->TI_time.SW_seconds = p->TI_countdownTime.SW_seconds;
+    p->TI_time.SW_tenths = 0;
+}
+
+/*
+ * If the timer has no time to count from, the countdown time is it.
+ * TRUE: there is none, and the countdown time is zero.
+ */
+static Boolean
+TimerSetStartTime(optr self)
+{
+    TimerInstance *p = TMI(self);
+
+    if (!TimerIsTimeZero(&p->TI_time)) {
+	return FALSE;
+    }
+    if (TimerIsTimeZero(&p->TI_countdownTime)) {
+	return TRUE;
+    }
+    TimerCopyCountdownTimeToTime(p);
+    return FALSE;
+}
+
+/***********************************************************************
+ *	the text
+ ***********************************************************************/
+
+/* two digits at least: "00", "07", "59", "100" */
+static char *
+AppendNumber(char *p, word n)
+{
+    char digits[6];
+    word len = 0;
+
+    if (n < 10) {
+	*p++ = '0';
+    }
+    do {
+	digits[len++] = (char) ('0' + n % 10);
+	n /= 10;
+    } while (n != 0);
+    while (len > 0) {
+	*p++ = digits[--len];
+    }
+    return p;
+}
+
+/* "01:02:03.4s": the time separator is the one of the system */
+static void
+StopwatchFormatText(const StopwatchStruct *t, char *buf)
+{
+    char sep = GetSystemTimeSeparator();
+    char *p = buf;
+
+    p = AppendNumber(p, t->SW_hours);
+    *p++ = sep;
+    p = AppendNumber(p, t->SW_minutes);
+    *p++ = sep;
+    p = AppendNumber(p, t->SW_seconds);
+    *p++ = C_PERIOD;
+    p = AppendNumber(p, t->SW_tenths);
+    /* (the tenths have a single digit) */
+    if (t->SW_tenths < 10) {
+	p[-2] = p[-1];
+	p--;
+    }
+    *p++ = C_SMALL_S;
+    *p = C_NULL;
+}
+
+static void
+TimerUpdateText(optr self)
+{
+    DateTimeBuffer buf;
+    optr text = TMTextObj(self);
+
+    if (text == 0) {
+	return;
+    }
+    StopwatchFormatText(&TMI(self)->TI_time, buf);
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+}
+
+@method TimerClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    MemHandle block;
+    word features;
+
+    (void) pself;
+    @callsuper();
+    features = GetChildBlockAndFeatures(oself, &block);
+    if (!(features & TMF_TIME)) {
+	return;
+    }
+    TimerSetStartTime(oself);
+    TimerUpdateText(oself);
+}
+
+/* the date/time format changed (the separator may be another) */
+@method TimerClass, MSG_META_NOTIFY
+{
+    (void) pself;
+    if (manufID != MANUFACTURER_ID_GEOWORKS ||
+	notificationType != GWNT_INIT_FILE_CHANGE)
+    {
+	@callsuper();
+	return;
+    }
+    if (data == IFE_DATE_TIME_FORMAT) {
+	TimerUpdateText(oself);
+    }
+}
+
+@method TimerClass, MSG_GEN_CONTROL_ADD_TO_GCN_LISTS
+{
+    (void) pself;
+    AddSelfToDateTimeGCNLists(oself);
+    @callsuper();
+}
+
+@method TimerClass, MSG_GEN_CONTROL_REMOVE_FROM_GCN_LISTS
+{
+    (void) pself;
+    RemoveSelfFromDateTimeGCNLists(oself);
+    @callsuper();
+}
+
+/* the timer is stopped when the object detaches */
+@method TimerClass, MSG_META_DETACH
+{
+    if (pself->TI_timerHandle != NullHandle) {
+	TimerStop(pself->TI_timerHandle, 0);
+	pself->TI_timerHandle = NullHandle;
+    }
+    ObjInitDetach(MSG_META_DETACH, oself, callerID, caller);
+    @callsuper();
+    ObjEnableDetach(oself);
+}
+
+/***********************************************************************
+ *	the action message
+ ***********************************************************************/
+
+static void
+SendTMActionMessage(optr self, TimerActionType type)
+{
+    TimerActionParams a;
+
+    a.actionType = type;
+    GenControlSendToOutput(self, TMI(self)->TI_actionMsg, &a, sizeof(a),
+			   NULL);
+}
+
+/***********************************************************************
+ *	start, stop, reset
+ ***********************************************************************/
+
+/* from the count of ticks now, the 10ths of seconds are counted */
+static void
+TimerStartCount(TimerInstance *p)
+{
+    p->TI_startCount = (long) TimerGetCount();
+    p->TI_remainder = 0;
+}
+
+@method TimerClass, MSG_TIMER_START_STOP
+{
+    TimerActionType action;
+    word id;
+
+    (void) pself;
+    TimerStartCount(TMI(oself));
+    if (TMI(oself)->TI_timerHandle != NullHandle) {
+	/* running: stop */
+	TimerStop(TMI(oself)->TI_timerHandle, 0);
+	TMI(oself)->TI_timerHandle = NullHandle;
+	TimerUpdateText(oself);
+	action = TAT_STOP;
+    } else if (TMI(oself)->TI_style == TS_COUNTDOWN &&
+	       TimerSetStartTime(oself))
+    {
+	/* nothing to count down from */
+	action = TAT_NO_TIME;
+    } else {
+	/* every 1/10 sec. */
+	TMI(oself)->TI_timerHandle = TimerStart(TIMER_EVENT_CONTINUAL, oself,
+						0, MSG_TIMER_UPDATE, 6, &id);
+	action = TAT_START;
+    }
+    SendTMActionMessage(oself, action);
+}
+
+@method TimerClass, MSG_TIMER_RESET
+{
+    TimerActionType action;
+
+    TimerStartCount(pself);
+    if (pself->TI_style == TS_COUNTDOWN) {
+	if (TimerIsTimeZero(&pself->TI_countdownTime)) {
+	    action = TAT_NO_TIME;
+	} else {
+	    TimerCopyCountdownTimeToTime(pself);
+	    TimerUpdateText(oself);
+	    action = TAT_RESET;
+	}
+    } else {
+	memset(&pself->TI_time, 0, sizeof(pself->TI_time));
+	TimerUpdateText(oself);
+	action = TAT_RESET;
+    }
+    SendTMActionMessage(oself, action);
+}
+
+/*
+ * The timer ticked: the 10ths of seconds since the last time (the ticks
+ * left over count towards the next) count the time down or up.  A
+ * countdown at zero stops the timer.
+ */
+@method TimerClass, MSG_TIMER_UPDATE
+{
+    dword now = TimerGetCount();
+    dword elapsed = now - (dword) pself->TI_startCount;
+    word tenths, i;
+
+    pself->TI_startCount = (long) now;
+    /* (a clock that went back counts the same) */
+    if ((sdword) elapsed < 0) {
+	elapsed = (dword) -(sdword) elapsed;
+    }
+    elapsed += pself->TI_remainder;
+    tenths = (word) (elapsed / 6);
+    pself->TI_remainder = (word) (elapsed % 6);
+    if (pself->TI_timerHandle == NullHandle) {
+	return;
+    }
+    if (pself->TI_style == TS_COUNTDOWN) {
+	for (i = 0; i < tenths; i++) {
+	    TimerDec(&pself->TI_time);
+	    if (TimerIsTimeZero(&pself->TI_time)) {
+		TimerStop(pself->TI_timerHandle, 0);
+		pself->TI_timerHandle = NullHandle;
+		TimerUpdateText(oself);
+		SendTMActionMessage(oself, TAT_ZERO);
+		return;
+	    }
+	}
+    } else {
+	for (i = 0; i < tenths; i++) {
+	    TimerIncStopwatch(&pself->TI_time);
+	}
+    }
+    /* the text is not drawn at every odd tenth */
+    if (!(pself->TI_time.SW_tenths & 1)) {
+	TimerUpdateText(oself);
+    }
+}
+
+/***********************************************************************
+ *	the time
+ ***********************************************************************/
+
+static void
+StopwatchGetTime(const StopwatchStruct *t, TimeParamsStruct *r)
+{
+    r->_TP_unused1 = 0;
+    r->_TP_unused2 = t->SW_tenths;
+    r->TP_hours = (sbyte) t->SW_hours;
+    r->TP_minutes = (sbyte) t->SW_minutes;
+    r->TP_seconds = (sbyte) t->SW_seconds;
+    r->TP_tenths = t->SW_tenths;
+}
+
+@method TimerClass, MSG_TIMER_GET_TIME
+{
+    StopwatchGetTime(&pself->TI_time, retValue);
+}
+
+@method TimerClass, MSG_TIMER_SET_TIME
+{
+    pself->TI_time.SW_hours = hours;
+    pself->TI_time.SW_minutes = minutes;
+    pself->TI_time.SW_seconds = seconds;
+    pself->TI_time.SW_tenths = 0;
+    TimerUpdateText(oself);
+}
+
+@method TimerClass, MSG_TIMER_SET_COUNTDOWN_TIME
+{
+    (void) oself;
+    pself->TI_countdownTime.SW_hours = hours;
+    pself->TI_countdownTime.SW_minutes = minutes;
+    pself->TI_countdownTime.SW_seconds = seconds;
+    pself->TI_countdownTime.SW_tenths = 0;
+}
+
+@method TimerClass, MSG_TIMER_GET_COUNTDOWN_TIME
+{
+    (void) oself;
+    StopwatchGetTime(&pself->TI_countdownTime, retVal);
+}

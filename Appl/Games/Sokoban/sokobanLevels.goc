@@ -1,0 +1,185 @@
+/***********************************************************************
+ * sokobanLevels.goc -- after sokobanLevels.asm: the external (user
+ * defined) levels: the text files "level001.sok" .. "level999.sok" in
+ * SP_DOCUMENT\Sokoban Levels, rows of the map characters ended by CR LF.
+ * (The level editor's SokobanSaveUserLevel, FillGrass and ValidateCounts
+ * come with the editor.)  Port32/ABI.md 13dh.
+ ***********************************************************************/
+@include "sokobanInt.goh"
+@include "sokobanObjs.goh"
+#include <file.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if EXTERNAL_LEVELS
+
+#define MAX_INPUT_SIZE		((MAX_COLUMNS + 2) * MAX_ROWS)
+
+static const char levelsPath[] = "Sokoban Levels";
+
+/* the messages of sokobanStrings.ui (C_CTRL_A: the level number) */
+#define NO_LEVEL_MESSAGE	"External level \001 does not exist."
+#define INVALID_LEVEL_MESSAGE	"External level \001 is invalid"
+#define PATH_ERROR_MESSAGE	"Can't access the external levels folder."
+#define READ_ERROR_MESSAGE	"Can't read from external level \001."
+
+/***********************************************************************
+ *		SokobanLevelError
+ ***********************************************************************
+ * SYNOPSIS:	An error box with the level number as its argument.
+ ***********************************************************************/
+static void
+SokobanLevelError(const char *message, word lev)
+{
+    char number[8];
+
+    sprintf(number, "%u", lev);
+    (void) UserStandardDialog(0, 0, 0, number, (char *) message,
+			      (CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+			      (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+}
+
+/***********************************************************************
+ *		BuildLevelFilename
+ ***********************************************************************
+ * SYNOPSIS:	"level" + three digits + ".sok"; FALSE for a level of 1 to
+ *		999.
+ ***********************************************************************/
+static Boolean
+BuildLevelFilename(word lev, char *name)
+{
+    if (lev < 1 || lev > 999)
+	return TRUE;
+    sprintf(name, "level%03u.sok", lev);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		ParseMap
+ ***********************************************************************
+ * SYNOPSIS:	The rows of the text (each ended by CR LF, at most
+ *		MAX_ROWS of at most MAX_COLUMNS) into a Map, the rest
+ *		grass; TRUE if it is no map.
+ ***********************************************************************/
+static Boolean
+ParseMap(const byte *text, word size, Map *map)
+{
+    word row = 0, longest = 0;
+    byte *dest = map->M_data;
+
+    memset(map, S_GRASS, sizeof(Map));
+    while (size) {
+	word len = 0;
+
+	if (row >= MAX_ROWS)
+	    return TRUE;
+	while (len < size && text[len] != 0x0d)
+	    len++;
+	/* a row ends with CR LF, the last one too */
+	if (len + 1 >= size || text[len + 1] != 0x0a)
+	    return TRUE;
+	if (len > MAX_COLUMNS)
+	    return TRUE;
+	memcpy(dest, text, len);
+	if (len > longest)
+	    longest = len;
+	text += len + 2;
+	size -= len + 2;
+	dest += MAX_COLUMNS;
+	row++;
+    }
+    map->M_header.MH_columns = longest;
+    map->M_header.MH_rows = row;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		LoadUserLevel
+ ***********************************************************************
+ * SYNOPSIS:	Read the external level into dest (ReadMapCommon turns the
+ *		text into squares); TRUE (and a box) if it cannot.
+ ***********************************************************************/
+Boolean
+LoadUserLevel(word lev, Map *dest)
+{
+    char name[16];
+    byte *buf;
+    Map *temp;
+    FileHandle fh;
+    word got;
+    Boolean error = TRUE;
+    const char *message;
+
+    FilePushDir();
+    if (!FileSetCurrentPath(SP_DOCUMENT, levelsPath)) {
+	SokobanLevelError(PATH_ERROR_MESSAGE, lev);
+	goto done;
+    }
+    if (BuildLevelFilename(lev, name)) {
+	SokobanLevelError(NO_LEVEL_MESSAGE, lev);
+	goto done;
+    }
+    fh = FileOpen(name, FILE_DENY_NONE | FILE_ACCESS_R);
+    if (!fh) {
+	SokobanLevelError(ThreadGetError() == ERROR_FILE_NOT_FOUND ?
+			  NO_LEVEL_MESSAGE : READ_ERROR_MESSAGE, lev);
+	goto done;
+    }
+    buf = (byte *) malloc(MAX_INPUT_SIZE);
+    temp = (Map *) malloc(sizeof(Map));
+    got = FileRead(fh, buf, MAX_INPUT_SIZE, TRUE);
+    FileClose(fh, TRUE);
+    message = INVALID_LEVEL_MESSAGE;
+    if (got && got != (word) -1 && buf && temp &&
+	!ParseMap(buf, got, temp)) {
+	ReadMapCommon(&temp->M_header, dest);
+	error = FALSE;
+    } else {
+	SokobanLevelError(message, lev);
+    }
+    free(buf);
+    free(temp);
+done:
+    FilePopDir();
+    return error;
+}
+
+/***********************************************************************
+ *		SokobanPlayExternalLevel
+ ***********************************************************************
+ * SYNOPSIS:	MSG_SOKOBAN_PLAY_EXTERNAL_LEVEL: the level of the value;
+ *		the level of the internal game is kept (for the return).
+ ***********************************************************************/
+@extern method SokobanProcessClass, MSG_SOKOBAN_PLAY_EXTERNAL_LEVEL
+{
+    word lev = (word) @call ExternalLevelValue::MSG_GEN_VALUE_GET_INTEGER_VALUE();
+    word savedState = gameState, savedLevel = level;
+
+    if (!(gameState & SGS_EXTERNAL_LEVEL)) {
+	gameState |= SGS_EXTERNAL_LEVEL;
+	internalLevel = level;
+    }
+    level = lev - 1;
+    if (@call oself::MSG_SOKOBAN_ADVANCE_LEVEL()) {
+	level = savedLevel;
+	gameState = savedState;
+    }
+}
+
+/***********************************************************************
+ *		SokobanPlayInternalLevel
+ ***********************************************************************
+ * SYNOPSIS:	MSG_SOKOBAN_PLAY_INTERNAL_LEVEL: back to the internal
+ *		levels, at the one left.
+ ***********************************************************************/
+@extern method SokobanProcessClass, MSG_SOKOBAN_PLAY_INTERNAL_LEVEL
+{
+    if (!(gameState & SGS_EXTERNAL_LEVEL))
+	return;
+    gameState &= ~SGS_EXTERNAL_LEVEL;
+    level = internalLevel - 1;
+    (void) @call oself::MSG_SOKOBAN_ADVANCE_LEVEL();
+}
+
+#endif	/* EXTERNAL_LEVELS */

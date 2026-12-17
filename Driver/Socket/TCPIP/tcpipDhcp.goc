@@ -1,0 +1,1007 @@
+/*
+ * tcpipDhcp.goc -- after tcpipDhcp.asm: the DHCP client of the TCP/IP
+ * driver (Port32/ABI.md 13df).  A link that comes up without an address
+ * (the link driver has none to give) asks for one: a thread sends DISCOVER
+ * and REQUEST over a datagram socket of the socket library (the driver's
+ * own datagrams go through the link although it is not open yet: tcpipLink.goc
+ * lets the DHCP thread past), takes the address, the mask, the gateway, the
+ * name servers (to the resolver) and the times of the lease from the ACK,
+ * and tells the links and the GCN list GCNSLT_TCPIP_STATUS_NOTIFICATIONS.
+ * The lease is renewed (at T1 to the server, at T2 to everybody) by a thread
+ * of its own; a lease that runs out closes the link.
+ *
+ * Differences from the asm:
+ *  - The asm's timers (system timer events to the driver's thread) are a
+ *    deadline that the driver's thread looks at with its half second tick
+ *    (TcpipDhcpTimerCheck); the stages are the asm's.
+ *  - The asm calls TcpipLinkOpened under "if 0" at the end: a link opened by
+ *    DHCP stayed "opening".  TcpipDhcpLinkOpened gives the link its address,
+ *    opens it and wakes its waiters.  Errors before and during the exchange
+ *    close the link (SDE_LINK_OPEN_FAILED), where the asm leaves the thread
+ *    without a word.
+ *  - After a DECLINE (the address is in use) the asm waits on for offers to
+ *    its old DISCOVER with a transaction ID that does not match any more;
+ *    here a new DISCOVER goes out at once, and every DISCOVER carries the
+ *    current transaction ID.
+ *  - TcpipDhcpCopyServerID and the router option of the parser step over an
+ *    option with the pointer of another register in the asm; here they step
+ *    by the option's length.  A lease time of 0 is "no lease" (asm, too).
+ *  - The expire stage of TcpipDhcpSetNextTimer counts down the expire time,
+ *    not the rebind time.
+ *  - The time out of a request is [tcpip] dhcpTimeout (ticks) when it is
+ *    set (the tests), else the asm's.
+ */
+@include <stdapp.goh>
+@include <socket.goh>
+#include "tcpipInt.h"
+#include <geoworks.h>
+#include <timedate.h>
+#include <localize.h>
+
+extern void ResolverAddDhcpDnsServers(const byte *ips, word size);
+extern void ResolverRemoveDhcpDnsServers(void);
+
+#define DHCP_SERVER_PORT	67
+#define DHCP_CLIENT_PORT	68
+
+#ifdef ERROR_CHECK
+#define DHCP_QUERY_TIMEOUT_BASE	2400		/* 40 seconds */
+#else
+#define DHCP_QUERY_TIMEOUT_BASE	480		/* 8 seconds */
+#endif
+#define MAX_DHCP_RETRIES	3
+#define MIN_DHCP_PACKET_SIZE	300
+#define MAX_DHCP_PACKET_SIZE	576
+#define SIZEOF_DMT_REQUEST	300
+
+#define DHCP_TIMER_FREQUENCY_SECS	(15 * 60)
+
+/* the message: the fixed part, the cookie, the options */
+#define DM_OP		0
+#define DM_HTYPE	1
+#define DM_HLEN		2
+#define DM_XID		4
+#define DM_SECS		8
+#define DM_FLAGS	10
+#define DM_CIADDR	12
+#define DM_YIADDR	16
+#define DM_SIADDR	20
+#define DM_CHADDR	28
+#define DM_CHADDR_SIZE	16
+#define DM_COOKIE	236
+#define DM_OPTIONS	240
+
+#define BO_REQUEST	1
+#define BO_REPLY	2
+
+#define DMO_PAD			0
+#define DMO_SUBNET_MASK		1
+#define DMO_ROUTER		3
+#define DMO_DNS			6
+#define DMO_REQUESTED_IP	50
+#define DMO_LEASE_TIME		51
+#define DMO_DHCP_MESSAGE_TYPE	53
+#define DMO_DHCP_SERVER_ID	54
+#define DMO_PARAMETER_REQUEST	55
+#define DMO_RENEWAL_TIME	58
+#define DMO_REBINDING_TIME	59
+#define DMO_END			255
+
+#define DMT_DISCOVER	1
+#define DMT_OFFER	2
+#define DMT_REQUEST	3
+#define DMT_DECLINE	4
+#define DMT_ACK		5
+#define DMT_NAK		6
+
+typedef enum {
+    DRP_RENEW,
+    DRP_REBIND,
+    DRP_EXPIRE
+} DHCPRenewPhase;
+
+static const byte magicCookie[4] = { 0x63, 0x82, 0x53, 0x63 };
+
+/* a SocketAddress with the resolved address of TCP/IP behind it: the link
+ * address of the main link (size, bytes), then the IP address */
+#define DHCP_MAX_LINK_ADDR	128
+typedef struct {
+    SocketAddress	sa;
+    byte		rest[2 + DHCP_MAX_LINK_ADDR + 4];
+} DhcpSockAddr;
+
+static void
+BuildSockAddr(DhcpSockAddr *d, const byte *ip, word port)
+{
+    word size;
+
+    memset(d, 0, sizeof(*d));
+    d->sa.SA_port.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+    d->sa.SA_port.SP_port = port;
+    d->sa.SA_domain = (TCHAR *) "tcpip";
+    d->sa.SA_domainSize = 5;
+    size = TcpipDhcpLinkAddr(MAIN_LINK_DOMAIN_HANDLE, d->rest,
+			     DHCP_MAX_LINK_ADDR);
+    memcpy(d->rest + size, ip, 4);
+    d->sa.SA_addressSize = size + 4;
+}
+
+static int
+QueryTimeout(void)
+{
+    word value;
+
+    if (!InitFileReadInteger(TCPIP_CATEGORY, "dhcpTimeout", &value) && value)
+	return value;
+    return DHCP_QUERY_TIMEOUT_BASE;
+}
+
+static dword
+Be32(const byte *p)
+{
+    return ((dword) p[0] << 24) | ((dword) p[1] << 16) | ((dword) p[2] << 8) |
+	p[3];
+}
+
+/* ---- options ---- */
+
+/* the data of the first option with this code, its length in *len */
+static const byte *
+FindOption(const byte *msg, word size, byte code, byte *len)
+{
+    word i = DM_OPTIONS;
+
+    while (i < size) {
+	byte c = msg[i];
+
+	if (c == DMO_END)
+	    break;
+	if (c == DMO_PAD) {
+	    i++;
+	    continue;
+	}
+	if (i + 1 >= size || i + 2 + msg[i + 1] > size)
+	    break;
+	if (c == code) {
+	    *len = msg[i + 1];
+	    return msg + i + 2;
+	}
+	i += 2 + msg[i + 1];
+    }
+    return NULL;
+}
+
+static byte *
+PutOption(byte *p, byte code, byte len, const byte *data)
+{
+    *p++ = code;
+    *p++ = len;
+    if (len)
+	memcpy(p, data, len);
+    return p + len;
+}
+
+/* TcpipDhcpValidateResponse: is the packet an answer of this type to the
+ * current transaction? */
+static Boolean
+ValidResponse(int n, const byte *msg, byte expected)
+{
+    const byte *t;
+    byte len;
+    dword xid;
+
+    if (n < MIN_DHCP_PACKET_SIZE || n > MAX_DHCP_PACKET_SIZE)
+	return FALSE;
+    if (msg[DM_OP] != BO_REPLY || memcmp(msg + DM_COOKIE, magicCookie, 4))
+	return FALSE;
+    memcpy(&xid, msg + DM_XID, 4);
+    if (xid != Tcpip.dhcpCookie)
+	return FALSE;
+    t = FindOption(msg, n, DMO_DHCP_MESSAGE_TYPE, &len);
+    return t && len == 1 && *t == expected;
+}
+
+/* ---- the link driver's questions ---- */
+
+/* the link driver's DR_SOCKET_RESOLVE_LINK_LEVEL_ADDRESS: for an address
+ * of this host (127.0.0.1) the hardware address (TcpipDhcpGetHWAddr: the
+ * length in *size, 0 for none), for another one: is it in use? */
+static Boolean
+ResolveLinkLevel(const byte *ip, byte *buffer, word *size)
+{
+    DhcpSockAddr a;
+    DriverRegs r;
+
+    BuildSockAddr(&a, ip, 0);
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = SE_NOT_IMPLEMENTED;
+    r.DR_dsSi = &a;
+    r.DR_farPtr = buffer;
+    r.DR_bx = *size;
+    Tcpip.dhcpStrategy(DR_SOCKET_RESOLVE_LINK_LEVEL_ADDRESS, &r);
+    *size = (word) r.DR_bx;
+    return (word) r.DR_ax == SE_NORMAL;
+}
+
+/* TcpipDhcpCheckIfInUse: does somebody answer for the address? */
+static Boolean
+CheckIfInUse(const byte *ip)
+{
+    word size = 0;
+
+    return ResolveLinkLevel(ip, NULL, &size);
+}
+
+/* TcpipDhcpBuildPacket: the message for a new transaction */
+static void
+BuildPacket(byte *msg, word size)
+{
+    word htype = 1, hlen = DM_CHADDR_SIZE;
+    static const byte loopback[4] = { 127, 0, 0, 1 };
+
+    memset(msg, 0, size);
+    msg[DM_OP] = BO_REQUEST;
+    msg[DM_FLAGS] = 0x80;			/* DMF_BROADCAST */
+    if (!Tcpip.dhcpCookie)
+	Tcpip.dhcpCookie = NetGenerateRandom32();
+    Tcpip.dhcpCookie++;
+    memcpy(msg + DM_XID, &Tcpip.dhcpCookie, 4);
+    InitFileReadInteger(TCPIP_CATEGORY, "mediumtype", &htype);
+    msg[DM_HTYPE] = (byte) htype;
+    if (!ResolveLinkLevel(loopback, msg + DM_CHADDR, &hlen))
+	hlen = 0;
+    msg[DM_HLEN] = (byte) hlen;
+    memcpy(msg + DM_COOKIE, magicCookie, 4);
+}
+
+/* the seconds since the exchange began, and the transaction of now */
+static void
+StampPacket(byte *msg, dword startTime)
+{
+    word secs = (word) ((TimerGetCount() - startTime) / 60);
+
+    msg[DM_SECS] = (byte) secs;
+    msg[DM_SECS + 1] = (byte) (secs >> 8);
+    memcpy(msg + DM_XID, &Tcpip.dhcpCookie, 4);
+}
+
+/* ---- the notification ---- */
+
+static MemHandle
+NewNotification(word status)
+{
+    MemHandle mh;
+    TcpipDhcpNotificationData *d;
+
+    mh = MemAlloc(sizeof(TcpipDhcpNotificationData), HF_SHARABLE,
+		  HAF_STANDARD_NO_ERR_LOCK);
+    d = MemDeref(mh);
+    memset(d, 0, sizeof(*d));
+    d->TDND_status = status;
+    return mh;
+}
+
+static void
+SendNotification(MemHandle mh)
+{
+    EventHandle ev;
+
+    MemInitRefCount(mh, 1);
+    MemUnlock(mh);
+    ev = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+				MANUFACTURER_ID_GEOWORKS,
+				GWNT_TCPIP_DHCP_STATUS, mh);
+    GCNListSend(MANUFACTURER_ID_GEOWORKS, GCNSLT_TCPIP_STATUS_NOTIFICATIONS,
+		ev, mh, 0);
+}
+
+static void
+NotifyStatus(word status)
+{
+    SendNotification(NewNotification(status));
+}
+
+/*
+ * TcpipDhcpConvertTime: a TimerDateAndTime a number of seconds later.
+ */
+static void
+TcpipDhcpConvertTime(TimerDateAndTime *start, TimerDateAndTime *end,
+		     dword secs)
+{
+    word days;
+
+    memcpy(end, start, sizeof(TimerDateAndTime));
+    while (secs > ((dword)365*24*60*60)) {
+	secs -= ((dword)365*24*60*60);
+	days = LocalCalcDaysInMonth((end->TDAT_month > 2) ?
+				    (++end->TDAT_year) :
+				    (end->TDAT_year++), 2);
+	if (days == 28) continue;
+	if (end->TDAT_month == 2 && end->TDAT_day == 29) {
+	    end->TDAT_day = 1;
+	    end->TDAT_month = 3;
+	}
+	else {
+	    if (secs > ((dword)24*60*60)) {
+		secs -= ((dword)24*60*60);
+	    }
+	    else {
+		if (--end->TDAT_day == 0) {
+		    if (--end->TDAT_month == 0) {
+			end->TDAT_year--;
+			end->TDAT_month = 12;
+			end->TDAT_day = 31;
+		    }
+		    else {
+			end->TDAT_day = LocalCalcDaysInMonth(end->TDAT_year,
+							     end->TDAT_month);
+		    }
+		}
+	    }
+	}
+    } /* while > 1 year remaining */
+
+    /* Move the date up to the 1st of the next month, if we can */
+    if (end->TDAT_day != 1) {
+	days = LocalCalcDaysInMonth(end->TDAT_year, end->TDAT_month) -
+	    end->TDAT_day + 1;
+	if (secs > (days * (dword)24*60*60)) {
+	    secs -= (days * (dword)24*60*60);
+	    end->TDAT_day = 1;
+	    if (end->TDAT_month != 12) {
+		end->TDAT_month++;
+	    }
+	    else {
+		end->TDAT_month = 1;
+		end->TDAT_year++;
+	    }
+	}
+	else {
+	    days = secs / ((dword)24*60*60);
+	    end->TDAT_day += days;
+	    secs -= (days * (dword)24*60*60);
+	    goto checkHours;
+	}
+    }
+
+    /* Check the months */
+    while (secs > ((days = LocalCalcDaysInMonth(end->TDAT_year,
+						end->TDAT_month))*24*60*60)) {
+	secs -= (days * (dword)24*60*60);
+	if (end->TDAT_month != 12) {
+	    end->TDAT_month++;
+	}
+	else {
+	    end->TDAT_month = 1;
+	}
+    }
+
+    /* Check the days */
+    days = secs / ((dword)24*60*60);
+    end->TDAT_day += days;
+    secs -= (days * (dword)24*60*60);
+
+checkHours:
+    /* Check the hours */
+    if (secs > ((dword)60*60)) {
+	days = secs / ((dword)60*60);
+	end->TDAT_hours += days;
+	secs -= (days * (dword)60*60);
+    }
+
+    /* Check the minutes */
+    if (secs > 60) {
+	days = secs / ((dword)60);
+	end->TDAT_minutes += days;
+	secs -= (days * (dword)60);
+    }
+
+    /* Account for any remaining seconds */
+    end->TDAT_seconds += secs;
+
+    /* Now check for overflows */
+    if (end->TDAT_seconds > 59) {
+	end->TDAT_minutes++;
+	end->TDAT_seconds -= 60;
+    }
+    if (end->TDAT_minutes > 59) {
+	end->TDAT_minutes -= 60;
+	end->TDAT_hours++;
+    }
+    if (end->TDAT_hours > 23) {
+	end->TDAT_hours -= 24;
+	if (end->TDAT_day == LocalCalcDaysInMonth(end->TDAT_year,
+						  end->TDAT_month)) {
+	    if (end->TDAT_month < 12) {
+		end->TDAT_month++;
+	    }
+	    else {
+		end->TDAT_month = 1;
+		end->TDAT_year++;
+	    }
+	    end->TDAT_day = 1;
+	}
+	else {
+	    end->TDAT_day++;
+	}
+    }
+    end->TDAT_dayOfWeek = LocalCalcDayOfWeek(end->TDAT_year, end->TDAT_month,
+					     end->TDAT_day);
+}
+
+/* ---- the timer ---- */
+
+/* TcpipDhcpSetNextTimer (dhcpLock held): the next stage of the lease: the
+ * times in Tcpip are counted down in steps of DHCP_TIMER_FREQUENCY_SECS;
+ * the last step of a stage is a one shot that renews */
+static void
+SetNextTimer(void)
+{
+    dword secs = DHCP_TIMER_FREQUENCY_SECS, *stage;
+    word msg = MSG_TCPIP_DHCP_RENEW_TIMER_ASM;
+    Boolean oneShot = FALSE;
+
+    Tcpip.dhcpTimerDeadline = 0;
+    Tcpip.dhcpTimerPeriod = 0;
+    if (Tcpip.dhcpRenewTime)
+	stage = &Tcpip.dhcpRenewTime;
+    else if (Tcpip.dhcpRebindTime)
+	stage = &Tcpip.dhcpRebindTime;
+    else if (Tcpip.dhcpExpireTime)
+	stage = &Tcpip.dhcpExpireTime;
+    else
+	return;
+    if (*stage <= DHCP_TIMER_FREQUENCY_SECS) {
+	secs = *stage;
+	*stage = 0;
+	msg = MSG_TCPIP_DHCP_RENEW_NOW_ASM;
+	oneShot = TRUE;
+    } else
+	*stage -= DHCP_TIMER_FREQUENCY_SECS;
+    Tcpip.dhcpTimerDeadline = TimerGetCount() + secs * 60;
+    if (!Tcpip.dhcpTimerDeadline)
+	Tcpip.dhcpTimerDeadline = 1;
+    Tcpip.dhcpTimerPeriod = oneShot ? 0 : (dword) DHCP_TIMER_FREQUENCY_SECS * 60;
+    Tcpip.dhcpTimerMsg = msg;
+}
+
+static void
+LockDhcp(void)
+{
+    ThreadPSem(Tcpip.dhcpLock);
+}
+
+static void
+UnlockDhcp(void)
+{
+    ThreadVSem(Tcpip.dhcpLock);
+}
+
+/* the driver's thread, every half second: is the deadline there? */
+void
+TcpipDhcpTimerCheck(void)
+{
+    word msg;
+
+    if (!Tcpip.dhcpLock || !Tcpip.dhcpTimerDeadline)
+	return;
+    LockDhcp();
+    if (!Tcpip.dhcpTimerDeadline ||
+	(sdword) (TimerGetCount() - Tcpip.dhcpTimerDeadline) < 0) {
+	UnlockDhcp();
+	return;
+    }
+    msg = Tcpip.dhcpTimerMsg;
+    if (Tcpip.dhcpTimerPeriod)
+	Tcpip.dhcpTimerDeadline += Tcpip.dhcpTimerPeriod;
+    else
+	Tcpip.dhcpTimerDeadline = 0;
+    UnlockDhcp();
+    if (msg == MSG_TCPIP_DHCP_RENEW_TIMER_ASM)
+	TcpipDhcpTimerHandler();
+    else
+	TcpipDhcpStartRenew();
+}
+
+/* the driver goes: no more timer, no lease */
+void
+TcpipDhcpStop(void)
+{
+    if (!Tcpip.dhcpLock)
+	return;
+    LockDhcp();
+    Tcpip.dhcpTimerDeadline = Tcpip.dhcpTimerPeriod = 0;
+    Tcpip.dhcpRenewTime = Tcpip.dhcpRebindTime = Tcpip.dhcpExpireTime = 0;
+    UnlockDhcp();
+}
+
+/* TCPIPDHCPTIMERHANDLER: the continual timer: a step of the stage that is
+ * running; the last step starts a one shot */
+void _pascal
+TcpipDhcpTimerHandler(void)
+{
+    if (!Tcpip.dhcpLock)
+	return;
+    LockDhcp();
+    if (Tcpip.dhcpRenewTime) {
+	if (Tcpip.dhcpRenewTime <= DHCP_TIMER_FREQUENCY_SECS)
+	    SetNextTimer();
+	else
+	    Tcpip.dhcpRenewTime -= DHCP_TIMER_FREQUENCY_SECS;
+    } else if (Tcpip.dhcpRebindTime) {
+	if (Tcpip.dhcpRebindTime <= DHCP_TIMER_FREQUENCY_SECS)
+	    SetNextTimer();
+	else
+	    Tcpip.dhcpRebindTime -= DHCP_TIMER_FREQUENCY_SECS;
+    } else if (Tcpip.dhcpExpireTime) {
+	if (Tcpip.dhcpExpireTime <= DHCP_TIMER_FREQUENCY_SECS)
+	    SetNextTimer();
+	else
+	    Tcpip.dhcpExpireTime -= DHCP_TIMER_FREQUENCY_SECS;
+    }
+    UnlockDhcp();
+}
+
+/* ---- the lease ---- */
+
+/*
+ * TcpipDhcpParseAndSendNotification: the ACK in msg: the configuration (not
+ * for a renewal), the server, the times (which are completed when the
+ * server gave none) and the notification.  TRUE: no lease time.
+ */
+static Boolean
+ParseAndNotify(const byte *msg, word size, Boolean renewing)
+{
+    MemHandle mh;
+    TcpipDhcpNotificationData *d;
+    dword renewTime = 0, rebindTime = 0, expireTime = 0, half;
+    byte serverIp[4];
+    word i = DM_OPTIONS;
+
+    mh = NewNotification(renewing ? TDSNT_LEASE_RENEWED : TDSNT_CONFIGURATION);
+    d = MemDeref(mh);
+    memset(serverIp, 0, sizeof(serverIp));
+    memcpy(d->TDND_ipAddr, msg + DM_YIADDR, 4);
+    TimerGetDateAndTime(&d->TDND_leaseReceived);
+    while (i < size && msg[i] != DMO_END) {
+	byte code = msg[i], len;
+	const byte *data;
+
+	if (code == DMO_PAD) {
+	    i++;
+	    continue;
+	}
+	if (i + 1 >= size || i + 2 + msg[i + 1] > size)
+	    break;
+	len = msg[i + 1];
+	data = msg + i + 2;
+	i += 2 + len;
+	switch (code) {
+	case DMO_SUBNET_MASK:
+	    if (!renewing && len >= 4)
+		memcpy(d->TDND_netmask, data, 4);
+	    break;
+	case DMO_ROUTER:
+	    if (!renewing && len >= 4)
+		memcpy(d->TDND_gateway, data, 4);
+	    break;
+	case DMO_DNS:
+	    if (!renewing && len >= 4) {
+		ResolverAddDhcpDnsServers(data, len);
+		memcpy(d->TDND_dns1, data, 4);
+		if (len >= 8)
+		    memcpy(d->TDND_dns2, data + 4, 4);
+	    }
+	    break;
+	case DMO_DHCP_SERVER_ID:
+	    if (len >= 4) {
+		memcpy(d->TDND_dhcpServer, data, 4);
+		memcpy(serverIp, data, 4);
+	    }
+	    break;
+	case DMO_RENEWAL_TIME:
+	    if (len >= 4)
+		renewTime = Be32(data);
+	    break;
+	case DMO_REBINDING_TIME:
+	    if (len >= 4)
+		rebindTime = Be32(data);
+	    break;
+	case DMO_LEASE_TIME:
+	    if (len >= 4)
+		expireTime = Be32(data);
+	    break;
+	}
+    }
+    if (!expireTime) {
+	MemFree(mh);
+	return TRUE;
+    }
+    if (rebindTime > expireTime || !rebindTime)
+	rebindTime = (expireTime >> 1) + (expireTime >> 2);
+    if (renewTime > rebindTime || !renewTime) {
+	half = expireTime >> 1;
+	renewTime = rebindTime >= half ? half : rebindTime >> 1;
+    }
+    LockDhcp();
+    memcpy(Tcpip.dhcpServerIp, serverIp, 4);
+    Tcpip.dhcpRenewTime = renewTime;
+    Tcpip.dhcpRebindTime = rebindTime - renewTime;
+    Tcpip.dhcpExpireTime = expireTime - rebindTime;
+    SetNextTimer();
+    UnlockDhcp();
+    TcpipDhcpConvertTime(&d->TDND_leaseReceived, &d->TDND_renewTime,
+			 renewTime);
+    TcpipDhcpConvertTime(&d->TDND_leaseReceived, &d->TDND_rebindTime,
+			 rebindTime);
+    TcpipDhcpConvertTime(&d->TDND_leaseReceived, &d->TDND_expireTime,
+			 expireTime);
+    SendNotification(mh);
+    return FALSE;
+}
+
+/* the first exchange failed: the link does not open */
+static void
+Failed(word domain)
+{
+    NotifyStatus(TDSNT_REQUEST_FAILED);
+    TcpipDhcpLinkClosed(domain, SDE_LINK_OPEN_FAILED);
+}
+
+/* the lease ran out or was refused: the link closes */
+static void
+LeaseExpired(word domain)
+{
+    MemHandle mh = NewNotification(TDSNT_LEASE_EXPIRED);
+    TcpipDhcpNotificationData *d = MemDeref(mh);
+    word connection;
+    dword local = TcpipDhcpLocalAddr(domain, &connection);
+
+    memcpy(d->TDND_ipAddr, &local, 4);
+    SendNotification(mh);
+    ResolverRemoveDhcpDnsServers();
+    TcpipDhcpLinkClosed(domain, SDE_LINK_OPEN_FAILED);
+}
+
+/* ---- the first exchange ---- */
+
+#define RECV_FAIL_LIMIT	100
+
+/* The driver does not import from the socket library (the library loads
+ * the driver; Port32 has no "noload" imports yet): the entry points come
+ * from its exports, as tcpipSocket.c takes the strategy routine. */
+typedef struct {
+    GeodeHandle	lib;
+    Socket	(*create)(SocketDeliveryType);
+    SocketError	(*bind)(Socket, SocketPort, SocketBindFlags);
+    SocketError	(*connect)(Socket, SocketAddress *, int);
+    SocketError	(*send)(Socket, void *, int, SocketSendFlags,
+			SocketAddress *);
+    int		(*recv)(Socket, void *, int, int, SocketRecvFlags,
+			SocketAddress *);
+    SocketError	(*close)(Socket);
+} SocketApi;
+
+enum { SOCKET_CREATE = 1, SOCKET_BIND = 2, SOCKET_CONNECT = 6,
+       SOCKET_SEND = 12, SOCKET_RECV = 13, SOCKET_CLOSE = 15 };
+
+static Boolean
+ApiLoad(SocketApi *a)
+{
+    GeodeLoadError err;
+
+    FilePushDir();
+    FileSetStandardPath(SP_SYSTEM);
+    a->lib = GeodeUseLibrary("socket.geo", 0, 0, &err);
+    FilePopDir();
+    if (!a->lib)
+	return TRUE;
+    a->create = (void *) ProcGetLibraryEntry(a->lib, SOCKET_CREATE);
+    a->bind = (void *) ProcGetLibraryEntry(a->lib, SOCKET_BIND);
+    a->connect = (void *) ProcGetLibraryEntry(a->lib, SOCKET_CONNECT);
+    a->send = (void *) ProcGetLibraryEntry(a->lib, SOCKET_SEND);
+    a->recv = (void *) ProcGetLibraryEntry(a->lib, SOCKET_RECV);
+    a->close = (void *) ProcGetLibraryEntry(a->lib, SOCKET_CLOSE);
+    return FALSE;
+}
+
+static void
+ApiFree(SocketApi *a)
+{
+    if (a->lib)
+	GeodeFreeLibrary(a->lib);
+    a->lib = 0;
+}
+
+/* the socket to the DHCP servers' port, bound to ours; connected to ip */
+static Socket
+OpenSocket(SocketApi *api, const byte *ip)
+{
+    Socket sock;
+    SocketPort port;
+    DhcpSockAddr a;
+
+    sock = api->create(SDT_DATAGRAM);
+    if (!sock)
+	return 0;
+    port.SP_port = DHCP_CLIENT_PORT;
+    port.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+    if (api->bind(sock, port, 0)) {
+	api->close(sock);
+	return 0;
+    }
+    BuildSockAddr(&a, ip, DHCP_SERVER_PORT);
+    if (api->connect(sock, &a.sa, 0)) {
+	api->close(sock);
+	return 0;
+    }
+    return sock;
+}
+
+/* TcpipDoDhcp: the thread of the first exchange: word is the link domain */
+static word
+TcpipDoDhcp(word domain)
+{
+    SocketApi api;
+    static const byte broadcast[4] = { 255, 255, 255, 255 };
+    static const byte wanted[6] = { DMO_RENEWAL_TIME, DMO_REBINDING_TIME,
+				    DMO_LEASE_TIME, DMO_SUBNET_MASK,
+				    DMO_ROUTER, DMO_DNS };
+    Socket sock = 0;
+    byte *out = NULL, *req = NULL, *rcv = NULL, *p;
+    dword startTime;
+    word retries = 0;
+    int n, bad;
+    Boolean ok = FALSE;
+    byte type;
+
+    Tcpip.dhcpThread = ThreadGetInfo(0, TGIT_THREAD_HANDLE);
+    memset(&api, 0, sizeof(api));
+    if (ApiLoad(&api))
+	goto done;
+    out = Alloc(SIZEOF_DMT_REQUEST);
+    req = Alloc(SIZEOF_DMT_REQUEST);
+    rcv = Alloc(MAX_DHCP_PACKET_SIZE);
+    if (!out || !req || !rcv)
+	goto done;
+    sock = OpenSocket(&api, broadcast);
+    if (!sock)
+	goto done;
+    BuildPacket(out, SIZEOF_DMT_REQUEST);
+    p = out + DM_OPTIONS;
+    type = DMT_DISCOVER;
+    p = PutOption(p, DMO_DHCP_MESSAGE_TYPE, 1, &type);
+    p = PutOption(p, DMO_PARAMETER_REQUEST, sizeof(wanted), wanted);
+    *p = DMO_END;
+    startTime = TimerGetCount();
+
+    for (;;) {
+	/* DISCOVER, and wait for an OFFER */
+	Boolean offered = FALSE;
+
+	StampPacket(out, startTime);
+	api.send(sock, out, SIZEOF_DMT_REQUEST, 0, NULL);
+	for (bad = 0; bad < RECV_FAIL_LIMIT; bad++) {
+	    n = api.recv(sock, rcv, MAX_DHCP_PACKET_SIZE, QueryTimeout(), 0,
+			   NULL);
+	    if (n > 0 && ValidResponse(n, rcv, DMT_OFFER)) {
+		offered = TRUE;
+		break;
+	    }
+	    if (n <= 0 && ThreadGetError() == SE_TIMED_OUT)
+		break;
+	}
+	if (!offered) {
+	    if (++retries > MAX_DHCP_RETRIES)
+		goto done;
+	    TimerSleep(60);
+	    continue;
+	}
+	if (CheckIfInUse(rcv + DM_YIADDR)) {
+	    /* somebody has the address: DECLINE, and ask again */
+	    const byte *id;
+	    byte idLen;
+
+	    BuildPacket(req, SIZEOF_DMT_REQUEST);
+	    memcpy(req + DM_YIADDR, rcv + DM_YIADDR, 4);
+	    p = req + DM_OPTIONS;
+	    type = DMT_DECLINE;
+	    p = PutOption(p, DMO_DHCP_MESSAGE_TYPE, 1, &type);
+	    id = FindOption(rcv, n, DMO_DHCP_SERVER_ID, &idLen);
+	    if (id && idLen == 4)
+		p = PutOption(p, DMO_DHCP_SERVER_ID, 4, id);
+	    *p = DMO_END;
+	    StampPacket(req, startTime);
+	    memcpy(req + DM_XID, &Tcpip.dhcpCookie, 4);
+	    api.send(sock, req, SIZEOF_DMT_REQUEST, 0, NULL);
+	    if (++retries > MAX_DHCP_RETRIES)
+		goto done;
+	    TimerSleep(60);
+	    BuildPacket(out, SIZEOF_DMT_REQUEST);	/* a new transaction */
+	    p = out + DM_OPTIONS;
+	    type = DMT_DISCOVER;
+	    p = PutOption(p, DMO_DHCP_MESSAGE_TYPE, 1, &type);
+	    p = PutOption(p, DMO_PARAMETER_REQUEST, sizeof(wanted), wanted);
+	    *p = DMO_END;
+	    continue;
+	}
+
+	/* REQUEST the offered address; ACK, or NAK: start again */
+	BuildPacket(req, SIZEOF_DMT_REQUEST);
+	memcpy(req + DM_SIADDR, rcv + DM_SIADDR, 4);
+	p = req + DM_OPTIONS;
+	type = DMT_REQUEST;
+	p = PutOption(p, DMO_DHCP_MESSAGE_TYPE, 1, &type);
+	p = PutOption(p, DMO_REQUESTED_IP, 4, rcv + DM_YIADDR);
+	*p = DMO_END;
+	{
+	    word retries2 = 0;
+	    Boolean nak = FALSE;
+
+	    for (;;) {
+		StampPacket(req, startTime);
+		api.send(sock, req, SIZEOF_DMT_REQUEST, 0, NULL);
+		for (bad = 0; bad < RECV_FAIL_LIMIT; bad++) {
+		    n = api.recv(sock, rcv, MAX_DHCP_PACKET_SIZE,
+				   QueryTimeout(), 0, NULL);
+		    if (n > 0 && ValidResponse(n, rcv, DMT_NAK)) {
+			nak = TRUE;
+			break;
+		    }
+		    if (n > 0 && ValidResponse(n, rcv, DMT_ACK)) {
+			ok = TRUE;
+			break;
+		    }
+		    if (n <= 0 && ThreadGetError() == SE_TIMED_OUT)
+			break;
+		}
+		if (ok || nak)
+		    break;
+		if (++retries2 > MAX_DHCP_RETRIES)
+		    goto done;
+		TimerSleep(60);
+	    }
+	    if (ok)
+		break;
+	}
+	/* NAK */
+	if (++retries > MAX_DHCP_RETRIES)
+	    goto done;
+	TimerSleep(60);
+	BuildPacket(out, SIZEOF_DMT_REQUEST);
+	p = out + DM_OPTIONS;
+	type = DMT_DISCOVER;
+	p = PutOption(p, DMO_DHCP_MESSAGE_TYPE, 1, &type);
+	p = PutOption(p, DMO_PARAMETER_REQUEST, sizeof(wanted), wanted);
+	*p = DMO_END;
+    }
+    /* the ACK is in rcv: the lease */
+    if (ParseAndNotify(rcv, n, FALSE))
+	ok = FALSE;
+    else
+	TcpipDhcpLinkOpened(domain, rcv + DM_YIADDR);
+done:
+    if (!ok)
+	Failed(domain);
+    if (sock)
+	api.close(sock);
+    Free(out);
+    Free(req);
+    Free(rcv);
+    ApiFree(&api);
+    Tcpip.dhcpThread = 0;
+    return 0;
+}
+
+/* TcpipStartDhcp: a link came up without an address: ask for one (the
+ * thread begins with the link domain) */
+void
+TcpipStartDhcp(word link, word domain)
+{
+    (void) link;
+    if (!Tcpip.dhcpLock) {
+	Tcpip.dhcpLock = ThreadAllocSem(1);
+	HandleModifyOwner(Tcpip.dhcpLock, GeodeGetCodeProcessHandle());
+    }
+    LockDhcp();
+    Tcpip.dhcpRenewTime = Tcpip.dhcpRebindTime = Tcpip.dhcpExpireTime = 0;
+    Tcpip.dhcpTimerDeadline = 0;
+    UnlockDhcp();
+    if (!ThreadCreate(PRIORITY_STANDARD, domain, TcpipDoDhcp,
+		      TCPIP_THREAD_STACK_SIZE, GeodeGetCodeProcessHandle()))
+	Failed(domain);
+}
+
+/* ---- the renewal ---- */
+
+/* TcpipDhcpBuildRenewPacket: REQUEST with our address */
+static void
+BuildRenewPacket(byte *msg, const byte *local)
+{
+    byte *p, type = DMT_REQUEST;
+
+    BuildPacket(msg, SIZEOF_DMT_REQUEST);
+    memcpy(msg + DM_CIADDR, local, 4);
+    memcpy(msg + DM_YIADDR, local, 4);
+    p = msg + DM_OPTIONS;
+    p = PutOption(p, DMO_DHCP_MESSAGE_TYPE, 1, &type);
+    *p = DMO_END;
+}
+
+/* TcpipDhcpHandleRenew: the thread of a renewal (T1: to the server, T2 and
+ * the end of the lease: to everybody) */
+static word
+TcpipDhcpHandleRenew(word arg)
+{
+    SocketApi api;
+    static const byte broadcast[4] = { 255, 255, 255, 255 };
+    DHCPRenewPhase phase = DRP_RENEW;
+    const byte *to = broadcast;
+    byte server[4], local[4];
+    byte *renewPacket = NULL, *rcv = NULL;
+    Socket sock = 0;
+    word attempts = 0, connection;
+    dword localAddr;
+    Boolean error = TRUE;
+    int n;
+
+    (void) arg;
+    memset(&api, 0, sizeof(api));
+    if (ApiLoad(&api))
+	return 0;
+    LockDhcp();
+    if (!Tcpip.dhcpRebindTime) {
+	phase = DRP_REBIND;
+	if (!Tcpip.dhcpExpireTime)
+	    phase = DRP_EXPIRE;
+    }
+    memcpy(server, Tcpip.dhcpServerIp, 4);
+    SetNextTimer();
+    UnlockDhcp();
+    if (phase == DRP_RENEW && (server[0] | server[1] | server[2] | server[3]))
+	to = server;
+    rcv = Alloc(MAX_DHCP_PACKET_SIZE);
+    renewPacket = Alloc(SIZEOF_DMT_REQUEST);
+    if (!rcv || !renewPacket)
+	goto cleanup;
+    sock = OpenSocket(&api, to);
+    if (!sock)
+	goto cleanup;
+    localAddr = TcpipDhcpLocalAddr(MAIN_LINK_DOMAIN_HANDLE, &connection);
+    memcpy(local, &localAddr, 4);
+    BuildRenewPacket(renewPacket, local);
+    while (++attempts <= MAX_DHCP_RETRIES) {
+	api.send(sock, renewPacket, SIZEOF_DMT_REQUEST, 0, NULL);
+	n = api.recv(sock, rcv, MAX_DHCP_PACKET_SIZE, QueryTimeout(), 0,
+		       NULL);
+	if (n > 0 && ValidResponse(n, rcv, DMT_ACK)) {
+	    if (!ParseAndNotify(rcv, n, TRUE)) {
+		error = FALSE;
+		break;
+	    }
+	    continue;
+	}
+	if (n > 0 && ValidResponse(n, rcv, DMT_NAK)) {
+	    LeaseExpired(MAIN_LINK_DOMAIN_HANDLE);
+	    error = FALSE;
+	    break;
+	}
+    }
+cleanup:
+    if (error && phase == DRP_EXPIRE)
+	LeaseExpired(MAIN_LINK_DOMAIN_HANDLE);
+    if (sock)
+	api.close(sock);
+    Free(renewPacket);
+    Free(rcv);
+    ApiFree(&api);
+    return 0;
+}
+
+/* TCPIPDHCPSTARTRENEW: the renewal's thread */
+void _pascal
+TcpipDhcpStartRenew(void)
+{
+    ThreadCreate(PRIORITY_STANDARD, 0, TcpipDhcpHandleRenew,
+		 TCPIP_THREAD_STACK_SIZE, GeodeGetCodeProcessHandle());
+}

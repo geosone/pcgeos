@@ -10,6 +10,7 @@ stack 2000
 library	geos
 library	ui
 library	ansic
+library	game
 library	sound
 resource AppResource		object
 resource Interface		object
@@ -21,6 +22,8 @@ resource Screens46To60		lmem read-only shared
 resource Screens61To75		lmem read-only shared
 resource Screens76To90		lmem read-only shared
 resource AppMonikerResource	lmem shared read-only
+resource DocUI			object
+resource AppSCMonikerResource	lmem shared read-only
 export	MapContentClass
 export	SokobanApplicationClass
 export	MapViewClass
@@ -32,3 +35,6 @@ export	gameState
 export	saveMap
 export	walkInfo
 export	soundOption
+export vmFileHandle
+export	SokobanHighScoreClass
+export	SokobanScore

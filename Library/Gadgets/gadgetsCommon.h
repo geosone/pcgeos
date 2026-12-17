@@ -28,6 +28,7 @@ extern void StrCopy(char *dest, const char *src, word count);
 extern void StrCat(char *dest, const char *src, word count);
 
 extern char GetSystemTimeSeparator(void);
+extern char GetSystemDateSeparator(void);
 extern void AddSelfToDateTimeGCNLists(optr self);
 extern void RemoveSelfFromDateTimeGCNLists(optr self);
 

@@ -38,7 +38,7 @@ are obsolete for Port32 by design (marked *obsolete*).
 |---|---|---|---|
 | socket | Library/Socket | 21086 | stage 2b C port (13cx): datagram + sequenced sockets, load-on-message, domain/medium queries, resolving; both |
 | loopback | Driver/Socket/Loopback | 1347 | stage 2b C port (13cx): datagrams, connections, info, resolve; UI controllers open; both |
-| tcpip | Driver/Socket/TCPIP | 17496 / 9526 C | C port stages 1-2 (13db, 13de): IP incl. fragments, UDP, ICMP, raw IP, TCP streams and retransmission on all five; DHCP, address UI open |
+| tcpip | Driver/Socket/TCPIP | 17496 / 9526 C | C port stages 1-2 (13db, 13de): IP incl. fragments, UDP, ICMP, raw IP, TCP streams and retransmission on all five; DHCP lease, renewal, expiry (13df) on all but djgpp (not yet run); address UI open |
 | hsttcpip | Driver/Socket/HstTCPIP | 7035 | linux model for host sockets (GHAL-Concept §5) |
 | resolver | Library/Resolver | 11620 | C port (13da), both |
 | accpnt | Library/AccPnt | 8297 | C port (13cv), both |
@@ -191,6 +191,9 @@ gaps among them.
 - The Prefvid list on Linux is the host display only (P8a for more).
 
 ## Proposed order (dependencies first)
+
+(Sokoban: play, document control and high scores ported (ABI.md 13dg);
+   its level editor and external levels are open.)
 
 1. **Games base:** `game`, `cards`, `wav` (≈ 20k asm), then the asm
    games:
@@ -565,7 +568,7 @@ per app in `Port32/Tests/Appl` (`_apps_bb`), amd64 and djgpp.
 | frotz (GeoFrotz) | built (C files Highlev/Lowlev/Geos with `__GEOS__`, `far=`; opcode calls direct instead of ProcCallFixedOrMovable_cdecl), `app.frotz` passes (amd64, djgpp). No story file in the tree, so no interpreter run |
 | gpcbnkr | NOT built: library bnkrdraw (Library/TDraw, GIF art) is not in the tree, and about 55 FloatNum operator uses (Act/Fnctns/Imp/Mlt/Rcn/Rpt/Trn) need the Float* routines (Bnkr30 is the same code). Notes in GPCBnkr/CMakeLists.txt |
 | dose | NOT built: needs library gadgets (Library/Gadgets, 14,600 lines asm/.ui, not ported). Notes in Dose/CMakeLists.txt |
-| gadgets (Library/Gadgets) | stages 1-3 of the C port: mainVisMonikerUtil, uiRepeatTrigger (RepeatTriggerClass), uiCommon (child block, dates and times, strings, GCN, output action) and uiStrings.ui (uic), uiTimeInputParse (the time parser), uiTimeInputText (TimeInputTextClass: keys, empty text, paste size, the filter; the date input's key maps and KeyToMsg) and only the class record of uiTimeInput built as gadgets.geo; the date/time/string helpers are exported for the test, `app.gadgtest` passes (amd64, djgpp); the rest (uiTimeInput's methods, DateSelector, DateInput, Stopwatch, Timer, BatteryIndicator, the .ui files, about 14,000 asm lines) still to do; gadgets.goh got `word repeats` for MSG_REPEAT_TRIGGER_GET_REPEAT_RATE. Library/CGadget is the Breadbox C morph (cgadget.goh) of the same classes |
+| gadgets (Library/Gadgets) | UPDATE: TimeInput, DateInput, DateSelector and Timer are ported with their .ui files and tested in app.gadgtest (amd64); Stopwatch is dead code in the original; BatteryIndicator still to do (see ABI.md 13dk). Earlier: stages 1-3 of the C port: mainVisMonikerUtil, uiRepeatTrigger (RepeatTriggerClass), uiCommon (child block, dates and times, strings, GCN, output action) and uiStrings.ui (uic), uiTimeInputParse (the time parser), uiTimeInputText (TimeInputTextClass: keys, empty text, paste size, the filter; the date input's key maps and KeyToMsg) and only the class record of uiTimeInput built as gadgets.geo; the date/time/string helpers are exported for the test, `app.gadgtest` passes (amd64, djgpp); the rest (uiTimeInput's methods, DateSelector, DateInput, Stopwatch, Timer, BatteryIndicator, the .ui files, about 14,000 asm lines) still to do; gadgets.goh got `word repeats` for MSG_REPEAT_TRIGGER_GET_REPEAT_RATE. Library/CGadget is the Breadbox C morph (cgadget.goh) of the same classes |
 | bnkrdraw (Library/TDraw) | source not in the tree or its git history (only CInclude/bnkrdraw.h): not portable, so gpcbnkr/Bnkr30 cannot load |
 | arabicwp | NOT built: a fork of the asm GeoWrite (about 20 files differ: right-to-left on the master page, ini category "arabicwp", no spell/thesaurus controls, font 0x1FCC, .ui changes); a port needs the C GeoWrite with these deltas as defines or copies |
 

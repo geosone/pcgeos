@@ -3,12 +3,942 @@
  * FILE:	uiTimeInput.goc (uiTimeInput.asm in C)
  *
  * DESCRIPTION:
- *	TimeInputClass: the time input gadget.  (In progress: so far the
- *	class record only, which uiTimeInputText records its messages to;
- *	not exported by gadgets32.gp until its methods are ported.)
+ *	TimeInputClass: the time input gadget, a controller with a text
+ *	object (TIText) and two repeat triggers in its child block.  The
+ *	time is kept in TII_time; what the user types is completed (the
+ *	time of day, the interval and the offset each their own way), run
+ *	through the parser (LocalParseDateTime) and then shown again in
+ *	the format of the system.  The action message TII_actionMsg goes
+ *	to the output when the time changes.
+ *
+ * (Copyright (c) Geoworks 1994 -- All Rights Reserved.)
  *
  ***********************************************************************/
 @include <stdapp.goh>
 @include <Objects/gadgets.goh>
+@include <Objects/gCtrlC.goh>
+@include <Objects/gTextC.goh>
+@include <Objects/vTextC.goh>
+@include "gadgetsObjs.goh"
+#include <Ansi/string.h>
+#include <localize.h>
+#include <timedate.h>
+#include <initfile.h>
+#include <sound.h>
+#include <system.h>
+#include "gadgetsConst.goh"
+#include "gadgetsCommon.h"
 
 @classdecl TimeInputClass;
+
+/* the [system] timeFormat key: 0 is 12 hour (AM/PM) */
+static const char timeFmtCatString[] = "system";
+static const char timeFmtKeyString[] = "timeFormat";
+
+/* the parameters of the action message (TIME_INPUT_ACTION) */
+typedef struct {
+    byte hours;
+    byte minutes;
+    byte seconds;
+} TimeActionStruct;
+
+/* the parameters of MSG_META_TEXT_EMPTY_STATUS_CHANGED */
+typedef struct {
+    optr    object;
+    Boolean hasTextFlag;
+} EmptyStatusParams;
+
+#define TII(o)	((TimeInputInstance *) ObjDerefGen(o))
+
+/*
+ * The chunk in the child block (0: there is none, the controller is not
+ * built out).  The asm's ObjCallControlChild did nothing then.
+ */
+static optr
+ChildObj(optr self, ChunkHandle child)
+{
+    TempGenControlInstance *t = ObjVarFindData(self, TEMP_GEN_CONTROL_INSTANCE);
+
+    if (t == NULL || t->TGCI_childBlock == 0) {
+	return 0;
+    }
+    return ConstructOptr(t->TGCI_childBlock, child);
+}
+
+#define TIText(self)		ChildObj(self, OptrToChunk(@TIText))
+#define IncTrigger(self)	ChildObj(self, OptrToChunk(@TimeInputIncTrigger))
+#define DecTrigger(self)	ChildObj(self, OptrToChunk(@TimeInputDecTrigger))
+
+/***********************************************************************
+ *	the build info
+ ***********************************************************************/
+
+/*
+ * The tables hold chunks of the UI resource and pointers: filled in at
+ * run time.  The features list is in the *opposite* order of the
+ * record it belongs to (one feature, so it makes no difference).
+ */
+@method TimeInputClass, MSG_GEN_CONTROL_GET_INFO
+{
+    static GenControlChildInfo TIC_childList[1];
+    static GenControlFeaturesInfo TIC_featuresList[1];
+
+    (void) pself;
+    TIC_childList[0].GCCI_object = OptrToChunk(@TimeInputGroup);
+    TIC_childList[0].GCCI_featureMask = TIF_DATE;
+    TIC_childList[0].GCCI_flags = GCCF_ALWAYS_ADD;
+    TIC_featuresList[0].GCFI_object = OptrToChunk(@TimeInputGroup);
+    TIC_featuresList[0].GCFI_name = @TimeInputName;
+    TIC_featuresList[0].GCFI_flags = 0;
+
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_NOT_REQUIRED_TO_BE_ON_SELF_LOAD_OPTIONS_LIST;
+    info->GCBI_dupBlock = OptrToHandle(@TimeInputGroup);
+    info->GCBI_childList = TIC_childList;
+    info->GCBI_childCount = ARRAY_LEN(TIC_childList, GenControlChildInfo);
+    info->GCBI_featuresList = TIC_featuresList;
+    info->GCBI_featuresCount = ARRAY_LEN(TIC_featuresList,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = TI_DEFAULT_FEATURES;
+}
+
+/***********************************************************************
+ *	the time as text
+ ***********************************************************************/
+
+/*
+ * Formats the time as the time type asks: the time of day in the format
+ * of the system (12:00 PM); an interval in 24 hours format, or just the
+ * minutes if there are no hours; an offset the same with a minus sign.
+ */
+static void
+TimeInputFormatTime(TimeInputType type, sbyte hours, sbyte minutes,
+		    sbyte seconds, char *buf)
+{
+    static const char minuteFormat[] = { TOKEN_DELIMITER, 'm', 'm',
+					 TOKEN_DELIMITER, C_NULL };
+    TimerDateAndTime dt;
+    Boolean negative = FALSE;
+    char *p = buf;
+
+    memset(&dt, 0, sizeof(dt));
+    dt.TDAT_seconds = (byte) seconds;
+    if (type == TIT_TIME_OF_DAY) {
+	dt.TDAT_hours = (byte) hours;
+	dt.TDAT_minutes = (byte) minutes;
+	LocalFormatDateTime(buf, DTF_HM, &dt);
+	return;
+    }
+    if (type == TIT_TIME_OFFSET) {
+	/* a negative offset: format it without the sign, add that on
+	 * later */
+	if (hours < 0 || (hours == 0 && minutes < 0)) {
+	    negative = TRUE;
+	    hours = (sbyte) -hours;
+	    minutes = (sbyte) -minutes;
+	    p = buf + 1;
+	}
+    }
+    dt.TDAT_hours = (byte) hours;
+    dt.TDAT_minutes = (byte) minutes;
+    if (hours != 0) {
+	LocalFormatDateTime(p, DTF_HM_24HOUR, &dt);
+    } else {
+	/* the system has no format for just minutes */
+	LocalCustomFormatDateTime(p, minuteFormat, &dt);
+    }
+    if (negative) {
+	buf[0] = C_MINUS;
+    }
+}
+
+/*
+ * The reverse of TimeInputFormatTime: TRUE if the string was a time.
+ * An empty string is the NONE time where that is allowed.
+ */
+static Boolean
+TimeInputParseTime(optr self, TimeInputType type, const char *str,
+		   sbyte *hours, sbyte *minutes, sbyte *seconds)
+{
+    static const char minuteFormat[] = { TOKEN_DELIMITER, 'm', 'm',
+					 TOKEN_DELIMITER, C_NULL };
+    TimerDateAndTime dt;
+    Boolean negative = FALSE;
+
+    memset(&dt, 0, sizeof(dt));
+    if (type == TIT_TIME_OF_DAY) {
+	if (*str == C_NULL &&
+	    ObjVarFindData(self, ATTR_TIME_INPUT_DISPLAY_STRING_WHEN_EMPTY))
+	{
+	    *hours = *minutes = *seconds = NONE_VALUE;
+	    return TRUE;
+	}
+	if (!LocalParseDateTime(str, DTF_HM, &dt)) {
+	    return FALSE;
+	}
+	*hours = (sbyte) dt.TDAT_hours;
+	*minutes = (sbyte) dt.TDAT_minutes;
+	*seconds = 0;
+	return TRUE;
+    }
+    /* an offset may start with a minus sign, the rest is an interval */
+    if (type == TIT_TIME_OFFSET && *str == C_MINUS) {
+	str++;
+	negative = TRUE;
+    }
+    /* hours and minutes, else just the minutes */
+    if (!LocalParseDateTime(str, DTF_HM_24HOUR, &dt)) {
+	memset(&dt, 0, sizeof(dt));
+	if (LocalCustomParseDateTime(str, minuteFormat, &dt) != 0xffff) {
+	    return FALSE;
+	}
+	/* (no hours in it: not the -1 of a field not parsed) */
+	dt.TDAT_hours = 0;
+    }
+    *hours = (sbyte) dt.TDAT_hours;
+    *minutes = (sbyte) dt.TDAT_minutes;
+    *seconds = 0;
+    if (negative) {
+	*hours = (sbyte) -*hours;
+	*minutes = (sbyte) -*minutes;
+    }
+    return TRUE;
+}
+
+/* replaces the text in the text object */
+static void
+ReplaceTIText(optr self, const char *str)
+{
+    optr text = TIText(self);
+
+    if (text) {
+	@call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(str, 0);
+    }
+}
+
+/* Displays the current time in the text object. */
+static void
+TimeInputUpdateText(optr self)
+{
+    DateTimeBuffer buf;
+    TimeInputInstance *pself = TII(self);
+    optr text;
+
+    /* in the NONE state: show nothing, if the object has a string for
+     * it (else format it as any time) */
+    if (!ObjVarFindData(self, ATTR_TIME_INPUT_DISPLAY_STRING_WHEN_EMPTY) ||
+	pself->TII_time.T_hours != NONE_VALUE)
+    {
+	TimeInputFormatTime(pself->TII_timeType, pself->TII_time.T_hours,
+			    pself->TII_time.T_minutes,
+			    pself->TII_time.T_seconds, buf);
+    } else {
+	buf[0] = C_NULL;
+	buf[1] = C_NULL;
+    }
+    ReplaceTIText(self, buf);
+    /* the text is as the time is */
+    text = TIText(self);
+    if (text) {
+	@call text::MSG_GEN_TEXT_SET_MODIFIED_STATE(FALSE);
+    }
+}
+
+/* Sends the action message to the output, with the time. */
+static void
+SendTIActionMessage(optr self)
+{
+    TimeInputInstance *pself = TII(self);
+    TimeActionStruct a;
+
+    a.hours = (byte) pself->TII_time.T_hours;
+    a.minutes = (byte) pself->TII_time.T_minutes;
+    a.seconds = (byte) pself->TII_time.T_seconds;
+    GadgetOutputActionRegs(self, pself->TII_actionMsg, &a, sizeof(a));
+}
+
+/***********************************************************************
+ *	completing what the user typed
+ ***********************************************************************/
+
+/*
+ * Converts the digits at the start of the string to a number (0xffff if
+ * it overflows a word); *end is where the digits ended.
+ */
+static word
+ConvertTextToNumber(const char *s, const char **end)
+{
+    char tmp[DATE_TIME_BUFFER_SIZE];
+    sdword value = 0;
+    word n = 0;
+
+    while (n < DATE_TIME_BUFFER_SIZE - 1 && LocalIsDigit((byte) s[n])) {
+	tmp[n] = s[n];
+	n++;
+    }
+    tmp[n] = C_NULL;
+    *end = s + n;
+    UtilAsciiToHex32(tmp, &value);
+    if ((dword) value >> 16) {
+	return 0xffff;
+    }
+    return (word) value;
+}
+
+/* what the completion of the time of day leaves: hours, then the minutes
+ * and seconds as a word */
+typedef struct {
+    byte    hours;
+    word    rest;
+} TimeResult;
+
+typedef struct {
+    optr    self;
+    Boolean ampmMode;
+} CompletionContext;
+
+/* The terminators of the number of hours: the index is that of the
+ * handler in the termTable (as the asm's validTerminators) */
+static const char validTerminators[7] = {
+    C_NULL, C_NULL, 'p', 'P', 'a', 'A', ' '
+};
+
+static void CompleteByTerminator(CompletionContext *c, word dx,
+				 const char *p, int index, TimeResult *r);
+
+/*
+ * The number terminator was a null: the number is the hour.  In AM/PM
+ * mode a bare hour up to 12 means PM (12 and 9 .. 11: AM).
+ */
+static void
+CharIsNull(CompletionContext *c, word dx, TimeResult *r)
+{
+    if (c->ampmMode && dx <= 12) {
+	dx += 12;
+	if (dx == 12 || dx == 21 || dx == 22 || dx == 23) {
+	    dx -= 12;
+	}
+    }
+    r->hours = (byte) dx;
+    r->rest = 0;
+}
+
+/* A p or P: the number before it is PM, unless it is above 12. */
+static void
+CharIsP(word dx, TimeResult *r)
+{
+    byte hour = (byte) dx;
+
+    if (hour <= 12) {
+	hour += 12;
+    }
+    r->hours = hour;
+    r->rest = 0;
+}
+
+/* An a or A: 12 am is 0, else the hour stays (14:00am is 14, 2 pm). */
+static void
+CharIsA(word dx, TimeResult *r)
+{
+    byte hour = (byte) dx;
+
+    if (hour == 12) {
+	hour = 0;
+    }
+    r->hours = hour;
+    r->rest = 0;
+}
+
+/* A space: ignore it and go on with what is after it (12:00 AM). */
+static void
+CharIsSpace(CompletionContext *c, word dx, const char *p, TimeResult *r)
+{
+    int i;
+
+    p++;
+    for (i = 6; i > 0; i--) {
+	if (validTerminators[i] == *p) {
+	    break;
+	}
+    }
+    /* none of them: the end (index 1) */
+    CompleteByTerminator(c, dx, p, i < 1 ? 1 : i, r);
+}
+
+/*
+ * The minutes follow the time separator.  A number below 6 without a
+ * leading zero is tens of minutes (":3" is 30), with a zero units.
+ */
+static void
+CharIsTimeSeparator(CompletionContext *c, word dx, const char *p,
+		    TimeResult *r)
+{
+    word multiplier = 1;
+    word minutes;
+    int i;
+
+    p++;
+    if (*p != C_ZERO) {
+	multiplier = 10;
+    }
+    minutes = ConvertTextToNumber(p, &p);
+    for (i = 6; i > 0; i--) {
+	if (validTerminators[i] == *p) {
+	    break;
+	}
+    }
+    if (i < 1) {
+	/* the end is not valid: the hours and the minutes as they are */
+	r->hours = (byte) dx;
+	r->rest = minutes;
+	return;
+    }
+    CompleteByTerminator(c, dx, p, i, r);
+    r->rest = minutes;
+    if (minutes < 6) {
+	r->rest = (word) ((minutes & 0xff00) | (byte) (minutes * multiplier));
+    }
+}
+
+static void
+CompleteByTerminator(CompletionContext *c, word dx, const char *p, int index,
+		     TimeResult *r)
+{
+    switch (index) {
+    case 0:
+    case 1:
+	CharIsNull(c, dx, r);
+	break;
+    case 2:
+    case 3:
+	CharIsP(dx, r);
+	break;
+    case 4:
+    case 5:
+	CharIsA(dx, r);
+	break;
+    case 6:
+	CharIsSpace(c, dx, p, r);
+	break;
+    default:
+	CharIsTimeSeparator(c, dx, p, r);
+	break;
+    }
+}
+
+/*
+ * Fills in the time for a field with at least a number: the hours with
+ * a terminator, the time as typed. TRUE if there's nothing to be done
+ * (the text is bad).
+ */
+static Boolean
+TimeAutoCompletion(optr self, char *buf)
+{
+    CompletionContext c;
+    const char *p;
+    TimeResult r;
+    word dx;
+    int i;
+
+    c.self = self;
+    c.ampmMode = TII(self)->TII_ampmMode;
+    /* the first character has to be a number */
+    if (!LocalIsDigit((byte) buf[0])) {
+	return TRUE;
+    }
+    dx = ConvertTextToNumber(buf, &p);
+    /* why did it stop? */
+    for (i = 6; i > 0; i--) {
+	if (validTerminators[i] == *p) {
+	    break;
+	}
+    }
+    if (i < 1) {
+	/* if it is not the time separator it is bogus */
+	if (GetSystemTimeSeparator() != *p) {
+	    return TRUE;
+	}
+	i = 7;
+    }
+    CompleteByTerminator(&c, dx, p, i, &r);
+    TimeInputFormatTime(TIT_TIME_OF_DAY, (sbyte) r.hours,
+			(sbyte) (r.rest & 0xff), (sbyte) (r.rest >> 8), buf);
+    ReplaceTIText(self, buf);
+    return FALSE;
+}
+
+/*
+ * Fills in the interval time of what the user typed: just a number is
+ * the minutes (as many as 23:59 can be); with the separator the hours
+ * come before it (above 23: 23:59) and the minutes (to 59) after.  The
+ * result goes to p.
+ */
+static void
+IntervalAutoCompletionLow(optr self, char *p)
+{
+    const char *end;
+    word hours = 0, minutes;
+    byte ch, dl;
+
+    if (LocalIsDigit((byte) p[0])) {
+	minutes = ConvertTextToNumber(p, &end);
+	if (*end == C_NULL) {
+	    /* the number is the minutes; over 59, they are hours and
+	     * minutes, to 23:59 */
+	    ch = 0;
+	    dl = (byte) minutes;
+	    if (minutes >= 60) {
+		ch = 23;
+		dl = 59;
+		if (minutes <= 23 * 60 + 59) {
+		    ch = (byte) (minutes / 60);
+		    dl = (byte) (minutes % 60);
+		}
+	    }
+	    goto format;
+	}
+	hours = minutes;
+    } else {
+	end = p;
+    }
+    /* there is a separator, the number to the left is the hours */
+    ch = 23;
+    dl = 59;
+    if (hours <= 23) {
+	ch = (byte) hours;
+	minutes = ConvertTextToNumber(end + 1, &end);
+	dl = (byte) (minutes < 60 ? minutes : 59);
+    }
+format:
+    TimeInputFormatTime(TII(self)->TII_timeType, (sbyte) ch, (sbyte) dl, 0,
+			p);
+}
+
+static Boolean
+IntervalAutoCompletion(optr self, char *buf)
+{
+    IntervalAutoCompletionLow(self, buf);
+    ReplaceTIText(self, buf);
+    return FALSE;
+}
+
+/*
+ * An offset: a minus sign is put aside, the rest completed as an
+ * interval (after the sign).  "-0" is made "0".
+ */
+static Boolean
+OffsetAutoCompletion(optr self, char *buf)
+{
+    char *p = buf;
+
+    if (*p == C_MINUS) {
+	p++;
+    }
+    IntervalAutoCompletionLow(self, p);
+    if (strcmp(buf, "-0") == 0) {
+	buf[0] = C_ZERO;
+	buf[1] = C_NULL;
+    }
+    ReplaceTIText(self, buf);
+    return FALSE;
+}
+
+/***********************************************************************
+ *	parsing the text
+ ***********************************************************************/
+
+/*
+ * Parses the time string in the text object and keeps the time in the
+ * instance data.  If the string was bad the old time comes back (and a
+ * beep); TRUE then.
+ */
+@method TimeInputClass, MSG_TI_PARSE_TIME_STRING
+{
+    DateTimeBuffer buf;
+    optr text = TIText(oself);
+    Boolean notValid;
+    sbyte h, m, s;
+    TimeInputType type;
+
+    (void) pself;
+    if (!text) {
+	return FALSE;
+    }
+    buf[0] = C_NULL;
+    @call text::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    type = TII(oself)->TII_timeType;
+    switch (type) {
+    case TIT_TIME_OF_DAY:
+	notValid = TimeAutoCompletion(oself, buf);
+	break;
+    case TIT_TIME_INTERVAL:
+	notValid = IntervalAutoCompletion(oself, buf);
+	break;
+    default:
+	notValid = OffsetAutoCompletion(oself, buf);
+	break;
+    }
+    if (!notValid) {
+	if (TimeInputParseTime(oself, type, buf, &h, &m, &s)) {
+	    TimeInputInstance *p = TII(oself);
+
+	    p->TII_time.T_hours = h;
+	    p->TII_time.T_minutes = m;
+	    p->TII_time.T_seconds = s;
+	} else {
+	    notValid = TRUE;
+	}
+    }
+    if (notValid) {
+	/* not a time: sound the alarm, the old time back */
+	UserStandardSound(SST_ERROR);
+	TimeInputUpdateText(oself);
+    }
+    @call text::MSG_GEN_TEXT_SET_MODIFIED_STATE(FALSE);
+    return notValid;
+}
+
+/* If the user has changed the text, parse it again: TRUE if it is bad. */
+static Boolean
+TIParseTimeStringIfModified(optr oself)
+{
+    optr text = TIText(oself);
+
+    if (text == 0 || !@call text::MSG_GEN_TEXT_IS_MODIFIED()) {
+	return FALSE;
+    }
+    return @call oself::MSG_TI_PARSE_TIME_STRING();
+}
+
+/***********************************************************************
+ *	AM/PM
+ ***********************************************************************/
+
+/*
+ * Looks in the .INI file for whether the time is shown in AM/PM and
+ * tells the text object.
+ */
+static void
+TISetAMPMMode(optr self)
+{
+    word format = 2;	/* assume 24 hour (in case of an error) */
+    Boolean ampm;
+    optr text;
+
+    if (InitFileReadInteger(timeFmtCatString, timeFmtKeyString, &format)) {
+	format = 2;
+    }
+    ampm = (format == 0);
+    TII(self)->TII_ampmMode = ampm;
+    text = TIText(self);
+    if (text) {
+	@call text::MSG_TIME_INPUT_TEXT_SET_AMPM_MODE(ampm);
+    }
+}
+
+/***********************************************************************
+ *	building out
+ ***********************************************************************/
+
+@method TimeInputClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    MemHandle block;
+    word features;
+    optr text;
+    optr *emptyString;
+
+    (void) pself;
+    @callsuper();
+    /* the text object does not beep on an insertion error: we beep (the
+     * .ui file says so, goc takes no VisText vardata on a GenText) */
+    text = TIText(oself);
+    if (text) {
+	ObjVarAddData(text, ATTR_VIS_TEXT_DONT_BEEP_ON_INSERTION_ERROR, 0);
+    }
+    /* the text object is targetable if so specified */
+    if (text && ObjVarFindData(oself, ATTR_TIME_INPUT_TARGETABLE)) {
+	@call text::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@call text::MSG_GEN_SET_ATTRS(GA_TARGETABLE, 0);
+	@call text::MSG_GEN_SET_USABLE(VUM_NOW);
+    }
+    /* without the feature there is nothing to do */
+    features = GetChildBlockAndFeatures(oself, &block);
+    if (!(features & TIF_DATE)) {
+	return;
+    }
+    TISetAMPMMode(oself);
+    /* the string to draw when the text is empty, if there is one */
+    emptyString = ObjVarFindData(oself,
+				 ATTR_TIME_INPUT_DISPLAY_STRING_WHEN_EMPTY);
+    text = TIText(oself);
+    if (emptyString) {
+	@call text::MSG_TIME_INPUT_TEXT_DISPLAY_STRING_WHEN_EMPTY(*emptyString);
+    }
+    /* the text object filters by the type of the time */
+    @call text::MSG_TIME_INPUT_TEXT_SET_TIME_TYPE(TII(oself)->TII_timeType);
+    /* all -1 is the current time, else the time of the instance data */
+    if (TII(oself)->TII_time.T_hours == -1) {
+	@call oself::MSG_TIME_INPUT_SET_CURRENT_TIME();
+    } else {
+	TimeInputUpdateText(oself);
+    }
+}
+
+@method TimeInputClass, MSG_GEN_CONTROL_ADD_TO_GCN_LISTS
+{
+    (void) pself;
+    AddSelfToDateTimeGCNLists(oself);
+    @callsuper();
+}
+
+@method TimeInputClass, MSG_GEN_CONTROL_REMOVE_FROM_GCN_LISTS
+{
+    (void) pself;
+    RemoveSelfFromDateTimeGCNLists(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *	focus
+ ***********************************************************************/
+
+/*
+ * The keyboard mnemonic: if the superclass takes it, the text object
+ * gets the focus (and the target).
+ */
+@method TimeInputClass, MSG_SPEC_ACTIVATE_OBJECT_WITH_MNEMONIC
+{
+    optr text;
+
+    (void) pself;
+    (void) character;
+    (void) flags;
+    (void) state;
+    if (!@callsuper()) {
+	return FALSE;
+    }
+    text = TIText(oself);
+    if (text) {
+	@call text::MSG_META_GRAB_FOCUS_EXCL();
+    }
+    return TRUE;
+}
+
+/* The focus goes on to the text object, or giving it to us would not
+ * work. */
+@method TimeInputClass, MSG_META_GAINED_FOCUS_EXCL
+{
+    optr text;
+
+    (void) pself;
+    @callsuper();
+    text = TIText(oself);
+    if (text) {
+	@call text::MSG_META_GRAB_FOCUS_EXCL();
+    }
+}
+
+/***********************************************************************
+ *	the triggers, the time
+ ***********************************************************************/
+
+/*
+ * The time goes up or down by the increment value (the alternative one
+ * for the ALT messages), after the text has been parsed: not in the
+ * NONE state.  The new time is shown, the text selected as a GenValue
+ * does and the output told.
+ */
+@method TimeInputClass, MSG_TI_TIME_INC, MSG_TI_TIME_DEC,
+		       MSG_TI_TIME_ALT_INC, MSG_TI_TIME_ALT_DEC
+{
+    Message msg = message;
+    TimeInputType type;
+    word value;
+    TimeInputInstance *p;
+    optr text;
+
+    (void) pself;
+    @call oself::MSG_TI_PARSE_TIME_STRING();
+    p = TII(oself);
+    type = p->TII_timeType;
+    /* the time of day can't be changed if there is none */
+    if (type == TIT_TIME_OF_DAY && p->TII_time.T_hours == NONE_VALUE) {
+	return;
+    }
+    if (msg == MSG_TI_TIME_ALT_DEC || msg == MSG_TI_TIME_ALT_INC) {
+	value = p->TII_incrementAltValue;
+    } else {
+	value = p->TII_incrementValue;
+    }
+    if (msg == MSG_TI_TIME_INC || msg == MSG_TI_TIME_ALT_INC) {
+	if (type == TIT_TIME_OFFSET) {
+	    IncrementOffsetTime(&p->TII_time, (byte) value);
+	} else {
+	    IncrementTime(&p->TII_time, (byte) value);
+	}
+    } else {
+	if (type == TIT_TIME_OFFSET) {
+	    DecrementOffsetTime(&p->TII_time, (byte) value);
+	} else {
+	    DecrementTime(&p->TII_time, (byte) value);
+	}
+    }
+    TimeInputUpdateText(oself);
+    text = TIText(oself);
+    if (text) {
+	@call text::MSG_VIS_TEXT_SELECT_ALL();
+    }
+    SendTIActionMessage(oself);
+}
+
+/***********************************************************************
+ *	the time messages
+ ***********************************************************************/
+
+/* Sets the time to the system's: only for the time of day. */
+@method TimeInputClass, MSG_TIME_INPUT_SET_CURRENT_TIME
+{
+    TimerDateAndTime now;
+
+    if (pself->TII_timeType != TIT_TIME_OF_DAY) {
+	return;
+    }
+    TimerGetDateAndTime(&now);
+    pself->TII_time.T_hours = (sbyte) now.TDAT_hours;
+    pself->TII_time.T_minutes = (sbyte) now.TDAT_minutes;
+    pself->TII_time.T_seconds = (sbyte) now.TDAT_seconds;
+    TimeInputUpdateText(oself);
+}
+
+@method TimeInputClass, MSG_TIME_INPUT_SET_TIME
+{
+    pself->TII_time.T_hours = hours;
+    pself->TII_time.T_minutes = minutes;
+    pself->TII_time.T_seconds = seconds;
+    TimeInputUpdateText(oself);
+}
+
+/* Like a GenValue: what has been typed counts, if there is a text. */
+@method TimeInputClass, MSG_TIME_INPUT_GET_TIME
+{
+    TimeInputInstance *p;
+
+    (void) pself;
+    TIParseTimeStringIfModified(oself);
+    p = TII(oself);
+    retVal->_TP_unused2 = 0;
+    retVal->TP_hours = p->TII_time.T_hours;
+    retVal->TP_minutes = p->TII_time.T_minutes;
+    retVal->TP_seconds = p->TII_time.T_seconds;
+}
+
+@method TimeInputClass, MSG_TIME_INPUT_REDISPLAY_TIME
+{
+    (void) pself;
+    TimeInputUpdateText(oself);
+}
+
+@method TimeInputClass, MSG_TIME_INPUT_SET_INCREMENT_VALUE
+{
+    pself->TII_incrementValue = increment;
+}
+
+@method TimeInputClass, MSG_TIME_INPUT_GET_INCREMENT_VALUE
+{
+    return pself->TII_incrementValue;
+}
+
+/***********************************************************************
+ *	the text object
+ ***********************************************************************/
+
+/*
+ * The text became empty or not: if the object draws a string for that,
+ * the triggers are off while it is empty.  The output is told.
+ */
+@method TimeInputClass, MSG_META_TEXT_EMPTY_STATUS_CHANGED
+{
+    EmptyStatusParams params;
+
+    (void) pself;
+    if (ObjVarFindData(oself, ATTR_TIME_INPUT_DISPLAY_STRING_WHEN_EMPTY)) {
+	optr trigger = IncTrigger(oself);
+
+	if (trigger) {
+	    if (hasTextFlag) {
+		@call trigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+	    } else {
+		@call trigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	    }
+	}
+	trigger = DecTrigger(oself);
+	if (trigger) {
+	    if (hasTextFlag) {
+		@call trigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+	    } else {
+		@call trigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	    }
+	}
+    }
+    params.object = object;
+    params.hasTextFlag = hasTextFlag;
+    GadgetOutputActionRegs(oself, MSG_META_TEXT_EMPTY_STATUS_CHANGED, &params,
+			   sizeof(params));
+}
+
+/*
+ * The date and time format may have changed: the AM/PM mode is looked
+ * up and the time shown again.
+ */
+@method TimeInputClass, MSG_META_NOTIFY
+{
+    (void) pself;
+    if (manufID != MANUFACTURER_ID_GEOWORKS ||
+	notificationType != GWNT_INIT_FILE_CHANGE)
+    {
+	@callsuper();
+	return;
+    }
+    TISetAMPMMode(oself);
+    if (data == IFE_DATE_TIME_FORMAT) {
+	TimeInputUpdateText(oself);
+    }
+}
+
+/* Parse and send the apply message: the output hears the new time. */
+static void
+TISendApplyMsg(optr self)
+{
+    if (TIParseTimeStringIfModified(self)) {
+	/* an error: the old state is back, nothing to send */
+	return;
+    }
+    SendTIActionMessage(self);
+}
+
+/*
+ * The text lost the focus: act like a GenValue and send the apply
+ * message only if the text has been changed (and we are not told not
+ * to).
+ */
+@method TimeInputClass, MSG_META_TEXT_LOST_FOCUS
+{
+    optr text = TIText(oself);
+
+    (void) pself;
+    (void) obj;
+    if (text == 0 || !@call text::MSG_GEN_TEXT_IS_MODIFIED()) {
+	return;
+    }
+    if (ObjVarFindData(oself, ATTR_DONT_SEND_APPLY_MSG_ON_TEXT_LOST_FOCUS)) {
+	return;
+    }
+    TISendApplyMsg(oself);
+}
+
+/* The apply of the text object. */
+@method TimeInputClass, MSG_TI_TEXT_APPLY
+{
+    (void) pself;
+    TISendApplyMsg(oself);
+}

@@ -1,0 +1,354 @@
+/***********************************************************************
+ * sokobanDocument.goc -- after sokobanDocument.asm: the saved game, a VM
+ * file.  The process is the output of the document group
+ * (MyDocumentGroup): a new file gets its map block (SokobanMapBlock) and
+ * two blocks of a Map (the game and the saved position), an opened file
+ * is read back into the game's variables, the game is written back when
+ * the document is saved.  Port32/ABI.md 13dg.
+ ***********************************************************************/
+@include "sokobanInt.goh"
+@include "sokobanObjs.goh"
+#include <vm.h>
+#include <file.h>
+#include <token.h>
+
+VMFileHandle vmFileHandle;
+
+/***********************************************************************
+ *		DetermineVideoMode
+ ***********************************************************************
+ * SYNOPSIS:	The display's type: the size of a square and the view's
+ *		increment.
+ ***********************************************************************/
+void
+DetermineVideoMode(void)
+{
+    DisplayScheme ds;
+    byte aspect, class;
+
+    @call SokobanApp::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&ds);
+    aspect = (ds.DS_displayType & DT_DISP_ASPECT_RATIO) >>
+					    DT_DISP_ASPECT_RATIO_OFFSET;
+    class = (ds.DS_displayType & DT_DISP_CLASS) >> DT_DISP_CLASS_OFFSET;
+    walkInfo &= ~WS_MODE;
+    if (aspect == DAR_VERY_SQUISHED || aspect == DAR_SQUISHED) {
+	videoMode = SVM_CGA;
+	bitmapWidth = CGA_BITMAP_WIDTH;
+	bitmapHeight = CGA_BITMAP_HEIGHT;
+    } else if (class == DC_GRAY_1) {
+	videoMode = SVM_MONO;
+	bitmapWidth = VGA_BITMAP_WIDTH;
+	bitmapHeight = VGA_BITMAP_HEIGHT;
+    } else {
+	videoMode = SVM_VGA;
+	bitmapWidth = VGA_BITMAP_WIDTH;
+	bitmapHeight = VGA_BITMAP_HEIGHT;
+	walkInfo |= WS_MODE;
+    }
+    @call TheView::MSG_GEN_VIEW_SET_INCREMENT(bitmapHeight, bitmapWidth);
+}
+
+/***********************************************************************
+ *		UpdateReplayLevelDialog
+ ***********************************************************************
+ * SYNOPSIS:	Usable once the game is won.
+ ***********************************************************************/
+void
+UpdateReplayLevelDialog(void)
+{
+    if (gameState & SGS_WON_GAME)
+	@send ReplayLevelDialog::MSG_GEN_SET_USABLE(VUM_NOW);
+    else
+	@send ReplayLevelDialog::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+}
+
+#if DOCUMENT_CONTROL
+
+/***********************************************************************
+ *		SaveGameToFile
+ ***********************************************************************
+ * SYNOPSIS:	The game's variables, the map and the saved position into
+ *		the file.
+ ***********************************************************************/
+void
+SaveGameToFile(VMFileHandle file)
+{
+    MemHandle mh;
+    SokobanMapBlock *mb;
+    VMBlockHandle savedMap, gameMap;
+    Map *m;
+
+    mb = (SokobanMapBlock *) VMLock(file, VMGetMapBlock(file), &mh);
+    savedMap = mb->SMB_savedMap;
+    gameMap = mb->SMB_map;
+    mb->SMB_level = level;
+    mb->SMB_moves = moves;
+    mb->SMB_pushes = pushes;
+    mb->SMB_walkState = walkInfo;
+    mb->SMB_internalLevel = internalLevel;
+    mb->SMB_savedMoves = tempSave.TSS_moves;
+    mb->SMB_savedPushes = tempSave.TSS_pushes;
+    mb->SMB_state = gameState & (SGS_WON_GAME | SGS_EXTERNAL_LEVEL |
+				 SGS_SAVED_POS);
+    VMDirty(mh);
+    VMUnlock(mh);
+
+    m = (Map *) VMLock(file, gameMap, &mh);
+    memcpy(m, &currentMap, sizeof(Map));
+    VMDirty(mh);
+    VMUnlock(mh);
+
+    m = (Map *) VMLock(file, savedMap, &mh);
+    memcpy(m, &saveMap, sizeof(Map));
+    VMDirty(mh);
+    VMUnlock(mh);
+}
+
+#if HIGH_SCORES
+static void
+GetUserName(SokobanMapBlock *mb)
+{
+    memset(mb->SMB_name, 0, sizeof(mb->SMB_name));
+    (void) @call EnterNameText::MSG_VIS_TEXT_SELECT_ALL();
+    UserDoDialog(@EnterNameDialog);
+    (void) @call EnterNameText::MSG_VIS_TEXT_GET_ALL_PTR(mb->SMB_name);
+}
+#endif
+
+/***********************************************************************
+ *		InitializeGameFile
+ ***********************************************************************
+ * SYNOPSIS:	A blank saved game: level 1 as the game, an empty saved
+ *		position, the map block that holds them.
+ ***********************************************************************/
+static void
+InitializeGameFile(VMFileHandle file)
+{
+    MemHandle mh;
+    SokobanMapBlock *mb;
+    VMBlockHandle gameBlock, savedBlock, mapBlock;
+    Map *m;
+
+    vmFileHandle = file;
+    level = 1;
+    gameState &= ~(SGS_MOVED_BAG | SGS_SAVED_BAG | SGS_UNSAVED_BAG |
+		   SGS_CAN_UNDO);
+    moves = 0;
+    pushes = 0;
+    ConvertTextMap();		/* level 1 into currentMap */
+
+    gameBlock = VMAlloc(file, sizeof(Map), 0);
+    savedBlock = VMAlloc(file, sizeof(Map), 0);
+    m = (Map *) VMLock(file, gameBlock, &mh);
+    memcpy(m, &currentMap, sizeof(Map));
+    VMDirty(mh);
+    VMUnlock(mh);
+
+    mapBlock = VMAlloc(file, sizeof(SokobanMapBlock), 0);
+    mb = (SokobanMapBlock *) VMLock(file, mapBlock, &mh);
+    memset(mb, 0, sizeof(SokobanMapBlock));
+    mb->SMB_map = gameBlock;
+    mb->SMB_savedMap = savedBlock;
+    mb->SMB_level = 1;
+#if HIGH_SCORES
+    GetUserName(mb);
+#endif
+    VMDirty(mh);
+    VMUnlock(mh);
+    VMSetMapBlock(file, mapBlock);
+}
+
+/***********************************************************************
+ *		ReadCachedDataFromFile
+ ***********************************************************************
+ * SYNOPSIS:	The game's variables, the saved position and the game's map
+ *		out of the file.
+ ***********************************************************************/
+static void
+ReadCachedDataFromFile(VMFileHandle file)
+{
+    MemHandle mh;
+    SokobanMapBlock *mb;
+    VMBlockHandle savedMap, gameMap;
+    Map *m;
+
+    mb = (SokobanMapBlock *) VMLock(file, VMGetMapBlock(file), &mh);
+    gameMap = mb->SMB_map;
+    savedMap = mb->SMB_savedMap;
+    level = mb->SMB_level;
+    moves = mb->SMB_moves;
+    pushes = mb->SMB_pushes;
+    internalLevel = mb->SMB_internalLevel;
+    walkInfo = mb->SMB_walkState;
+    tempSave.TSS_moves = mb->SMB_savedMoves;
+    tempSave.TSS_pushes = mb->SMB_savedPushes;
+    gameState = mb->SMB_state;
+    VMUnlock(mh);
+
+    m = (Map *) VMLock(file, savedMap, &mh);
+    memcpy(&saveMap, m, sizeof(Map));
+    VMUnlock(mh);
+    m = (Map *) VMLock(file, gameMap, &mh);
+    memcpy(&currentMap, m, sizeof(Map));
+    VMUnlock(mh);
+}
+
+/***********************************************************************
+ *		ReadInGameFromFile
+ ***********************************************************************
+ * SYNOPSIS:	The UI to the game just read: the video mode, the data
+ *		items, the triggers, the content.
+ ***********************************************************************/
+void
+ReadInGameFromFile(void)
+{
+#if HIGH_SCORES
+    scoreLevel = 0;
+    scoreMoves = 0;
+    scorePushes = 0;
+#endif
+    DetermineVideoMode();
+    UpdateLevelData();
+    UpdateBagsData();
+    UpdateSavedData();
+    UpdateMovesData();
+    UpdatePushesData();
+    UpdateContentSize();
+    EnableRestoreTrigger(FALSE);
+    EnableUndoTrigger(FALSE);
+    @call TheMap::MSG_VIS_INVALIDATE();
+    UpdateReplayLevelDialog();
+#if PLAY_SOUNDS
+    @call SoundItemGroup::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(soundOption, FALSE);
+#endif
+#if SET_BACKGROUND_COLOR
+    @call BackgroundColorSelector::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(colorOption, FALSE);
+#endif
+}
+
+/***********************************************************************
+ *		DirtyTheSavedGame
+ ***********************************************************************
+ * SYNOPSIS:	Tell the document control the game was changed.
+ ***********************************************************************/
+void
+DirtyTheSavedGame(void)
+{
+    MemHandle mh;
+
+    if (!vmFileHandle)
+	return;
+    (void) VMLock(vmFileHandle, VMGetMapBlock(vmFileHandle), &mh);
+    VMDirty(mh);
+    VMUnlock(mh);
+}
+
+/***********************************************************************
+ *		The messages of the document group
+ ***********************************************************************/
+@extern method SokobanProcessClass, MSG_META_DOC_OUTPUT_INITIALIZE_DOCUMENT_FILE
+{
+    (void) document;
+    InitializeGameFile(file);
+    return FALSE;
+}
+
+@extern method SokobanProcessClass, MSG_META_DOC_OUTPUT_ATTACH_UI_TO_DOCUMENT
+{
+    (void) document;
+    vmFileHandle = file;
+    ReadInGameFromFile();
+}
+
+@extern method SokobanProcessClass, MSG_META_DOC_OUTPUT_WRITE_CACHED_DATA_TO_FILE
+{
+    (void) document;
+    vmFileHandle = file;
+    SaveGameToFile(file);
+}
+
+@extern method SokobanProcessClass, MSG_META_DOC_OUTPUT_READ_CACHED_DATA_FROM_FILE
+{
+    (void) document;
+    vmFileHandle = file;
+    ReadCachedDataFromFile(file);
+}
+
+@extern method SokobanProcessClass, MSG_META_DOC_OUTPUT_DETACH_UI_FROM_DOCUMENT
+{
+#if HIGH_SCORES
+    if (scoreLevel)
+	UpdateScoreList();
+#endif
+    @callsuper();
+}
+
+@extern method SokobanProcessClass, MSG_META_DOC_OUTPUT_PHYSICAL_SAVE_AS_FILE_HANDLE
+{
+    (void) document; (void) error;
+    vmFileHandle = file;
+    return FALSE;
+}
+
+@extern method SokobanProcessClass, MSG_META_DOC_OUTPUT_SAVE_AS_COMPLETED
+{
+    (void) document;
+    vmFileHandle = file;
+}
+
+/***********************************************************************
+ *		SokobanInstallToken: the token of the saved games
+ ***********************************************************************/
+@extern method SokobanProcessClass, MSG_GEN_PROCESS_INSTALL_TOKEN
+{
+    TokenFlags flags;
+    dword chars = TOKEN_CHARS('S', 'O', (dword) 'K', (dword) 'd');
+
+    @callsuper();
+    if (!TokenGetTokenInfo(chars, MANUFACTURER_ID_GEOWORKS, &flags))
+	return;
+    TokenDefineToken(chars, MANUFACTURER_ID_GEOWORKS,
+		     @SokobanDatafileMonikerList, 0);
+}
+
+/***********************************************************************
+ *		The game of an earlier version of the file (protocol 1)
+ ***********************************************************************
+ * The map block was smaller; the new one has the saved position's
+ * block, the level is read again.
+ ***********************************************************************/
+@extern method SokobanProcessClass, MSG_META_DOC_OUTPUT_UPDATE_EARLIER_INCOMPATIBLE_DOCUMENT
+{
+    MemHandle mh;
+    SokobanMapBlock *mb;
+    VMBlockHandle savedBlock, gameBlock;
+    ProtocolNumber proto;
+    word lev;
+    Map *m;
+
+    (void) document; (void) error;
+    savedBlock = VMAlloc(file, sizeof(Map), 0);
+    mb = (SokobanMapBlock *) VMLock(file, VMGetMapBlock(file), &mh);
+    MemReAlloc(mh, sizeof(SokobanMapBlock), HAF_NO_ERR | HAF_ZERO_INIT);
+    mb = (SokobanMapBlock *) MemDeref(mh);
+    mb->SMB_savedMap = savedBlock;
+    mb->SMB_state &= ~SGS_EXTERNAL_LEVEL;
+    VMDirty(mh);
+    lev = mb->SMB_level;
+    gameBlock = mb->SMB_map;
+    VMUnlock(mh);
+
+    m = (Map *) VMLock(file, gameBlock, &mh);
+    level = lev;
+    ConvertTextMap();
+    memcpy(m, &currentMap, sizeof(Map));
+    VMDirty(mh);
+    VMUnlock(mh);
+
+    proto.PN_major = SOKOBAN_DOCUMENT_PROTO_MAJOR;
+    proto.PN_minor = SOKOBAN_DOCUMENT_PROTO_MINOR;
+    FileSetHandleExtAttributes(file, FEA_PROTOCOL, &proto, sizeof(proto));
+    return FALSE;
+}
+
+#endif	/* DOCUMENT_CONTROL */

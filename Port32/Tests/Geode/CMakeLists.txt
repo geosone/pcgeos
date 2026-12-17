@@ -376,3 +376,7 @@ if(TARGET geode_hearts)
                       ${CMAKE_BINARY_DIR}/Appl/Games/Hearts/goc/hearts32)
   add_dependencies(geode_heartest geode_hearts)
 endif()
+# the application of app.ipactest: the TCP/IP driver's address controller
+# (Driver/Socket/TCPIP), with the address controller of the test link
+# driver (lnkdrv) as its child
+geos_geode(ipactest GP ipactest.gp GOC ipactest.goc)

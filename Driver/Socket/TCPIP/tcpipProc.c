@@ -175,6 +175,7 @@ TcpipProcessMessage(TcpipMessage msg, word cx, word dx, optr buf)
     case MSG_TCPIP_TIMEOUT_OCCURRED_ASM:
 	TSocketTimeoutHandler();
 	IpTimeoutHandler();
+	TcpipDhcpTimerCheck();
 	return 0;
     case MSG_TCPIP_DELETE_LINK_ASM:
 	LinkTableDeleteEntry(cx);

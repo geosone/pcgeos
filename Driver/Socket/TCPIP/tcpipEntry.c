@@ -227,6 +227,7 @@ TcpipDestroyThread(void)
 
     if (!Tcpip.driverThread)
 	return;
+    TcpipDhcpStop();
     TcpipSendMsg(MSG_TCPIP_DESTROY_CONNECTIONS_ASM, 0, 0, 0, TRUE);
     Tcpip.mbQuit = TRUE;
     Tcpip.driverThread = 0;
@@ -1427,6 +1428,78 @@ TcpipLinkClosed(word operation, DriverRegs *r)
 	TSocketResetConnectionsOnLink(domain, error);
     LinkSendNotification(TSNT_CLOSED);
     return FALSE;
+}
+
+/*
+ * What the DHCP client (tcpipDhcp.goc) tells the links.  Port32: the asm
+ * has these calls under "if 0"; without them a link without an address
+ * stays "opening" for ever when DHCP has got one.
+ * TcpipDhcpLinkOpened: the link has the address; its waiters wake up.
+ */
+void
+TcpipDhcpLinkOpened(word domain, const byte *addr)
+{
+    LinkControlBlock *lcb;
+    SemaphoreHandle sem;
+    word n;
+
+    TcpipGainAccess();
+    lcb = LinkTableGetEntry(domain);
+    memcpy(&lcb->LCB_localAddr, addr, IP_ADDR_SIZE);
+    lcb->LCB_state = LS_OPEN;
+    n = lcb->LCB_semCount;
+    sem = lcb->LCB_sem;
+    lcb->LCB_semCount = 0;
+    LinkTableUnlock();
+    for (; n; n--)
+	ThreadVSem(sem);
+    LinkSendNotification(TSNT_OPEN);
+    TcpipReleaseAccess();
+}
+
+/* the local address of a link and its connection handle */
+dword
+TcpipDhcpLocalAddr(word domain, word *connection)
+{
+    LinkControlBlock *lcb = LinkTableGetEntry(domain);
+    dword addr = lcb->LCB_localAddr;
+
+    *connection = lcb->LCB_connection;
+    LinkTableUnlock();
+    return addr;
+}
+
+/* the link address of a link: its size (a word), then its bytes; the size
+ * of that */
+word
+TcpipDhcpLinkAddr(word domain, byte *buf, word max)
+{
+    LinkControlBlock *lcb = LinkTableGetEntry(domain);
+    word size = lcb->LCB_linkSize;
+
+    if (size + 2 > max || !lcb->LCB_linkAddr)
+	size = 0;
+    buf[0] = (byte) size;
+    buf[1] = (byte) (size >> 8);
+    if (size)
+	memcpy(buf + 2, lcb->LCB_linkAddr, size);
+    LinkTableUnlock();
+    return size + 2;
+}
+
+/* the link is closed: the lease failed or ran out (SCO_CONNECT_FAILED) */
+void
+TcpipDhcpLinkClosed(word domain, word error)
+{
+    DriverRegs r;
+    word connection;
+
+    TcpipDhcpLocalAddr(domain, &connection);
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = connection;
+    r.DR_bx = domain;
+    r.DR_dx = error;
+    TcpipLinkClosed(SCO_CONNECT_FAILED, &r);
 }
 
 /* SCO_RECEIVE_PACKET: cx handle, dx chunk of a packet from a link driver:

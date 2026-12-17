@@ -10,8 +10,9 @@ endif()
 set(cd ${CMAKE_CURRENT_SOURCE_DIR})
 # the features of this build (0: not ported yet, or off); switched on one by
 # one with their tests (Port32/ABI.md 13cy)
-set(sokoFeatures LEVEL_EDITOR=0 EXTERNAL_LEVELS=0 HIGH_SCORES=0
-                 PLAY_SOUNDS=1 DOCUMENT_CONTROL=0)
+set(sokoFeatures LEVEL_EDITOR=0 EXTERNAL_LEVELS=1 HIGH_SCORES=1
+                 SOKOBAN_DOCUMENT_PROTO_MAJOR=2 SOKOBAN_DOCUMENT_PROTO_MINOR=0
+                 PLAY_SOUNDS=1 DOCUMENT_CONTROL=1)
 geos_uic(sokobanObjs ${cd}/sokoban.ui
          PROLOG ${cd}/sokobanUIClasses.goh
          INCLUDES ${cd} ${cd}/Art
@@ -21,8 +22,9 @@ geos_geode(sokoban TREE "WORLD/Games" GP sokoban32.gp REV sokoban.rev
            GOC ${cd}/sokobanManager.goc ${cd}/sokoban.goc
                ${cd}/sokobanMove.goc ${cd}/sokobanSolve.goc
                ${cd}/sokobanUI.goc ${cd}/sokobanApplication.goc
-               ${cd}/sokobanBitmaps.goc ${cd}/sokobanSounds.goc ${sokobanObjs_UI_GOC}
+               ${cd}/sokobanBitmaps.goc ${cd}/sokobanSounds.goc ${cd}/sokobanDocument.goc ${cd}/sokobanScores.goc ${cd}/sokobanLevels.goc ${sokobanObjs_UI_GOC}
            GOC_DEFINES ${sokoFeatures}
+           DEFINITIONS ${sokoFeatures}
            GOC_DEPENDS ${sokobanObjs_UI_GOH} ${cd}/sokobanInt.goh
                        ${cd}/sokobanUIClasses.goh
            INCLUDES ${cd} ${sokobanObjs_UI_DIR})

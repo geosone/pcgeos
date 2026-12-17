@@ -338,7 +338,7 @@ endif()
 if(TARGET geode_sokoban)
   geos_test_program(test_sokoban
                     EMBED ui motif hostvid vidmem styles text ruler color
-                          spool math ansic sound stream sokoban sokotest compress berkeley)
+                          spool math ansic game wav sound stream sokoban sokotest compress berkeley)
   geos_add_test(app.sokoban test_sokoban DISPLAY)
 endif()
 # Pyramid (Appl/Games/Pyramid) the same way, driven by pyrtest: the deal,
@@ -517,3 +517,9 @@ if(TARGET geode_hearts AND TARGET geode_cards AND TARGET embed_deck)
   # minute on the host, three on qemu)
   set_property(TEST app.hearts APPEND PROPERTY ENVIRONMENT DOSRUN_TIMEOUT=400)
 endif()
+# app.ipactest (Geode/ipactest.goc, the sockini ini of test_apps.c): the
+# TCP/IP driver's address controller in a program.  Its checks all pass; it
+# is not registered while the shutdown of an application that holds an
+# object of a driver's class crashes (the driver is unloaded at the free of
+# the object, a thread of the socket library is still in it):
+#   ipactest:ipactest:ansic+socket+netutils+tcpip+lnkdrv+resolver+accpnt:sockini
