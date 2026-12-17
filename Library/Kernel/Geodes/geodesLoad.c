@@ -523,8 +523,11 @@ void GeodeFreeLow(GeodeHandle gh)
 	     * resolver does), and a thread's end takes the geode lock
 	     * (GeodeRemoveThread): the lock is not held across the call.
 	     * Nobody can use the library meanwhile, its reference count
-	     * is zero. */
+	     * is zero; GeodeFind does not report it any more while it goes
+	     * (it stays in the list: its code still names its geode). */
 	    word nest = geodeLockNesting;
+
+	    c->GC_freeing = TRUE;
 
 	    geodeLockNesting = 1;
 	    GeodeUnlock();

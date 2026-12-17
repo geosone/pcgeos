@@ -13,6 +13,10 @@ GeodeHandle GeodeFind(const char *name, word numChars, GeodeAttrs attrMatch,
 
     GeodeLock();
     gh = GeodeFindLow(name, numChars, attrMatch, attrNoMatch);
+    /* one that is being freed (its library exit runs) is gone for the
+     * caller; the others of that name are not looked for */
+    if (gh && GeodeCoreOf(gh)->GC_freeing)
+	gh = 0;
     GeodeUnlock();
     return gh;
 }

@@ -14791,16 +14791,14 @@ closed its connected data socket: the socket's domain was NULL (the peer had
 closed already).  `SocketSendClose` now returns at once without a domain (the
 asm of the 16-bit build assumes one; found by the frame addresses and the
 objects' symbols).
-**Open (parked):** after that the first download on dos32 still fails with
-"Error getting data": `SocketRecv` returns 0 with another error than
-`SE_CONNECTION_CLOSED` after the server has closed (the driver's check is
-`if (i == 0 && error != SE_CONNECTION_CLOSED)`, `wmg3ftp.goc` around line
-1141; the socket side returns `s->error` when `SF_FAILED` is set,
-`socketPacket.goc` around line 244), and a later run hung.  The directory
-listing and the refused connection behave on dos32.  The test is therefore
-registered for amd64 only (`NOT GEOS_HOST STREQUAL "dos32"`).  Next step:
-record `s->error` and the `recv` result of every call in a global the test
-reads, then compare with amd64.
+**Fixed later (arm64/armhf matrix, same cause on djgpp):** a peer's close that
+came before the connection was complete (state `ISS_ACCEPTING` or
+`ISS_CONNECTING`, the FTP data connection of the PORT mode) was undone when the
+accept or connect completed and enabled receiving again, so `SocketRecv` waited
+out its timeout ("Error getting data").  `ConnectionClosed` now records it
+(`SF_EARLY_CLOSE`), `ConnectConfirm` and `SocketPostDataAccept` apply it.
+`my_fgets` compared a `char` with `EOF` (unsigned `char` on arm: endless loop
+in the listing); it uses `int`.  `library.urldrv.ftp` runs on all hosts.
 `wmg3http` is 13du.
 
 ## 13dt. The Teacher's Lounge (`Appl/EduApps/TLounge`, an IRC client)

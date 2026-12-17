@@ -685,10 +685,7 @@ geos_add_test(library.cword.engine test_cword_engine)
 
 # the URL drivers of the Breadbox browser (Library/Breadbox/UrlDrv): the FTP
 # driver through its entries against a small server (Port32/ABI.md 13dr)
-# (not on dos32: SocketClose of the connected data socket faults in the socket
-# library there, open, ABI.md 13dr)
-if(TARGET geode_wmg3ftp AND TARGET geode_tcpip AND TARGET geode_html4par AND
-   NOT GEOS_HOST STREQUAL "dos32")
+if(TARGET geode_wmg3ftp AND TARGET geode_tcpip AND TARGET geode_html4par)
   geos_test_program(test_urldrv_ftp
                     EMBED socket netutils tcpip resolver accpnt ansic math ui
                           config color styles ruler text extgraph html4par wmg3ftp lnkdrv)

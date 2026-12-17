@@ -815,6 +815,7 @@ typedef struct {
     word		GC_refCount;
     word		GC_threadCount;
     Boolean		GC_freePending;	/* freed by its own last thread's exit */
+    Boolean		GC_freeing;	/* GeodeFreeLow is under way: not found */
     Handle		GC_savedBlocks;	/* SIG_SAVED_BLOCK list (objectDup.c) */
     VMFileHandle	GC_vmHandle;	/* the state file (PH_vmHandle) */
     ThreadHandle	GC_uiThread;	/* runs the ui-object resources and
