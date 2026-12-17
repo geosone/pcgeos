@@ -1,0 +1,564 @@
+/***********************************************************************
+ * mainBook.goc -- after mainBook.asm: books.  A book is a VM file
+ * (token "cntb") whose map block is a BookFileHeader: the features and
+ * tools of the book, the name of its first page and file, the
+ * directory (under USERDATA) of its content files and the list of the
+ * files (a block of FileLongNames).  Opening and deleting books, the
+ * file selector that has the user pick one, and what the viewer keeps
+ * of the open book (vardata: its name, path, disk and first file).
+ ***********************************************************************/
+@include "conviewInt.goh"
+@include "mainUI.goh"
+
+#define CGV(v)	((ContentGenViewInstance *) ObjDerefGen(v))
+
+/***********************************************************************
+ *		BookPushDir
+ ***********************************************************************
+ * SYNOPSIS:	The directory the book is in (the request's path).
+ *		TRUE if it is not there.
+ ***********************************************************************/
+static Boolean
+BookPushDir(const ContentTextRequest *request)
+{
+    FilePushDir();
+    return FileSetCurrentPath(request->CTR_diskhandle,
+			      request->CTR_pathname) == 0;
+}
+
+/***********************************************************************
+ *		BookOpen
+ ***********************************************************************
+ * SYNOPSIS:	Open the request's book (read only, deny write), verify
+ *		it and lock its header.  The error if it is none.
+ ***********************************************************************/
+LoadFileError
+BookOpen(const ContentTextRequest *request, OpenBook *book)
+{
+    VMFileHandle f;
+    VMBlockHandle map;
+    BookFileHeader *h;
+    LoadFileError err;
+
+    if (BookPushDir(request)) {
+	FilePopDir();
+	return LFE_ERROR_SETTING_BOOK_PATH;
+    }
+    f = VMOpen((char *) request->CTR_bookname,
+	       VMAF_FORCE_READ_ONLY | VMAF_FORCE_DENY_WRITE, VMO_OPEN, 0);
+    if (!f) {
+	FilePopDir();
+	return LFE_BOOK_NOT_FOUND;
+    }
+    err = LFE_ERROR_INVALID_BOOK;
+    if (VerifyHelpFile(f, HFT_BOOK))
+	goto closeFile;
+    map = VMGetMapBlock(f);
+    if (!map)
+	goto closeFile;
+    h = (BookFileHeader *) VMLock(f, map, &book->BK_mem);
+    if (h->BFH_protocolMajor != BOOK_FILE_PROTO_MAJOR) {
+	VMUnlock(book->BK_mem);
+	err = LFE_BOOK_PROTOCOL_ERROR;
+	goto closeFile;
+    }
+    book->BK_file = f;
+    book->BK_header = h;
+    FilePopDir();
+    return LFE_NO_ERROR;
+closeFile:
+    VMClose(f, TRUE);
+    FilePopDir();
+    return err;
+}
+
+void
+BookClose(OpenBook *book)
+{
+    VMUnlock(book->BK_mem);
+    VMClose(book->BK_file, TRUE);
+}
+
+/***********************************************************************
+ *		BookOpenContentFile
+ ***********************************************************************
+ * SYNOPSIS:	Can the request's content file be opened (in the
+ *		request's directory) and is it one?  TRUE if not.
+ ***********************************************************************/
+Boolean
+BookOpenContentFile(const ContentTextRequest *request)
+{
+    VMFileHandle f;
+    Boolean bad;
+
+    if (BookPushDir(request)) {
+	FilePopDir();
+	return TRUE;
+    }
+    f = VMOpen((char *) request->CTR_filename,
+	       VMAF_FORCE_READ_ONLY | VMAF_FORCE_DENY_WRITE, VMO_OPEN, 0);
+    if (!f) {
+	FilePopDir();
+	return TRUE;
+    }
+    bad = VerifyHelpFile(f, HFT_CONTENT);
+    VMClose(f, TRUE);
+    FilePopDir();
+    return bad;
+}
+
+/***********************************************************************
+ *		BookGetContentFile, BookGetFirstContentFile
+ ***********************************************************************
+ * SYNOPSIS:	The name of the book's file number index (the first one
+ *		the header names).  TRUE if the book has no list.
+ ***********************************************************************/
+Boolean
+BookGetContentFile(const OpenBook *book, word index, char *name)
+{
+    MemHandle mh;
+    char *list;
+
+    if (!book->BK_header->BFH_nameList)
+	return TRUE;
+    list = (char *) VMLock(book->BK_file, book->BK_header->BFH_nameList, &mh);
+    strcpy(name, list + index * sizeof(FileLongName));
+    VMUnlock(mh);
+    return FALSE;
+}
+
+Boolean
+BookGetFirstContentFile(const OpenBook *book, char *name)
+{
+    return BookGetContentFile(book, book->BK_header->BFH_firstFile, name);
+}
+
+/***********************************************************************
+ *		ReportFileError, ReportLoadFileError
+ ***********************************************************************
+ * SYNOPSIS:	The box of a message of ContentStrings with a file name
+ *		as its argument, trimmed of a trailing "\." of a path.
+ ***********************************************************************/
+static void
+TruncatePathName(char *p)
+{
+    word n = strlen(p);
+
+    if (n >= 2 && p[n - 2] == '\\' && p[n - 1] == '.')
+	p[n - 2] = 0;
+}
+
+static void
+ReportFileError(ChunkHandle string, const char *arg)
+{
+    MemHandle strings = OptrToHandle(@ErrorFileNotFound);
+    char buf[PATH_BUFFER_SIZE];
+    char *text;
+
+    strncpy(buf, arg, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = 0;
+    TruncatePathName(buf);
+    MemLock(strings);
+    text = LMemDerefHandles(strings, string);
+    UserStandardDialog(0, 0, 0, buf, text,
+		       (CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+		       (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET) |
+		       CDBF_SYSTEM_MODAL);
+    MemUnlock(strings);
+}
+
+void
+ReportLoadFileError(optr view, LoadFileError error,
+		    const ContentTextRequest *request)
+{
+    MemHandle strings = OptrToHandle(@ErrorFileNotFound);
+    const ContentErrorArrayEntry *a;
+    ChunkHandle string;
+    word offset;
+
+    (void) view;
+    if (error >= sizeof(ContentErrorArray) / sizeof(ContentErrorArrayEntry))
+	return;
+    MemLock(strings);
+    a = (const ContentErrorArrayEntry *)
+	LMemDerefHandles(strings, OptrToChunk(@ErrorArray));
+    string = a[error].CEAE_text;
+    offset = a[error].CEAE_offset;
+    MemUnlock(strings);
+    if (!string)
+	return;
+    ReportFileError(string, (const char *) request + offset);
+}
+
+/***********************************************************************
+ *		MBGetFirstFileForBook
+ ***********************************************************************
+ * SYNOPSIS:	The first page of the request's book: its context, its
+ *		file, its path (where the file is not in the book's own
+ *		directory, the book's directory under USERDATA) and its
+ *		features and tools.  The error, or LFE_NO_ERROR.
+ ***********************************************************************/
+static LoadFileError
+GetFirstFileForBook(ContentTextRequest *request)
+{
+    OpenBook book;
+    LoadFileError err = BookOpen(request, &book);
+
+    if (err)
+	return err;
+    strcpy(request->CTR_context, book.BK_header->BFH_firstPage);
+    if (BookGetFirstContentFile(&book, request->CTR_filename)) {
+	BookClose(&book);
+	return LFE_ERROR_BOOK_HAS_NO_FILES;
+    }
+    if (BookOpenContentFile(request)) {
+	strcpy(request->CTR_pathname, book.BK_header->BFH_path);
+	request->CTR_diskhandle = SP_USER_DATA;
+    }
+    request->CTR_featureFlags = book.BK_header->BFH_featureFlags;
+    request->CTR_toolFlags = book.BK_header->BFH_toolFlags;
+    BookClose(&book);
+    return LFE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		RemoveBookLow
+ ***********************************************************************
+ * SYNOPSIS:	The book's vardata go (the name up to the link), and the
+ *		controllers are told there is no book.
+ ***********************************************************************/
+static void
+RemoveBookLow(optr view)
+{
+    ObjVarDeleteDataRange(view, CONTENT_BOOKNAME, CONTENT_LINK, FALSE);
+    ContentSendNullNotification(view);
+}
+
+/* the text object does not draw while a book goes (and while it is free) */
+static void
+AddTextVardata(optr view)
+{
+    optr text;
+
+    if (@call view::MSG_CGV_GET_TEXT_OD(&text))
+	return;
+    @send,forceQueue,insertAtFront text::MSG_META_ADD_VAR_DATA(
+				TEMP_CONTENT_TEXT_NO_DRAW, 0, 0);
+}
+
+static void
+DeleteTextVardata(optr view)
+{
+    optr text;
+
+    if (@call view::MSG_CGV_GET_TEXT_OD(&text))
+	return;
+    (void) @call text::MSG_META_DELETE_VAR_DATA(TEMP_CONTENT_TEXT_NO_DRAW);
+}
+
+/* free the text's storage and its file, unless the application is just
+ * starting (then there is nothing) */
+static void
+FreeText(optr view)
+{
+    optr text;
+
+    if (@call (GeodeGetAppObject(0))::MSG_GEN_APPLICATION_GET_STATE() &
+	AS_ATTACHING)
+	return;
+    if (@call view::MSG_CGV_GET_TEXT_OD(&text))
+	return;
+    @send text::MSG_CT_FREE_STORAGE_AND_FILE(0, 0);
+}
+
+/***********************************************************************
+ *		MSG_CGV_LOAD_BOOK_LOW
+ ***********************************************************************
+ * SYNOPSIS:	Load the book of the request (its name, path and disk):
+ *		the vardata of the open book, its first page's file, the
+ *		features and tools, the notification of the new book, and
+ *		then its first content file.
+ * RETURN:	LFR_FAILED | the error, or LFE_NO_ERROR
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_LOAD_BOOK_LOW
+{
+    word err, r;
+    DiskHandle *disk;
+    optr app = GeodeGetAppObject(0);
+
+    @call app::MSG_GEN_APPLICATION_MARK_BUSY();
+    DeleteTextVardata(oself);
+    ObjVarDeleteDataRange(oself, CONTENT_FILENAME, CONTENT_LINK, FALSE);
+    ContentAddStringVardata(oself, CONTENT_BOOKNAME | VDF_SAVE_TO_STATE,
+			    request->CTR_bookname);
+    ContentAddStringVardata(oself, CONTENT_BOOK_PATHNAME | VDF_SAVE_TO_STATE,
+			    request->CTR_pathname);
+    disk = (DiskHandle *) ObjVarAddData(oself,
+				  CONTENT_BOOK_DISK_HANDLE | VDF_SAVE_TO_STATE,
+				  sizeof(DiskHandle));
+    *disk = request->CTR_diskhandle;
+    (void) pself;
+    err = GetFirstFileForBook(request);
+    if (!err) {
+	ContentGenViewInstance *cgv;
+
+	ContentAddStringVardata(oself, CONTENT_MAIN_FILE | VDF_SAVE_TO_STATE,
+				request->CTR_filename);
+	CGVCheckToDisableBegin(oself, request);
+	cgv = CGV(oself);
+	cgv->CGVI_bookFeatures = request->CTR_featureFlags;
+	cgv->CGVI_bookTools = request->CTR_toolFlags;
+	ContentSendBookNotification(oself, request);
+	request->CTR_flags &= ~CTRF_NO_BOOK_FILE;
+	request->CTR_flags |= CTRF_RESET_PATH;
+	r = @call oself::MSG_CGV_LOAD_CONTENT_FILE(request);
+	if (!(r & LFR_FAILED)) {
+	    @call app::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+	    return LFE_NO_ERROR;
+	}
+	/* (the asm kept no error: ax was LFE_NO_ERROR) */
+	err = LFE_NO_ERROR;
+	goto failed;
+    }
+    r = err;
+failed:
+    RemoveBookLow(oself);
+    AddTextVardata(oself);
+    FreeText(oself);
+    @call oself::MSG_VIS_MARK_INVALID(VOF_WINDOW_INVALID, VUM_NOW);
+    @call app::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+    return LFR_FAILED | err;
+}
+
+/***********************************************************************
+ *		MBGetBookName
+ ***********************************************************************
+ * SYNOPSIS:	The book the file selector has selected: its name, path
+ *		and disk into the request.  TRUE if no file is selected.
+ ***********************************************************************/
+static Boolean
+GetBookName(optr view, ContentTextRequest *request)
+{
+    optr sel = ConstructOptr(CGV(view)->CGVI_fileSelector,
+			     OptrToChunk(@BookFileSelector));
+    dword r = @call sel::MSG_GEN_FILE_SELECTOR_GET_SELECTION(
+						request->CTR_bookname);
+
+    if ((GFS_GET_ENTRY_FLAGS(r) & GFSEF_TYPE) != (GFSET_FILE << 14))
+	return TRUE;
+    if (!request->CTR_bookname[0])
+	return TRUE;
+    (void) @call sel::MSG_GEN_PATH_GET(request->CTR_pathname,
+				sizeof(request->CTR_pathname));
+    request->CTR_diskhandle = @call sel::MSG_GEN_PATH_GET_DISK_HANDLE();
+    return FALSE;
+}
+
+static void
+DismissSummons(optr view)
+{
+    optr sel = ConstructOptr(CGV(view)->CGVI_fileSelector,
+			     OptrToChunk(@BookFileSelector));
+
+    (void) @call sel::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+/***********************************************************************
+ *		MSG_CGV_LOAD_BOOK
+ ***********************************************************************
+ * SYNOPSIS:	Open the book that the file selector has selected.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_LOAD_BOOK
+{
+    ContentTextRequest request;
+    word r;
+
+    DismissSummons(oself);
+    memset(&request, 0, sizeof(request));
+    if (GetBookName(oself, &request))
+	return LFE_ERROR_NO_BOOK_SELECTED;
+    request.CTR_flags = CTRF_NEED_CONTEXT;
+    r = @call oself::MSG_CGV_LOAD_BOOK_LOW(&request);
+    if (!(r & LFR_FAILED))
+	return LFE_NO_ERROR;
+    ReportLoadFileError(oself, (LoadFileError) (r & ~LFR_FAILED), &request);
+    @call oself::MSG_CGV_INIT_FILE_SELECTOR();
+    return (LoadFileError) (r & ~LFR_FAILED);
+}
+
+/***********************************************************************
+ *		MSG_CGV_INIT_FILE_SELECTOR
+ ***********************************************************************
+ * SYNOPSIS:	Bring up the dialog with the book selector: it starts in
+ *		the default books folder, or the current one.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_INIT_FILE_SELECTOR
+{
+    MemHandle strings = OptrToHandle(@defaultPath);
+    MemHandle fs = pself->CGVI_fileSelector;
+    optr sel = ConstructOptr(fs, OptrToChunk(@BookFileSelector));
+    optr dlg = ConstructOptr(fs, OptrToChunk(@BookFileDialog));
+
+    MemLock(strings);
+    if (@call sel::MSG_GEN_PATH_SET(
+	    LMemDerefHandles(strings, OptrToChunk(@defaultPath)), SP_DOCUMENT))
+	(void) @call sel::MSG_GEN_PATH_SET(
+	    LMemDerefHandles(strings, OptrToChunk(@nullPath)), SP_DOCUMENT);
+    MemUnlock(strings);
+    @send dlg::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *		MSG_CGV_EVAL_FILE_SELECTOR_PRESS
+ ***********************************************************************
+ * SYNOPSIS:	The selector's action: Open and Delete are enabled if a
+ *		file is selected; a double click opens the book.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_EVAL_FILE_SELECTOR_PRESS
+{
+    MemHandle fs = pself->CGVI_fileSelector;
+    optr sel = ConstructOptr(fs, OptrToChunk(@BookFileSelector));
+    optr ok = ConstructOptr(fs, OptrToChunk(@BookFileSelectorOK));
+    optr del = ConstructOptr(fs, OptrToChunk(@BookFileSelectorDelete));
+    word flags = GFS_GET_ENTRY_FLAGS(
+		    @call sel::MSG_GEN_FILE_SELECTOR_GET_SELECTION(0));
+    Boolean enable = !(flags & GFSEF_NO_ENTRIES) &&
+		     !(flags & GFSEF_TYPE);
+
+    if (enable) {
+	@send ok::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send del::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@send ok::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@send del::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+    if (flags & GFSEF_OPEN)
+	(void) @call oself::MSG_CGV_LOAD_BOOK();
+}
+
+/***********************************************************************
+ *		IsBookReadOnly
+ ***********************************************************************
+ * SYNOPSIS:	TRUE if the book cannot be deleted: its file is read only,
+ *		or its disk is not writable.
+ ***********************************************************************/
+static Boolean
+IsBookReadOnly(const ContentTextRequest *request)
+{
+    byte attr = 0;
+    Boolean ro;
+
+    FilePushDir();
+    if (!FileSetCurrentPath(request->CTR_diskhandle, request->CTR_pathname)) {
+	FilePopDir();
+	return FALSE;
+    }
+    if (FileGetPathExtAttributes(request->CTR_bookname, FEA_FILE_ATTR, &attr,
+				 sizeof(attr))) {
+	FilePopDir();
+	return FALSE;
+    }
+    ro = (attr & FA_RDONLY) || !DiskCheckWritable(request->CTR_diskhandle);
+    FilePopDir();
+    return ro;
+}
+
+/***********************************************************************
+ *		BookDelete
+ ***********************************************************************
+ * SYNOPSIS:	Delete the book: each of its content files (in its
+ *		folder under USERDATA), the book file, and the folder if
+ *		nothing else is in it.
+ ***********************************************************************/
+static void
+DeleteSingleFile(const char *name)
+{
+    if (FileDelete((char *) name))
+	ReportFileError(OptrToChunk(@ErrorDeletingBookString), name);
+}
+
+static void
+BookDelete(optr view, ContentTextRequest *request)
+{
+    OpenBook book;
+    LoadFileError err = BookOpen(request, &book);
+    char folder[PATH_BUFFER_SIZE];
+    ChunkHandle failed = 0;
+
+    if (err) {
+	ReportLoadFileError(view, err, request);
+    } else {
+	word i, count = book.BK_header->BFH_count;
+
+	strcpy(folder, book.BK_header->BFH_path);
+	FilePushDir();
+	FileSetCurrentPath(SP_USER_DATA, folder);
+	for (i = 0; i < count; i++) {
+	    char name[FILE_LONGNAME_BUFFER_SIZE];
+
+	    if (!BookGetContentFile(&book, i, name))
+		DeleteSingleFile(name);
+	}
+	FilePopDir();
+	BookClose(&book);
+	FilePushDir();
+	if (!FileSetCurrentPath(request->CTR_diskhandle, request->CTR_pathname)) {
+	    ReportFileError(OptrToChunk(@ErrorDeletingBookString),
+			    request->CTR_pathname);
+	    FilePopDir();
+	} else {
+	    DeleteSingleFile(request->CTR_bookname);
+	    FilePopDir();
+	    if (folder[0]) {
+		FilePushDir();
+		FileSetStandardPath(SP_USER_DATA);
+		TruncatePathName(folder);
+		if (FileDeleteDir(folder) &&
+		    ThreadGetError() != ERROR_DIRECTORY_NOT_EMPTY)
+		    failed = OptrToChunk(@ErrorDeletingBookFolderString);
+		if (failed)
+		    ReportFileError(failed, folder);
+		FilePopDir();
+	    }
+	}
+    }
+    if (ObjVarFindData(view, TEMP_DELETING_CURRENT_BOOK))
+	RemoveBookLow(view);
+}
+
+/***********************************************************************
+ *		MSG_CGV_DELETE_BOOK
+ ***********************************************************************
+ * SYNOPSIS:	Delete the selected book, after asking: if it is the one
+ *		that is open, it is closed first (its file is: the text
+ *		frees it and sends this message again).
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_DELETE_BOOK
+{
+    ContentTextRequest request;
+    char *open;
+
+    (void) pself;
+    memset(&request, 0, sizeof(request));
+    if (GetBookName(oself, &request))
+	return;
+    if (IsBookReadOnly(&request)) {
+	ReportFileError(OptrToChunk(@ErrorDeletingBookInROM),
+			request.CTR_bookname);
+	return;
+    }
+    if (!ObjVarFindData(oself, TEMP_DELETING_CURRENT_BOOK)) {
+	if (MUQueryUser(OptrToChunk(@ConfirmDeleteBookString),
+			request.CTR_bookname, 0) != IC_YES)
+	    return;
+	open = (char *) ObjVarFindData(oself, CONTENT_BOOKNAME);
+	if (open && !strcmp(open, request.CTR_bookname)) {
+	    AddTextVardata(oself);
+	    MFSetFileCloseOld(oself, 0, TRUE);
+	    ObjVarAddData(oself, TEMP_DELETING_CURRENT_BOOK, 0);
+	    return;
+	}
+    }
+    BookDelete(oself, &request);
+    @call oself::MSG_CGV_INIT_FILE_SELECTOR();
+}

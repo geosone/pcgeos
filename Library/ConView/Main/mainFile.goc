@@ -1,0 +1,278 @@
+/***********************************************************************
+ * mainFile.goc -- after mainFile.asm: loading a content file (a VM file
+ * of the pages of a book): the book's directory, opening and verifying
+ * the file, the file the view has open, whether the book's main page
+ * ("TOC") is there.  The errors the asm kept as the chunk of their
+ * message in di are the ChunkHandle of ContentStrings here.
+ ***********************************************************************/
+@include "conviewInt.goh"
+@include "mainUI.goh"
+
+#define CGV(v)	((ContentGenViewInstance *) ObjDerefGen(v))
+
+/***********************************************************************
+ *		MSG_CGV_LOAD_CONTENT_FILE
+ ***********************************************************************
+ * SYNOPSIS:	Load the content file of the request: with no book file,
+ *		the book's data are those of the file alone (no title).
+ *		The path of the view is set, then the text displays the
+ *		file (MSG_CGV_DISPLAY_TEXT).
+ * RETURN:	LFR_FAILED with the error if it could not be loaded.
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_LOAD_CONTENT_FILE
+{
+    (void) pself;
+    if (request->CTR_flags & CTRF_NO_BOOK_FILE) {
+	ContentGenViewInstance *cgv;
+	BookFeatureFlags f, t;
+
+	ObjVarDeleteDataRange(oself, CONTENT_BOOKNAME, CONTENT_COVER_PAGE,
+			      FALSE);
+	ContentAddStringVardata(oself, CONTENT_MAIN_FILE | VDF_SAVE_TO_STATE,
+				request->CTR_filename);
+	CGVCheckToDisableBegin(oself, request);
+	cgv = CGV(oself);
+	f = request->CTR_featureFlags & ~BFF_BOOK_TITLE;
+	t = request->CTR_toolFlags & ~BFF_BOOK_TITLE;
+	cgv->CGVI_bookFeatures = f;
+	cgv->CGVI_bookTools = t;
+	ContentSendBookNotification(oself, request);
+    }
+    if (@call oself::MSG_GEN_PATH_SET(request->CTR_pathname,
+				      request->CTR_diskhandle)) {
+	ReportLoadFileError(oself, LFE_ERROR_SETTING_PATH, request);
+	return LFR_FAILED | LFE_ERROR_SETTING_PATH;
+    }
+    if (@call oself::MSG_CGV_DISPLAY_TEXT(request))
+	return LFR_FAILED | LFE_ERROR_DISPLAYING_FILE;
+    return LFE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		CGVCheckToDisableBegin
+ ***********************************************************************
+ * SYNOPSIS:	A book has a main page if the file with the first page
+ *		has a context named TOC: if it has not, the main page
+ *		feature and tool are taken from the request.
+ ***********************************************************************/
+void
+CGVCheckToDisableBegin(optr view, ContentTextRequest *request)
+{
+    VMFileHandle file;
+    ChunkHandle err;
+    ContentFileMapBlock *map;
+    word names;
+    MemHandle mh;
+    optr array;
+    ContentFileNameData data;
+    word elt;
+    MemHandle strings = OptrToHandle(@tocString);
+    char *toc;
+
+    if (!((request->CTR_featureFlags | request->CTR_toolFlags) &
+	  BFF_MAIN_PAGE))
+	return;
+    if (@call view::MSG_GEN_PATH_SET(request->CTR_pathname,
+				     request->CTR_diskhandle))
+	return;
+    if (MFOpenFile(view, request, &file, &err))
+	return;
+    map = (ContentFileMapBlock *) DBLockMap(file);
+    names = map->CFMB_names;
+    DBUnlock(map);
+    (void) VMLock(file, names, &mh);
+    array = ConstructOptr(mh, VM_ELEMENT_ARRAY_CHUNK);
+    MemLock(strings);
+    toc = LMemDerefHandles(strings, OptrToChunk(@tocString));
+    elt = NameArrayFind(array, toc, 0, &data);
+    MemUnlock(strings);
+    VMUnlock(mh);
+    VMClose(file, FALSE);
+    if (elt == CA_NULL_ELEMENT || data.CFND_text.VTND_type != VTNT_CONTEXT ||
+	data.CFND_text.VTND_file != (word) VIS_TEXT_CURRENT_FILE_TOKEN ||
+	!DBItemFromGroupAndItem(data.CFND_text.VTND_helpText)) {
+	request->CTR_featureFlags &= ~BFF_MAIN_PAGE;
+	request->CTR_toolFlags &= ~BFF_MAIN_PAGE;
+    }
+}
+
+/***********************************************************************
+ *		MFChangeToBookDirectory
+ ***********************************************************************
+ * SYNOPSIS:	The view's own path (set by MSG_GEN_PATH_SET), else the
+ *		help files' directory.
+ ***********************************************************************/
+static void
+ChangeToBookDirectory(optr view)
+{
+    if (!ObjVarFindData(view, ATTR_GEN_PATH_DATA) ||
+	GenPathSetCurrentPathFromObjectPath(view, ATTR_GEN_PATH_DATA,
+					    TEMP_GEN_PATH_SAVED_DISK_HANDLE))
+	FileSetStandardPath(SP_HELP_FILES);
+}
+
+/***********************************************************************
+ *		MFOpenFile
+ ***********************************************************************
+ * SYNOPSIS:	Open (read only, deny write) and verify the request's
+ *		content file in the book's directory; the file and, if
+ *		it fails (TRUE), the chunk of the message in ContentStrings.
+ ***********************************************************************/
+Boolean
+MFOpenFile(optr view, ContentTextRequest *request, VMFileHandle *file,
+	   ChunkHandle *error)
+{
+    VMFileHandle f;
+    ContentFileMapBlock *map;
+    word major;
+
+    FilePushDir();
+    ChangeToBookDirectory(view);
+    f = VMOpen(request->CTR_filename,
+	       VMAF_FORCE_READ_ONLY | VMAF_FORCE_DENY_WRITE, VMO_OPEN, 0);
+    if (!f) {
+	*error = OptrToChunk(@ErrorFileNotFound);
+	FilePopDir();
+	return TRUE;
+    }
+    if (VerifyHelpFile(f, HFT_CONTENT)) {
+	*error = OptrToChunk(@ErrorInvalidContentFile);
+	goto fail;
+    }
+    if (!DBGetMap(f)) {
+	*error = OptrToChunk(@ErrorInvalidContentFile);
+	goto fail;
+    }
+    map = (ContentFileMapBlock *) DBLockMap(f);
+    major = map->CFMB_protocolMajor;
+    DBUnlock(map);
+    if (major != CONTENT_FILE_PROTO_MAJOR) {
+	*error = OptrToChunk(@ErrorBadProtocol);
+	goto fail;
+    }
+    FilePopDir();
+    *file = f;
+    return FALSE;
+fail:
+    VMClose(f, FALSE);
+    FilePopDir();
+    return TRUE;
+}
+
+/***********************************************************************
+ *		VerifyHelpFile
+ ***********************************************************************
+ * SYNOPSIS:	The file's token and creator are those of its type: a
+ *		content file, a book (or the "fscr" of a book), a help
+ *		file.  TRUE if not (or no attributes).
+ ***********************************************************************/
+typedef struct {
+    GeodeToken	TS_token;
+    GeodeToken	TS_creator;
+} TokenStruct;
+
+#define TOK(a, b, c, d)	{ { a, b, c, d }, MANUFACTURER_ID_GEOWORKS }
+
+static const TokenStruct tokenTable[] = {
+    { TOK('c', 'n', 't', 'f'), TOK('c', 'n', 't', 'f') },	/* content */
+    { TOK('c', 'n', 't', 'b'), TOK('c', 'n', 't', 'v') },	/* book */
+    { TOK('h', 'l', 'p', 'f'), TOK('h', 'l', 'p', 'v') },	/* help */
+    { TOK('f', 's', 'c', 'r'), TOK('c', 'n', 't', 'v') }	/* book too */
+};
+
+static Boolean
+SameToken(const GeodeToken *a, const GeodeToken *b)
+{
+    return !memcmp(a->GT_chars, b->GT_chars, sizeof(a->GT_chars)) &&
+	   a->GT_manufID == b->GT_manufID;
+}
+
+Boolean
+VerifyHelpFile(FileHandle file, HelpFileType type)
+{
+    GeodeToken token, creator;
+    const TokenStruct *match = &tokenTable[type];
+
+    if (FileGetHandleExtAttributes(file, FEA_TOKEN, &token, sizeof(token)))
+	return TRUE;
+    if (!SameToken(&token, &match->TS_token)) {
+	if (type != HFT_BOOK)
+	    return TRUE;
+	match = &tokenTable[type + 2];
+	if (!SameToken(&token, &match->TS_token))
+	    return TRUE;
+    }
+    if (FileGetHandleExtAttributes(file, FEA_CREATOR, &creator,
+				   sizeof(creator)))
+	return TRUE;
+    return !SameToken(&creator, &match->TS_creator);
+}
+
+/***********************************************************************
+ *		MFSetFileCloseOld
+ ***********************************************************************
+ * SYNOPSIS:	The view has this file open from now on; the old one is
+ *		closed by the text, which frees its storage first
+ *		(MSG_CT_FREE_STORAGE_AND_FILE: MSG_CGV_DELETE_BOOK is
+ *		sent to the view when that is done if deleteBookAfter).
+ *		If there was no file, that message goes to the view at
+ *		once.
+ ***********************************************************************/
+void
+MFSetFileCloseOld(optr view, VMFileHandle newFile, Boolean deleteBookAfter)
+{
+    ContentGenViewInstance *cgv = CGV(view);
+    VMFileHandle old = cgv->CGVI_curFile;
+
+    cgv->CGVI_curFile = newFile;
+    if (old) {
+	optr text = ContentGetText(view, 0);
+
+	if (text)
+	    @send text::MSG_CT_FREE_STORAGE_AND_FILE(old,
+			deleteBookAfter ? (word) MSG_CGV_DELETE_BOOK : 0);
+	return;
+    }
+    if (deleteBookAfter)
+	{
+	    optr v = MUCallView(view);
+
+	    @call v::MSG_CGV_DELETE_BOOK();
+	}
+}
+
+/***********************************************************************
+ *		MFGetFile
+ ***********************************************************************
+ * SYNOPSIS:	The file of the view (or of the search): 0 if none.
+ ***********************************************************************/
+VMFileHandle
+MFGetFile(optr view, word flags)
+{
+    if (flags & CTRF_SEARCH_TEXT) {
+	ContentSearchData *s = (ContentSearchData *)
+	    ObjVarFindData(view, CONTENT_SEARCH_DATA);
+
+	return s ? s->CSD_curFile : 0;
+    }
+    return CGV(view)->CGVI_curFile;
+}
+
+/***********************************************************************
+ *		SameFile
+ ***********************************************************************
+ * SYNOPSIS:	TRUE if the request is for the file that is open (no
+ *		new path, and the same name as CONTENT_FILENAME).
+ ***********************************************************************/
+Boolean
+SameFile(optr view, const ContentTextRequest *request)
+{
+    char *name;
+
+    if (request->CTR_flags & CTRF_RESET_PATH)
+	return FALSE;
+    if (!MFGetFile(view, request->CTR_flags))
+	return FALSE;
+    name = (char *) ObjVarFindData(view, CONTENT_FILENAME);
+    return name && !strcmp(name, request->CTR_filename);
+}

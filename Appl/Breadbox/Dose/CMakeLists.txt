@@ -1,8 +1,4 @@
-# Insulin Calc (dose.app).  NOT BUILT (not in Appl/Breadbox/CMakeLists.txt):
-# it imports the library gadgets (TimeInputClass, DateInput ... of
-# objects/gadgets.goh), whose 14,600 lines of asm and .ui files
-# (Library/Gadgets) are not ported yet.  When gadgets is, this is
-#   geos_bb_app(dose GOC ui.goc carbs.goc Export.goc favs.goc functs.goc
-#               graph.goc process.goc strings.goc)
-# (with <objects/...> found: BreadboxApps.cmake links lc/objects to
-# CInclude/Objects).
+# Insulin Calc (dose.app), a C application on the library gadgets (TimeInputClass
+# objects of objects/gadgets.goh): built as it is for 32 bits (see
+# Appl/Breadbox/CMakeLists.txt).
+geos_c_game(dose TREE "WORLD")

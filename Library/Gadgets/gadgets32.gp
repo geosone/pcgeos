@@ -31,6 +31,7 @@ export TimeInputClass
 export DateInputClass
 export DateSelectorClass
 export TimerClass
+export BatteryIndicatorClass
 
 # the shared routines of uiCommon.goc that the test (gadgtest) calls; the
 # asm ones are "global" within the geode only

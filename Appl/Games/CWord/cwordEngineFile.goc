@@ -1,0 +1,382 @@
+/***********************************************************************
+ * cwordEngineFile.goc -- after cwordEngineFile.asm: the engine made
+ * from the source document of a puzzle, and the user's cell data.
+ *
+ * The source (after the header, which FileParseHeader reads): the line
+ * with the number of solution bytes, the solution letters row by row (an
+ * 'A'..'Z', '.' a hole, ' ' a cell that is not there; line ends do not
+ * count as cells), then for across and for down a line with the number
+ * of clue bytes and the clues, each "1,<number>,<length>,<text>" ended
+ * by CR LF.  Port32/ABI.md 13dj.
+ ***********************************************************************/
+@include "cwordInt.goh"
+#include <string.h>
+
+/***********************************************************************
+ *		EngineCreateEngineToken
+ ***********************************************************************
+ * SYNOPSIS:	An engine for a puzzle of rows x columns; TRUE (and the
+ *		error) if it cannot be made.
+ ***********************************************************************/
+Boolean
+EngineCreateEngineToken(byte rows, byte columns, EngineToken *token)
+{
+    EngineToken t = MemAlloc(sizeof(EngineBlock), HF_SWAPABLE, HAF_ZERO_INIT);
+    EngineBlock *e;
+
+    if (!t) {
+	*token = 0;
+	return CwordHandleError(MEM_ERR);
+    }
+    e = (EngineBlock *) MemLock(t);
+    e->E_rows = rows;
+    e->E_columns = columns;
+    MemUnlock(t);
+    *token = t;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		EngineSetSolutionLetters
+ ***********************************************************************
+ * SYNOPSIS:	The cells from the count bytes of the source at buf[*offset]
+ *		(upcased; line ends skipped); *offset is left after them.
+ ***********************************************************************/
+Boolean
+EngineSetSolutionLetters(EngineToken t, const byte *buf, word *offset,
+			 word count)
+{
+    EngineBlock *b = (EngineBlock *) MemLock(t);
+    CellData *cells;
+    word i, at = *offset, n = 0;
+    word err = 0;
+
+    if (b->E_cellsBlock)
+	MemFree(b->E_cellsBlock);
+    b->E_cellCount = 0;
+    b->E_cellsBlock = MemAlloc((count ? count : 1) * sizeof(CellData),
+			       HF_SWAPABLE, HAF_ZERO_INIT | HAF_LOCK);
+    if (!b->E_cellsBlock) {
+	MemUnlock(t);
+	return CwordHandleError(MEM_ERR);
+    }
+    cells = (CellData *) MemDeref(b->E_cellsBlock);
+    for (i = 0; i < count && !err; i++, at++) {
+	byte c = buf[at];
+	CellData *cell;
+
+	if (c >= 'a' && c <= 'z')
+	    c -= 'a' - 'A';
+	if (EngineIsEndOfLine(c))
+	    continue;
+	if (!EngineIsValidSolutionChar(c)) {
+	    err = SOURCE_ERR;
+	    break;
+	}
+	cell = &cells[n++];
+	if (c == ENGINE_HOLE)
+	    cell->CD_flags = CF_HOLE;
+	else if (c == ENGINE_NON_EXIST)
+	    cell->CD_flags = CF_NON_EXISTENT;
+	else {
+	    cell->CD_solutionLetter = c;
+	    cell->CD_flags = CF_EMPTY;
+	}
+	cell->CD_userLetter = ' ';
+    }
+    b->E_cellCount = n;
+    MemUnlock(b->E_cellsBlock);
+    MemUnlock(t);
+    if (err)
+	return CwordHandleError(err);
+    *offset = at;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		EngineNotificationCluesToFollow
+ ***********************************************************************
+ * SYNOPSIS:	The numbers of the cells: every cell gets the number
+ *		counted so far, and a cell that starts a word (not a hole
+ *		itself, in the first row or column or with a hole above
+ *		or to the left) is numbered and counts one.
+ ***********************************************************************/
+Boolean
+EngineNotificationCluesToFollow(EngineToken t)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    word i, cols = e->E_columns;
+    byte number = 1;
+
+    for (i = 0; i < e->E_cellCount; i++) {
+	CellData *c = &e->E_cells[i];
+
+	c->CD_number = number;
+	if (c->CD_flags & (CF_HOLE | CF_NON_EXISTENT))
+	    continue;
+	if (i < cols || i % cols == 0 ||
+	    (e->E_cells[i - cols].CD_flags & CF_HOLE) ||
+	    (e->E_cells[i - 1].CD_flags & CF_HOLE)) {
+	    number++;
+	    c->CD_flags |= CF_NUMBER;
+	}
+    }
+    EngUnlock(e, t);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		ConnectClueToCorrespCell
+ ***********************************************************************
+ * SYNOPSIS:	The numbered cell with the clue's number gets the clue's
+ *		token; the cell's token.  TRUE if the grid has no such cell
+ *		(the asm searched binary and did not end then).
+ ***********************************************************************/
+static Boolean
+ConnectClueToCorrespCell(Engine *e, word dir, byte number, ClueToken clue,
+			 CellToken *cell)
+{
+    word i;
+
+    for (i = 0; i < e->E_cellCount; i++)
+	if ((e->E_cells[i].CD_flags & CF_NUMBER) &&
+	    e->E_cells[i].CD_number == number)
+	    break;
+    if (i == e->E_cellCount)
+	return TRUE;
+    if (dir == ACROSS)
+	e->E_cells[i].CD_acrossClueToken = clue;
+    else
+	e->E_cells[i].CD_downClueToken = clue;
+    *cell = i;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		EngineSetCluesPassDirection
+ ***********************************************************************
+ * SYNOPSIS:	The clues of one direction from the count bytes at
+ *		buf[*offset]: for each its header (number, first cell) and
+ *		its text; *offset is left at the end of the clue bytes.
+ *		TRUE (and the error) for a bad source.
+ ***********************************************************************/
+static Boolean
+SetClues(EngineToken t, word dir, const byte *buf, word *offset, word count)
+{
+    EngineBlock *b = (EngineBlock *) MemLock(t);
+    word d = dir == ACROSS ? 0 : 1;
+    CellData *cells = 0;
+    ClueHeader *heads;
+    byte *text;
+    word at = *offset, end = *offset + count;
+    word type, number, size, n = 0, used = 0;
+    word err = SOURCE_ERR;
+    word maxClues = count / 8 + 1;
+    Engine view;
+
+    /* one block of headers and one of texts, as large as the clues can be */
+    if (b->E_clueBlock[d])
+	MemFree(b->E_clueBlock[d]);
+    if (b->E_textBlock[d])
+	MemFree(b->E_textBlock[d]);
+    b->E_clueCount[d] = 0;
+    b->E_clueBlock[d] = MemAlloc(maxClues * sizeof(ClueHeader), HF_SWAPABLE,
+				 HAF_ZERO_INIT | HAF_LOCK);
+    b->E_textBlock[d] = MemAlloc(count ? count : 1, HF_SWAPABLE,
+				 HAF_ZERO_INIT | HAF_LOCK);
+    if (!b->E_clueBlock[d] || !b->E_textBlock[d]) {
+	if (b->E_clueBlock[d]) {
+	    MemFree(b->E_clueBlock[d]);
+	    b->E_clueBlock[d] = 0;
+	}
+	if (b->E_textBlock[d]) {
+	    MemFree(b->E_textBlock[d]);
+	    b->E_textBlock[d] = 0;
+	}
+	MemUnlock(t);
+	return CwordHandleError(MEM_ERR);
+    }
+    heads = (ClueHeader *) MemDeref(b->E_clueBlock[d]);
+    text = (byte *) MemDeref(b->E_textBlock[d]);
+    cells = (CellData *) MemLock(b->E_cellsBlock);
+    view.E_cells = cells;
+    view.E_cellCount = b->E_cellCount;
+
+    while (at < end) {
+	ClueHeader *h = &heads[n];
+	CellToken cell;
+
+	if (n == maxClues ||
+	    StringAsciiConvertToInteger(buf, &at, ',', &type) ||
+	    type != CTF_TEXT ||
+	    StringAsciiConvertToInteger(buf, &at, ',', &number) ||
+	    ConnectClueToCorrespCell(&view, dir, (byte) number, n, &cell) ||
+	    StringAsciiConvertToInteger(buf, &at, ',', &size))
+	    goto done;
+	h->CH_clueNumber = (byte) number;
+	h->CH_cellToken = cell;
+	if (at + size > end || used + size > count)
+	    goto done;
+	memcpy(text + used, buf + at, size);
+	h->CH_textOffset = used;
+	h->CH_textSize = size;
+	used += size;
+	n++;
+	/* on to the line end, and past it (the line feed too) */
+	at += size;
+	while (at < end && buf[at] != 0x0d)
+	    at++;
+	at += 2;
+    }
+    b->E_clueCount[d] = n;
+    *offset = end;
+    err = 0;
+done:
+    MemUnlock(b->E_cellsBlock);
+    MemUnlock(b->E_clueBlock[d]);
+    MemUnlock(b->E_textBlock[d]);
+    MemUnlock(t);
+    return err ? CwordHandleError(err) : FALSE;
+}
+
+Boolean
+EngineSetAcrossClues(EngineToken t, const byte *buf, word *offset, word count)
+{
+    return SetClues(t, ACROSS, buf, offset, count);
+}
+
+Boolean
+EngineSetDownClues(EngineToken t, const byte *buf, word *offset, word count)
+{
+    return SetClues(t, DOWN, buf, offset, count);
+}
+
+/***********************************************************************
+ *		EngineNotificationCluesDone
+ ***********************************************************************
+ * SYNOPSIS:	The clue of a word's first cell is the clue of all its
+ *		cells: across, a cell that is not a hole takes the token of
+ *		its left neighbour unless it is in the first column or
+ *		that is a hole (then its own token goes on); down the
+ *		same with the cell above.
+ ***********************************************************************/
+Boolean
+EngineNotificationCluesDone(EngineToken t)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    word i, cols = e->E_columns, rows = e->E_rows, c, r;
+    word token = 0;
+
+    for (i = 0; i < e->E_cellCount; i++) {
+	CellData *cell = &e->E_cells[i];
+
+	if (cell->CD_flags & CF_HOLE)
+	    continue;
+	if (i % cols == 0 || (e->E_cells[i - 1].CD_flags & CF_HOLE))
+	    token = cell->CD_acrossClueToken;
+	else
+	    cell->CD_acrossClueToken = token;
+    }
+    token = 0;
+    for (c = 0; c < cols; c++) {
+	for (r = 0; r < rows; r++) {
+	    CellData *cell;
+
+	    i = r * cols + c;
+	    if (i >= e->E_cellCount)
+		break;
+	    cell = &e->E_cells[i];
+	    if (cell->CD_flags & CF_HOLE)
+		continue;
+	    if (i < cols || (e->E_cells[i - cols].CD_flags & CF_HOLE))
+		token = cell->CD_downClueToken;
+	    else
+		cell->CD_downClueToken = token;
+	}
+    }
+    EngUnlock(e, t);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		The user's cell data: the letter and the flags of each cell
+ *		(two bytes) in the document
+ ***********************************************************************/
+void
+EngineWriteCellData(EngineToken t, byte *buf)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    word i;
+
+    for (i = 0; i < e->E_cellCount; i++) {
+	*buf++ = e->E_cells[i].CD_userLetter;
+	*buf++ = e->E_cells[i].CD_flags;
+    }
+    EngUnlock(e, t);
+}
+
+void
+EngineReadCellData(EngineToken t, const byte *buf)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    word i;
+
+    for (i = 0; i < e->E_cellCount; i++) {
+	e->E_cells[i].CD_userLetter = *buf++;
+	e->E_cells[i].CD_flags = *buf++;
+    }
+    EngUnlock(e, t);
+}
+
+/***********************************************************************
+ *		Searches
+ ***********************************************************************/
+CellToken
+EngineGetFirstExistentNonHoleCell(EngineToken t)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    word i;
+
+    for (i = 0; i < e->E_cellCount; i++)
+	if (!(e->E_cells[i].CD_flags & (CF_HOLE | CF_NON_EXISTENT)))
+	    break;
+    EngUnlock(e, t);
+    return i;
+}
+
+CellToken
+EngineMapCellNumberToCellToken(EngineToken t, byte number)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    word i;
+
+    for (i = 0; i < e->E_cellCount; i++)
+	if ((e->E_cells[i].CD_flags & CF_NUMBER) &&
+	    e->E_cells[i].CD_number == number)
+	    break;
+    EngUnlock(e, t);
+    return i;
+}
+
+ClueToken
+EngineMapClueNumberToClueToken(EngineToken t, word dir, byte number)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    word d = dir == ACROSS ? 0 : 1, i;
+
+    for (i = 0; i < e->E_b->E_clueCount[d]; i++)
+	if (e->E_clues[d][i].CH_clueNumber == number)
+	    break;
+    EngUnlock(e, t);
+    return i < e->E_b->E_clueCount[d] ? i : ENGINE_NO_CLUE;
+}
+
+byte
+EngineMapClueTokenToClueNumber(EngineToken t, word dir, ClueToken clue)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    byte n = e->E_clues[dir == ACROSS ? 0 : 1][clue].CH_clueNumber;
+
+    EngUnlock(e, t);
+    return n;
+}

@@ -14068,18 +14068,17 @@ has the entry numbers of `resolver.gp` (`ResolverGetHostByName` and
   itself when idle, default 3 hours as the asm).  The key does not exist in
   the original; the test needs a short delay.  DNS servers come from the
   `[resolver]` category and the DHCP lists (`ResolverAddDhcpDnsServers`).
-- **Open (not understood)**: `ResolverExit` (`LCT_DETACH`) cannot wait until
-  the two threads have ended: while `GeodeFreeLibrary` holds the geode lock
-  neither thread runs on.  If a client or a thread is still running when the
-  library is freed, freeing the library hangs.  The test makes the threads end
-  first through the detach timer.
+- **`ResolverExit`** (`LCT_DETACH`) waits for the two threads to end.  This
+  needed a kernel change (13dp): `GeodeFreeLow` no longer holds the geode
+  lock while the library's exit runs, because a thread's end takes it.
 - **Test**: `library.resolver` (`Port32/Tests/Library/test_resolver.c`, test
   driver `Port32/Tests/Geode/dnsdrv.c`: a datagram driver with an openable
   medium, as the loopback driver refuses `DR_SOCKET_MEDIUM_CONNECT_REQUEST`
   like the asm; a fake DNS server thread on port 53, DNS servers from the DHCP
   list): query and answer, cache hit, CNAME with an address in the answer,
   `nx` gives `RE_HOST_NOT_AVAILABLE`, no server gives `RE_TEMPORARY`, clear
-  the cache, end the library and start it again with the cache from the file.
+  the cache, end the library right away (no detach timer) and start it again
+  with the cache from the file.
   Green on amd64 and djgpp; not built or run on i686, arm64 and armhf (no
   geode targets there).
 
@@ -14417,3 +14416,588 @@ man, squares as the file), then the internal level 2 is back.
 Not done in Sokoban: the level editor (`sokobanEditor.asm`, 1519 lines:
 `SokobanSaveUserLevel`, `FillGrass`, `ValidateCounts` of
 `sokobanLevels.asm` belong to it).  CWord and conview are not started.
+
+### 13dk+. BatteryIndicatorClass (`Library/Gadgets/UI/uiBatteryIndicator.goc`)
+
+Ported with the others. The power driver is found with
+`GeodeGetDefaultDriver(GDDT_POWER_MANAGEMENT)` at each query (the asm kept
+the strategy in the library entry) and asked with
+`DriverCall(DR_POWER_GET_STATUS, PGST_BATTERY_CHARGE_PERCENT)`; no driver or an
+error is an empty battery. The moniker is a gstring made with
+`CreateGStringForVisualMoniker`/`CreateVisMonikerFromGString` (which ends the
+gstring itself). Moniker size: vertical/horizontal as in the asm; the vertical
+height includes the letter below the battery (the asm passed a register the
+letter drawing may have clobbered). The long form draws the three boxes from
+x/y 0 (the asm's start registers are not recoverable from the listing).
+Test: `app.gadgtest` steps 10-11 (life in range after open, `SET_LIFE`, a
+gstring moniker with a width).
+
+## 13dl. A library or driver is not unloaded under its own thread (`Library/Kernel/Geodes/geodesLoad.c`)
+
+`GeodeFreeLow` of a geode that is not a process, with threads (`GC_threadCount`),
+called by a thread that belongs to that geode, does not unload it: it sets
+`GC_freePending` (`GeodeCore`, kernelC.h) and returns.  `GeodeRemoveThread`
+frees the geode when its last thread ends, in kernel code.  Without it the
+thread returned into the code it had just unloaded: the socket library's
+`RemoveDomainThread` closes the driver of an idle domain
+(`CloseDomainDriver` -> `GeodeFreeDriver`); when that was the last reference
+of the TCP/IP driver (the address controller's, `SACI_geode`), the unload
+cascaded to `socket.geo`, the library the thread runs in, and the return
+crashed.  The asm did not have the problem (a thread ended by `ThreadDestroy`,
+which does not return).  Test: `app.ipactest` (the controller is freed with the
+application, the driver goes after it, on all five configurations).
+
+## 13di. Sokoban, stage 5: the level editor (`Appl/Games/Sokoban/sokobanEditor.goc`)
+
+`LEVEL_EDITOR=1`.  `sokobanEditor.goc` (after `sokobanEditor.asm`) and the
+rest of `sokobanLevels.goc` (`SokobanFindEmptyLevel`, `ValidateCounts`,
+`FillGrass`, `SokobanMapToAscii`, `SaveUserLevel`) are ported.
+
+- **Classes.**  `EditContentClass` (`VisContentClass`, `ECI_dirty`, the
+  messages of `sokoban.def`) is in `sokobanInt.goh`, exported and listed in
+  `sokobanManager.goc` like the others; `sokoban32.gp` has the resources
+  `EditorInterface` and `SokobanStrings` (`sokobanStrings.ui` is only
+  included with `LEVEL_EDITOR`; the errors of `sokobanLevels.goc` are C
+  strings with the `\001` argument).  The dirty flag is a BooleanByte: TRUE
+  is 0xff, tests compare with `!= 0`.
+- **Tool buttons.**  The 16-bit monikers use `GSDrawBitmapOptr` on chunks
+  of the `Bitmaps` resource, which the port does not have (its bitmaps are C
+  data).  `Port32/tools/sokotools.awk` makes `Art/mkrSokobanTools.ui` from
+  the C data of `sokobanBitmaps.goc`: the same bitmaps inline in the
+  monikers (`GSDrawBitmap` with `Start/End` labels).  `sokobanEditor.ui`
+  includes it under `SOKOBAN_PORT32` (in `sokoFeatures`) and keeps the
+  16-bit macros otherwise.
+- **The editor.**  `editorMap` is the editor's map (exported); a click or a
+  drag with the button down puts the tool on the square (a wall of any shape
+  is "a wall"); `EditContentUpdateRegion` keeps the bits of the walls that
+  meet, moves the man (only one) and redraws what changed.  Create makes a
+  level of the size of the two values, all floor, with the first free
+  number (`SokobanFindEmptyLevel`); Edit loads a file (into a map of grass
+  first: a smaller level over a bigger one); Save runs `ValidateCounts` (one
+  man, as many bags as safe spots, at least one; all of M_data counts, also
+  beyond the size: as the asm), `FillGrass` (floor the man cannot reach
+  becomes grass, reachable grass floor; not closed: a box) and writes the
+  rows with CR LF (`SOKOBAN_SQUARE_TYPE_CHARS`), making the folder if there
+  is none.  `EditorPurge` asks "Save level being edited?" (Yes/No/Cancel) before the
+  level is replaced and at quit (`MSG_META_QUIT_OBJECT`).  Resize fills the
+  squares between the old and the new size with floor; the man's place is
+  forgotten, and the walls at the cut cleaned, only if he is outside the new
+  size (the asm does so: walls of a cut that keeps the man keep their bits).
+  The state block of the application holds `editorMap`
+  (`MSG_GEN_PROCESS_CLOSE_APPLICATION` / `OPEN_APPLICATION`).
+- **Test** (`app.sokoban`, amd64, arm64, i686, armhf, djgpp): Create 7 x 5
+  (size, no man, dirty, number 1, all floor), clicks make a wall round it, the
+  man, a bag and a goal (wall bits at a corner, an edge and the far corner,
+  man's place), Save (clean, counts, grass outside), the file read back by the
+  host is exactly `#######`, `#@$.  #`, `#     #`, `#     #`, `#######` with
+  CR LF, a damaged editor map is replaced by Edit Level 1, Resize to 9 x 6
+  (new floor, dirty, man kept); the dirty flag is cleared before quit.
+  The test clears `DOCUMENT\Sokoban Levels` first.
+- **UI comparison.**  `sokoban.ui` (name box `EnterNameDialog`,
+  `CongratsDialog`, the menus), `sokobanEditor.ui` and `sokobanStrings.ui`
+  are the 16-bit sources, changed only by the `;` of the high-score creator
+  and the tool buttons above; the dialogs are therefore the original ones.
+
+## 13do. Html4Par on Port32 (`Library/Breadbox/Html4Par`, `CInclude/html4par.goh`) and ArabicWP (`Appl/Breadbox/ArabicWP`)
+
+**The data word of the parser.**  `ParseHTMLFile`, `ParsePlainFile`,
+`ParseAnyFile` and the getc callback (`ReadHTML_getc`) took a `dword`
+that held a pointer, an optr or a file handle.  `HTMLParseData` is that
+word: a `dword` in the 16-bit build, a `void *` with `GEOS_PORT32`.
+`HTML_DATA(x)` makes one from a pointer or a handle, `HTML_DATA_VALUE(d)`
+reads it back.  An optr is 64 bits even on dos32, so it does not fit a
+pointer there (the first test on djgpp died with ILLEGAL_HANDLE): the
+source `HFTT_SOURCE_OPTR` is given as `HTML_DATA_OPTR(var)`, the address
+of an optr variable that lives during the call (the 16-bit build passes
+the optr itself).  The callers in `Appl/Breadbox/BbxBrow/urlframe/
+FRFETCH.goc` and `Library/Trans/Web/HtmlImpx/imptproc/imptproc.goc` use
+these macros; both compile as before with the 16-bit `goc`.
+
+**`word i; (int)i >= 0`.**  The countdown loops `for (i = n - 1; (int)i >=
+0; i--)` over a `word` rely on a 16-bit int: with n = 0 the loop ran off
+the array (the first tag, `<h1>`, in `ForceCloseStyle`).  They are
+`(sword)i >= 0` now (23 places in htmlclas, htmlpars and wwwtools).
+
+**Callbacks.**  With `GEOS_PORT32` the parser calls its getc, the image
+MIME and tag handler functions directly (no fixed/movable code), which
+also keeps GCC from warning about calls through an incompatible type.
+`NamePoolIsDynamic` checks the pointer against the locked block (there are
+no segments); `ATTR_GEN_TEXT_CHAR_ATTR` is `ChunkOf(@PasswordFont)` (a
+`ChunkHandle`, not an optr).  The library's build options silence the
+style warnings of the original only (unknown Borland pragmas, signed/
+unsigned compares, empty `if` bodies, deliberate fall-through, `const`
+passed on).  Test: `app.h4ptest` (`Port32/Tests/Geode/h4ptest.goc`) parses
+a small document with a getc callback of its own, as an optr source, as a
+file and a missing file, and reads the words (and no tags) back from the
+transfer item (amd64, djgpp).
+
+**ArabicWP.**  The fork of GeoWrite is built from GeoWrite's C files with
+`ARABIC_WP` (Appl/GeoWrite/CMakeLists.txt gives the list as `GEOWRITE_GOC`)
+and its own UI (the `.ui` files of the fork, `uic -g` with `arabUIClasses.goh`
+as the prolog); `arabicwp32.gp` is `write32.gp` with the name, tokens
+(`aWP1`, 16431), `library arabtool` and no `library spell`.  The code
+differences are in GeoWrite as `ARABIC_WP` conditionals (goc's `@ifdef`
+where an object that the fork lacks is named): ini category `awp`
+(`awp0` at the introductory level; the asm's "arabicwp" is the .ui's),
+no thesaurus or spell controls (the asm left the edit-features tuple
+table without its end mark; here the text count control ends it),
+the master page text right-to-left, the 18 point text style, the font
+0x1FCC.  Test: `app.arabicwp` (the generic application test; amd64, djgpp).
+Not tested: the Arabic search/replace controller's behaviour, the batch RTF
+code (`uiSuperIC`, off as in GeoWrite) and `mainAbbrev` (not ported).
+
+## 13dm. PPP, stage 1: the protocol core over a thin glue (`Driver/Socket/PPP`)
+
+The PPP socket driver in C beside the asm (`CMakeLists.txt`, `ppp32.gp`;
+the 16-bit build keeps `ppp.gp` and `local.mk`).  Stage 1 is the protocol
+core and the frame layer: `fsm.goc`, `lcp.c`, `ipcp.c`, `pap.c`, `chap.c`,
+`md5.c`, `ip.c`, `slcompress.c`, `data.c` and `ppp.goc` (framing, FCS,
+escapes, timers).  Not yet: the serial driver, modem, PAD and ECI, the
+address controller UI, compression (CCP), MS-CHAP (`chap_ms.c`, DES, MD4)
+and the socket driver functions of `pppMain.asm`.
+
+`pppGlue.h` is the layer that stands where `pppUtils.asm` and `pppMain.asm`
+were: a `PppGlueOps` (write to the line, close the device, link opened,
+link closed, deliver a datagram) that the owner sets with `PppGlueAttach`;
+the owner feeds it bytes (`PPPProcessInput`) and one call of
+`PPPHandleTimeout` per timer interval (half a second).  `pppGlue.c` has the
+buffers (HugeLMem blocks, the `PppPacketHeader` of the asm: `MbufHeader`
+and the optr), the password lookup (INI, category `ppp`) and the calls of
+the core into the ops.  `pppEntry.c` is the driver table and a control hook
+in the strategy (`PPP_CONTROL`, `PC_*` of `pppGlue.h`) that a test drives.
+
+Changes to the original sources for a 64-bit host (all compile unchanged
+for the 16-bit build):
+
+- the sizes of values on the wire: `lcp.c` used `sizeof (long)` for the
+  option length of a 32-bit value (8 on amd64/arm64): `CI_LONG_SIZE` 4,
+  `CI_SHORT_SIZE` 2;
+- `md5.c`: the word of MD5 is `MD5_UINT4`, `unsigned int` in the port (the
+  digest of a CHAP response was wrong with an 8-byte long);
+- `ProcCallFixedOrMovable_pascal(args..., fn)` calls the callback directly
+  (`ppp.h`, `GEOS_PORT32`); `ppp.h` declares `fsm_sdata`, `PPPSendPacket`,
+  `pppfcs` with prototypes, `slcompress.c` the 16-bit mask it meant.
+
+Test: `library.ppp` (`Tests/Library/test_ppp.c`): the driver is loaded as a
+geode; the test is the peer in memory (unframes, FCS, LCP Configure/
+Terminate/Echo, PAP, CHAP with its own MD5, IPCP assigning 10.0.0.2 and its
+own 10.0.0.1) and feeds its frames back in pieces of five bytes: PAP and
+CHAP sessions to the open IP link with a datagram each way and a close, a
+refused PAP password (the link never opens and is reported closed with an
+error), and a lost first Configure-Request that is sent again after the
+timeout.  Passes on amd64, i686, arm64, armhf and djgpp.
+
+## 13dj. Crossword, stage 1: the engine (`Appl/Games/CWord`)
+
+`cwordEngine.goc` and `cwordEngineFile.goc` (the puzzle model and the
+source reader), the number reader of `cwordFile.goc` and
+`CwordHandleError` of `cwordObscure.goc`. Until the application stages
+come, `cword32.gp` is a library geode that exports the engine entries
+(its order is the test's table); `cword.geo` becomes an application then.
+
+- The engine token is the handle of a block with `EngineBlock`; the cells
+  (`CellData`), the clue headers and the clue texts of each direction are
+  heap blocks of their own, whose handles it holds. The 16-bit engine had
+  LMem blocks and chunk arrays, which nothing outside the engine saw: the
+  user's document holds the output of `EngineWriteCellData` (two bytes a
+  cell: the user's letter and the flags, with the flags in the bit order
+  of `CellFlags`, so the files stay data-compatible). Each routine locks
+  the blocks (`EngLock`) and unlocks them again; there is no malloc (a
+  library geode has no heap of its own).
+- Cell tokens are `row * columns + column`, clue tokens are indexes in the
+  clue headers; the direction is `ACROSS` (18) or `DOWN` (20) as in the
+  16-bit engine (written as a byte into the user's document).
+- What the asm returned as carry is the `Boolean` return value (TRUE =
+  error or "found" as the routine's comment says), what it returned in
+  registers is the return value or a pointer parameter. The source
+  document is a buffer and an offset in it (`word *offset`), so
+  `StringAsciiConvertToInteger(buf, &offset, delimiter, &value)` returns
+  the offset after the delimiter.
+- `EngineGetOffsetOfSelectedCellInSelectedWord` asked the Board for the
+  selected cell; the selected cell is a parameter now.
+- The asm stored the clue headers by `ChunkArrayAppend` and looked the
+  cell of a clue number up by a binary search over all cells; the C code
+  looks the numbered cell with the number up and returns the source error
+  if the grid has none (the asm did not end then).
+- `CwordHandleError` keeps the error in `cwordLastError` (exported) until
+  the UI comes; the box of the 16-bit routine follows with the application.
+- Test: `library.cword.engine` (`Port32/Tests/Library/test_cword_engine.c`)
+  builds a source document of 4 x 5 cells with holes, reads it as
+  `FileReadSourceDocument` does and checks the numbers, clue tokens and
+  texts, words, neighbours, the user's letters, the checks of the whole
+  board, the cell data written and read back and the errors of bad sources.
+
+## 13dn. PPP, stage 2: socket link driver, serial side, MS-CHAP (`Driver/Socket/PPP`)
+
+`pppDriver.goc` is the socket link driver (`ppp.geo`, the `link` of
+tcpip: `[tcpip] link = ppp.geo`). It replaces the asm `PPPProcessClass`
+thread and the SocketDr strategy: REGISTER/UNREGISTER, ALLOC_CONNECTION,
+LINK_CONNECT_REQUEST (address = `LT_ID` + access point id), STOP_LINK_CONNECT,
+DISCONNECT_REQUEST, SEND_DATAGRAM, GET_INFO, RESOLVE_ADDR; the others
+return FALSE, unknown functions `SDE_UNSUPPORTED_FUNCTION`. The PPP core is
+not reentrant, so one driver thread runs every core call; the strategy
+functions only post messages (OPEN/CLOSE/SEND/QUIT) or change state under
+`taskSem`. The thread ticks the core every 0.5 s (`PPPHandleTimeout`, the
+client timeout) and polls the serial input every 3 ticks (the asm used
+data notification). UNREGISTER/EXIT stop the thread (QUIT, wait on
+`goneSem`) before returning.
+
+Serial side: `serial.geo` is loaded by name; the port and baud come from
+`[ppp] port`/`baud` (defaults COM1, 9600), 8N1; on Linux the host line of
+COM1 is `[serial] device1` (a pty in the test). The serial buffers are
+8192 bytes (asm: 1000) because the input is polled. Packets go to tcpip
+as `SCO_RECEIVE_PACKET` HugeLMem buffers (`MH_domain` set, buffer
+resized to the packet, ownership handed over); `PppGlueOps.deliverPacket`
+carries them, the copying `deliver` stays for the stage 1 test.
+Access point values: `APSP_ADDRESS` (soft IP), `APSP_USER`,
+`APSP_SECRET`.
+
+MS-CHAP (`MSCHAP`, `chap_ms.c`, `des.c`, `md4.c`): the 32-bit words are
+`unsigned int` under `GEOS_PORT32` (`INT32` in md4.h, `DES_LONG` in
+des.c/des.h, since `unsigned long` is 8 bytes on LP64), and a `memcmp`
+on `sizeof(key)` of a pointer in `des_is_weak_key` (compared 8 bytes
+only by accident of 64-bit pointers on the host, 4 on i686) is now
+`sizeof(des_cblock)` with an explicit loop. `test_ppp` checks MD4 and
+DES against published known answers and runs an MS-CHAP session
+(`ppppeer.h` computes the NT response from the same md4.c/des.c).
+
+Tests: `library.pppsock` runs tcpip + ppp + serial driver over a pty
+(COM1) against the software peer of `ppppeer.h` in a thread: PAP, CHAP and
+MS-CHAP sessions, UDP (also 3000 bytes in fragments), TCP both ways, and
+the LCP Terminate on `SocketCloseDomainMedium`. The peer mirrors the IP
+datagrams (swapped addresses) so tcpip talks to itself through PPP.
+Stage 3 (same files):
+
+- **Address controller** (`pppAddrCtrl.goc`, its box `pppAddrCtrl.ui` by
+  uic -g, `pppInt.goh`, `pppUIClasses.goh`): `PPPAddressControlClass`,
+  SGIT_ADDR_CTRL of the driver (a reference to the driver, given back by
+  `SACI_geode` when the object is freed).  A typed phone number is the
+  address (`LT_ADDR`, no null, the number again as the readable part), else
+  the selected access point (`LT_ID`, its id; its name readable); the
+  access points are disabled while a number is typed.  `SET_ADDRESSES`
+  reads the extended format of the TCP/IP controller (its first word is the
+  link size).  `SocketAddressControlClass` now frees its object first and
+  gives the reference back after (`Library/NetUtils/address.goc`): the
+  geode, whose class the object has, went with the reference.  The
+  password dialog (`PPPPasswordUI`, `PPPSpecialTextClass`) is not made yet.
+  Test: `app.pppactest` (`Geode/pppactest.goc`), the TCP/IP controller
+  with `link = ppp` and the PPP controller as its child.
+- **Passive mode** (`DR_SOCKET_MEDIUM_ACTIVATED`, DR_farPtr = the
+  MediumAndUnit): the link opens with the peer's configure request first
+  (`PPPPassiveMode`), the call waits until it is open or failed, the
+  client is told `SCO_LINK_OPENED` (our address, 4 bytes).  Only with a
+  registered client (the asm made a thread and a client for the lurker, which
+  is not here).
+- **Counters and the dialup functions** (`CInclude/Internal/ppp.h`, function
+  numbers from 0x4000): baud rate, bytes sent/received (the datagrams of the
+  client; the received ones after decompression), register/unregister,
+  force disconnect.  **Status notifications**
+  (`GWNT_PPP_STATUS_NOTIFICATION` on `GCNSLT_PPP_STATUS_NOTIFICATIONS`,
+  `PPPSendNotice`): opening, access point, connecting, open, closing,
+  closed.  Not done: `PPPLaunchIDial` (needs the IDialup application,
+  which is not in the port yet).
+- **CCP and Predictor 1** (`USE_CCP`, `PRED_1`, as the product NDO2000
+  built it; `ccp.c`, `c_predictor.c`): wanted with `[ppp] compess = true`
+  (the key is spelled so in the source) and `predictor = 1`.  Port bugs:
+  `PPPSendPacket` had `plen` as a `word` that the compressor takes by `int *`
+  (a 4 byte write into a 2 byte variable); the table is cleared with
+  `memset` (it looped over `unsigned long`, 8 bytes on LP64: a buffer
+  overflow); the reservation of heap space is for the UI application, so
+  with no UI in the system there is none; the prototypes of the Reset
+  callbacks.  The test peer has an independent implementation of RFC 1978.
+  Stac LZS and MPPC (`c_stac.c`, `c_mppc.c`; they are Stac's licensed code)
+  are not built.
+- Tests in `library.pppsock`: sessions PAP, CHAP, MS-CHAP, Predictor 1,
+  force disconnect (a `GCN` list of the test sees the statuses in order),
+  passive (the peer calls first, takes the address it is nak'd to); the
+  counters equal what the peer saw.
+
+Not done: modem, PAD, ECI (`Driver/Modem` is a driver of its own, 5000 lines
+of asm, not ported), `PPPLaunchIDial`, the password dialog.
+
+## 13dp. Geode lock and a library's exit (`GeodeFreeLow`)
+
+`GeodeFreeLow` held the geode lock (`GeodeLock`) while it called the library
+entry with `LCT_DETACH`.  A thread's end (`GeodeRemoveThread`) takes the same
+lock, so a library whose exit waits for its own threads to end (the resolver:
+`ResolverExit`) hung forever.  The lock is now released for the call (its
+nesting count is saved and restored) and the core block is looked up again
+afterwards.  Safe because the reference count is zero: no one can start using
+the library meanwhile.  (`GC_freePending`, 13dl, is the other case: the thread
+that frees the library is its own.)  Tested by `library.resolver`, which now
+ends the library at once instead of waiting for the detach timer.
+
+## 13dq. Internet message library (`Library/Breadbox/INetMsg`, `inetmsg32.gp`)
+
+`inetmsg.geo`: the automatic decoder (ADL: `ADCreate`, `ADPutLine`,
+`ADGetVar`, `ADDestroy`), the attachment encoder (AEL: `AELCreateSession`,
+`AELProcessData`, `AELRecycleDataBlocks`, `AELDestroySession`) and
+`MessageComposerClass`.  Exports have their C names (`inetmsg32.gp`, order:
+the four AD entries, the class, the four AEL entries; `inetmsg.gp` stays for
+the 16-bit build).
+
+- **Handles:** `AELHandle` and `AELDataHandle` are `MemHandle`s (32-bit
+  `unsigned int`); the original compared them with `NULL` and returned
+  `NULL`, now `NullHandle`.
+- **Inline asm:** `_asm push ds` / `GeodeLoadDGroup(...)` / `_asm pop ds` of
+  `AELProcessData` (the 16-bit library finds its data segment by hand) are the
+  macros `AEL_PUSH_DS`, `AEL_LOAD_DGROUP`, `AEL_POP_DS`, empty with
+  `GEOS_PORT32`.
+- **Faults of the original sources, repaired** (the 16-bit build has them
+  too; `library.inetmsg` covers each):
+  - `ADGetVar` read the variable at `(TCHAR *) handle + 1` (one byte after
+    the start) instead of behind the header like `ISetVar`; no variable
+    (file name, boundary) could be read, so the decoder never found a
+    boundary of a multipart message.  Now `&p_handle[1]`.
+  - The encoding `quoted-printable` was compared as `QUOTED_PRINTABLE`
+    (underscore), so it was never found; and the decoding branch tested
+    `ADEN_BASE64` twice, so QP was never decoded.  Now `QUOTED-PRINTABLE` and
+    `ADEN_QP`.
+  - `IDecodeQuotedPrintable` read on behind the end of the string after a
+    soft line break (`=` at the end).
+  - `appendBase64orQPDataToBlock` encoded from `data + 54 * i` (with `i`
+    already a multiple of 54) and always 54 bytes, so data not a multiple of
+    54 bytes was encoded with bytes behind it.  Now `data + i` and the
+    rest.
+  - `output64chunk` indexed its table with the signed char `c1 >> 2` (a
+    negative index for bytes above 127); `toQP` printed a signed char with
+    `%X` (`=FFFFFFE4`).  Both use the byte.
+- **Test** (`library.inetmsg`, amd64 and djgpp): the library has no
+  connections of its own (the mail and news programs bring the lines in and
+  out), so no server: the decoder gets the lines of a base64, a
+  quoted-printable (with a soft break), a uuencode and a multipart message
+  (boundary, parts, level ends, names), a line that is too long; the encoder
+  makes base64 (130 bytes with bytes above 127: three lines, the padding
+  cases 1 to 4 bytes), uuencode and quoted-printable, which the decoder reads
+  back to the same data.  The decoder's `ADError` is an enum, so an `int`
+  on the host.
+- Not tested: `MessageComposerClass` (a UI object: needs `extui` and a
+  composer's parent).
+
+## 13dr. URL drivers (`Library/Breadbox/UrlDrv`: `wmg3ext`, `wmg3ftp`)
+
+`wmg3ext32.gp` and `wmg3ftp32.gp` export `URLDrvMain/Abort/Info/Flush`
+(entries 0 to 3 of `htmldrv.h`).  With `GEOS_PORT32` the callbacks
+(`URB_progress`, the load-progress and form-string callbacks) are called
+directly (no `ProcCallFixedOrMovable_pascal`, which the kernel does not
+export), `URLDrv_time_t` is `sdword`, `pcfm_URLDrvCallback` returns `dword`
+and `ATTR_GEN_TEXT_CHAR_ATTR` is `ChunkOf(@UserPasswordFont)`.  The FTP
+driver no longer reads at offset 1 when the 150 reply has no `(size)`.
+Test `library.urldrv.ftp` (amd64): a file, a directory listing, a refused
+connection, the scheme list, against an in-test FTP server.
+**Fixed on the way:** on dos32 the test faulted in the socket library
+(`SocketClose` -> `CloseSequenced` -> `SocketSendClose`) when the driver
+closed its connected data socket: the socket's domain was NULL (the peer had
+closed already).  `SocketSendClose` now returns at once without a domain (the
+asm of the 16-bit build assumes one; found by the frame addresses and the
+objects' symbols).
+**Open (parked):** after that the first download on dos32 still fails with
+"Error getting data": `SocketRecv` returns 0 with another error than
+`SE_CONNECTION_CLOSED` after the server has closed (the driver's check is
+`if (i == 0 && error != SE_CONNECTION_CLOSED)`, `wmg3ftp.goc` around line
+1141; the socket side returns `s->error` when `SF_FAILED` is set,
+`socketPacket.goc` around line 244), and a later run hung.  The directory
+listing and the refused connection behave on dos32.  The test is therefore
+registered for amd64 only (`NOT GEOS_HOST STREQUAL "dos32"`).  Next step:
+record `s->error` and the `recv` result of every call in a global the test
+reads, then compare with amd64.
+`wmg3http` is 13du.
+
+## 13dt. The Teacher's Lounge (`Appl/EduApps/TLounge`, an IRC client)
+
+`tlounge.geo`, plain goc of the 16-bit build (no asm), the `.gp` as it is;
+test `app.tlounge` on amd64 and djgpp.  What the port changed:
+
+* The case of the source tree: the includes are `Source\Classes\...` with
+  backslashes and mixed case, the files are upper case in directories of
+  upper case; the includes now name them as they are, with slashes
+  (`<ansi\string.h>` is `<string.h>`).
+* `SocketSend(..., 0, NULL)` (flags, address), `SocketResolve` and
+  `SocketConnect` get `(byte *)` and `(SocketAddress *)` casts of the
+  address records (the address follows the `SocketAddress` in memory, as the
+  record is declared), `TimerStart` gets `&G_timerID` (the handle is a
+  32-bit `TimerHandle`, the id a word; the original wrote the id over the
+  handle), a tab record's anchor is `0`, the `-1.25` inch paragraph indent of
+  the initial paragraph attributes is `65536.0 / PIXELS_PER_INCH - 1.25 * 8`
+  (a negative double converted to a word wrapped on 16 bits, is 0 on the
+  host), and a label no `goto` used is gone.
+* Two bugs the 16-bit build hid: the sorted list compared a new name with
+  the element the search returned, NULL at the end of the list (the 16-bit
+  build read the block's first bytes); and the one-shot poll timer that
+  restarts itself was never stopped, so it fired at the process after the
+  application was gone (`MSG_GEN_PROCESS_CLOSE_APPLICATION` stops it now).
+* A kernel fix this found: `ObjClassOfObj` of a process or thread optr
+  (chunk 0) dereferenced it as an LMem chunk (`NOT_LMEM_HANDLE`);
+  `UserDoDialog`'s dispatcher asks `ObjIsObjectInClass(process, GenProcessClass)`
+  for `MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST`.  Chunk 0 now has the class
+  the running thread was attached with, as in `KernelDeliver`.
+* The test: the driver `irctest` (`Port32/Tests/Geode/irctest.goc`), a
+  process of its own with a small IRC server (a thread, port 6667) the Lounge
+  connects to over the loopback (TCP/IP domain over the test link driver).
+  It fills the connect box and answers it (the site and port are not usable
+  objects of the box, they keep the Lounge's own port), and checks what the
+  server saw (`USER`, `NICK`, the `PONG` to its `PING`, `JOIN :#test`), what the
+  Lounge shows (the message of the day, the topic in the channel header, the
+  names in the list, another user's message), a line typed and applied (the
+  server gets `:tester PRIVMSG #test :hi there`) and the quit (`QUIT`).  The
+  driver is not part of the generic smoke test (`test_apps.c`) because the
+  Lounge waits in its connect box.
+
+## 13du. Cookies and the HTTP URL driver (`Library/Cookies`, `Library/Breadbox/UrlDrv/Wmg3Http`)
+
+`cookies.geo` (`cookies32.gp`: the exports `CookieFind`, `CookieParse`, `CookieSet`,
+`CookiesWrite`, `CookieParseTime` by their C names, entry `COOKIES_ENTRY`) is the C of
+the 16-bit build, built with `SSL_ENABLE` and `COOKIE_ENABLE` as in `local.mk` (they
+are its own flags: a secure cookie is sent on a secure connection only; the library does
+not use `ssl`).  The cookies are `CookieStruct`s in a huge LMem (netutils) and a chunk
+array of their optrs; `cookies.txt` of `SP_PRIVATE_DATA` is the Netscape file format.
+Test `library.cookies` (amd64 + djgpp): the time of an `Expires` attribute, headers
+parsed and cookies set, the cookies for a request (domain match, path prefix, the most
+specific path first, secure ones on a secure request only, expired ones not), a cookie
+of the same path/name/domain replaced, `CookiesWrite` (only the persistent one) and the
+library loaded anew reading it.  An original fault: the macro `HLMREMOVEITEM` always
+deleted from `cookieList`, whatever array it was given (`SortCookies` removes from its
+own list), so `CookieFind` with more than one cookie removed an element of the cookie
+list by a pointer into another block (a fatal `CHUNK_ARRAY_BAD_ELEMENT` on the host);
+it deletes from the array it is given now.
+
+`wmg3http.geo` (`wmg3http32.gp`) is the HTTP driver with its own `cookies.goc`
+(client side: the Cookie header of a request, the Set-Cookie of the answer),
+`WMG3CON.goc` (the connection blocks), `userpass.goc`; `asmtools.asm` is only the
+`F_CHKSTK@` of the 16-bit EC build (no C).  **Without `SSL_ENABLE`**: the ssl library
+is not ported (a staged effort of its own), so the driver is built as `local.mk`
+without `-DSSL_ENABLE` (`COOKIE_ENABLE` and `RECV_SPEED` stay) and reports only the
+scheme `HTTP` (`URLDrvInfo`): the browser never hands it an https URL.  That
+configuration did not build in the original (`p_conn->secure` was used outside the
+`#ifdef`s); the field is always there now (FALSE without ssl).  Other changes:
+`contentlength`, `clret`, `length`, `bytesPerSec` and `startTime` are `sdword` (they
+were `long`, 64 bits on the host), `SocketSend(..., 0, NULL)`, the load-progress
+callbacks are called directly (as in 13dr), a `char **` for a `char *` in
+`cookies.goc`, and the connection's `path`, which pointed into its own block and was
+fixed up with the segment of the block after every lock, is a flag (`pathInBuf`) that
+makes it `pathbuf` again after every lock (the block's address is not the same).
+Test `library.urldrv.http` (amd64 + djgpp), against an in-test HTTP server: a page
+(300 bytes), the cookie it sets sent with the next request, a chunked body, a 302
+(`URL_RET_URL_REDIR` with the new URL), a 404 (the server's page as the file), a
+refused connection (the message), the scheme list.  (The FTP driver's dos32 download
+problem of 13dr does not show here.)
+
+## 13ds. Modem driver and PPP over a modem (`Driver/Modem`, `Driver/Socket/PPP`)
+
+`modem.geo` (geode PROTOCOL 4.3, `MODEM_PROTO_MAJOR` = `DRIVER_EXT_PROTO_MAJOR`+1) is the Hayes dialer
+on top of the serial driver, in C (`CInclude/Internal/modemDr.h`, `Driver/Modem/*.goc`,
+`modem.goh`).  One C file per asm file (`modemStrategy`, `modemAdmin`, `modemSend`, `modemParse`,
+`modemEC`).  It is an extended driver: the supported device names ("Accura 288", "Macronix
+Maxlite 14.4", "Nokia") are the exported `DriverDevices` table; `DR_MODEM_*` calls are
+`DriverCall()` with a `DriverRegs`, pointers in `DR_farPtr`, carry = TRUE return.
+
+* A `ModemProcessClass` event thread (the input process, else a new HIGH-priority thread) gets
+  the serial driver's data notification as a message; the one-shot response timer is a message too.
+  The parser is a state machine over the response line (`CONNECT nnnn`, `OK`, `ERROR`, `BUSY`,
+  `NO CARRIER`, `NO DIALTONE`, `NO ANSWER`, `DELAYED`, `BLACKLISTED`, the escape sequence guard
+  time).  The client calls block on a semaphore until the result code (`MRC_*`) is known.
+* Notifiers (`DR_MODEM_SET_NOTIFY`): `SNE_DATA` (the data once in data mode; with none set the
+  driver flushes the input), `SNE_MODEM_RESPONSE` = 2 (response lines in command mode) and
+  `SNE_MODEM_SIGNAL` = 3 (line status).  Routines are `ModemResponseRoutine` /
+  `ModemSignalRoutine`; messages are accepted as with the stream driver.
+* A CONNECT with a rate above 16 bits (`CONNECT 115200`) is `MRC_CONNECT` with baud 0, as the
+  16-bit field cannot hold it.  `DR_MODEM_ABORT_DIAL` from another thread ends a dial; a CONNECT
+  that comes in after the abort is hung up and the result cleared.
+
+Deviations from the asm: no `HANGUP_LOG`; the EC-only checks (`ECCheckCallerThread` etc.) are
+no-ops; if the second command of the escape sequence cannot be sent the client is woken (the asm
+waited for the timeout); the modem-line signals have no pty equivalent and are not tested.
+
+PPP over a modem (`pppDriver.goc`): `DR_SOCKET_LINK_CONNECT_REQUEST` with an LT_ADDR address
+dials the phone number (without its null); an LT_ID address dials the access point's
+phone string (`AccessPointGetPhoneStringWithOptions`; no phone number = serial line).  The steps
+are the asm's `PPPModemOpen`: load `modem.geo` from SP_SYSTEM, `DR_MODEM_OPEN`, format, data
+notifier (wakes the PPP thread, which still polls the serial port itself), `RESET` twice then
+`FACTORY_RESET`, the [services] `modemInit` and `v42bis` strings, `PPP_STATUS_DIALING`, the
+access point's `APSP_MODEM_INIT` and the `dialtone` string, `DIAL`, `GET_BAUD_RATE` (shown by
+`PPP_ID_GET_BAUD_RATE`).  `MRC_*` map to the `SSDE_*` errors as in the asm.  Closing the link
+hangs up (`+++`, `ATH0`), closes the port and unloads the driver.  `PPP_ID_FORCE_DISCONNECT`
+while dialing calls `DR_MODEM_ABORT_DIAL`.
+
+Tests (Linux, pty; no real modem or serial port): `library.modem` has a Hayes emulator and
+covers the reset/init, every result code, `CHECK_DIAL_TONE`, answer, abort and reopen;
+`library.pppsock` has the sessions "modem" (LT_ADDR) and "modem-accpnt" (LT_ID, PAP, init string)
+where the peer plays a modem until CONNECT and then PPP.
+
+Not done: the manual login (Term application, `CS_MANUAL_LOGIN`; UI and IACP based), the
+`PPPLaunchIDial` application launch, PAD and ECI, the password dialog.
+
+### 13dj, stage 2a: the puzzle file (`cwordFile.goc`)
+
+The non-UI part of `cwordFile.asm`: `FileGetCompressedFileBytes` (the
+number and the data offset of the first line of a puzzle file),
+`FileUncompressAndRead` (a buffer of three times the compressed size,
+`CompressDecompress` buffer to buffer; the block's handle is returned),
+`FileParseHeader` (the five text lines and "ROWSxCOLUMNS" into a
+`PuzzleHeader`, which the 16-bit program put into the intro box texts),
+`FileReadSourceDocument` and `FileLoadPuzzleSource` (all of it for an open
+file). `cword.geo` imports `compress`. Offsets are word offsets in buffers
+(not segments). The file box, the selector and the clue list are classes
+of the application and follow with it.
+
+Test: the same `library.cword.engine` loads the four real sample puzzles of
+`Installed/ProductFiles/.../Crossword` (embedded; 13x13, 11x11, 21x21,
+21x21) and checks the header, that every clue sits at the numbered cell
+with its number, that the number of clues equals the number of words
+(across and down), that all cells of a word carry the clue of its first
+cell, and that filling in the solution letters makes the board correct.
+
+## 13dx. ConView, the book reader library (`Library/ConView`, `CInclude/conview.goh`)
+
+`conview.geo` after `Library/ConView` (the 16-bit `conview.gp` stays). The
+classes `ContentGenViewClass`, `ContentDocClass`, `ContentTextClass`, the
+controllers `ContentNavControlClass`, `ContentFindControlClass`,
+`ContentSendControlClass` and `ContextControlClass` are exported in that order;
+`conview32.gp` has `library geos, ui, text, ansic`. Messages that passed a
+structure on the stack (`ss:bp`) take a pointer to it in `conview.goh`
+(`ContentTextRequest *`); messages that returned an error in the carry with
+a code in `ax` return a word with `LFR_FAILED` (`0x8000`) set and the
+`LoadFileError` in the low bits (`MSG_CGV_LOAD_BOOK_LOW`,
+`MSG_CGV_LOAD_CONTENT_FILE`); 0 is `LFE_NO_ERROR`.
+
+Stage 1: `ContextControlClass` (`CtxtControl`). Its tables (`GCBI_*`) hold
+optrs and are filled at run time in `MSG_GEN_CONTROL_GET_INFO`. The title
+bar of the tool box follows the book notification: a book with
+`BFF_BOOK_TITLE` in its tools adds the feature (`ADD_TOOLBOX_FEATURE` queued),
+none removes it; the title is the book's name
+(`MSG_GEN_REPLACE_VIS_MONIKER_TEXT`).
+
+Stage 2: `Main/` (`mainFile`, `mainBook`, `mainName`, `mainUtils`,
+`mainNotify`, and the page names of `mainLink`).
+- `mainUI` (uic of `Main/mainManager.ui`): the content template
+  (`ContentTemplate`), the book selector dialog (`BookFileSelectorTemplate`)
+  and `ContentStrings`; the error table `ErrorArray` is not a chunk uic can
+  write, so `conviewUIClasses.goh` defines it (`GOC_CHUNK_ErrorArray`, offsets
+  by `offsetof(ContentTextRequest, ...)`, one entry per `LoadFileError`).
+  `HINT_DEFAULT_TARGET` on the text (GenClass vardata) is left out of the
+  `.ui`: goc does not take it on a VisText; the text adds it itself (stage 3).
+- Files: the book is a VM file with token `cntb`/creator `cntv` (or `fscr`),
+  its map block a `BookFileHeader` (`BFH_nameList` the VM block of the
+  `FileLongName`s of the files, `BFH_count`, `BFH_firstFile`, `BFH_firstPage`,
+  `BFH_path` under USERDATA). A content file has `cntf`/`cntf` and a DB map
+  item `ContentFileMapBlock` (`CFMB_names` the VM name array: the element
+  array chunk is `VM_ELEMENT_ARRAY_CHUNK`). Both are data-compatible with the
+  16-bit files. `FileSetCurrentPath` returns the disk (0 is the error).
+- A book without the page "TOC" in its first file loses `BFF_MAIN_PAGE` in
+  features and tools (`CGVCheckToDisableBegin`).
+- `CONTENT_BOOK_DISK_HANDLE` is a `DiskHandle` (32 bits), not a word.
+- Notifications go to the application's GCN lists through the process
+  (`MemOwner` of the view's block); the block is sharable with a reference
+  count of 1, one more is taken for the direct send and dropped after.
+- The page neighbours (`MNGetPrevNextStatusGivenName`) and the book's next or
+  previous file (`MLFindAdjacentBookFile`) are done; the text itself
+  (`MSG_CGV_DISPLAY_TEXT`, the tree, links, search, copy) is stage 3, so
+  loading a content file in this stage ends in the unhandled `DISPLAY_TEXT`
+  (no error).
+
+Test `library.conview` (DISPLAY, `cvobj` with `CVViewClass` as a
+`ContentGenView`): step 20 to 22 make a book file and two content files (one
+with the page TOC, one without) in DOCUMENT, load a missing book (the error),
+the first book (vardata `CONTENT_BOOKNAME` and `CONTENT_MAIN_FILE`, features and
+tools kept, the notification: the title bar of the `ContextControl`) and the
+second (no main page), and delete the files. 24 checks on amd64 and djgpp.

@@ -82,6 +82,24 @@ static void Put(const char *rel, const void *data, unsigned long size)
     ghal_fs_close(f);
 }
 
+/* a file of the top read back (at most size bytes): its length */
+static long GetFile(const char *rel, unsigned char *buf, size_t size)
+{
+    char path[300], *p;
+    ghal_file *f;
+    size_t done = 0;
+
+    snprintf(path, sizeof(path), "%s%c%s", top, sep, rel);
+    for (p = path; *p; p++)
+	if (*p == '/')
+	    *p = sep;
+    if (ghal_fs_open(path, GHAL_FS_READ, &f) != GHAL_OK)
+	return -1;
+    ghal_fs_read(f, buf, size, &done);
+    ghal_fs_close(f);
+    return (long) done;
+}
+
 /* the files of an earlier run gone from a directory of the top (the
  * runs share it): the state files */
 static void ClearDir(const char *dirName)
@@ -345,6 +363,7 @@ int main(int argc, char **argv)
     CHECK(V(0) && V(1) && V(2) && V(3));
 
     /* an external level: the file of the player (rows end with CR LF) */
+    ClearDir("DOCUMENT/Sokoban Levels");
     Put("DOCUMENT/Sokoban Levels", NULL, 0);
     Put("DOCUMENT/Sokoban Levels/level003.sok", "#####\r\n#@$.#\r\n#####\r\n", 21);
     step(22);
@@ -355,6 +374,38 @@ int main(int argc, char **argv)
     POLL(25, V(0) && V(1) && V(2));
     printf("internal level again: flag cleared %u, level %u, map %u\n", V(0), V(1), V(2));
     CHECK(V(0) && V(1) && V(2));
+
+    /* the level editor: a level made with the mouse, saved, loaded, resized */
+    step(50);
+    POLL(51, V(0) && V(1) && V(2) && V(3) && V(4));
+    printf("editor: new level: size %u, no man %u, dirty %u, number %u, all floor %u\n", V(0), V(1), V(2), V(3), V(4));
+    CHECK(V(0) && V(1) && V(2) && V(3) && V(4));
+    step(52);
+    POLL(53, V(0) && V(1) && V(2) && V(3) && V(4) && V(5));
+    printf("editor: clicks: corner %u, edge %u, man bag goal %u, man at 1,1 %u, far corner %u, floor and side %u\n", V(0), V(1), V(2), V(3), V(4), V(5));
+    CHECK(V(0) && V(1) && V(2) && V(3) && V(4) && V(5));
+    step(54);
+    POLL(55, V(0) && V(1) && V(2));
+    printf("editor: saved: clean %u, counts %u, outside grass %u\n", V(0), V(1), V(2));
+    Shot(9);
+    CHECK(V(0) && V(1) && V(2));
+    {
+	static const char want[] = "#######\r\n#@$.  #\r\n#     #\r\n#     #\r\n#######\r\n";
+	unsigned char got[100];
+	long n = GetFile("DOCUMENT/Sokoban Levels/level001.sok", got, sizeof(got));
+
+	printf("editor: the file: %ld bytes, as the level %d\n", n, n == (long) sizeof(want) - 1 && !memcmp(got, want, sizeof(want) - 1));
+	CHECK(n == (long) sizeof(want) - 1 && !memcmp(got, want, sizeof(want) - 1));
+    }
+    step(56);
+    POLL(57, V(0) && V(1) && V(2) && V(3) && V(4));
+    printf("editor: loaded again: size %u, counts %u, squares %u, walls and grass %u, clean %u\n", V(0), V(1), V(2), V(3), V(4));
+    CHECK(V(0) && V(1) && V(2) && V(3) && V(4));
+    step(58);
+    POLL(59, V(0) && V(1) && V(2) && V(3));
+    printf("editor: resized: size %u, new floor %u, dirty %u, man kept %u\n", V(0), V(1), V(2), V(3));
+    CHECK(V(0) && V(1) && V(2) && V(3));
+    step(60);
 
 quit:
     /* 20. quit: the game goes and the UI with it */

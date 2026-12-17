@@ -541,6 +541,14 @@ if(TARGET geode_bmptools AND TARGET geode_rsftool AND TARGET geode_icmtool)
   geos_add_test(library.rabesoft test_rabesoft)
 endif()
 
+# the modem driver (Driver/Modem) over the serial driver, COM1 a pseudo terminal
+# of the host with a thread as the Hayes modem
+if(GEOS_HOST STREQUAL "linux" AND TARGET geode_modem AND TARGET geode_serial)
+  geos_test_program(test_modem EMBED stream serial modem LIBS geos_kernel util
+    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(library.modem test_modem)
+endif()
+
 # the camera library (Library/PhotoPC) over streamc and the serial driver,
 # COM1 a pseudo terminal of the host with a thread as the camera
 if(GEOS_HOST STREQUAL "linux" AND TARGET geode_photopc AND TARGET geode_streamc)
@@ -624,6 +632,24 @@ if(TARGET geode_tcpip)
   geos_add_test(library.dhcp test_dhcp)
 endif()
 
+# the PPP protocol core against a software peer in memory
+if(TARGET geode_ppp)
+  geos_test_program(test_ppp
+                    EMBED netutils ppp accpnt ansic math ui config color)
+  geos_add_test(library.ppp test_ppp)
+  if(GEOS_HOST STREQUAL "linux" AND TARGET geode_tcpip AND TARGET geode_serial AND TARGET geode_modem
+     AND TARGET geode_stream)
+    # the PPP driver as the link of tcpip over the serial driver, COM1 a
+    # pseudo terminal of the host with a thread as the peer
+    geos_test_program(test_pppsock
+                      EMBED socket netutils tcpip ppp stream serial modem resolver
+                            accpnt ansic math ui config color
+                      LIBS geos_kernel util
+                      INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+    geos_add_test(library.pppsock test_pppsock)
+  endif()
+endif()
+
 # the FTP client library (Library/Breadbox/ftplib) against a small server
 if(TARGET geode_ftplib AND TARGET geode_tcpip)
   geos_test_program(test_ftplib
@@ -631,3 +657,59 @@ if(TARGET geode_ftplib AND TARGET geode_tcpip)
                           config color ftplib ftptest lnkdrv)
   geos_add_test(library.ftplib test_ftplib)
 endif()
+
+# Crossword's engine (Appl/Games/CWord): a puzzle read from a source
+# document the test builds, called through the entries of cword.geo
+# (Port32/ABI.md 13dj)
+# the Internet message library (Library/Breadbox/INetMsg): the attachment
+# encoder and the automatic decoder (Port32/ABI.md 13dq)
+if(TARGET geode_inetmsg)
+  geos_test_program(test_inetmsg EMBED inetmsg extui ansic math ui)
+  geos_add_test(library.inetmsg test_inetmsg)
+endif()
+# the HTTP cookie library (Port32/ABI.md 13du): headers parsed, the cookies for
+# a request found, written to cookies.txt and read again
+if(TARGET geode_cookies)
+  geos_test_program(test_cookies EMBED cookies netutils ansic math ui)
+  geos_add_test(library.cookies test_cookies)
+endif()
+
+# the sample puzzles of the product (Installed/ProductFiles) as embedded data
+set(cwsamples ${PROJECT_SOURCE_DIR}/Installed/ProductFiles/Build/Common/Appl/Data/Crossword)
+foreach(s sample_c crossw_r housewor minced_w)
+  geos_test_embed(${s} ${cwsamples}/${s}.000 ${s}_data)
+endforeach()
+geos_test_program(test_cword_engine
+                  EMBED cword ansic math ui compress sample_c crossw_r housewor minced_w)
+geos_add_test(library.cword.engine test_cword_engine)
+
+# the URL drivers of the Breadbox browser (Library/Breadbox/UrlDrv): the FTP
+# driver through its entries against a small server (Port32/ABI.md 13dr)
+# (not on dos32: SocketClose of the connected data socket faults in the socket
+# library there, open, ABI.md 13dr)
+if(TARGET geode_wmg3ftp AND TARGET geode_tcpip AND TARGET geode_html4par AND
+   NOT GEOS_HOST STREQUAL "dos32")
+  geos_test_program(test_urldrv_ftp
+                    EMBED socket netutils tcpip resolver accpnt ansic math ui
+                          config color styles ruler text extgraph html4par wmg3ftp lnkdrv)
+  geos_add_test(library.urldrv.ftp test_urldrv_ftp)
+endif()
+# the HTTP URL driver (wmg3http, Port32/ABI.md 13du; no https: the ssl library
+# is not ported) against an in-test HTTP server: a page, the cookie the server
+# sets sent with the next request (the cookies library), a chunked body, a
+# redirect, a page that is not there, a refused connection
+if(TARGET geode_wmg3http AND TARGET geode_cookies AND TARGET geode_tcpip)
+  geos_test_program(test_urldrv_http
+                    EMBED socket netutils tcpip resolver accpnt ansic math ui
+                          config color styles ruler text cookies wmg3http lnkdrv)
+  geos_add_test(library.urldrv.http test_urldrv_http)
+endif()
+
+# the book reader library (Library/ConView): the context controller in an
+# application
+geos_test_program(test_conview
+                  EMBED ui motif hostvid vidmem styles text ruler color
+                        ansic math conview cvobj berkeley
+                  INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
+                           ${GEOS_TESTS_SRC}/Geode)
+geos_add_test(library.conview test_conview DISPLAY)

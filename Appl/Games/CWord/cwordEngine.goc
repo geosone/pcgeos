@@ -1,0 +1,599 @@
+/***********************************************************************
+ * cwordEngine.goc -- after cwordEngine.asm: the puzzle model of
+ * Crossword.  A puzzle is a grid of cells (a solution letter, the user's
+ * letter, the number, the across and down clue and flags) and two arrays
+ * of clue headers with the clue texts; the engine token is the handle of
+ * the block with the Engine.  What the 16-bit engine returned as carry is
+ * the Boolean, what it returned in registers is the return value or a
+ * pointer parameter.  Port32/ABI.md 13dj.
+ ***********************************************************************/
+@include "cwordInt.goh"
+#include <string.h>
+
+Engine *
+EngLock(EngineToken t, Engine *v)
+{
+    EngineBlock *b = (EngineBlock *) MemLock(t);
+    word d;
+
+    v->E_b = b;
+    v->E_rows = b->E_rows;
+    v->E_columns = b->E_columns;
+    v->E_cellCount = b->E_cellCount;
+    v->E_cells = b->E_cellsBlock ? (CellData *) MemLock(b->E_cellsBlock) : 0;
+    for (d = 0; d < 2; d++) {
+	v->E_clues[d] = b->E_clueBlock[d] ?
+	    (ClueHeader *) MemLock(b->E_clueBlock[d]) : 0;
+	v->E_text[d] = b->E_textBlock[d] ?
+	    (byte *) MemLock(b->E_textBlock[d]) : 0;
+    }
+    return v;
+}
+
+void
+EngUnlock(Engine *v, EngineToken t)
+{
+    EngineBlock *b = v->E_b;
+    word d;
+
+    if (b->E_cellsBlock)
+	MemUnlock(b->E_cellsBlock);
+    for (d = 0; d < 2; d++) {
+	if (b->E_clueBlock[d])
+	    MemUnlock(b->E_clueBlock[d]);
+	if (b->E_textBlock[d])
+	    MemUnlock(b->E_textBlock[d]);
+    }
+    MemUnlock(t);
+}
+
+#define DIR(dir)	((dir) == ACROSS ? 0 : 1)
+
+#define CELL(e, c)	((e)->E_cells[c])
+
+/***********************************************************************
+ *		EngineIsEndOfLine, EngineIsValidSolutionChar
+ ***********************************************************************
+ * SYNOPSIS:	The characters of the source: a line end (CR or LF) or a
+ *		solution (A to Z, a hole '.', a cell that is not there ' ').
+ *		(The asm returned carry for a line end, and for a bad
+ *		character: here the Boolean "yes".)
+ ***********************************************************************/
+Boolean
+EngineIsEndOfLine(byte c)
+{
+    return c == 0x0d || c == 0x0a;
+}
+
+Boolean
+EngineIsValidSolutionChar(byte c)
+{
+    return c == ENGINE_HOLE || c == ENGINE_NON_EXIST || (c >= 'A' && c <= 'Z');
+}
+
+/***********************************************************************
+ *		Basic access: cells
+ ***********************************************************************/
+CellToken
+EngineMapAGCToCellToken(EngineToken t, byte x, byte y)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    CellToken c = y * e->E_columns + x;
+
+    EngUnlock(e, t);
+    return c;
+}
+
+void
+EngineGetCellAGC(EngineToken t, CellToken cell, word *x, word *y)
+{
+    Engine ev, *e = EngLock(t, &ev);
+
+    *y = cell / e->E_columns;
+    *x = cell - *y * e->E_columns;
+    EngUnlock(e, t);
+}
+
+void
+EngineMapCellTokenToClueToken(EngineToken t, CellToken cell, ClueToken *across,
+			      ClueToken *down)
+{
+    Engine ev, *e = EngLock(t, &ev);
+
+    *across = CELL(e, cell).CD_acrossClueToken;
+    *down = CELL(e, cell).CD_downClueToken;
+    EngUnlock(e, t);
+}
+
+void
+EngineSetUserLetter(EngineToken t, CellToken cell, byte letter)
+{
+    Engine ev, *e = EngLock(t, &ev);
+
+    CELL(e, cell).CD_userLetter = letter;
+    CELL(e, cell).CD_flags &= ~(CF_EMPTY | CF_WRONG);
+    EngUnlock(e, t);
+}
+
+byte
+EngineGetUserLetter(EngineToken t, CellToken cell)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    byte b = CELL(e, cell).CD_userLetter;
+
+    EngUnlock(e, t);
+    return b;
+}
+
+byte
+EngineGetCellFlags(EngineToken t, CellToken cell)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    byte b = CELL(e, cell).CD_flags;
+
+    EngUnlock(e, t);
+    return b;
+}
+
+byte
+EngineGetSolutionLetter(EngineToken t, CellToken cell)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    byte b = CELL(e, cell).CD_solutionLetter;
+
+    EngUnlock(e, t);
+    return b;
+}
+
+void
+EngineSetUserLetterHinted(EngineToken t, CellToken cell)
+{
+    Engine ev, *e = EngLock(t, &ev);
+
+    CELL(e, cell).CD_flags |= CF_HINTED;
+    EngUnlock(e, t);
+}
+
+void
+EngineClrUserLetterVerified(EngineToken t, CellToken cell)
+{
+    Engine ev, *e = EngLock(t, &ev);
+
+    CELL(e, cell).CD_flags &= ~CF_VERIFIED;
+    EngUnlock(e, t);
+}
+
+void
+EngineSetCellEmpty(EngineToken t, CellToken cell)
+{
+    Engine ev, *e = EngLock(t, &ev);
+
+    CELL(e, cell).CD_flags |= CF_EMPTY;
+    CELL(e, cell).CD_userLetter = ' ';
+    CELL(e, cell).CD_flags &= ~(CF_HINTED | CF_WRONG);
+    EngUnlock(e, t);
+}
+
+byte
+EngineGetCellNumber(EngineToken t, CellToken cell)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    byte n = (CELL(e, cell).CD_flags & CF_NUMBER) ? CELL(e, cell).CD_number :
+						    ENGINE_NO_NUMBER;
+
+    EngUnlock(e, t);
+    return n;
+}
+
+/***********************************************************************
+ *		The neighbours of a cell (ENGINE_GRID_EDGE: none)
+ ***********************************************************************/
+static CellToken
+PrevInRow(const Engine *e, CellToken c)
+{
+    return c % e->E_columns ? c - 1 : ENGINE_GRID_EDGE;
+}
+
+static CellToken
+NextInRow(const Engine *e, CellToken c)
+{
+    return c % e->E_columns == (byte) (e->E_columns - 1) ? ENGINE_GRID_EDGE :
+							    c + 1;
+}
+
+static CellToken
+PrevInColumn(const Engine *e, CellToken c)
+{
+    return c < e->E_columns ? ENGINE_GRID_EDGE : c - e->E_columns;
+}
+
+static CellToken
+NextInColumn(const Engine *e, CellToken c)
+{
+    return (sword) c >= (sword) ((byte) (e->E_rows - 1) * e->E_columns) ?
+		ENGINE_GRID_EDGE : c + e->E_columns;
+}
+
+#define NEIGHBOUR(name, fn) \
+CellToken name(EngineToken t, CellToken cell) \
+{ \
+    Engine ev, *e = EngLock(t, &ev); \
+    CellToken c = fn(e, cell); \
+\
+    EngUnlock(e, t); \
+    return c; \
+}
+NEIGHBOUR(EngineGetPrevCellTokenInRow, PrevInRow)
+NEIGHBOUR(EngineGetNextCellTokenInRow, NextInRow)
+NEIGHBOUR(EngineGetPrevCellTokenInColumn, PrevInColumn)
+NEIGHBOUR(EngineGetNextCellTokenInColumn, NextInColumn)
+
+typedef CellToken NeighbourFn(const Engine *e, CellToken c);
+
+static NeighbourFn *
+Next(word dir)
+{
+    return dir == ACROSS ? NextInRow : NextInColumn;
+}
+
+/***********************************************************************
+ *		EngineGetOffsetOfSelectedCellInSelectedWord
+ ***********************************************************************
+ * SYNOPSIS:	How many cells the selected cell is from the first cell of
+ *		the word, along dir.  (The asm asked the Board for the
+ *		selected cell: it is a parameter here.)
+ ***********************************************************************/
+word
+EngineGetOffsetOfSelectedCellInSelectedWord(EngineToken t, CellToken firstCell,
+					    word dir, CellToken selectedCell)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    NeighbourFn *next = Next(dir);
+    word offset = 0;
+    CellToken c = firstCell;
+
+    while (c != selectedCell && c != ENGINE_GRID_EDGE) {
+	c = next(e, c);
+	offset++;
+    }
+    EngUnlock(e, t);
+    return offset;
+}
+
+/***********************************************************************
+ *		EngineGetCellTokenGivenOffsetAndDirection
+ ***********************************************************************/
+CellToken
+EngineGetCellTokenGivenOffsetAndDirection(EngineToken t, CellToken cell,
+					  byte offset, word dir)
+{
+    Engine ev, *e;
+    NeighbourFn *next = Next(dir);
+
+    if (!offset)
+	return cell;
+    e = EngLock(t, &ev);
+    while (offset-- && cell != ENGINE_GRID_EDGE)
+	cell = next(e, cell);
+    EngUnlock(e, t);
+    return cell;
+}
+
+/***********************************************************************
+ *		EngineGetFirstAndLastCellsInWord
+ ***********************************************************************
+ * SYNOPSIS:	The first and last cell of the word through cell: the
+ *		walk ends at the edge, a hole or a cell that is not there.
+ ***********************************************************************/
+static Boolean
+EndsWord(const Engine *e, CellToken c)
+{
+    return c == ENGINE_GRID_EDGE ||
+	   (CELL(e, c).CD_flags & (CF_HOLE | CF_NON_EXISTENT));
+}
+
+void
+EngineGetFirstAndLastCellsInWord(EngineToken t, CellToken cell, word dir,
+				 CellToken *first, CellToken *last)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    NeighbourFn *prev = dir == ACROSS ? PrevInRow : PrevInColumn;
+    NeighbourFn *next = Next(dir);
+    CellToken c = cell, n;
+
+    while (!EndsWord(e, n = prev(e, c)))
+	c = n;
+    *first = c;
+    c = cell;
+    while (!EndsWord(e, n = next(e, c)))
+	c = n;
+    *last = c;
+    EngUnlock(e, t);
+}
+
+/***********************************************************************
+ *		EngineMapClueToFirstEmptyCell
+ ***********************************************************************
+ * SYNOPSIS:	The first empty cell of the clue's word, or
+ *		ENGINE_NO_EMPTY_CELL.
+ ***********************************************************************/
+CellToken
+EngineMapClueToFirstEmptyCell(EngineToken t, word dir, ClueToken clue)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    NeighbourFn *next = Next(dir);
+    CellToken c = e->E_clues[DIR(dir)][clue].CH_cellToken;
+
+    while (c != ENGINE_GRID_EDGE) {
+	byte f = CELL(e, c).CD_flags;
+
+	if (f & (CF_HOLE | CF_NON_EXISTENT))
+	    break;
+	if (f & CF_EMPTY) {
+	    EngUnlock(e, t);
+	    return c;
+	}
+	c = next(e, c);
+    }
+    EngUnlock(e, t);
+    return ENGINE_NO_EMPTY_CELL;
+}
+
+/***********************************************************************
+ *		EngineCleanUp
+ ***********************************************************************/
+void
+EngineCleanUp(EngineToken t)
+{
+    EngineBlock *b;
+    word d;
+
+    if (!t)
+	return;
+    b = (EngineBlock *) MemLock(t);
+    if (b->E_cellsBlock)
+	MemFree(b->E_cellsBlock);
+    for (d = 0; d < 2; d++) {
+	if (b->E_clueBlock[d])
+	    MemFree(b->E_clueBlock[d]);
+	if (b->E_textBlock[d])
+	    MemFree(b->E_textBlock[d]);
+    }
+    MemUnlock(t);
+    MemFree(t);
+}
+
+/***********************************************************************
+ *		The clues
+ ***********************************************************************/
+ClueToken
+EngineGetFirstClueTokenAcross(EngineToken t)
+{
+    (void) t;
+    return 0;
+}
+
+ClueToken
+EngineGetFirstClueTokenDown(EngineToken t)
+{
+    (void) t;
+    return 0;
+}
+
+static ClueToken
+NextClueToken(EngineToken t, word dir, ClueToken clue)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    sword last = (sword) e->E_b->E_clueCount[DIR(dir)] - 1;
+
+    EngUnlock(e, t);
+    return (sword) clue >= last ? ENGINE_LAST_CLUE : clue + 1;
+}
+
+ClueToken
+EngineGetNextClueTokenAcross(EngineToken t, ClueToken clue)
+{
+    return NextClueToken(t, ACROSS, clue);
+}
+
+ClueToken
+EngineGetNextClueTokenDown(EngineToken t, ClueToken clue)
+{
+    return NextClueToken(t, DOWN, clue);
+}
+
+/***********************************************************************
+ *		EngineGetClueText
+ ***********************************************************************
+ * SYNOPSIS:	The clue's text into buffer (not ended); its size.
+ ***********************************************************************/
+word
+EngineGetClueText(EngineToken t, word dir, ClueToken clue, byte *buffer)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    const ClueHeader *h = &e->E_clues[DIR(dir)][clue];
+    word size = h->CH_textSize;
+
+    memcpy(buffer, e->E_text[DIR(dir)] + h->CH_textOffset, size);
+    EngUnlock(e, t);
+    return size;
+}
+
+CellToken
+EngineMapClueTokenToFirstCellToken(EngineToken t, word dir, ClueToken clue)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    CellToken c = e->E_clues[DIR(dir)][clue].CH_cellToken;
+
+    EngUnlock(e, t);
+    return c;
+}
+
+void
+EngineGetPuzzleDimensions(EngineToken t, byte *rows, byte *columns)
+{
+    Engine ev, *e = EngLock(t, &ev);
+
+    *rows = e->E_rows;
+    *columns = e->E_columns;
+    EngUnlock(e, t);
+}
+
+/***********************************************************************
+ *		The checks of the whole board (CwordVictoryCode)
+ ***********************************************************************/
+static void
+VerifyCell(CellData *c)
+{
+    if (c->CD_flags & (CF_HOLE | CF_NON_EXISTENT | CF_EMPTY))
+	return;
+    if (c->CD_userLetter != c->CD_solutionLetter)
+	c->CD_flags |= CF_WRONG;
+}
+
+/* TRUE if the cell is wrong after the check */
+Boolean
+EngineVerifyCell(EngineToken t, CellToken cell)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    Boolean wrong;
+
+    VerifyCell(&CELL(e, cell));
+    wrong = (CELL(e, cell).CD_flags & CF_WRONG) != 0;
+    EngUnlock(e, t);
+    return wrong;
+}
+
+void
+EngineVerifyAllCells(EngineToken t)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    word i;
+
+    for (i = 0; i < e->E_cellCount; i++)
+	VerifyCell(&e->E_cells[i]);
+    EngUnlock(e, t);
+}
+
+void
+EngineClearAllCells(EngineToken t)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    word i;
+
+    for (i = 0; i < e->E_cellCount; i++) {
+	CellData *c = &e->E_cells[i];
+
+	if (c->CD_flags & (CF_NON_EXISTENT | CF_HOLE | CF_EMPTY))
+	    continue;
+	c->CD_flags &= ~(CF_HINTED | CF_WRONG);
+	c->CD_flags |= CF_EMPTY;
+	c->CD_userLetter = ' ';
+    }
+    EngUnlock(e, t);
+}
+
+void
+EngineClearWrongCells(EngineToken t)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    word i;
+
+    for (i = 0; i < e->E_cellCount; i++) {
+	CellData *c = &e->E_cells[i];
+
+	if (c->CD_flags & (CF_NON_EXISTENT | CF_HOLE | CF_EMPTY))
+	    continue;
+	if (!(c->CD_flags & CF_WRONG))
+	    continue;
+	c->CD_flags &= ~CF_WRONG;
+	c->CD_flags |= CF_EMPTY;
+	c->CD_userLetter = ' ';
+    }
+    EngUnlock(e, t);
+}
+
+/* TRUE: a cell is still empty (the carry of the asm's enumeration) */
+Boolean
+EngineCheckForAllCellsFilled(EngineToken t)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    word i;
+    Boolean found = FALSE;
+
+    for (i = 0; i < e->E_cellCount && !found; i++) {
+	byte f = e->E_cells[i].CD_flags;
+
+	if (!(f & (CF_HOLE | CF_NON_EXISTENT)) && (f & CF_EMPTY))
+	    found = TRUE;
+    }
+    EngUnlock(e, t);
+    return found;
+}
+
+/* TRUE: a cell is empty or not as the solution */
+Boolean
+EngineCheckForAllCellsCorrect(EngineToken t)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    word i;
+    Boolean bad = FALSE;
+
+    for (i = 0; i < e->E_cellCount && !bad; i++) {
+	const CellData *c = &e->E_cells[i];
+
+	if (c->CD_flags & (CF_HOLE | CF_NON_EXISTENT))
+	    continue;
+	if ((c->CD_flags & CF_EMPTY) || c->CD_solutionLetter != c->CD_userLetter)
+	    bad = TRUE;
+    }
+    EngUnlock(e, t);
+    return bad;
+}
+
+/* TRUE: a cell has a letter of the user in it */
+Boolean
+EngineCheckForAllCellsEmpty(EngineToken t)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    word i;
+    Boolean found = FALSE;
+
+    for (i = 0; i < e->E_cellCount && !found; i++)
+	if (!(e->E_cells[i].CD_flags & (CF_HOLE | CF_NON_EXISTENT | CF_EMPTY)))
+	    found = TRUE;
+    EngUnlock(e, t);
+    return found;
+}
+
+Boolean
+EngineFindFirstWrongCell(EngineToken t, CellToken *cell)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    word i;
+    Boolean found = FALSE;
+
+    for (i = 0; i < e->E_cellCount && !found; i++)
+	if (e->E_cells[i].CD_flags & CF_WRONG) {
+	    *cell = i;
+	    found = TRUE;
+	}
+    EngUnlock(e, t);
+    return found;
+}
+
+Boolean
+EngineFindFirstEmptyCell(EngineToken t, CellToken *cell)
+{
+    Engine ev, *e = EngLock(t, &ev);
+    word i;
+    Boolean found = FALSE;
+
+    for (i = 0; i < e->E_cellCount && !found; i++)
+	if (e->E_cells[i].CD_flags & CF_EMPTY) {
+	    *cell = i;
+	    found = TRUE;
+	}
+    EngUnlock(e, t);
+    return found;
+}

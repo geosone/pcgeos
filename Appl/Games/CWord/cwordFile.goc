@@ -1,0 +1,217 @@
+/***********************************************************************
+ * cwordFile.goc -- after cwordFile.asm (stage 2 brings the rest): the
+ * ascii numbers of the source document.  Port32/ABI.md 13dj.
+ ***********************************************************************/
+@include "cwordInt.goh"
+#include <string.h>
+
+/***********************************************************************
+ *		StringAsciiConvertToInteger
+ ***********************************************************************
+ * SYNOPSIS:	The digits at buf[*offset] up to the delimiter as a number
+ *		(a word: the asm assumed that); *offset is left after the
+ *		delimiter.  TRUE (and the source error) for a character that
+ *		is no digit.
+ ***********************************************************************/
+Boolean
+StringAsciiConvertToInteger(const byte *buf, word *offset, byte delimiter,
+			    word *value)
+{
+    word i = *offset, sum = 0;
+
+    for (;;) {
+	if (buf[i] < '0' || buf[i] > '9')
+	    return CwordHandleError(SOURCE_ERR);
+	sum = sum * 10 + (buf[i] - '0');
+	i++;
+	if (buf[i] == delimiter)
+	    break;
+    }
+    *value = sum;
+    *offset = i + 1;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		FileGetCompressedFileBytes
+ ***********************************************************************
+ * SYNOPSIS:	A puzzle file starts with the number of compressed bytes
+ *		and a line end (CR LF); the compressed data follows.
+ *		The number (bytes) and where the data starts.
+ ***********************************************************************/
+Boolean
+FileGetCompressedFileBytes(FileHandle file, word *bytes, word *dataOffset)
+{
+    byte buf[DIGITS_IN_BYTES + 3];
+    word at = 0, value;
+
+    FilePos(file, 0, FILE_POS_START);
+    if (FileRead(file, buf, sizeof(buf), FALSE) == (word) -1)
+	return CwordHandleError(FILE_ERR);
+    if (StringAsciiConvertToInteger(buf, &at, 0x0d, &value))
+	return TRUE;
+    if (!value)
+	return CwordHandleError(SOURCE_ERR);
+    if (at + 1 > DIGITS_IN_BYTES + 2)
+	return CwordHandleError(BYTES_TOO_LARGE_ERR);
+    *bytes = value;
+    *dataOffset = at + 1;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		FileUncompressAndRead
+ ***********************************************************************
+ * SYNOPSIS:	The compressed bytes at fileOffset decompressed into a
+ *		block of three times their size (the asm's guess); the
+ *		block's handle (unlocked) and the size of the text.
+ ***********************************************************************/
+Boolean
+FileUncompressAndRead(FileHandle file, word fileOffset, word bytes,
+		      MemHandle *buffer, word *size)
+{
+    MemHandle in, out;
+    byte *src, *dst;
+    word outSize = bytes * 3;
+
+    if (bytes > 0xffff / 3)
+	return CwordHandleError(BYTES_TOO_LARGE_ERR);
+    in = MemAlloc(bytes, HF_DYNAMIC, HAF_LOCK);
+    if (!in)
+	return CwordHandleError(MEM_ERR);
+    src = (byte *) MemDeref(in);
+    FilePos(file, fileOffset, FILE_POS_START);
+    if (FileRead(file, src, bytes, FALSE) == (word) -1) {
+	MemFree(in);
+	return CwordHandleError(FILE_ERR);
+    }
+    out = MemAlloc(outSize, HF_DYNAMIC, HAF_LOCK);
+    if (!out) {
+	MemFree(in);
+	return CwordHandleError(MEM_ERR);
+    }
+    dst = (byte *) MemDeref(out);
+    *size = CompressDecompress(CLF_SOURCE_IS_BUFFER | CLF_DEST_IS_BUFFER |
+			       CLF_DECOMPRESS, 0, src, bytes, 0, dst);
+    MemFree(in);
+    MemUnlock(out);
+    if (*size > outSize) {
+	MemFree(out);
+	return CwordHandleError(SOURCE_ERR);
+    }
+    *buffer = out;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		FileParseHeader
+ ***********************************************************************
+ * SYNOPSIS:	The header of the decompressed text: the number of
+ *		bytes of the header, five lines of text (copyright, title,
+ *		author, source, rating) and the size "ROWSxCOLUMNS".
+ *		*offset is left after the header.
+ ***********************************************************************/
+static Boolean
+HeaderLine(const byte *buf, word *at, word end, char *dest)
+{
+    word i = *at, n;
+
+    while (i < end && buf[i] != 0x0d)
+	i++;
+    if (i >= end)
+	return CwordHandleError(SOURCE_ERR);
+    n = i - *at;
+    if (n >= HEADER_TEXT_SIZE)
+	n = HEADER_TEXT_SIZE - 1;
+    memcpy(dest, buf + *at, n);
+    dest[n] = 0;
+    *at = i + 2;			/* the line feed too */
+    return FALSE;
+}
+
+Boolean
+FileParseHeader(const byte *buf, word *offset, PuzzleHeader *h)
+{
+    word at = *offset, bytes, rows, cols, end;
+
+    if (StringAsciiConvertToInteger(buf, &at, 0x0d, &bytes))
+	return TRUE;
+    at++;
+    end = at + bytes;
+    if (HeaderLine(buf, &at, end, h->PH_copyright) ||
+	HeaderLine(buf, &at, end, h->PH_title) ||
+	HeaderLine(buf, &at, end, h->PH_author) ||
+	HeaderLine(buf, &at, end, h->PH_source) ||
+	HeaderLine(buf, &at, end, h->PH_rating) ||
+	StringAsciiConvertToInteger(buf, &at, 'x', &rows) ||
+	StringAsciiConvertToInteger(buf, &at, 0x0d, &cols))
+	return TRUE;
+    h->PH_rows = (byte) rows;
+    h->PH_columns = (byte) cols;
+    *offset = end;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		FileReadSourceDocument
+ ***********************************************************************
+ * SYNOPSIS:	The engine of the source after the header (the solution,
+ *		the across and the down clues).  TRUE (and no engine) for a
+ *		bad source.
+ ***********************************************************************/
+static Boolean
+GetNumberClueBytes(const byte *buf, word *at, word *bytes)
+{
+    if (StringAsciiConvertToInteger(buf, at, 0x0d, bytes))
+	return TRUE;
+    (*at)++;
+    return FALSE;
+}
+
+Boolean
+FileReadSourceDocument(const byte *buf, word *offset, byte rows, byte columns,
+		       EngineToken *token)
+{
+    word at = *offset, n, bytes;
+
+    if (EngineCreateEngineToken(rows, columns, token))
+	return TRUE;
+    if (GetNumberClueBytes(buf, &at, &n) ||
+	EngineSetSolutionLetters(*token, buf, &at, n) ||
+	EngineNotificationCluesToFollow(*token) ||
+	GetNumberClueBytes(buf, &at, &bytes) ||
+	EngineSetAcrossClues(*token, buf, &at, bytes) ||
+	GetNumberClueBytes(buf, &at, &bytes) ||
+	EngineSetDownClues(*token, buf, &at, bytes) ||
+	EngineNotificationCluesDone(*token)) {
+	EngineCleanUp(*token);
+	*token = 0;
+	return TRUE;
+    }
+    *offset = at;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		FileLoadPuzzleSource
+ ***********************************************************************
+ * SYNOPSIS:	An open puzzle file read: uncompressed, its header parsed
+ *		and its engine made.
+ ***********************************************************************/
+Boolean
+FileLoadPuzzleSource(FileHandle file, PuzzleHeader *header, EngineToken *token)
+{
+    word bytes, start, size, at = 0;
+    MemHandle buf;
+    Boolean err;
+
+    *token = 0;
+    if (FileGetCompressedFileBytes(file, &bytes, &start) ||
+	FileUncompressAndRead(file, start, bytes, &buf, &size))
+	return TRUE;
+    err = FileParseHeader((const byte *) MemLock(buf), &at, header) ||
+	  FileReadSourceDocument((const byte *) MemDeref(buf), &at,
+				 header->PH_rows, header->PH_columns, token);
+    MemFree(buf);
+    return err;
+}

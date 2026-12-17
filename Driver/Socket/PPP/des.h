@@ -28,6 +28,12 @@
 /* des.h */
 /* Copyright (C) 1993 Eric Young - see README for more details */
 
+/* the 32 bit word of DES: an unsigned long is 8 bytes on a 64-bit host */
+#ifdef GEOS_PORT32
+typedef unsigned int DES_LONG;
+#else
+typedef unsigned long DES_LONG;
+#endif
 typedef unsigned char u_char;
 
 typedef unsigned char des_cblock[8];
@@ -49,7 +55,8 @@ typedef struct des_ks_struct
 /*
  *  DES routines
  */
-void des_set_odd_parity(des_cblock *key);
+void des_set_odd_parity(des_cblock *key);
+int des_encrypt(DES_LONG *input, DES_LONG *output, des_key_schedule ks, int encrypt);
 int des_set_key(des_cblock *key, des_key_schedule schedule);
 int des_ecb_encrypt(des_cblock *input, des_cblock *output, des_key_schedule ks, int encrypt);
 

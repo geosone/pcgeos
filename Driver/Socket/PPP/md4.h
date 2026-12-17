@@ -50,7 +50,11 @@
 /*
  * need 32 bit values
  */
+#ifdef GEOS_PORT32
+typedef unsigned int INT32;
+#else
 typedef unsigned long INT32;
+#endif
 
 /*
  * MDstruct is the data structure for a message digest computation.

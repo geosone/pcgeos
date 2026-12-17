@@ -47,12 +47,19 @@
 #ifndef _MD5_H_
 #define _MD5_H_
 
+/* the 32 bit word of MD5: an unsigned long is 8 bytes on a 64-bit host */
+#ifdef GEOS_PORT32
+typedef unsigned int MD5_UINT4;
+#else
+typedef unsigned long MD5_UINT4;
+#endif
+
 /* 
  *	    MD5 context. 
  */
 typedef struct {
-  unsigned long state[4];                           /* state (ABCD) */
-  unsigned long count[2];        /* number of bits, modulo 2^64 (lsb first) */
+  MD5_UINT4 state[4];                           /* state (ABCD) */
+  MD5_UINT4 count[2];        /* number of bits, modulo 2^64 (lsb first) */
   unsigned char buffer[64];                         /* input buffer */
 } MD5_CTX;
 

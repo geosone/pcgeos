@@ -320,7 +320,7 @@ extern HTMLImageSourceState imageSourceState;
 void _pascal ClearPicture(void);
 void _pascal PictureBeforeTag(char *tagP, Boolean opening);
 void _pascal PictureText(char *textP);
-int _pascal ParseHTMLFileWithImageSources(ReadHTML_getc *gcP, dword data,
+int _pascal ParseHTMLFileWithImageSources(ReadHTML_getc *gcP, HTMLParseData data,
     HTMLextra *extP, VMBlockHandle *itemP,
     HTMLImageSourceContext *imageSourcesP);
 extern TextTransferBlockHeader *ttbh;
@@ -353,7 +353,7 @@ extern Boolean G_isParsing ;
 
 VMBlockHandle InitTransferItem(void);
 void FinishTransferItem(void);
-dword OpenFileURL(FileHandle fh, HTMLFILE *f);
+HTMLParseData OpenFileURL(FileHandle fh, HTMLFILE *f);
 void CloseFileURL(HTMLFILE *f);
 
 word ModifyHypertextArray(word array, void *rec, word elsize, word element);

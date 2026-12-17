@@ -1,0 +1,355 @@
+/*
+ * modemAdmin.goc -- after modemAdmin.asm: the administrative functions of
+ * the modem driver: init and exit, the device, open and close of the
+ * serial port, the client's notifiers, the response timer and the
+ * driver's thread.
+ *
+ * The response timer is the kernel's one-shot timer, whose message is
+ * MSG_MODEM_RESPONSE_TIMEOUT to the thread; the serial driver's data
+ * notification is a message to the thread too.
+ */
+@include "modem.goh"
+#include <Internal/im.h>
+
+static SemaphoreHandle
+NewSem(word v)
+{
+    SemaphoreHandle s = ThreadAllocSem(v);
+
+    HandleModifyOwner(s, GeodeGetCodeProcessHandle());
+    return s;
+}
+
+Boolean
+SerialCall(word function, DriverRegs *r)
+{
+    return DriverCall(GeodeInfoDriver(modem.serialDr), function, r);
+}
+
+/* DR_INIT: the blocking semaphore (the response), the client's lock and
+ * the abort's lock, owned by the driver */
+Boolean
+ModemInit(void)
+{
+    modem.responseSem = NewSem(0);
+    modem.clientSem = NewSem(1);
+    modem.abortSem = NewSem(1);
+    return FALSE;
+}
+
+void
+ModemExit(void)
+{
+    SemaphoreHandle s;
+
+    ModemStopResponseTimer();
+    s = modem.responseSem;
+    modem.responseSem = 0;
+    if (s)
+	ThreadFreeSem(s);
+    s = modem.clientSem;
+    modem.clientSem = 0;
+    if (s)
+	ThreadFreeSem(s);
+    s = modem.abortSem;
+    modem.abortSem = 0;
+    if (s)
+	ThreadFreeSem(s);
+}
+
+/* EnumerateDevice of the asm drivers: FALSE if the name in DR_dsSi is
+ * (the start of) the name of one of the devices, else DP_INVALID_DEVICE
+ * in ax */
+extern const DriverDeviceTable DriverDevices;
+
+static Boolean
+EnumerateDevice(DriverRegs *r)
+{
+    word i;
+
+    for (i = 0; i < DriverDevices.DDT_numDevices; i++) {
+	const char *a = r->DR_dsSi, *b = DriverDevices.DDT_names[i];
+
+	if (!a)
+	    break;
+	for (; *a && *a == *b; a++, b++)
+	    ;
+	if (!*a)
+	    return FALSE;
+    }
+    r->DR_ax = (word) DP_INVALID_DEVICE;
+    return TRUE;
+}
+
+/* DRE_TEST_DEVICE: the driver cannot tell which port the modem is on */
+Boolean
+ModemTestDevice(DriverRegs *r)
+{
+    if (EnumerateDevice(r))
+	return TRUE;
+    r->DR_ax = DP_CANT_TELL;
+    return FALSE;
+}
+
+/* DRE_SET_DEVICE: all the devices behave the same */
+Boolean
+ModemSetDevice(DriverRegs *r)
+{
+    (void) r;
+    return FALSE;
+}
+
+/* The thread of the driver, an event thread of the input process's
+ * (not the client's: the client may call on its process thread, and
+ * would wait for itself); with no input process (no UI), of the
+ * caller's */
+static Boolean
+CreateThread(void)
+{
+    ThreadHandle th = 0;
+    ThreadHandle in = ImInfoInputProcess();
+    optr dest;
+
+    dest = ConstructOptr(in ? in : ThreadGetInfo(0, TGIT_THREAD_HANDLE),
+			 GeodeGetCodeProcessHandle());
+    @call dest::MSG_PROCESS_CREATE_EVENT_THREAD_WITH_OWNER(
+	&th, &ModemProcessClass, 8192);
+    if (!th)
+	return TRUE;
+    ThreadModify(th, PRIORITY_HIGH, TMF_BASE_PRIO);
+    modem.thread = th;
+    return FALSE;
+}
+
+static void
+DestroyThread(void)
+{
+    ThreadHandle th = modem.thread;
+
+    modem.thread = 0;
+    if (th)
+	@send,forceQueue ConstructOptr(th, 0)::MSG_META_DETACH(0, NullOptr);
+}
+
+/* the data notification of the serial port to the driver's thread, the
+ * errors to none, the modem signals to the thread */
+static Boolean
+GrabPort(word port)
+{
+    DriverRegs r;
+    Boolean fail;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = SNT_READER | (SNE_DATA << SNT_EVENT_OFFSET) | SNM_MESSAGE;
+    r.DR_bx = port;
+    r.DR_cx = modem.thread;
+    r.DR_dx = 0;
+    r.DR_bp = (word) MSG_MODEM_RECEIVE_DATA;
+    fail = SerialCall(DR_STREAM_SET_NOTIFY, &r);
+
+    /* in case someone else was using the port: no error notifications */
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = SNT_READER | (SNE_ERROR << SNT_EVENT_OFFSET) | SNM_NONE;
+    r.DR_bx = port;
+    (void) SerialCall(DR_STREAM_SET_NOTIFY, &r);
+
+    /* the modem signals, for a client that is interested */
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = SNT_READER | (SNE_MODEM << SNT_EVENT_OFFSET) | SNM_MESSAGE;
+    r.DR_bx = port;
+    r.DR_cx = modem.thread;
+    r.DR_dx = 0;
+    r.DR_bp = (word) MSG_MODEM_MODEM_LINE_CHANGE;
+    (void) SerialCall(DR_STREAM_SET_NOTIFY, &r);
+    return fail;
+}
+
+/* DR_MODEM_GRAB_SERIAL_PORT: the notification of the port to us again */
+Boolean
+ModemGrabSerialPort(DriverRegs *r)
+{
+    return GrabPort((word) r->DR_bx);
+}
+
+/* DR_MODEM_OPEN: the serial port, if the driver has no client */
+Boolean
+ModemOpen(DriverRegs *r)
+{
+    DriverRegs s;
+    word port = (word) r->DR_bx;
+    Boolean fail = TRUE;
+
+    ThreadPSem(modem.clientSem);
+    if (!modem.haveClient) {
+	modem.serialDr = (GeodeHandle) r->DR_si;
+	memset(&s, 0, sizeof(s));
+	s.DR_ax = r->DR_ax;
+	s.DR_bx = port;
+	s.DR_cx = r->DR_cx;
+	s.DR_dx = r->DR_dx;
+	s.DR_bp = r->DR_bp;
+	s.DR_si = GeodeGetCodeProcessHandle();
+	if (!SerialCall(DR_SERIAL_OPEN_FOR_DRIVER, &s)) {
+	    if (CreateThread()) {
+		memset(&s, 0, sizeof(s));
+		s.DR_ax = STREAM_DISCARD;
+		s.DR_bx = port;
+		(void) SerialCall(DR_STREAM_CLOSE, &s);
+	    } else {
+		/* the port number first, for the data that is already
+		 * there */
+		modem.portNum = port;
+		(void) GrabPort(port);
+		/* a client, but the modem need not be in command mode:
+		 * the client's first RESET sends the escape sequence */
+		modem.haveClient = TRUE;
+		modem.modeUncertain = TRUE;
+		modem.parser = ModemParseNoConnection;
+		fail = FALSE;
+	    }
+	}
+    }
+    ThreadVSem(modem.clientSem);
+    return fail;
+}
+
+/* DR_MODEM_CLOSE: the serial port closed, no client any more */
+void
+ModemClose(DriverRegs *r)
+{
+    DriverRegs s;
+
+    ThreadPSem(modem.clientSem);
+    ECCheckClientStatus();
+    memset(&s, 0, sizeof(s));
+    s.DR_ax = r->DR_ax;
+    s.DR_bx = r->DR_bx;
+    (void) SerialCall(DR_STREAM_CLOSE, &s);
+    ModemStopResponseTimer();
+    modem.parser = NULL;
+    modem.dataNotify.SN_type = SNM_NONE;
+    modem.respNotify.SN_type = SNM_NONE;
+    modem.signalNotify.SN_type = SNM_NONE;
+    modem.result = 0;
+    modem.responseSize = 0;
+    modem.abortDial = modem.commandMode = modem.clientBlocked = FALSE;
+    modem.haveClient = FALSE;
+    modem.respState = MRS_NONE;
+    modem.modeUncertain = FALSE;
+    modem.portNum = -1;
+    DestroyThread();
+    ThreadVSem(modem.clientSem);
+}
+
+/* DR_MODEM_SET_NOTIFY: the client's notifier of an event (the reader's) */
+Boolean
+ModemSetNotify(DriverRegs *r)
+{
+    word type = (word) r->DR_ax;
+    word event = (type & SNT_EVENT) >> SNT_EVENT_OFFSET;
+    word how = type & SNT_HOW;
+    StreamNotifier *n;
+
+    ECCheckCallerThread();
+    ECCheckClientStatus();
+    if (!(type & SNT_READER) || how > SNM_MESSAGE)
+	return TRUE;
+    switch (event) {
+    case SNE_DATA:
+	n = &modem.dataNotify;
+	break;
+    case SNE_MODEM_SIGNAL:
+	n = &modem.signalNotify;
+	break;
+    case SNE_MODEM_RESPONSE:
+	n = &modem.respNotify;
+	break;
+    default:
+	return TRUE;
+    }
+    n->SN_type = (byte) how;
+    n->SN_ack = STREAM_NOACK;
+    n->SN_data = (word) r->DR_bp;
+    if (how == SNM_MESSAGE)
+	n->SN_dest.SND_message = ConstructOptr(r->DR_cx, r->DR_dx);
+    else
+	n->SN_dest.SND_routine = r->DR_farPtr;
+    return FALSE;
+}
+
+/* MSG_MODEM_RESPONSE_TIMEOUT: the modem did not answer in time */
+@extern method ModemProcessClass, MSG_MODEM_RESPONSE_TIMEOUT
+{
+    /* a timeout of an escape sequence (+++): try again; the last try
+     * sends the command that follows it (we may be in command mode and
+     * not know: there is no CR after +++ to make a response) */
+    if (modem.escapeAttempts) {
+	modem.escapeAttempts--;
+	if (modem.escapeSecondCmd && !modem.escapeAttempts) {
+	    word code = 0;
+
+	    /* (the asm left the client waiting if it could not be sent) */
+	    if (ModemSendEscapeSecondCmd(&code) && code == MRC_ERROR)
+		ModemSendError();
+	    return;
+	}
+	/* the modem status says "not in command mode", or
+	 * ModemSwitchToCommandMode does nothing */
+	modem.commandMode = FALSE;
+	(void) ModemSwitchToCommandMode();
+	ModemStartResponseTimer(ESCAPE_RESPONSE_TIMEOUT);
+	return;
+    }
+    if (!modem.clientBlocked)
+	return;
+    modem.clientBlocked = FALSE;
+    /* a better result, if there is one, else the timeout */
+    if (!modem.result)
+	modem.result = MRC_TIMEOUT;
+    modem.responseTimer = 0;
+    modem.responseTimerID = 0;
+    ThreadVSem(modem.responseSem);
+}
+
+/* the one shot timer of the response, to the driver's thread */
+void
+ModemStartResponseTimer(word ticks)
+{
+    word id;
+
+    modem.responseTimer = TimerStart(TIMER_EVENT_ONE_SHOT,
+				     ConstructOptr(modem.thread, 0), ticks,
+				     MSG_MODEM_RESPONSE_TIMEOUT, 0, &id);
+    modem.responseTimerID = id;
+}
+
+void
+ModemStopResponseTimer(void)
+{
+    TimerHandle t = modem.responseTimer;
+
+    modem.responseTimer = 0;
+    if (t)
+	(void) TimerStop(t, modem.responseTimerID);
+}
+
+/* MSG_MODEM_MODEM_LINE_CHANGE: the serial driver's modem signals, the
+ * carrier detect and the ring indicator on to the client */
+@extern method ModemProcessClass, MSG_MODEM_MODEM_LINE_CHANGE
+{
+    word st = status & (MLS_DCD | MLS_RING | MLS_DCD_CHANGED |
+			MLS_RING_CHANGED);
+    StreamNotifier *n = &modem.signalNotify;
+
+    if (n->SN_type == SNM_NONE ||
+	!(st & (MLS_DCD_CHANGED | MLS_RING_CHANGED)))
+	return;
+    if (n->SN_type == SNM_ROUTINE)
+	((ModemSignalRoutine *) n->SN_dest.SND_routine)(n->SN_data, st);
+    else {
+	word p = st;
+
+	CObjMessageP(MF_FORCE_QUEUE, n->SN_dest.SND_message,
+		     (Message) n->SN_data, &p, sizeof(p), NULL, 0);
+    }
+}

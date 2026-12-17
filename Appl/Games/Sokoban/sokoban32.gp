@@ -23,6 +23,8 @@ resource Screens61To75		lmem read-only shared
 resource Screens76To90		lmem read-only shared
 resource AppMonikerResource	lmem shared read-only
 resource DocUI			object
+resource EditorInterface	object
+resource SokobanStrings		lmem shared read-only
 resource AppSCMonikerResource	lmem shared read-only
 export	MapContentClass
 export	SokobanApplicationClass
@@ -38,3 +40,5 @@ export	soundOption
 export vmFileHandle
 export	SokobanHighScoreClass
 export	SokobanScore
+export	EditContentClass
+export	editorMap

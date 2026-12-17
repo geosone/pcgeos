@@ -50,24 +50,24 @@
 #define ITERATIONS 16
 #define HALF_ITERATIONS 8
 
-#define c2l(c,l)	(l =((unsigned long)(*((c)++)))    , \
-			 l|=((unsigned long)(*((c)++)))<< 8, \
-			 l|=((unsigned long)(*((c)++)))<<16, \
-			 l|=((unsigned long)(*((c)++)))<<24)
+#define c2l(c,l)	(l =((DES_LONG)(*((c)++)))    , \
+			 l|=((DES_LONG)(*((c)++)))<< 8, \
+			 l|=((DES_LONG)(*((c)++)))<<16, \
+			 l|=((DES_LONG)(*((c)++)))<<24)
 
 /* NOTE - c is not incremented as per c2l */
 #define c2ln(c,l1,l2,n)	{ \
 			c+=n; \
 			l1=l2=0; \
 			switch (n) { \
-			case 8: l2 =((unsigned long)(*(--(c))))<<24; \
-			case 7: l2|=((unsigned long)(*(--(c))))<<16; \
-			case 6: l2|=((unsigned long)(*(--(c))))<< 8; \
-			case 5: l2|=((unsigned long)(*(--(c))));     \
-			case 4: l1 =((unsigned long)(*(--(c))))<<24; \
-			case 3: l1|=((unsigned long)(*(--(c))))<<16; \
-			case 2: l1|=((unsigned long)(*(--(c))))<< 8; \
-			case 1: l1|=((unsigned long)(*(--(c))));     \
+			case 8: l2 =((DES_LONG)(*(--(c))))<<24; \
+			case 7: l2|=((DES_LONG)(*(--(c))))<<16; \
+			case 6: l2|=((DES_LONG)(*(--(c))))<< 8; \
+			case 5: l2|=((DES_LONG)(*(--(c))));     \
+			case 4: l1 =((DES_LONG)(*(--(c))))<<24; \
+			case 3: l1|=((DES_LONG)(*(--(c))))<<16; \
+			case 2: l1|=((DES_LONG)(*(--(c))))<< 8; \
+			case 1: l1|=((DES_LONG)(*(--(c))));     \
 				} \
 			}
 
@@ -80,10 +80,10 @@
  * when faced with machines with 8 byte longs. */
 #define HDRSIZE 4
 
-#define n2l(c,l)	(l =((unsigned long)(*((c)++)))<<24, \
-			 l|=((unsigned long)(*((c)++)))<<16, \
-			 l|=((unsigned long)(*((c)++)))<< 8, \
-			 l|=((unsigned long)(*((c)++))))
+#define n2l(c,l)	(l =((DES_LONG)(*((c)++)))<<24, \
+			 l|=((DES_LONG)(*((c)++)))<<16, \
+			 l|=((DES_LONG)(*((c)++)))<< 8, \
+			 l|=((DES_LONG)(*((c)++))))
 
 #define l2n(l,c)	(*((c)++)=(unsigned char)(((l)>>24)&0xff), \
 			 *((c)++)=(unsigned char)(((l)>>16)&0xff), \
@@ -115,14 +115,14 @@
 	t= R^s[S+1]; \
 	t=((t>>2)+(t<<30)); \
 	L^= \
-	*(unsigned long *)(des_SP+0x0100+((t    )&0xfc))+ \
-	*(unsigned long *)(des_SP+0x0300+((t>> 8)&0xfc))+ \
-	*(unsigned long *)(des_SP+0x0500+((t>>16)&0xfc))+ \
-	*(unsigned long *)(des_SP+0x0700+((t>>24)&0xfc))+ \
-	*(unsigned long *)(des_SP+       ((u    )&0xfc))+ \
-  	*(unsigned long *)(des_SP+0x0200+((u>> 8)&0xfc))+ \
-  	*(unsigned long *)(des_SP+0x0400+((u>>16)&0xfc))+ \
- 	*(unsigned long *)(des_SP+0x0600+((u>>24)&0xfc));
+	*(DES_LONG *)(des_SP+0x0100+((t    )&0xfc))+ \
+	*(DES_LONG *)(des_SP+0x0300+((t>> 8)&0xfc))+ \
+	*(DES_LONG *)(des_SP+0x0500+((t>>16)&0xfc))+ \
+	*(DES_LONG *)(des_SP+0x0700+((t>>24)&0xfc))+ \
+	*(DES_LONG *)(des_SP+       ((u    )&0xfc))+ \
+  	*(DES_LONG *)(des_SP+0x0200+((u>> 8)&0xfc))+ \
+  	*(DES_LONG *)(des_SP+0x0400+((u>>16)&0xfc))+ \
+ 	*(DES_LONG *)(des_SP+0x0600+((u>>24)&0xfc));
 #else /* original version */
 #define D_ENCRYPT(L,R,S)	\
 	U.l=R^s[S+1]; \
@@ -218,7 +218,7 @@ static unsigned char odd_parity[256]={
 
 /* sk.h */
 /* Copyright (C) 1993 Eric Young - see README for more details */
-static unsigned long des_skb[8][64]={
+static DES_LONG des_skb[8][64]={
 /* for C bits (numbered as per FIPS 46) 1 2 3 4 5 6 */
 0x00000000,0x00000010,0x20000000,0x20000010,
 0x00010000,0x00010010,0x20010000,0x20010010,
@@ -360,7 +360,7 @@ static unsigned long des_skb[8][64]={
 
 /* spr.h */
 /* Copyright (C) 1993 Eric Young - see README for more details */
-static unsigned long des_SPtrans[8][64]={
+static DES_LONG des_SPtrans[8][64]={
 /* nibble 0 */
 0x00820200, 0x00020000, 0x80800000, 0x80820200,
 0x00800000, 0x80020200, 0x80020000, 0x80800000,
@@ -567,7 +567,13 @@ int des_is_weak_key(des_cblock *key)
 		 * this section very often :-(, thanks to
 		 * engineering@MorningStar.Com for the fix
 		 * eay 93/06/29 */
-		if (memcmp(weak_keys[i],key,sizeof(key)) == 0) return(1);
+		{
+			int j;
+
+			for (j=0; j<(int)sizeof(des_cblock); j++)
+				if (weak_keys[i][j] != (*key)[j]) break;
+			if (j == (int)sizeof(des_cblock)) return(1);
+		}
 	return(0);
 	}
 
@@ -589,9 +595,9 @@ static char shifts2[16]={0,0,1,1,1,1,1,1,0,1,1,1,1,1,1,0};
  */
 int des_set_key(des_cblock *key, des_key_schedule schedule)
 	{
-	register unsigned long c,d,t,s;
+	register DES_LONG c,d,t,s;
 	register unsigned char *in;
-	register unsigned long *k;
+	register DES_LONG *k;
 	register int i;
 
 	if (des_check_key)
@@ -603,7 +609,7 @@ int des_set_key(des_cblock *key, des_key_schedule schedule)
 			return(-2);
 		}
 
-	k=(unsigned long *)schedule;
+	k=(DES_LONG *)schedule;
 	in=(unsigned char *)key;
 
 	c2l(in,c);
@@ -670,9 +676,9 @@ int des_set_key(des_cblock *key, des_key_schedule schedule)
 
 int des_ecb_encrypt(des_cblock *input, des_cblock *output, des_key_schedule ks, int encrypt)
 	{
-	register unsigned long l0,l1,t;
+	register DES_LONG l0,l1,t;
 	register unsigned char *in,*out;
-	unsigned long ll[2];
+	DES_LONG ll[2];
 
 	in=(unsigned char *)input;
 	out=(unsigned char *)output;
@@ -689,19 +695,19 @@ int des_ecb_encrypt(des_cblock *input, des_cblock *output, des_key_schedule ks, 
 	return(0);
 	}
 
-int des_encrypt(unsigned long *input, unsigned long *output,des_key_schedule ks, int encrypt)
+int des_encrypt(DES_LONG *input, DES_LONG *output,des_key_schedule ks, int encrypt)
 	{
-	register unsigned long l,r,t,u;
+	register DES_LONG l,r,t,u;
 #ifdef ALT_ECB
 	register unsigned char *des_SP=(unsigned char *)des_SPtrans;
 #endif
 	union fudge {
-		unsigned long  l;
+		DES_LONG  l;
 		unsigned short s[2];
 		unsigned char  c[4];
 		} U,T;
 	register int i;
-	register unsigned long *s;
+	register DES_LONG *s;
 
 	l=input[0];
 	r=input[1];
@@ -721,7 +727,7 @@ int des_encrypt(unsigned long *input, unsigned long *output,des_key_schedule ks,
 	l&=0xffffffff;
 	r&=0xffffffff;
 
-	s=(unsigned long *)ks;
+	s=(DES_LONG *)ks;
 	/* I don't know if it is worth the effort of loop unrolling the
 	 * inner loop */
 	if (encrypt)

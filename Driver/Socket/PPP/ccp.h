@@ -116,7 +116,7 @@ extern void ccp_protrej();
 extern byte compress_input();
 
 extern void ccp_select_comp_type(); 	
-extern void ccp_resetack(); 	    	
+extern void ccp_resetack(fsm *, unsigned char *, unsigned char, int);		
 extern void ccp_resettimeout();
 
 /*---------------------------------------------------------------------

@@ -86,6 +86,11 @@
 
 #include <ppp.h>
 
+/* the sizes of the values on the wire: a short is 2 bytes, a long 4 (the 16-bit
+ * compiler's sizes; a long is 8 bytes on a 64-bit host) */
+#define CI_SHORT_SIZE	2
+#define CI_LONG_SIZE	4
+
 /*
  * Forward declarations.
  */
@@ -105,8 +110,8 @@ void lqm_lowerdown();
 void lqm_start(int unit, unsigned long lqrinterval, unsigned char echolqm,
 	       int k, int n);
 
-unsigned char lcp_echorequest();
-void lcp_echoreply();
+unsigned char lcp_echorequest(fsm *f, unsigned char *p, unsigned char id, int len);
+void lcp_echoreply(fsm *f, unsigned char *p, unsigned char id, int len);
 
 /*
  * Variables for generating far pointers to the callback routines.
@@ -520,14 +525,14 @@ void lcp_addci (fsm *f,
 #define ADDCISHORT(opt, neg, val, code) \
     if (neg) { \
 	PUTCHAR(opt, ucp); \
-	PUTCHAR(2 + sizeof (short), ucp); \
+	PUTCHAR(2 + CI_SHORT_SIZE, ucp); \
 	PUTSHORT(val, ucp); \
 	code \
     }
 #define ADDCILONG(opt, neg, val, code) \
     if (neg) { \
 	PUTCHAR(opt, ucp); \
-	PUTCHAR(2 + sizeof (long), ucp); \
+	PUTCHAR(2 + CI_LONG_SIZE, ucp); \
 	PUTLONG(val, ucp); \
         code \
     }
@@ -642,11 +647,11 @@ int lcp_ackci (fsm *f,
     }
 #define ACKCISHORT(opt, neg, val) \
     if (neg) { \
-	if ((len -= 2 + sizeof (short)) < 0) \
+	if ((len -= 2 + CI_SHORT_SIZE) < 0) \
 	    goto bad; \
 	GETCHAR(citype, p); \
 	GETCHAR(cilen, p); \
-	if (cilen != 2 + sizeof (short) || \
+	if (cilen != 2 + CI_SHORT_SIZE || \
 	    citype != opt) \
 	    goto bad; \
 	GETSHORT(cishort, p); \
@@ -655,11 +660,11 @@ int lcp_ackci (fsm *f,
     }
 #define ACKCILONG(opt, neg, val) \
     if (neg) { \
-	if ((len -= 2 + sizeof (long)) < 0) \
+	if ((len -= 2 + CI_LONG_SIZE) < 0) \
 	    goto bad; \
 	GETCHAR(citype, p); \
 	GETCHAR(cilen, p); \
-	if (cilen != 2 + sizeof (long) || \
+	if (cilen != 2 + CI_LONG_SIZE || \
 	    citype != opt) \
 	    goto bad; \
 	GETLONG(cilong, p); \
@@ -1017,10 +1022,10 @@ void lcp_rejci (fsm *f,
     }
 #define REJCISHORT(opt, neg, val, code) \
     if ((go -> lcp_neg & neg) && \
-	len >= 2 + sizeof (short) && \
-	p[1] == 2 + sizeof (short) && \
+	len >= 2 + CI_SHORT_SIZE && \
+	p[1] == 2 + CI_SHORT_SIZE && \
 	p[0] == opt) { \
-	len -= 2 + sizeof (short); \
+	len -= 2 + CI_SHORT_SIZE; \
 	INCPTR(2, p); \
 	GETSHORT(cishort, p); \
 	/* Check rejected value. */ \
@@ -1048,10 +1053,10 @@ void lcp_rejci (fsm *f,
     }
 #define REJCILONG(opt, neg, val, code) \
     if ((go -> lcp_neg & neg) && \
-	len >= 2 + sizeof (long) && \
-	p[1] == 2 + sizeof (long) && \
+	len >= 2 + CI_LONG_SIZE && \
+	p[1] == 2 + CI_LONG_SIZE && \
 	p[0] == opt) { \
-	len -= 2 + sizeof (long); \
+	len -= 2 + CI_LONG_SIZE; \
 	INCPTR(2, p); \
 	GETLONG(cilong, p); \
 	/* Check rejected value. */ \

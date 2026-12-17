@@ -1,0 +1,507 @@
+/*
+ * modemSend.goc -- after modemSend.asm: the commands to the modem (the
+ * Hayes AT commands), done by the driver's thread, and the strategy
+ * functions that make a client wait for the modem's response.
+ *
+ * A client's call (ModemDoCommand) queues the message to the driver's
+ * thread and waits on the response semaphore; the thread sends the
+ * command, sets the parser of its response (modemParse.goc) and the
+ * response timer, and the thread that parses the response, or the
+ * timer's, wakes the client.
+ *
+ * Differences from the asm (the three of its bugs): a failed send of
+ * the second part of an escape sequence's command wakes the client (it
+ * stayed blocked); the result of the hangup after an aborted dial is
+ * not left behind for the next command; and HANGUP_LOG, the dial status
+ * log of the 16-bit build's commented-out flag, is not here.
+ */
+@include "modem.goh"
+
+/* the commands (the CR ends each; no null) */
+static const char cmdATPrefix[] = "AT";
+static const char cmdEscapeSequence[] = "+++";
+static const char cmdDialPrefix[] = "ATD";
+static const char cmdCheckDialTone[] = "ATDW\r";
+static const char cmdAnswerCall[] = "ATA\r";
+static const char cmdHangup[] = "ATH0\r";
+static const char cmdReset[] = "ATZ\r";
+static const char cmdFactoryReset[] = "AT&F\r";
+static const char cmdAutoAnswerPrefix[] = "ATS0=";
+#define LEN(s)	((word) (sizeof(s) - 1))
+
+/* the serial port: write the bytes without blocking, the number
+ * written; TRUE if it failed */
+Boolean
+ModemSerialWrite(const void *data, word size, word *done)
+{
+    DriverRegs r;
+    Boolean fail;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = STREAM_NO_BLOCK;
+    r.DR_bx = modem.portNum;
+    r.DR_cx = size;
+    r.DR_dsSi = (void *) data;
+    fail = SerialCall(DR_STREAM_WRITE, &r);
+    if (done)
+	*done = (word) r.DR_cx;
+    return fail;
+}
+
+Boolean
+ModemSerialWriteByte(byte b)
+{
+    DriverRegs r;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = STREAM_NO_BLOCK;
+    r.DR_bx = modem.portNum;
+    r.DR_cx = b;
+    return SerialCall(DR_STREAM_WRITE_BYTE, &r);
+}
+
+/* a command string, whole */
+static Boolean
+SendAll(const char *s, word len)
+{
+    word n;
+
+    (void) ModemSerialWrite(s, len, &n);
+    return n != len;
+}
+
+/* ------------------------------------------------ the client's side */
+
+static Boolean
+ModemCheckConnect(word code)
+{
+    /* TRUE (carry): no connection (not a CONNECT, or blacklisted or
+     * delayed); a connection is the data mode */
+    if (code < MRC_CONNECT || code >= MRC_BLACKLISTED)
+	return TRUE;
+    modem.commandMode = FALSE;
+    modem.modeUncertain = FALSE;
+    return FALSE;
+}
+
+static void
+SendToThread(word msg, const char *str, word n)
+{
+    optr t = ConstructOptr(modem.thread, 0);
+
+    switch (msg) {
+    case MSG_MODEM_DO_DIAL:
+	@send,forceQueue t::MSG_MODEM_DO_DIAL(str, n);
+	break;
+    case MSG_MODEM_DO_INIT_MODEM:
+	@send,forceQueue t::MSG_MODEM_DO_INIT_MODEM(str, n);
+	break;
+    case MSG_MODEM_DO_AUTO_ANSWER:
+	@send,forceQueue t::MSG_MODEM_DO_AUTO_ANSWER(n);
+	break;
+    case MSG_MODEM_DO_CHECK_DIAL_TONE:
+	@send,forceQueue t::MSG_MODEM_DO_CHECK_DIAL_TONE(n);
+	break;
+    case MSG_MODEM_DO_ANSWER_CALL:
+	@send,forceQueue t::MSG_MODEM_DO_ANSWER_CALL();
+	break;
+    case MSG_MODEM_DO_HANGUP:
+	@send,forceQueue t::MSG_MODEM_DO_HANGUP();
+	break;
+    case MSG_MODEM_DO_RESET:
+	@send,forceQueue t::MSG_MODEM_DO_RESET();
+	break;
+    case MSG_MODEM_DO_FACTORY_RESET:
+	@send,forceQueue t::MSG_MODEM_DO_FACTORY_RESET();
+	break;
+    }
+}
+
+/*
+ * ModemDoCommand: the driver's thread sends a command to the modem, and
+ * the client waits for the response: the ModemResultCode.  The abort lock
+ * makes pendingMsg the message the thread has or has queued.  A dial
+ * that is to be aborted (DR_MODEM_ABORT_DIAL came first) is not made.
+ * A dial or answer that connects after the abort is hung up at once.
+ */
+static word
+DoCommand(word msg, const char *str, word n)
+{
+    word code;
+    Boolean noConnection;
+
+    ECCheckCallerThread();
+    ECCheckClientStatus();
+    ThreadPSem(modem.abortSem);
+    if (modem.abortDial && msg == MSG_MODEM_DO_DIAL) {
+	modem.abortDial = FALSE;
+	ThreadVSem(modem.abortSem);
+	return MRC_DIAL_ABORTED;
+    }
+    modem.pendingMsg = msg;
+    /* the flag first: the thread has to V if it gets there before us */
+    modem.clientBlocked = TRUE;
+    SendToThread(msg, str, n);
+    ThreadVSem(modem.abortSem);
+    ThreadPSem(modem.responseSem);
+    ThreadPSem(modem.abortSem);
+    modem.pendingMsg = 0;
+    code = modem.result;
+    modem.result = 0;
+    if (msg == MSG_MODEM_DO_DIAL || msg == MSG_MODEM_DO_ANSWER_CALL) {
+	noConnection = ModemCheckConnect(code);
+	if (modem.abortDial) {
+	    modem.abortDial = FALSE;
+	    if (!noConnection) {
+		/* connected: hang up, the client waiting still */
+		modem.abortDial = TRUE;
+		modem.clientBlocked = TRUE;
+		SendToThread(MSG_MODEM_DO_HANGUP, NULL, 0);
+		ThreadVSem(modem.abortSem);	/* not blocked with it held */
+		ThreadPSem(modem.responseSem);
+		ThreadPSem(modem.abortSem);
+		modem.abortDial = FALSE;
+		modem.result = 0;
+	    }
+	    code = MRC_DIAL_ABORTED;
+	}
+    }
+    ThreadVSem(modem.abortSem);
+    return code;
+}
+
+/* DR_MODEM_DIAL: DR_farPtr the string, ax its size */
+word
+ModemDial(DriverRegs *r)
+{
+    return DoCommand(MSG_MODEM_DO_DIAL, r->DR_farPtr, (word) r->DR_ax);
+}
+
+/* DR_MODEM_CHECK_DIAL_TONE: cx the timeout, in ticks */
+word
+ModemCheckDialTone(DriverRegs *r)
+{
+    return DoCommand(MSG_MODEM_DO_CHECK_DIAL_TONE, NULL, (word) r->DR_cx);
+}
+
+word
+ModemAnswerCall(void)
+{
+    return DoCommand(MSG_MODEM_DO_ANSWER_CALL, NULL, 0);
+}
+
+/* DR_MODEM_HANGUP: wait a little after the OK, the modem needs the time
+ * to end the connection (the user may dial again at once) */
+word
+ModemHangup(void)
+{
+    word code = DoCommand(MSG_MODEM_DO_HANGUP, NULL, 0);
+
+    TimerSleep(ESC_GUARD_TIME);
+    return code;
+}
+
+word
+ModemReset(void)
+{
+    return DoCommand(MSG_MODEM_DO_RESET, NULL, 0);
+}
+
+word
+ModemFactoryReset(void)
+{
+    return DoCommand(MSG_MODEM_DO_FACTORY_RESET, NULL, 0);
+}
+
+word
+ModemInitModem(DriverRegs *r)
+{
+    return DoCommand(MSG_MODEM_DO_INIT_MODEM, r->DR_farPtr, (word) r->DR_ax);
+}
+
+/* DR_MODEM_AUTO_ANSWER: al the number of rings */
+word
+ModemAutoAnswer(DriverRegs *r)
+{
+    return DoCommand(MSG_MODEM_DO_AUTO_ANSWER, NULL, (word) (r->DR_ax & 0xff));
+}
+
+/*
+ * DR_MODEM_ABORT_DIAL, called by a thread that is not the client's:
+ * TRUE if it is too late (in data mode).  With a dial pending (or
+ * about to be) the abort flag is set and a space sent to the modem,
+ * which ends the ATD with an OK or NO CARRIER.
+ */
+Boolean
+ModemAbortDial(void)
+{
+    Boolean late = FALSE;
+
+    ThreadPSem(modem.abortSem);
+    if (modem.haveClient && !modem.abortDial) {
+	if (modem.pendingMsg == MSG_MODEM_DO_DIAL) {
+	    modem.abortDial = TRUE;
+	    /* ahead of the dial's message, if it is still in the queue */
+	    @send,forceQueue,insertAtFront
+		ConstructOptr(modem.thread, 0)::MSG_MODEM_DO_ABORT_DIAL();
+	} else if (!modem.commandMode)
+	    late = TRUE;
+	else
+	    /* the dial was about to be made: it will not be */
+	    modem.abortDial = TRUE;
+    }
+    ThreadVSem(modem.abortSem);
+    return late;
+}
+
+/* ------------------------------------------------ the driver's thread */
+
+/* ModemSendError: the command could not be sent: the result is an error,
+ * no parser, the client is awake */
+void
+ModemSendError(void)
+{
+    modem.result = MRC_ERROR;
+    modem.parser = ModemParseNoConnection;
+    modem.clientBlocked = FALSE;
+    ThreadVSem(modem.responseSem);
+}
+
+/* ModemSendEscapeSecondCmd: the command that follows the escape
+ * sequence, if there is one, then the basic response parser and the
+ * timer.  TRUE (carry) if there is none, or it could not be sent
+ * (*code is MRC_ERROR then); else FALSE */
+Boolean
+ModemSendEscapeSecondCmd(word *code)
+{
+    const char *cmd = modem.escapeSecondCmd;
+    word len = modem.escapeSecondCmdLen;
+
+    if (!cmd)
+	return TRUE;
+    modem.escapeAttempts = 0;
+    /* a little longer before the second command */
+    TimerSleep(EXTRA_HANGUP_ESC_GUARD_TIME);
+    modem.escapeSecondCmd = NULL;
+    modem.escapeSecondCmdLen = 0;
+    if (SendAll(cmd, len)) {
+	*code = MRC_ERROR;
+	return TRUE;
+    }
+    /* the modem can be slow with the OK of a hangup: it is cleaner to
+     * wait for it before the port is closed */
+    modem.parser = ModemParseBasicResponse;
+    ModemStartResponseTimer(SHORT_RESPONSE_TIMEOUT + 5 * ONE_SECOND);
+    return FALSE;
+}
+
+/* ModemSwitchToCommandMode: <guard>+++<guard>, if the modem is thought
+ * to be in data mode; TRUE if it failed */
+Boolean
+ModemSwitchToCommandMode(void)
+{
+    DriverRegs r;
+    byte buf[64];
+    word i;
+
+    if (modem.commandMode)
+	return FALSE;
+    modem.commandMode = TRUE;
+    /* empty the input: if the client has not read for a while there is
+     * no room for the responses to the escape and hangup */
+    for (;;) {
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = STREAM_NO_BLOCK;
+	r.DR_bx = modem.portNum;
+	r.DR_cx = sizeof(buf);
+	r.DR_dsSi = buf;
+	(void) SerialCall(DR_STREAM_READ, &r);
+	if (!(word) r.DR_cx)
+	    break;
+    }
+    TimerSleep(ESC_GUARD_TIME);
+    /* the plusses one by one: three fast ones may not be caught */
+    for (i = 0; i < LEN(cmdEscapeSequence); i++) {
+	TimerSleep(10);
+	if (ModemSerialWriteByte((byte) cmdEscapeSequence[i]))
+	    return TRUE;
+    }
+    TimerSleep(ESC_GUARD_TIME);
+    return FALSE;
+}
+
+/* MSG_MODEM_DO_DIAL: ATD, the string, CR */
+@extern method ModemProcessClass, MSG_MODEM_DO_DIAL
+{
+    Boolean abort;
+
+    ECCheckMode();
+    /* an abort that came between DR_MODEM_DIAL and this message */
+    ThreadPSem(modem.abortSem);
+    abort = modem.abortDial;
+    ThreadVSem(modem.abortSem);
+    if (abort || SendAll(cmdDialPrefix, LEN(cmdDialPrefix)) ||
+	SendAll(dial, size) || ModemSerialWriteByte(C_CR)) {
+	ModemSendError();
+	return;
+    }
+    modem.parser = ModemParseDialResponse;
+    ModemStartResponseTimer(LONG_RESPONSE_TIMEOUT);
+}
+
+/* MSG_MODEM_DO_CHECK_DIAL_TONE: ATDW */
+@extern method ModemProcessClass, MSG_MODEM_DO_CHECK_DIAL_TONE
+{
+    ECCheckMode();
+    if (SendAll(cmdCheckDialTone, LEN(cmdCheckDialTone))) {
+	ModemSendError();
+	return;
+    }
+    modem.parser = ModemParseDialResponse;
+    ModemStartResponseTimer(ticks);
+}
+
+/* MSG_MODEM_DO_ANSWER_CALL: ATA */
+@extern method ModemProcessClass, MSG_MODEM_DO_ANSWER_CALL
+{
+    ECCheckMode();
+    if (SendAll(cmdAnswerCall, LEN(cmdAnswerCall))) {
+	ModemSendError();
+	return;
+    }
+    modem.parser = ModemParseAnswerCallResponse;
+    ModemStartResponseTimer(LONG_RESPONSE_TIMEOUT);
+}
+
+/* MSG_MODEM_DO_HANGUP: +++ (a modem in data mode goes to command mode;
+ * otherwise it makes no difference), then ATH0 once the +++ is
+ * acknowledged */
+@extern method ModemProcessClass, MSG_MODEM_DO_HANGUP
+{
+    Boolean wasCommand;
+
+    /* a little more time than the others: some modems cannot go to
+     * command mode otherwise */
+    TimerSleep(EXTRA_HANGUP_ESC_GUARD_TIME);
+    wasCommand = modem.commandMode;
+    if (ModemSwitchToCommandMode()) {
+	ModemSendError();
+	return;
+    }
+    modem.escapeSecondCmd = cmdHangup;
+    modem.escapeSecondCmdLen = (byte) LEN(cmdHangup);
+    if (wasCommand) {
+	word code = 0;
+
+	if (ModemSendEscapeSecondCmd(&code) && code == MRC_ERROR)
+	    ModemSendError();
+	return;
+    }
+    modem.escapeAttempts = 2;
+    modem.parser = ModemParseEscapeResponse;
+    ModemStartResponseTimer(ESCAPE_RESPONSE_TIMEOUT);
+}
+
+/* MSG_MODEM_DO_RESET: in command mode a CR, a pause, a CR, a pause (the
+ * previous command may be unfinished, an ATD is ended by the second CR),
+ * then ATZ; in data mode the escape sequence first */
+@extern method ModemProcessClass, MSG_MODEM_DO_RESET
+{
+    word i;
+
+    if (!modem.commandMode) {
+	word ticks;
+
+	if (ModemSwitchToCommandMode()) {
+	    ModemSendError();
+	    return;
+	}
+	modem.escapeSecondCmd = cmdReset;
+	modem.escapeSecondCmdLen = (byte) LEN(cmdReset);
+	modem.escapeAttempts = 1;
+	modem.parser = ModemParseEscapeResponse;
+	/* the short wait if the mode was uncertain: we are pretty sure
+	 * that the modem was in command mode */
+	ticks = modem.modeUncertain ? RESET_ESCAPE_RESPONSE_TIMEOUT :
+	    ESCAPE_RESPONSE_TIMEOUT;
+	ModemStartResponseTimer(ticks);
+	return;
+    }
+    for (i = 0; i < NUM_CR_FOR_RESET; i++) {
+	if (ModemSerialWriteByte(C_CR)) {
+	    ModemSendError();
+	    return;
+	}
+	TimerSleep(10);
+    }
+    /* the pause: else the ATZ may be put after an unfinished command */
+    TimerSleep(10);
+    if (SendAll(cmdReset, LEN(cmdReset))) {
+	ModemSendError();
+	return;
+    }
+    modem.parser = ModemParseBasicResponse;
+    ModemStartResponseTimer(SHORT_RESPONSE_TIMEOUT);
+}
+
+/* MSG_MODEM_DO_FACTORY_RESET: AT&F */
+@extern method ModemProcessClass, MSG_MODEM_DO_FACTORY_RESET
+{
+    ECCheckMode();
+    if (SendAll(cmdFactoryReset, LEN(cmdFactoryReset))) {
+	ModemSendError();
+	return;
+    }
+    modem.parser = ModemParseBasicResponse;
+    ModemStartResponseTimer(SHORT_RESPONSE_TIMEOUT);
+}
+
+/* MSG_MODEM_DO_INIT_MODEM: the string, AT before it if it does not
+ * begin with an A, and CR */
+@extern method ModemProcessClass, MSG_MODEM_DO_INIT_MODEM
+{
+    ECCheckMode();
+    if ((!size || (init[0] != 'a' && init[0] != 'A')) &&
+	SendAll(cmdATPrefix, LEN(cmdATPrefix))) {
+	ModemSendError();
+	return;
+    }
+    if (SendAll(init, size) || ModemSerialWriteByte(C_CR)) {
+	ModemSendError();
+	return;
+    }
+    modem.parser = ModemParseBasicResponse;
+    ModemStartResponseTimer(SHORT_RESPONSE_TIMEOUT);
+}
+
+/* MSG_MODEM_DO_AUTO_ANSWER: ATS0=, the number of rings in decimal, CR */
+@extern method ModemProcessClass, MSG_MODEM_DO_AUTO_ANSWER
+{
+    char num[4];
+    word len = 0, v = rings & 0xff;
+
+    ECCheckMode();
+    /* the number as decimal digits (UtilHex32ToAscii of the asm) */
+    if (v >= 100)
+	num[len++] = (char) ('0' + v / 100);
+    if (v >= 10)
+	num[len++] = (char) ('0' + v / 10 % 10);
+    num[len++] = (char) ('0' + v % 10);
+    if (SendAll(cmdAutoAnswerPrefix, LEN(cmdAutoAnswerPrefix)) ||
+	SendAll(num, len) || ModemSerialWriteByte(C_CR)) {
+	ModemSendError();
+	return;
+    }
+    modem.parser = ModemParseBasicResponse;
+    ModemStartResponseTimer(SHORT_RESPONSE_TIMEOUT);
+}
+
+/* MSG_MODEM_DO_ABORT_DIAL: a space to the modem ends the ATD (OK or NO
+ * CARRIER); not a CR, which causes other problems */
+@extern method ModemProcessClass, MSG_MODEM_DO_ABORT_DIAL
+{
+    ThreadPSem(modem.abortSem);
+    if (modem.commandMode && modem.abortDial)
+	(void) ModemSerialWriteByte(C_SPACE);
+    ThreadVSem(modem.abortSem);
+}

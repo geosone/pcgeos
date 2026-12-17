@@ -34,8 +34,14 @@ static word *MasterWord(optr o, word masterOffset)
     return (word *) (Obj(o) + masterOffset);
 }
 
+static ClassStruct *ThreadClass(void);
+
+/* (a process or thread -- chunk 0 -- has the class its thread was attached
+ * with, as in KernelDeliver) */
 ClassStruct *ObjClassOfObj(optr o)
 {
+    if (OptrToChunk(o) == 0)
+	return ThreadClass();
     return *(ClassStruct **) Obj(o);
 }
 

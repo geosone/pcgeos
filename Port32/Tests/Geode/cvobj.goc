@@ -1,0 +1,334 @@
+/*
+ * cvobj.goc -- a process geode for the library.conview test
+ * (Port32/Tests/Library/test_conview.c): the objects of the book reader
+ * library (Library/ConView) in an application.
+ *
+ * The steps:
+ *   1. ContextControl: told of a book with a title in its tools (a
+ *      GWNT_CONTENT_BOOK_CHANGE notification), it adds its title bar to
+ *      the toolbox features; of a book without, or of no book, it takes
+ *      it away again.
+ *   2. The book files of the viewer (Main/mainBook, mainFile, mainNotify):
+ *      a book file and two content files are made (one with the page
+ *      "TOC", one without), the viewer loads the book (its vardata, the
+ *      features and tools it keeps, the notification to the controller),
+ *      and one with no main page loses that feature.
+ */
+@include <stdapp.goh>
+@include <conview.goh>
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	CVS_process;
+    word	CVS_attached;
+    word	CVS_checks, CVS_fails, CVS_failLine;
+    word	CVS_failLines[8];
+    word	CVS_info[8];		/* of the last step, to print */
+} CVState;
+
+CVState cvState;
+
+#define CVCHECK(c) \
+    do { cvState.CVS_checks++; if (!(c)) { \
+	if (cvState.CVS_fails < 8) \
+	    cvState.CVS_failLines[cvState.CVS_fails] = __LINE__; \
+	cvState.CVS_fails++; \
+	if (!cvState.CVS_failLine) cvState.CVS_failLine = __LINE__; } \
+    } while (0)
+
+@class CVProcessClass, GenProcessClass;
+    @message void MSG_CV_STEP(word step);
+@endc
+@classdecl CVProcessClass, neverSaved;
+
+@class CVViewClass, ContentGenViewClass;
+    @message dword MSG_CV_GET_FEATURES();
+@endc
+@classdecl CVViewClass, neverSaved;
+
+@method CVViewClass, MSG_CV_GET_FEATURES
+{
+    return ((dword) pself->CGVI_bookTools << 16) | pself->CGVI_bookFeatures;
+}
+
+@start AppResource;
+@object GenApplicationClass CVApp = {
+    GI_visMoniker = "ConView Test";
+    GI_comp = @CVPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @CVPrimary;
+}
+@end AppResource;
+
+@start CVObjects;
+@object GenPrimaryClass CVPrimary = {
+    GI_comp = @CVView, @CVContext;
+    HINT_SIZE_WINDOW_AS_DESIRED;
+}
+@object CVViewClass CVView = {
+}
+@object ContextControlClass CVContext = {
+}
+@end CVObjects;
+
+@method CVProcessClass, MSG_META_ATTACH_PROCESS
+{
+    @callsuper();
+    cvState.CVS_process = GeodeGetProcessHandle();
+    cvState.CVS_attached++;
+}
+
+/* a notification block of a book with these tools */
+static MemHandle BookBlock(const char *name, word flags, BookFeatureFlags tools)
+{
+    MemHandle h = MemAlloc(sizeof(NotifyContentBookChange),
+			   HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT | HAF_LOCK);
+    NotifyContentBookChange *n = (NotifyContentBookChange *) MemDeref(h);
+
+    n->NCBC_flags = flags;
+    strcpy(n->NCBC_bookname, name);
+    n->NCBC_features = DEFAULT_VIEWER_FEATURES;
+    n->NCBC_tools = tools;
+    MemUnlock(h);
+    MemInitRefCount(h, 1);
+    return h;
+}
+
+static word ToolFeatures(void)
+{
+    GenControlGetFeaturesReturn r;
+
+    @call CVContext::MSG_GEN_CONTROL_GET_TOOLBOX_FEATURES(&r);
+    return r.GCSR_features;
+}
+
+static void Notify(MemHandle block)
+{
+    if (block)
+	MemIncRefCount(block);		/* one for the controller */
+    @call CVContext::MSG_META_NOTIFY_WITH_DATA_BLOCK(MANUFACTURER_ID_GEOWORKS,
+						     GWNT_CONTENT_BOOK_CHANGE,
+						     block);
+    if (block)
+	MemDecRefCount(block);
+}
+
+static void Step1(word part)
+{
+    switch (part) {
+    case 0:
+	cvState.CVS_info[1] = ToolFeatures();
+	Notify(BookBlock("Test Book", 0, DEFAULT_VIEWER_TOOLS | BFF_BOOK_TITLE));
+	break;
+    case 1:				/* the queue has run */
+	CVCHECK(ToolFeatures() & CCTF_TITLE_BAR);
+	cvState.CVS_info[2] = ToolFeatures();
+	Notify(BookBlock("Other", 0, DEFAULT_VIEWER_TOOLS));
+	break;
+    case 2:
+	CVCHECK(!(ToolFeatures() & CCTF_TITLE_BAR));
+	Notify(BookBlock("Third", 0, BFF_BOOK_TITLE));
+	break;
+    case 3:
+	CVCHECK(ToolFeatures() & CCTF_TITLE_BAR);
+	Notify(0);				/* the book is closed */
+	break;
+    case 4:
+	CVCHECK(!(ToolFeatures() & CCTF_TITLE_BAR));
+	/* a book that comes back with its state: the tools stay as they are */
+	Notify(BookBlock("Fourth", NCBCF_RETN_WITH_STATE, BFF_BOOK_TITLE));
+	break;
+    case 5:
+	CVCHECK(!(ToolFeatures() & CCTF_TITLE_BAR));
+	break;
+    }
+}
+
+/* ---- 2. the book files ---- */
+
+static void SetToken(VMFileHandle f, const char *token, const char *creator)
+{
+    GeodeToken t;
+
+    memcpy(t.GT_chars, token, 4);
+    t.GT_manufID = MANUFACTURER_ID_GEOWORKS;
+    FileSetHandleExtAttributes(f, FEA_TOKEN, &t, sizeof(t));
+    memcpy(t.GT_chars, creator, 4);
+    FileSetHandleExtAttributes(f, FEA_CREATOR, &t, sizeof(t));
+}
+
+/* a content file: its map item (a DB item) names the array of its
+ * names: the page "TOC" in it if withToc */
+static void MakeContentFile(const char *name, Boolean withToc)
+{
+    VMFileHandle f = VMOpen((char *) name, VMAF_FORCE_READ_WRITE,
+			    VMO_CREATE_TRUNCATE, 0);
+    DBGroupAndItem id;
+    ContentFileMapBlock *map;
+    VMBlockHandle names;
+    MemHandle mh;
+    ChunkHandle ch;
+
+    CVCHECK(f != 0);
+    if (!f)
+	return;
+    SetToken(f, "cntf", "cntf");
+    names = VMAllocLMem(f, LMEM_TYPE_GENERAL, 0);
+    VMLock(f, names, &mh);
+    ch = NameArrayCreate(mh, sizeof(VisTextNameData), 0, 0);
+    CVCHECK(ch == VM_ELEMENT_ARRAY_CHUNK);
+    if (withToc) {
+	VisTextNameData d;
+
+	memset(&d, 0, sizeof(d));
+	d.VTND_type = VTNT_CONTEXT;
+	d.VTND_file = VIS_TEXT_CURRENT_FILE_TOKEN;
+	d.VTND_helpText = DBCombineGroupAndItem(1, 1);
+	NameArrayAdd(ConstructOptr(mh, ch), "TOC", 0, 0, &d);
+    }
+    VMDirty(mh);
+    VMUnlock(mh);
+    id = DBAllocUngrouped(f, sizeof(ContentFileMapBlock));
+    map = (ContentFileMapBlock *) DBLockUngrouped(f, id);
+    memset(map, 0, sizeof(*map));
+    map->CFMB_protocolMajor = CONTENT_FILE_PROTO_MAJOR;
+    map->CFMB_protocolMinor = CONTENT_FILE_PROTO_MINOR;
+    map->CFMB_flags = HFF_CREATED_BY_STUDIO;
+    map->CFMB_names = names;
+    DBDirty(map);
+    DBUnlock(map);
+    DBSetMapUngrouped(f, id);
+    VMClose(f, FALSE);
+}
+
+static void MakeBookFile(const char *name, const char *first,
+			 const char *second, BookFeatureFlags features,
+			 BookFeatureFlags tools)
+{
+    VMFileHandle f = VMOpen((char *) name, VMAF_FORCE_READ_WRITE,
+			    VMO_CREATE_TRUNCATE, 0);
+    VMBlockHandle map, list;
+    MemHandle mh;
+    BookFileHeader *h;
+    char *l;
+
+    CVCHECK(f != 0);
+    if (!f)
+	return;
+    SetToken(f, "cntb", "cntv");
+    list = VMAlloc(f, 2 * sizeof(FileLongName), 0);
+    l = (char *) VMLock(f, list, &mh);
+    memset(l, 0, 2 * sizeof(FileLongName));
+    strcpy(l, first);
+    strcpy(l + sizeof(FileLongName), second);
+    VMDirty(mh);
+    VMUnlock(mh);
+    map = VMAlloc(f, sizeof(BookFileHeader), 0);
+    h = (BookFileHeader *) VMLock(f, map, &mh);
+    memset(h, 0, sizeof(*h));
+    h->BFH_protocolMajor = BOOK_FILE_PROTO_MAJOR;
+    h->BFH_protocolMinor = BOOK_FILE_PROTO_MINOR;
+    h->BFH_featureFlags = features;
+    h->BFH_toolFlags = tools;
+    h->BFH_count = 2;
+    h->BFH_nameList = list;
+    h->BFH_firstFile = 0;
+    strcpy(h->BFH_firstPage, "TOC");
+    strcpy(h->BFH_path, "cvbook");
+    VMDirty(mh);
+    VMUnlock(mh);
+    VMSetMapBlock(f, map);
+    VMClose(f, FALSE);
+}
+
+static void SetRequest(ContentTextRequest *r, const char *book)
+{
+    memset(r, 0, sizeof(*r));
+    r->CTR_diskhandle = SP_DOCUMENT;
+    r->CTR_pathname[0] = 0;
+    strcpy(r->CTR_bookname, book);
+    r->CTR_flags = CTRF_NEED_CONTEXT;
+}
+
+static dword Features(void)
+{
+    return @call CVView::MSG_CV_GET_FEATURES();
+}
+
+static Boolean VarString(word key, char *buf)
+{
+    word r;
+
+    buf[0] = 0;
+    r = @call CVView::MSG_META_GET_VAR_DATA(key, FILE_LONGNAME_BUFFER_SIZE,
+					    buf);
+    return r != 0xffff;
+}
+
+static void Step2(word part)
+{
+    static ContentTextRequest req;
+    char buf[FILE_LONGNAME_BUFFER_SIZE];
+    word r;
+
+    switch (part) {
+    case 0:
+	FilePushDir();
+	FileSetStandardPath(SP_DOCUMENT);
+	MakeContentFile("cvpage1.cnt", TRUE);
+	MakeContentFile("cvpage2.cnt", FALSE);
+	MakeBookFile("cvbook1.bok", "cvpage1.cnt", "cvpage2.cnt",
+		     DEFAULT_VIEWER_FEATURES, DEFAULT_VIEWER_TOOLS | BFF_BOOK_TITLE);
+	MakeBookFile("cvbook2.bok", "cvpage2.cnt", "cvpage1.cnt",
+		     DEFAULT_VIEWER_FEATURES, DEFAULT_VIEWER_TOOLS | BFF_BOOK_TITLE);
+	FilePopDir();
+	/* a book that is not there: the error, no dialog (ReportLoadFileError
+	 * is not called by the message itself) */
+	SetRequest(&req, "nobook.bok");
+	r = @call CVView::MSG_CGV_LOAD_BOOK_LOW(&req);
+	CVCHECK((r & LFR_FAILED) != 0);
+	cvState.CVS_info[1] = r;
+	/* the first book: its first file has a page TOC */
+	SetRequest(&req, "cvbook1.bok");
+	r = @call CVView::MSG_CGV_LOAD_BOOK_LOW(&req);
+	cvState.CVS_info[2] = r;
+	CVCHECK(r == LFE_NO_ERROR);
+	CVCHECK(VarString(CONTENT_BOOKNAME, buf) && !strcmp(buf, "cvbook1.bok"));
+	CVCHECK(VarString(CONTENT_MAIN_FILE, buf) && !strcmp(buf, "cvpage1.cnt"));
+	cvState.CVS_info[3] = (word) Features();
+	cvState.CVS_info[4] = (word) (Features() >> 16);
+	CVCHECK((Features() & 0xffff) & BFF_MAIN_PAGE);
+	CVCHECK((Features() >> 16) & BFF_BOOK_TITLE);
+	break;
+    case 1:				/* the queue has run: the controller */
+	CVCHECK(ToolFeatures() & CCTF_TITLE_BAR);
+	/* the second book: its first file has no TOC */
+	SetRequest(&req, "cvbook2.bok");
+	r = @call CVView::MSG_CGV_LOAD_BOOK_LOW(&req);
+	CVCHECK(r == LFE_NO_ERROR);
+	CVCHECK(VarString(CONTENT_BOOKNAME, buf) && !strcmp(buf, "cvbook2.bok"));
+	CVCHECK(VarString(CONTENT_MAIN_FILE, buf) && !strcmp(buf, "cvpage2.cnt"));
+	cvState.CVS_info[5] = (word) Features();
+	CVCHECK(!((Features() & 0xffff) & BFF_MAIN_PAGE));
+	CVCHECK(!((Features() >> 16) & BFF_MAIN_PAGE));
+	CVCHECK((Features() & 0xffff) & BFF_FIND);
+	break;
+    case 2:
+	FilePushDir();
+	FileSetStandardPath(SP_DOCUMENT);
+	FileDelete("cvpage1.cnt");
+	FileDelete("cvpage2.cnt");
+	FileDelete("cvbook1.bok");
+	FileDelete("cvbook2.bok");
+	FilePopDir();
+	break;
+    }
+}
+
+void CVStep(word step)
+{
+    cvState.CVS_info[0] = step;
+    if (step >= 10 && step < 20)
+	Step1(step - 10);
+    else if (step >= 20 && step < 30)
+	Step2(step - 20);
+}

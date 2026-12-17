@@ -117,22 +117,22 @@ static unsigned char PADDING[64] = {
  *	Rotation is separate from addition to prevent recomputation.
  */
 #define FF(a, b, c, d, x, s, ac) { \
-    (a) += F ((b), (c), (d)) + (x) + (unsigned long)(ac); \
+    (a) += F ((b), (c), (d)) + (x) + (MD5_UINT4)(ac); \
     (a) = ROTATE_LEFT ((a), (s)); \
     (a) += (b); \
   }
 #define GG(a, b, c, d, x, s, ac) { \
-    (a) += G ((b), (c), (d)) + (x) + (unsigned long)(ac); \
+    (a) += G ((b), (c), (d)) + (x) + (MD5_UINT4)(ac); \
     (a) = ROTATE_LEFT ((a), (s)); \
     (a) += (b); \
   }
 #define HH(a, b, c, d, x, s, ac) { \
-    (a) += H ((b), (c), (d)) + (x) + (unsigned long)(ac); \
+    (a) += H ((b), (c), (d)) + (x) + (MD5_UINT4)(ac); \
     (a) = ROTATE_LEFT ((a), (s)); \
     (a) += (b); \
   }
 #define II(a, b, c, d, x, s, ac) { \
-    (a) += I ((b), (c), (d)) + (x) + (unsigned long)(ac); \
+    (a) += I ((b), (c), (d)) + (x) + (MD5_UINT4)(ac); \
     (a) = ROTATE_LEFT ((a), (s)); \
     (a) += (b); \
   }
@@ -169,10 +169,10 @@ unsigned int inputLen;                     /* length of input block */
   index = (unsigned int)((context->count[0] >> 3) & 0x3F);
 
   /* Update number of bits */
-  if ((context->count[0] += ((unsigned long)inputLen << 3))
-      < ((unsigned long)inputLen << 3))
+  if ((context->count[0] += ((MD5_UINT4)inputLen << 3))
+      < ((MD5_UINT4)inputLen << 3))
     context->count[1]++;
-  context->count[1] += ((unsigned long)inputLen >> 29);
+  context->count[1] += ((MD5_UINT4)inputLen >> 29);
 
   partLen = 64 - index;
 
@@ -234,10 +234,10 @@ MD5_CTX *context;                                       /* context */
 /* MD5 basic transformation. Transforms state based on block.
  */
 static void MD5Transform (state, block)
-unsigned long state[4];
+MD5_UINT4 state[4];
 unsigned char block[64];
 {
-  unsigned long a = state[0], b = state[1], c = state[2], d = state[3], x[16];
+  MD5_UINT4 a = state[0], b = state[1], c = state[2], d = state[3], x[16];
 
   Decode (x, block, 64);
 
@@ -323,12 +323,12 @@ unsigned char block[64];
 }
 
 
-/* Encodes input (unsigned long) into output (unsigned char). Assumes len is
+/* Encodes input (MD5_UINT4) into output (unsigned char). Assumes len is
      a multiple of 4.
  */
 static void Encode (output, input, len)
 unsigned char *output;
-unsigned long *input;
+MD5_UINT4 *input;
 unsigned int len;
 {
   unsigned int i, j;
@@ -341,17 +341,17 @@ unsigned int len;
   }
 }
 
-/* Decodes input (unsigned char) into output (unsigned long). Assumes len is
+/* Decodes input (unsigned char) into output (MD5_UINT4). Assumes len is
      a multiple of 4.
  */
 static void Decode (output, input, len)
-unsigned long *output;
+MD5_UINT4 *output;
 unsigned char *input;
 unsigned int len;
 {
   unsigned int i, j;
 
   for (i = 0, j = 0; j < len; i++, j += 4)
-    output[i] = ((unsigned long)input[j]) | (((unsigned long)input[j+1]) << 8) |
-      (((unsigned long)input[j+2]) << 16) | (((unsigned long)input[j+3]) << 24);
+    output[i] = ((MD5_UINT4)input[j]) | (((MD5_UINT4)input[j+1]) << 8) |
+      (((MD5_UINT4)input[j+2]) << 16) | (((MD5_UINT4)input[j+3]) << 24);
 }

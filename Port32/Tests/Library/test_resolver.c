@@ -319,7 +319,6 @@ int main(int argc, char **argv)
     InitFileWriteString("tcpip", "driver", "dnsdrv.geo");
     InitFileWriteInteger("tcpip", "driverType", 0);
     InitFileWriteInteger("resolver", "clientTimeout", 240);
-    InitFileWriteInteger("resolver", "detachDelay", 2);
     InitFileCommit();
     FileSetStandardPath(SP_SYSTEM);
     ansic = GeodeUseLibrary("ansic.geo", 0, 0, &e);
@@ -386,7 +385,7 @@ int main(int argc, char **argv)
 
     /* the threads of the library go after [resolver] detachDelay seconds
      * without a client; the library ends and writes the cache */
-    TimerSleep(60 * 5);
+    /* ResolverExit waits for its threads itself (no detach timer) */
     GeodeFreeLibrary(lib);
     TimerSleep(30);
 

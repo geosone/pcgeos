@@ -20,6 +20,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+/* every line of the report at once to the file (a hang under dosrun leaves
+ * the report as far as it went) */
+#define printf(...) (printf(__VA_ARGS__), fflush(stdout), (void) fsync(1))
 
 #define MN_EMBEDDED(X) \
     X(ui) X(motif) X(hostvid) X(vidmem) X(styles) X(text) X(ruler) \
@@ -300,11 +305,13 @@ int main(int argc, char **argv)
      * accept whenever it is his turn; the computers' cards and the
      * tricks take their time.  The hand has 16 points in all. */
     {
-	word plays = 1, tries, before, dis, skipped = 0;
+	word plays = 1, tries, before, dis, skipped = 0, noacc = 0;
 
-	for (tries = 0; tries < 4000 && plays < 13; tries++) {
+	for (tries = 0; tries < 2500 && plays < 13; tries++) {
 	    TimerSleep(5);
 	    step(4);
+	    if (tries % 100 == 99)
+		printf("  waiting (%u): plays %u, discard %u, mine %u, turn %u, cards played %d, trash %u\n", tries, plays, V(0), V(1), V(13), (int) (sbyte) V(11), V(12));
 	    if (V(12)) {
 		/* all the points are played: skip to the end of the hand?
 		 * (yes or no, as the deal comes) */
@@ -323,13 +330,16 @@ int main(int argc, char **argv)
 		}
 		continue;
 	    }
-	    if (!V(10) || V(1) != 13 - plays || V(11) != V(0))
+	    if (!V(13) || V(1) != 13 - plays)
 		continue;
 	    before = V(1);
 	    dis = V(0);
 	    step(5);
-	    if (!V(0))
-		break;
+	    if (!V(0)) {
+		if (!noacc++)
+		    printf("  no card accepted: mine %u, discard %u, lead 0x%x, cards played %d, reason 0x%x, hearts broken %u, first 0x%x, last 0x%x\n", V(2), V(3), V(4), (int) (sbyte) V(5), V(6), V(7), V(8), V(9));
+		continue;	/* (try again) */
+	    }
 	    plays++;
 	    printf("  play %u: discard %u, cards played %d, tries %u, at %lu\n", plays, dis, (int) (sbyte) V(11), tries, (unsigned long) TimerGetCount());
 	    /* (his card is on the discard deck; the turn has passed when the
@@ -342,8 +352,13 @@ int main(int argc, char **argv)
 	    }
 	}
 	step(4);
-	if (plays < 13 && !skipped)
-	    printf("stuck: discard %u, mine %u, computers %u %u %u, attrs %u, detectable %u, cards played %d, scores %d %d %d %d\n", V(0), V(1), V(2), V(3), V(4), V(5), V(10), (int) (sbyte) V(11), (short) V(6), (short) V(7), (short) V(8), (short) V(9));
+	if (plays < 13 && !skipped) {
+	    word s12 = V(12);
+
+	    printf("stuck: discard %u, mine %u, computers %u %u %u, attrs %u, turn %u, cards played %d, scores %d %d %d %d\n", V(0), V(1), V(2), V(3), V(4), V(5), V(13), (int) (sbyte) V(11), (short) V(6), (short) V(7), (short) V(8), (short) V(9));
+	    step(9);
+	    printf("stuck boxes: explaining %u, moon %u, loser %u, winner %u, tied %u, trash hand %u\n", V(0), V(1), V(2), V(3), V(4), s12);
+	}
 	printf("hand: the human played %u cards\n", plays);
 	CHECK(plays == 13 || skipped);
 	/* the last trick is taken, the next hand dealt */

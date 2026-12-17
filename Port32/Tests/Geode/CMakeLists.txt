@@ -73,6 +73,7 @@ geos_geode(textobj GP textobj.gp GOC textobj.goc)
 # rulers drawn into bitmaps
 geos_geode(rulerobj GP rulerobj.gp GOC rulerobj.goc)
 geos_geode(gamobj GP gamobj.gp GOC gamobj.goc)
+geos_geode(cvobj GP cvobj.gp GOC cvobj.goc)
 geos_geode(cardobj GP cardobj.gp GOC cardobj.goc)
 # splines in a VM file, drawn into bitmaps
 geos_geode(splineobj GP splineobj.gp GOC splineobj.goc)
@@ -110,6 +111,12 @@ if(TARGET geode_write)
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/GeoWrite
                       ${CMAKE_BINARY_DIR}/Appl/GeoWrite/goc/write32)
   add_dependencies(geode_gwtest geode_write)
+endif()
+# the driver of app.tlounge (with the IRC server it talks to)
+if(TARGET geode_tlounge)
+  geos_geode(irctest GP irctest.gp GOC irctest.goc
+             INCLUDES ${CMAKE_BINARY_DIR}/Appl/EduApps/TLounge/goc/TLOUNGE)
+  add_dependencies(geode_irctest geode_tlounge)
 endif()
 # the driver of app.scrapbook, as gwtest GeoWrite's
 if(TARGET geode_scrapbk)
@@ -285,6 +292,12 @@ endif()
 if(TARGET geode_cgadget)
   add_dependencies(geode_cgtest geode_cgadget)
 endif()
+# the application of app.h4ptest: a small HTML document through the HTML 4
+# parse library (Library/Breadbox/Html4Par)
+if(TARGET geode_html4par)
+  geos_geode(h4ptest GP h4ptest.gp GOC h4ptest.goc)
+  add_dependencies(geode_h4ptest geode_html4par)
+endif()
 # the application of app.gadgtest: the Interface Gadgets (Library/Gadgets)
 geos_geode(gadgtest GP gadgtest.gp GOC gadgtest.goc
            INCLUDES ${PROJECT_SOURCE_DIR}/Library/Gadgets)
@@ -380,3 +393,6 @@ endif()
 # (Driver/Socket/TCPIP), with the address controller of the test link
 # driver (lnkdrv) as its child
 geos_geode(ipactest GP ipactest.gp GOC ipactest.goc)
+# the application of app.pppactest: the PPP driver's address controller
+# (Driver/Socket/PPP), as the link controller of the TCP/IP controller
+geos_geode(pppactest GP pppactest.gp GOC pppactest.goc)

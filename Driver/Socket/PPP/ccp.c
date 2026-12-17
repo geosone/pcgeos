@@ -92,8 +92,8 @@ void ccp_rejopts();		/* Reject some options */
 unsigned char ccp_reqopts();	/* Check the requested options */
 void ccp_up();			/* We're UP */
 void ccp_down();		/* We're DOWN */
-void ccp_resetrequest();	/* We received a Reset-Request */
-void ccp_resetack();		/* We received a Reset-Ack */
+void ccp_resetrequest(fsm *, unsigned char *, unsigned char, int);	/* We received a Reset-Request */
+void ccp_resetack(fsm *, unsigned char *, unsigned char, int);	/* We received a Reset-Ack */
 
 /*
  * Variables for generating far pointers to the callback routines.

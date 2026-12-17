@@ -55,6 +55,14 @@ foreach(f Manager WriteDC Template GifImage)
   list(APPEND _write_goc UI/ui${f}.goc)
 endforeach()
 
+# for ArabicWP (Appl/Breadbox/ArabicWP), a build of the same sources with
+# ARABIC_WP: the list of the C files, with their paths
+set(_wg)
+foreach(f IN LISTS _write_goc)
+  list(APPEND _wg ${CMAKE_CURRENT_SOURCE_DIR}/${f})
+endforeach()
+set(GEOWRITE_GOC ${_wg} CACHE INTERNAL "GeoWrite C files")
+
 geos_geode(write TREE WORLD GP write32.gp REV geowrite.rev
            GOC ${_write_goc} ${writeObjs_UI_GOC} ${writeDocObjs_UI_GOC}
            GOC_DEPENDS ${writeObjs_UI_GOH} ${writeDocObjs_UI_GOH}

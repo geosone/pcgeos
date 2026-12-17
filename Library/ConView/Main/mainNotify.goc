@@ -1,0 +1,233 @@
+/***********************************************************************
+ * mainNotify.goc -- after mainNotify.asm: the notifications of the
+ * viewer to the application's GCN lists (the controllers): the context
+ * that is shown (GWNT_CONTENT_CONTEXT_CHANGE), the book that is open
+ * (GWNT_CONTENT_BOOK_CHANGE), the primary's title, and what a page's
+ * neighbours are.
+ ***********************************************************************/
+@include "conviewInt.goh"
+@include "mainUI.goh"
+
+#define CGV(v)	((ContentGenViewInstance *) ObjDerefGen(v))
+
+static word notificationCount;
+
+/***********************************************************************
+ *		SendNotifToAppGCN
+ ***********************************************************************
+ * SYNOPSIS:	The notification (the block of the type, 0: none) to the
+ *		application's GCN list, by the process of the caller;
+ *		the block is sent with a reference of the list's.
+ ***********************************************************************/
+static void
+SendNotifToAppGCN(optr view, MemHandle block, word list, word type)
+{
+    EventHandle ev;
+    GCNListSendFlags flags = GCNLSF_SET_STATUS;
+    optr owner = ConstructOptr(MemOwner(OptrToHandle(view)), 0);
+
+    if (block)
+	MemIncRefCount(block);
+    else
+	flags |= GCNLSF_IGNORE_IF_STATUS_TRANSITIONING;
+    ev = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+				MANUFACTURER_ID_GEOWORKS, type, block);
+    @send owner::MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST(flags, ev, block,
+				list, MANUFACTURER_ID_GEOWORKS);
+    if (block)
+	MemDecRefCount(block);
+}
+
+/* a zeroed sharable block of the size, locked: one reference once sent */
+static void *
+AllocHelpNotification(word size, MemHandle *block)
+{
+    *block = MemAlloc(size, HF_DYNAMIC | HF_SHARABLE,
+		      HAF_ZERO_INIT | HAF_LOCK);
+    return MemDeref(*block);
+}
+
+static void
+UnlockSendHelpNotification(optr view, MemHandle block, word list, word type)
+{
+    MemUnlock(block);
+    MemInitRefCount(block, 1);
+    SendNotifToAppGCN(view, block, list, type);
+}
+
+/***********************************************************************
+ *		ContentSendNullNotification
+ ***********************************************************************
+ * SYNOPSIS:	No book, no context: the primary has its default title
+ *		and the controllers go back to their initial state.
+ ***********************************************************************/
+void
+ContentSendNullNotification(optr view)
+{
+    @call view::MSG_CGV_CHANGE_PRIMARY_MONIKER(0, 0);
+    SendNotifToAppGCN(view, 0, GAGCNLT_NOTIFY_CONTENT_CONTEXT_CHANGE,
+		      GWNT_CONTENT_CONTEXT_CHANGE);
+    SendNotifToAppGCN(view, 0, GAGCNLT_NOTIFY_CONTENT_BOOK_CHANGE,
+		      GWNT_CONTENT_BOOK_CHANGE);
+}
+
+/***********************************************************************
+ *		ContentSendNotification
+ ***********************************************************************
+ * SYNOPSIS:	The context that is shown (CONTENT_FILENAME and
+ *		CONTENT_LINK), with the flags of its page buttons and
+ *		its page number; each notification has a counter of its
+ *		own, so that two for the same page differ.
+ ***********************************************************************/
+void
+ContentSendNotification(optr view, word flags, word page)
+{
+    MemHandle block;
+    NotifyNavContextChange *n = (NotifyNavContextChange *)
+	AllocHelpNotification(sizeof(NotifyNavContextChange), &block);
+    BookFeatureFlags f, t;
+
+    n->NNCC_flags = flags;
+    n->NNCC_page = page;
+    MUGetFeaturesAndTools(view, &f, &t);
+    n->NNCC_bookFeatures = f;
+    ContentGetStringVardata(view, CONTENT_FILENAME, n->NNCC_filename);
+    ContentGetStringVardata(view, CONTENT_LINK, n->NNCC_context);
+    n->NNCC_counter = ++notificationCount;
+    UnlockSendHelpNotification(view, block, GAGCNLT_NOTIFY_CONTENT_CONTEXT_CHANGE,
+			       GWNT_CONTENT_CONTEXT_CHANGE);
+}
+
+/***********************************************************************
+ *		ContentSendBookNotification
+ ***********************************************************************
+ * SYNOPSIS:	The book that is open: its name, features and tools; the
+ *		primary's title is the book's, if the book has a title.
+ ***********************************************************************/
+void
+ContentSendBookNotification(optr view, const ContentTextRequest *request)
+{
+    MemHandle block;
+    NotifyContentBookChange *n;
+    BookFeatureFlags f, t;
+
+    MUGetFeaturesAndTools(view, &f, &t);
+    @call view::MSG_CGV_CHANGE_PRIMARY_MONIKER(request->CTR_bookname, f);
+    n = (NotifyContentBookChange *)
+	AllocHelpNotification(sizeof(NotifyContentBookChange), &block);
+    n->NCBC_features = f;
+    n->NCBC_tools = t;
+    n->NCBC_flags = (request->CTR_flags & CTRF_RESTORE_FROM_STATE) ?
+			NCBCF_RETN_WITH_STATE : 0;
+    if (!ContentGetStringVardata(view, CONTENT_BOOKNAME, n->NCBC_bookname))
+	n->NCBC_bookname[0] = 0;
+    UnlockSendHelpNotification(view, block, GAGCNLT_NOTIFY_CONTENT_BOOK_CHANGE,
+			       GWNT_CONTENT_BOOK_CHANGE);
+}
+
+/***********************************************************************
+ *		MSG_CGV_CHANGE_PRIMARY_MONIKER
+ ***********************************************************************
+ * SYNOPSIS:	The primary's title: the string if the book has a title
+ *		(BFF_BOOK_TITLE), else the default "Book Reader".
+ ***********************************************************************/
+@extern method ContentGenViewClass, MSG_CGV_CHANGE_PRIMARY_MONIKER
+{
+    MemHandle strings = OptrToHandle(@defaultTitleString);
+    EventHandle ev;
+
+    (void) pself;
+    if (features & BFF_BOOK_TITLE) {
+	ev = @record GenPrimaryClass::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(
+							title, VUM_NOW);
+	@call oself::MSG_GEN_GUP_CALL_OBJECT_OF_CLASS(ev);
+	return;
+    }
+    MemLock(strings);
+    ev = @record GenPrimaryClass::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(
+		LMemDerefHandles(strings, OptrToChunk(@defaultTitleString)),
+		VUM_NOW);
+    @call oself::MSG_GEN_GUP_CALL_OBJECT_OF_CLASS(ev);
+    MemUnlock(strings);
+}
+
+/***********************************************************************
+ *		MNCheckPageValid
+ ***********************************************************************
+ * SYNOPSIS:	A page number means something only for the files the
+ *		Studio made (they have the names of their pages in order).
+ ***********************************************************************/
+word
+MNCheckPageValid(optr view, word page)
+{
+    return (MFGetFileFlags(view) & HFF_CREATED_BY_STUDIO) ? page : 0;
+}
+
+/***********************************************************************
+ *		MNGetPrevNextStatusCommon
+ ***********************************************************************
+ * SYNOPSIS:	NNCCF_PREV_ENABLED and NNCCF_NEXT_ENABLED for a page of
+ *		a Studio file's name array.
+ ***********************************************************************/
+static word
+PrevNextStatusCommon(const PageNameArrayElement *e)
+{
+    word flags = 0;
+
+    if (e->PNAE_prevPage != 0xffff)
+	flags |= NNCCF_PREV_ENABLED;
+    if (e->PNAE_nextPage != 0xffff)
+	flags |= NNCCF_NEXT_ENABLED;
+    return flags;
+}
+
+/***********************************************************************
+ *		MNAdjustPrevNextForBook
+ ***********************************************************************
+ * SYNOPSIS:	A page with no next page in its file has one if the
+ *		book has another file after it (and the same for the
+ *		previous page).
+ ***********************************************************************/
+static word
+AdjustPrevNextForBook(optr view, word flags)
+{
+    ContentTextRequest request;
+
+    if ((flags & (NNCCF_PREV_ENABLED | NNCCF_NEXT_ENABLED)) ==
+	(NNCCF_PREV_ENABLED | NNCCF_NEXT_ENABLED))
+	return flags;
+    if (!(flags & NNCCF_PREV_ENABLED) &&
+	!MLFindAdjacentBookFile(view, &request, -1))
+	flags |= NNCCF_PREV_ENABLED;
+    if (!(flags & NNCCF_NEXT_ENABLED) &&
+	!MLFindAdjacentBookFile(view, &request, 1))
+	flags |= NNCCF_NEXT_ENABLED;
+    return flags;
+}
+
+/***********************************************************************
+ *		MNGetPrevNextStatusGivenName
+ ***********************************************************************
+ * SYNOPSIS:	The flags of the page of the context name and its page
+ *		number (*page); none for a file not made by the Studio.
+ ***********************************************************************/
+word
+MNGetPrevNextStatusGivenName(optr view, const char *context, word *page)
+{
+    word flags, elt;
+    PageNameArrayElement e;
+    optr array;
+
+    *page = 0;
+    if (!(MFGetFileFlags(view) & HFF_CREATED_BY_STUDIO))
+	return 0;
+    array = MNLockNameArray(view, 0);
+    elt = MLGetContextElementNumber(array, context);
+    ChunkArrayGetElement(array, elt, &e);
+    flags = PrevNextStatusCommon(&e);
+    *page = e.PNAE_pageNumber;
+    MNUnlockNameArray(array);
+    flags = AdjustPrevNextForBook(view, flags);
+    *page = MNCheckPageValid(view, *page);
+    return flags;
+}

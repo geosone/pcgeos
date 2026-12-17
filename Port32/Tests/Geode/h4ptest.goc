@@ -1,0 +1,198 @@
+/*
+ * h4ptest.goc -- the application of the app.h4ptest test (Port32/Tests/
+ * Appl/test_apps.c): a small HTML document through the HTML 4 parse library
+ * (Library/Breadbox/Html4Par), as a program calling it would:
+ *  - ParseHTMLFile with a getc callback of its own (the data word is a
+ *    pointer to the source: the HTMLParseData of Port32),
+ *  - ParseAnyFile with an optr source (the library's own callback) and with
+ *    a file name (the library reads the file itself),
+ * Each gives a transfer item whose text holds the words of the document and
+ * not its tags.  A wrong answer is a fatal error (the test fails).
+ */
+@include <stdapp.goh>
+@include <html4par.goh>
+#include <Ansi/string.h>
+#include <Ansi/stdio.h>
+#include <Ansi/stdlib.h>
+#include <hugearr.h>
+#include <vm.h>
+#include <file.h>
+
+@class H4PTProcessClass, GenProcessClass;
+@endc
+@classdecl H4PTProcessClass, neverSaved;
+
+@start AppResource;
+@object GenApplicationClass H4PApp = {
+    GI_visMoniker = "Html4Par Test";
+    GI_comp = @H4PPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @H4PPrimary;
+}
+@chunk char H4PHtmlText[] =
+  "<html><head><title>Doc</title></head><body><h1>Heading</h1>"
+  "<p>Hello <b>bold</b> world &amp; <a href=\"x.htm\">link</a></p>"
+  "<ul><li>one</li><li>two</li></ul></body></html>";
+@end AppResource;
+
+@start Interface;
+@object GenPrimaryClass H4PPrimary = {
+    GI_visMoniker = "Html4Par Test";
+}
+@end Interface;
+
+
+static const char html[] =
+  "<html><head><title>Doc</title></head><body><h1>Heading</h1>"
+  "<p>Hello <b>bold</b> world &amp; <a href=\"x.htm\">link</a></p>"
+  "<ul><li>one</li><li>two</li></ul></body></html>";
+
+typedef struct {
+    const char *p;
+    word calls;
+} H4PSource;
+
+/* the data word is the pointer to the source */
+static int H4PGetc(HTMLParseData data)
+{
+    H4PSource *s = (H4PSource *) data;
+
+    s->calls++;
+    if (!*s->p)
+	return EOF;
+    return (unsigned char) *s->p++;
+}
+
+static const char *Words[] = { "Heading", "Hello", "bold", "world", "&",
+			       "link", "one", "two" };
+
+/* the text of the transfer item of a parsed document has the words, and
+ * none of the tags */
+static void H4PCheckItem(VMFileHandle vmf, VMBlockHandle item, word err)
+{
+    MemHandle mh;
+    HypertextTransferBlockHeader *htbh;
+    TextTransferBlockHeader *ttbh;
+    VMBlockHandle txt, ttBlock;
+    dword count;
+    char *q, *all;
+    word size, i;
+    dword n, got = 0;
+
+    if (!item)
+	CFatalError(err);
+    htbh = VMLock(vmf, item, &mh);
+    ttBlock = VMCHAIN_GET_VM_BLOCK(htbh->HTBH_transferItem);
+    VMUnlock(mh);
+    if (!ttBlock)
+	CFatalError(err + 1);
+    ttbh = VMLock(vmf, ttBlock, &mh);
+    txt = VMCHAIN_GET_VM_BLOCK(ttbh->TTBH_text);
+    VMUnlock(mh);
+    if (!txt)
+	CFatalError(err + 2);
+    count = HugeArrayGetCount(vmf, txt);
+    if (count < 20 || count > 400)
+	CFatalError(err + 3);
+    all = malloc(count + 1);
+    for (n = 0; n < count; n += size) {
+	HugeArrayLock(vmf, txt, n, (void **) &q, &size);
+	if (n + size > count)
+	    size = count - n;
+	memcpy(all + n, q, size);
+	got += size;
+	HugeArrayUnlock(q);
+    }
+    all[got] = 0;
+    for (i = 0; i < sizeof(Words) / sizeof(Words[0]); i++)
+	if (!strstr(all, Words[i]))
+	    CFatalError(err + 4);
+    if (strchr(all, '<') || strchr(all, '>') || strstr(all, "href") ||
+	strstr(all, "Doc"))
+	CFatalError(err + 5);
+    free(all);
+}
+
+static void H4PExtra(HTMLextra *ext, VMFileHandle vmf)
+{
+    memset(ext, 0, sizeof(*ext));
+    ext->HE_pointSize = MakeWWFixed(12);
+    ext->HE_plainFont = FID_DTC_URW_SANS;
+    ext->HE_exampleFont = FID_DTC_URW_MONO;
+    ext->HE_marginWidth = HTML_EXTRA_MARGIN_USE_DEFAULT;
+    ext->HE_marginHeight = HTML_EXTRA_MARGIN_USE_DEFAULT;
+    ext->HE_vmFile = vmf;
+    ext->HE_namePool = NamePoolCreate(vmf);
+}
+
+@method H4PTProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    VMFileHandle vmf;
+    HTMLextra ext;
+    VMBlockHandle item;
+    H4PSource src;
+    FileHandle fh;
+    optr htmlOptr = @H4PHtmlText;
+    dword used;
+    word err;
+
+    @callsuper();
+    FilePushDir();
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    vmf = VMOpen("H4PTEST.VM", 0, VMO_CREATE_TRUNCATE, 0);
+    if (!vmf)
+	CFatalError(1);
+
+    /* 1: our own getc callback, the data word a pointer */
+    H4PExtra(&ext, vmf);
+    src.p = html;
+    src.calls = 0;
+    item = 0;
+    err = ParseHTMLFile(H4PGetc, HTML_DATA(&src), &ext, &item);
+    NamePoolFree(ext.HE_namePool);
+    if (err || src.calls < sizeof(html) - 1)
+	CFatalError(10);
+    H4PCheckItem(vmf, item, 20);
+    FreeHTMLTransferItem(vmf, VMCHAIN_MAKE_FROM_VM_BLOCK(item));
+
+    /* 2: an optr source, read by the library */
+    H4PExtra(&ext, vmf);
+    item = 0;
+    err = ParseAnyFile(HFTT_ASSUME_HTML, HFTT_SOURCE_OPTR,
+		       HTML_DATA_OPTR(htmlOptr), &ext, &item, 0, &used);
+    NamePoolFree(ext.HE_namePool);
+    if (err || !used)
+	CFatalError(30);
+    H4PCheckItem(vmf, item, 40);
+    FreeHTMLTransferItem(vmf, VMCHAIN_MAKE_FROM_VM_BLOCK(item));
+
+    /* 3: a file, opened and read by the library */
+    fh = FileCreate("H4PTEST.HTM", FILE_CREATE_TRUNCATE | FCF_NATIVE |
+		    FILE_ACCESS_RW | FILE_DENY_NONE, 0);
+    if (!fh)
+	CFatalError(50);
+    FileWrite(fh, html, sizeof(html) - 1, FALSE);
+    FileClose(fh, FALSE);
+    H4PExtra(&ext, vmf);
+    item = 0;
+    err = ParseAnyFile(HFTT_ASSUME_HTML, HFTT_SOURCE_FILENAME,
+		       HTML_DATA("H4PTEST.HTM"), &ext, &item, 0, &used);
+    NamePoolFree(ext.HE_namePool);
+    if (err)
+	CFatalError(51);
+    H4PCheckItem(vmf, item, 60);
+    FreeHTMLTransferItem(vmf, VMCHAIN_MAKE_FROM_VM_BLOCK(item));
+
+    /* 4: a missing file is an error, not a crash */
+    H4PExtra(&ext, vmf);
+    item = 0;
+    err = ParseAnyFile(HFTT_ASSUME_HTML, HFTT_SOURCE_FILENAME,
+		       HTML_DATA("NOSUCH.HTM"), &ext, &item, 0, &used);
+    NamePoolFree(ext.HE_namePool);
+    if (!err)
+	CFatalError(70);
+
+    VMClose(vmf, FALSE);
+    FileDelete("H4PTEST.HTM");
+    FileDelete("H4PTEST.VM");
+    FilePopDir();
+}

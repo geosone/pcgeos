@@ -1,0 +1,246 @@
+/*
+ * pppAddrCtrl.goc -- after pppAddrCtrl.asm: PPPAddressControlClass, the
+ * PPP address controller (its box is pppAddrCtrl.ui, uic -g): the access
+ * point to dial or a phone number.
+ *
+ * An address it hands out is one SACAddress whose opaque part is the
+ * link type (a byte) and the link address: LT_ID with the word id of the
+ * access point, or LT_ADDR with the phone number (no null); the user
+ * readable part is the name of the access point, or the phone number.
+ * It reads the extended format of the TCP/IP controller when it is set
+ * (the opaque part: the link's size, the link type and the link
+ * address, then the IP address).
+ */
+@include "pppInt.goh"
+@include "pppUI.goh"
+#include <chunkarr.h>
+#include <driver.h>
+#include <geosdriver.h>
+#include <Ansi/string.h>
+
+@classdecl PPPAddressControlClass;
+
+#define MAX_PHONE_NUMBER_LENGTH		99
+#define MAX_PHONE_NUMBER_LENGTH_ZT	100
+#define LT_ADDR	0x00
+#define LT_ID	0x01
+#define PPP_EXTRA_ADDR_SPACE		4	/* type, size, null */
+
+static MemHandle
+ChildBlockOf(optr self)
+{
+    TempGenControlInstance *t = ObjVarFindData(self, TEMP_GEN_CONTROL_INSTANCE);
+
+    return t ? t->TGCI_childBlock : 0;
+}
+
+static GenControlChildInfo pppChildren[1];
+static GenControlFeaturesInfo pppFeatures[1];
+
+/* static tables of optrs are not relocated: set at run time */
+static void
+InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    pppChildren[0].GCCI_object = OptrToChunk(@PPPAddrCtrlDialog);
+    pppChildren[0].GCCI_featureMask = 0;
+    pppChildren[0].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE | GCCF_ALWAYS_ADD;
+    pppFeatures[0].GCFI_object = OptrToChunk(@PPPAddrCtrlDialog);
+    pppFeatures[0].GCFI_flags = 1;
+}
+
+@method PPPAddressControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_NOT_REQUIRED_TO_BE_ON_SELF_LOAD_OPTIONS_LIST;
+    info->GCBI_dupBlock = OptrToHandle(@PPPAddrCtrlDialog);
+    info->GCBI_childList = pppChildren;
+    info->GCBI_childCount = 1;
+    info->GCBI_featuresList = pppFeatures;
+    info->GCBI_featuresCount = 1;
+    info->GCBI_features = 1;
+}
+
+/* our geode in the instance data (it is let go of when the object is) */
+@method PPPAddressControlClass, MSG_META_INITIALIZE
+{
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->SACI_geode = GeodeGetCodeProcessHandle();
+}
+
+/* the box is made: the text object tells us when it is empty (or not) */
+@method PPPAddressControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    MemHandle cb;
+    optr text;
+
+    @callsuper();
+    cb = ChildBlockOf(oself);
+    if (cb) {
+	text = ConstructOptr(cb, OptrToChunk(@PhoneText));
+	@call text::MSG_VIS_TEXT_SET_OUTPUT(oself);
+    }
+}
+
+/*
+ * PPPACGetAddresses: a phone number typed is the address (LT_ADDR); else
+ * the access point selected (LT_ID, its name as the readable part); 0
+ * when there is neither.
+ */
+@method PPPAddressControlClass, MSG_SOCKET_ADDRESS_CONTROL_GET_ADDRESSES
+{
+    char number[MAX_PHONE_NUMBER_LENGTH_ZT];
+    byte addr[MAX_PHONE_NUMBER_LENGTH_ZT];
+    MemHandle blk = OptrToHandle(oself), cb, nameBlk = 0;
+    word opaque, len = 0, arr, userSize = 0;
+    byte type = LT_ADDR;
+    optr text, ap;
+    SACAddress *sa;
+    byte *p;
+
+    cb = ChildBlockOf(oself);
+    if (!cb)
+	return 0;
+    text = ConstructOptr(cb, OptrToChunk(@PhoneText));
+    number[0] = 0;
+    len = @call text::MSG_VIS_TEXT_GET_ALL_PTR(number);
+    if (len) {
+	memcpy(addr, number, len);
+    } else {
+	word id;
+	int nameLen = 0;
+
+	ap = ConstructOptr(cb, OptrToChunk(@AccPntUI));
+	id = @call ap::MSG_ACCESS_POINT_CONTROL_GET_SELECTION();
+	if (!id)
+	    return 0;
+	type = LT_ID;
+	memcpy(addr, &id, sizeof(word));
+	len = sizeof(word);
+	if (AccessPointGetStringPropertyBlock(id, (char *) (unsigned long) APSP_NAME,
+					      &nameBlk, &nameLen)) {
+	    nameBlk = 0;
+	    nameLen = 0;
+	}
+	userSize = (word) nameLen;
+    }
+    opaque = len + 1;			/* the link type */
+    arr = ChunkArrayCreate(blk, 0, 0, 0);
+    if (!arr) {
+	if (nameBlk)
+	    MemFree(nameBlk);
+	return 0;
+    }
+    sa = ChunkArrayAppend(ConstructOptr(blk, arr),
+			  sizeof(SACAddress) + opaque + (type == LT_ID ?
+							 userSize : len) + 1);
+    if (!sa) {
+	LMemFree(ConstructOptr(blk, arr));
+	if (nameBlk)
+	    MemFree(nameBlk);
+	return 0;
+    }
+    sa->SACA_opaqueSize = opaque;
+    p = (byte *) (sa + 1);
+    *p++ = type;
+    memcpy(p, addr, len);
+    p += len;
+    if (type == LT_ADDR) {
+	memcpy(p, addr, len);
+	p += len;
+    } else if (userSize) {
+	memcpy(p, MemLock(nameBlk), userSize);
+	p += userSize;
+	MemUnlock(nameBlk);
+    }
+    *p = 0;
+    if (nameBlk)
+	MemFree(nameBlk);
+    return arr;
+}
+
+/*
+ * PPPACSetAddresses: the first address of the array is the one to edit:
+ * its link part (the TCP/IP controller's extended format: the link's size
+ * first) is a phone number, which goes to the text object, or an access
+ * point, which is selected (the text emptied).
+ */
+@method PPPAddressControlClass, MSG_SOCKET_ADDRESS_CONTROL_SET_ADDRESSES
+{
+    MemHandle cb = ChildBlockOf(oself), ah = OptrToHandle(addr);
+    word size, linkSize;
+    SACAddress *sa;
+    byte *p, type;
+    char number[MAX_PHONE_NUMBER_LENGTH_ZT];
+    word id = 0, len = 0;
+    optr text, ap;
+
+    if (!cb)
+	return;
+    ObjLockObjBlock(ah);
+    if (!ChunkArrayGetCount(addr)) {
+	MemUnlock(ah);
+	return;
+    }
+    sa = ChunkArrayElementToPtr(addr, 0, &size);
+    p = (byte *) (sa + 1);
+    memcpy(&linkSize, p, sizeof(word));
+    p += sizeof(word);
+    if (!linkSize) {
+	MemUnlock(ah);
+	return;
+    }
+    type = *p++;
+    linkSize--;
+    if (type == LT_ADDR) {
+	len = linkSize > MAX_PHONE_NUMBER_LENGTH ? MAX_PHONE_NUMBER_LENGTH :
+	    linkSize;
+	memcpy(number, p, len);
+	number[len] = 0;
+    } else {
+	memcpy(&id, p, sizeof(word));
+    }
+    MemUnlock(ah);
+    text = ConstructOptr(cb, OptrToChunk(@PhoneText));
+    if (type == LT_ADDR) {
+	@call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(number, 0);
+    } else {
+	@call text::MSG_VIS_TEXT_DELETE_ALL();
+	ap = ConstructOptr(cb, OptrToChunk(@AccPntUI));
+	@call ap::MSG_ACCESS_POINT_CONTROL_SET_SELECTION(id);
+    }
+}
+
+/* the phone number became empty or not: the access points are usable
+ * only without one */
+@method PPPAddressControlClass, MSG_META_TEXT_EMPTY_STATUS_CHANGED
+{
+    MemHandle cb = ChildBlockOf(oself);
+    optr ap;
+
+    if (!cb)
+	return;
+    ap = ConstructOptr(cb, OptrToChunk(@AccPntUI));
+    if (hasTextFlag)
+	@call ap::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    else
+	@call ap::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/* SGIT_ADDR_CTRL: the class of the address controller; the driver stays
+ * loaded for as long as an object of it does (a reference, given back when
+ * the object is freed: SACI_geode) */
+Boolean
+PppGetAddrCtrl(DriverRegs *r)
+{
+    GeodeAddReference(GeodeGetCodeProcessHandle());
+    r->DR_farPtr = &PPPAddressControlClass;
+    return FALSE;
+}

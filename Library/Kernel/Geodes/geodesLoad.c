@@ -506,10 +506,33 @@ void GeodeFreeLow(GeodeHandle gh)
     c = GeodeCoreOf(gh);
     if (!c)
 	KernelFatal(GEODE_NOT_LOADED);
+    /* a library or driver is not unloaded under a thread of its own that
+     * is the one freeing it (a thread that closes the driver whose last
+     * reference holds the library it runs in): it goes when that thread
+     * is done (GeodeRemoveThread), not by returning into its freed code */
+    if (!(c->GC_attrs & GA_PROCESS) && c->GC_threadCount &&
+	currentThread && HandleEntryOf(KernelThisThread())->HE_owner == gh) {
+	c->GC_freePending = TRUE;
+	GeodeUnlock();
+	return;
+    }
     if (c->GC_attrs & GA_LIBRARY_INITIALIZED) {
 	GeodeLibraryEntry *e = EntryOf(gh);
-	if (e)
+	if (e) {
+	    /* the library's exit may wait for its own threads to end (the
+	     * resolver does), and a thread's end takes the geode lock
+	     * (GeodeRemoveThread): the lock is not held across the call.
+	     * Nobody can use the library meanwhile, its reference count
+	     * is zero. */
+	    word nest = geodeLockNesting;
+
+	    geodeLockNesting = 1;
+	    GeodeUnlock();
 	    e(LCT_DETACH, 0);
+	    GeodeLock();
+	    geodeLockNesting = nest;
+	    c = GeodeCoreOf(gh);
+	}
     }
     if (c->GC_attrs & GA_DRIVER_INITIALIZED)
 	GeodeExitDriver(gh);
@@ -604,6 +627,10 @@ void GeodeRemoveThread(GeodeHandle gh, word exitCode)
 	    parent = c->GC_parentProcess;
 	if (!--c->GC_refCount)
 	    GeodeFreeLow(gh);
+    } else if (c && c->GC_freePending && !c->GC_threadCount) {
+	/* the library's own thread was the last: its free was waiting */
+	c->GC_freePending = FALSE;
+	GeodeFreeLow(gh);
     }
     GeodeUnlock();
     if (parent) {

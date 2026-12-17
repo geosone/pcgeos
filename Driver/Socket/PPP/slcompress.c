@@ -244,7 +244,7 @@ int sl_compress_tcp (PACKET *p, struct iphdr *iph)
      * is set).  (We assume the caller has already made sure the 
      * packet is IP proto TCP).
      */
-    if ((iph -> ip_off & htons(0x3ffff)) || p -> MH_dataSize < 40)
+    if ((iph -> ip_off & htons(0xffff) /* the original wrote 0x3ffff: the same after the cut to 16 bits */) || p -> MH_dataSize < 40)
 	return (TYPE_IP);
 
     th = (struct tcphdr *)&((dword *)iph)[hlen];

@@ -187,7 +187,6 @@ extern void fsm_close ();
 extern void fsm_lowerup ();
 extern void fsm_lowerdown ();
 extern byte fsm_input ();
-extern void fsm_sdata (); 
 extern void fsm_timeout ();
 
 extern void fsm_start_timer();

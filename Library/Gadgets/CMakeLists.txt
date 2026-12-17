@@ -2,11 +2,11 @@
 # (Library/Gadgets/*/*.asm); gadgets32.gp has the parameters and exports
 # the classes ported so far (the 16-bit build keeps gadgets.gp).  Stages
 # done: the vis-moniker utilities, the repeat trigger, uiCommon (the
-# routines the classes share), the strings and the time input.  Still asm
-# only: uiDateSelector, uiDateInput, uiStopwatch, uiTimer,
-# uiBatteryIndicator.  UI/uiManager.ui (uic -g) is the objects and the
-# strings; the classes not ported yet leave their .ui files out through
-# GADGETS_SKIP_x (undefined in the 16-bit build).
+# routines the classes share), the strings, TimeInput, DateInput,
+# DateSelector, Timer and BatteryIndicator.  uiStopwatch is dead code in
+# the original (if 0) and not ported.  UI/uiManager.ui (uic -g) is the
+# objects and the strings; the stopwatch .ui stays out through
+# GADGETS_SKIP_STOPWATCH (undefined in the 16-bit build).
 if(NOT GEOS_BUILD_GEODES)
   return()
 endif()
@@ -21,7 +21,7 @@ geos_uic(gadgetsObjs ${CMAKE_CURRENT_SOURCE_DIR}/UI/uiManager.ui
 
 geos_geode(gadgets TREE SYSTEM GP gadgets32.gp
            GOC Main/mainVisMonikerUtil.goc UI/uiRepeatTrigger.goc
-               UI/uiCommon.goc UI/uiTimeInputParse.goc UI/uiTimeInputText.goc UI/uiTimeInput.goc UI/uiDateInput.goc UI/uiDateSelector.goc UI/uiTimer.goc ${gadgetsObjs_UI_GOC}
+               UI/uiCommon.goc UI/uiTimeInputParse.goc UI/uiTimeInputText.goc UI/uiTimeInput.goc UI/uiDateInput.goc UI/uiDateSelector.goc UI/uiTimer.goc UI/uiBatteryIndicator.goc ${gadgetsObjs_UI_GOC}
            GOC_DEPENDS ${gadgetsObjs_UI_GOH}
            INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}
                     ${PROJECT_SOURCE_DIR}/CInclude/Ansi

@@ -401,12 +401,18 @@ typedef VMBlockHandle _pascal pcfm_MimeDrvGraphicEx(_MimeGraphicParams_,dword ex
             dword token     /* Identifier passed to URL driver. */
 
 typedef void _pascal _export proc_URLDrvCallback(_URLCallbackParams_);
+#ifdef GEOS_PORT32
+/* ProcCallFixedOrMovable_pascal is declared to return a dword: the same type keeps
+   the call free of the incompatible-type warning */
+typedef dword _pascal pcfm_URLDrvCallback(_URLCallbackParams_, void *pf);
+#else
 typedef void _pascal pcfm_URLDrvCallback(_URLCallbackParams_, void *pf);
+#endif
 
 /* Data type used for passing around timestamps between the URL Driver and the
    caller. Time is encoded as in the ANSI C time_t datatype (hence the name).
    It specifies seconds elapsed since Midnight (UTC) January 1, 1970. */
-typedef long URLDrv_time_t;
+typedef sdword URLDrv_time_t;
 #define URL_TIME_UNKNOWN ((URLDrv_time_t)-1)
 
 /* these bitfields must be int-aligned, hence the strange order */

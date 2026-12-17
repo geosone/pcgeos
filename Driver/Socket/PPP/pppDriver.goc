@@ -1,0 +1,1361 @@
+/*
+ * pppDriver.goc -- after pppMain.asm and the device part of pppUtils.asm:
+ * the socket driver functions of the PPP driver (a link driver of the
+ * TCP/IP driver) and the serial line under it.
+ *
+ * One thread of the driver (the asm's PPPProcessClass thread) does all the
+ * work of the protocol core, which is not reentrant: opening and closing
+ * the link, sending a datagram, the serial input, the timer.  The strategy
+ * functions only queue a message for it (as the asm queues a method), or
+ * change the link state under taskSem.  The asm gets the serial input as a
+ * data notification (MSG_PPP_HANDLE_DATA_NOTIFICATION); here the thread
+ * looks at the port a few times a second (PPP_POLL_TICKS).
+ *
+ * The line is the serial driver's port of [ppp] port (default COM1) at
+ * [ppp] baud (default 9600), 8N1; the access point of the address
+ * (LT_ID, the id) gives the user name, the secret and a fixed local
+ * address.  Modem, PAD, manual login, ECI and passive mode: later.
+ */
+@include <stdapp.goh>
+
+#include <ppp.h>
+#include <initfile.h>
+@include <accpnt.goh>
+@include <gcnlist.goh>
+#include <stdarg.h>
+#include <sem.h>
+#include <thread.h>
+#include <timer.h>
+#include <geode.h>
+#include <driver.h>
+#include <geosdriver.h>
+#include <streamC.h>
+#include <serialDr.h>
+#include <Internal/strDrInt.h>
+#include <Internal/streamDr.h>
+#include <Internal/serialDrFn.h>
+#include <string.h>
+#include "pppGlue.h"
+#include <medium.h>
+#include <Internal/modemDr.h>
+
+/* the serial driver (streamCInt.h) */
+#define SERIAL_PROTO_MAJOR	(DRIVER_PROTO_MAJOR + 2)
+#define SERIAL_PROTO_MINOR	0
+
+extern void PPPSetup(void);
+extern void PPPReset(void);
+extern void PPPSetUsername(int unit, Handle name, int len);
+extern void PPPSetSecret(int unit, Handle secret, int len);
+extern void PPPProcessInput(unsigned char *read_buffer, unsigned short len);
+extern void PPPHandleTimeout(void);
+extern void PPPSetIdleTimeout(void);
+extern void PPPSetAccessDNS(int accpntID);
+extern void SetIPAddrs(int unit, unsigned long ouraddr, unsigned long heraddr,
+		       unsigned char soft_ouraddr, unsigned char soft_heraddr);
+extern unsigned long GetLocalIPAddr(void);
+extern unsigned short GetInterfaceMTU(void);
+extern void ppp_ip_output(int unit, PACKET *packet);
+extern void lcp_client_timeout(void);
+extern void PPPPassiveMode(void);
+
+#define PPP_CONNECTION_HANDLE	0x1234
+#define PPP_CLIENT_HANDLE	1
+#define PPP_INPUT_BUFFER_SIZE	1024
+#define PPP_SERIAL_BUFFER_SIZE	8192	/* (the asm: 1000; the input is polled, not notified: room for a burst) */
+#define PPP_MAX_ADDR	128
+#define PPP_TIMEOUT_INTERVAL	30	/* ticks: half a second */
+#define PPP_POLL_TICKS		3
+#define PPP_DEFAULT_OPEN_TIMEOUT 240	/* intervals: 2 minutes */
+#define PPP_CLOSE_WAIT_TICKS	(60 * 30)
+
+/* CInclude/Internal/ppp.h (its guard is the one of the driver's ppp.h) */
+#define SOCKET_DR_FIRST_SPEC_FUNC 0x4000
+#define PPP_ID_GET_BAUD_RATE	(SOCKET_DR_FIRST_SPEC_FUNC)
+#define PPP_ID_GET_BYTES_SENT	(SOCKET_DR_FIRST_SPEC_FUNC + 2)
+#define PPP_ID_GET_BYTES_RECEIVED (SOCKET_DR_FIRST_SPEC_FUNC + 4)
+#define PPP_ID_REGISTER		(SOCKET_DR_FIRST_SPEC_FUNC + 6)
+#define PPP_ID_UNREGISTER	(SOCKET_DR_FIRST_SPEC_FUNC + 8)
+#define PPP_ID_FORCE_DISCONNECT	(SOCKET_DR_FIRST_SPEC_FUNC + 10)
+#define PPP_STATUS_OPENING	0x0000
+#define PPP_STATUS_DIALING	0x2000
+#define PPP_STATUS_CONNECTING	0x4000
+#define PPP_STATUS_OPEN		0x6000
+#define PPP_STATUS_CLOSING	0x8000
+#define PPP_STATUS_CLOSED	0xa000
+#define PPP_STATUS_ACCPNT	0xc000
+#define PPPErrorBits		0x1fff
+
+/* PppLinkState */
+enum { PLS_CLOSED, PLS_CLOSING, PLS_LOGIN_INIT, PLS_OPENING, PLS_LOGIN,
+       PLS_NEGOTIATING, PLS_OPEN };
+/* PCI_status */
+#define CS_REGISTERED		0x01
+#define CS_BLOCKED		0x02
+#define CS_PASSIVE		0x04
+#define CS_DEVICE_OPENED	0x08
+
+typedef struct {
+    byte status;
+    byte linkState;
+    word error;
+    word domain;
+    word timer;			/* the client's timeout, in intervals */
+    word accpnt;
+    SocketClientStrategy *client;
+} PppClientInfo;
+
+static PppClientInfo clientInfo;
+static SemaphoreHandle taskSem, regSem, closeSem, wakeSem, qSem, goneSem;
+static ThreadHandle pppThread;
+static Boolean quitting;
+static GeodeHandle serialDr;
+static word port = SERIAL_COM1;
+static word baud = SB_9600;
+static dword bytesSent, bytesReceived;
+static byte idRegistered;
+
+/* ---- the messages of the driver's thread ---- */
+
+enum { MSG_OPEN, MSG_CLOSE, MSG_SEND, MSG_QUIT };
+typedef struct {
+    word kind;
+    word size;			/* address size, data size */
+    byte addr[PPP_MAX_ADDR];
+    optr buffer;
+} PppMsg;
+#define MAXQ	64
+static PppMsg queue[MAXQ];
+static word qHead, qTail;
+
+static void
+Post(const PppMsg *m)
+{
+    ThreadPSem(qSem);
+    queue[qTail] = *m;
+    qTail = (qTail + 1) % MAXQ;
+    ThreadVSem(qSem);
+    ThreadVSem(wakeSem);
+}
+
+static Boolean
+Take(PppMsg *m)
+{
+    Boolean got = FALSE;
+
+    ThreadPSem(qSem);
+    if (qHead != qTail) {
+	*m = queue[qHead];
+	qHead = (qHead + 1) % MAXQ;
+	got = TRUE;
+    }
+    ThreadVSem(qSem);
+    return got;
+}
+
+/* ---- the serial line ---- */
+
+static Boolean
+SerialCall(word function, DriverRegs *r)
+{
+    return DriverCall(GeodeInfoDriver(serialDr), function, r);
+}
+
+static word
+LoadSerialDriver(void)
+{
+    GeodeLoadError err;
+
+    if (serialDr)
+	return 0;
+    FilePushDir();
+    FileSetStandardPath(SP_SYSTEM);
+    serialDr = GeodeUseDriver("serial.geo", SERIAL_PROTO_MAJOR,
+			      SERIAL_PROTO_MINOR, &err);
+    FilePopDir();
+    return serialDr ? 0 : SSDE_DEVICE_NOT_FOUND | SDE_LINK_OPEN_FAILED;
+}
+
+static void
+GetPortSettings(void)
+{
+    int v;
+
+    if (!InitFileReadInteger("ppp", "port", &v))
+	port = (word) v;
+    if (!InitFileReadInteger("ppp", "baud", &v))
+	baud = (word) v;
+}
+
+/* PPPPppSerialOpen and PPPConfigurePort: 8N1 raw at the baud rate */
+static word
+PppSerialOpen(void)
+{
+    DriverRegs r;
+    word e = LoadSerialDriver();
+
+    if (e)
+	return e;
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = STREAM_OPEN_NO_BLOCK;
+    r.DR_bx = port;
+    r.DR_cx = r.DR_dx = PPP_SERIAL_BUFFER_SIZE;
+    r.DR_si = GeodeGetCodeProcessHandle();
+    if (SerialCall(DR_SERIAL_OPEN_FOR_DRIVER, &r))
+	return SSDE_DEVICE_BUSY | SDE_LINK_OPEN_FAILED;
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = (SERIAL_PARITY_NONE << SERIAL_FORMAT_PARITY_OFFSET) |
+	      (SERIAL_LENGTH_8 << SERIAL_FORMAT_LENGTH_OFFSET) |
+	      ((word) SM_RARE << 8);
+    r.DR_bx = port;
+    r.DR_cx = baud;
+    (void) SerialCall(DR_SERIAL_SET_FORMAT, &r);
+    return 0;
+}
+
+static void
+SerialPoll(void)
+{
+    byte buf[PPP_INPUT_BUFFER_SIZE];
+    DriverRegs r;
+
+    while (clientInfo.status & CS_DEVICE_OPENED) {
+	word n;
+
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = STREAM_READ;
+	r.DR_bx = port;
+	if (SerialCall(DR_STREAM_QUERY, &r) || !(n = (word) r.DR_ax))
+	    return;
+	if (n > sizeof(buf))
+	    n = sizeof(buf);
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = STREAM_NO_BLOCK;
+	r.DR_bx = port;
+	r.DR_cx = n;
+	r.DR_dsSi = buf;
+	(void) SerialCall(DR_STREAM_READ, &r);
+	n = (word) r.DR_cx;
+	if (!n)
+	    return;
+	PPPProcessInput(buf, n);
+    }
+}
+
+/* PPPSendNotice: the status (PPPStatus, with the error) to the list of
+ * the applications that follow the link (the dialup application) */
+static void
+SendNotice(word status)
+{
+    optr none = NullOptr;
+    EventHandle ev;
+
+    status |= clientInfo.error & PPPErrorBits;
+    ev = @record none::MSG_META_NOTIFY(MANUFACTURER_ID_GEOWORKS,
+				      GWNT_PPP_STATUS_NOTIFICATION, status);
+    (void) GCNListSend(MANUFACTURER_ID_GEOWORKS,
+		       GCNSLT_PPP_STATUS_NOTIFICATIONS, ev, 0,
+		       GCNLSF_FORCE_QUEUE | GCNLSF_SET_STATUS);
+}
+
+/* ---- the modem (PPPModemOpen and its helpers of pppUtils.asm) ---- */
+
+static GeodeHandle modemDr;
+static Boolean viaModem;	/* the line of this link is a modem's */
+static word modemBaud;		/* the rate of its CONNECT */
+
+#define LT_ADDR_TYPE	0x00	/* a phone number */
+#define LT_ID_TYPE	0x01	/* the id of an access point */
+
+static Boolean
+ModemCall(word function, DriverRegs *r)
+{
+    return DriverCall(GeodeInfoDriver(modemDr), function, r);
+}
+
+/* the modem driver notifies the data of its port (in data mode): the
+ * thread looks at the port when it is woken */
+static void
+ModemDataWake(word data, word count, word side)
+{
+    (void) data;
+    (void) count;
+    (void) side;
+    ThreadVSem(wakeSem);
+}
+
+/* PPPLoadModemDriver */
+static Boolean
+LoadModemDriver(void)
+{
+    GeodeLoadError err;
+
+    FilePushDir();
+    FileSetStandardPath(SP_SYSTEM);
+    modemDr = GeodeUseDriver("modem.geo", MODEM_PROTO_MAJOR, MODEM_PROTO_MINOR,
+			     &err);
+    FilePopDir();
+    return modemDr == 0;
+}
+
+/* PPPCloseAndUnloadModem: what the call asks: hang up (DR_MODEM_HANGUP)
+ * and close the port, close it (DR_MODEM_CLOSE), or only unload (0) */
+static void
+CloseAndUnloadModem(word function)
+{
+    DriverRegs r;
+
+    if (function) {
+	if (function == DR_MODEM_HANGUP) {
+	    memset(&r, 0, sizeof(r));
+	    r.DR_bx = port;
+	    (void) ModemCall(DR_MODEM_HANGUP, &r);
+	}
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = STREAM_DISCARD;
+	r.DR_bx = port;
+	(void) ModemCall(DR_MODEM_CLOSE, &r);
+    }
+    if (modemDr) {
+	GeodeHandle d = modemDr;
+
+	modemDr = 0;
+	GeodeFreeDriver(d);
+    }
+}
+
+/* the modem result of a string: TRUE (carry) if it failed */
+static Boolean
+ModemString(word function, const char *s, word len, word *code)
+{
+    DriverRegs r;
+    Boolean fail;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = port;
+    r.DR_farPtr = (void *) s;
+    r.DR_ax = len;
+    fail = ModemCall(function, &r);
+    *code = (word) r.DR_ax;
+    return fail;
+}
+
+/* a string of the init file's [services] (PPPStandardModemInit and its
+ * kin): sent to the modem as its init string; FALSE (carry clear) if
+ * there is none */
+static Boolean
+IniModemInit(const char *key, word *code)
+{
+    MemHandle mh = 0;
+    word size = 0;
+    Boolean fail = FALSE;
+
+    if (InitFileReadStringBlock("services", key, &mh, 0, &size) || !mh)
+	return FALSE;
+    if (size) {
+	char *s = MemLock(mh);
+
+	fail = ModemString(DR_MODEM_INIT_MODEM, s, size, code);
+	MemUnlock(mh);
+    }
+    MemFree(mh);
+    return fail;
+}
+
+/* PPPInitializeModem: the access point's own init string, and
+ * PPPOtherInitializeModem: the extra init of a dial that does not wait
+ * for the dial tone */
+static Boolean
+AccessModemInit(word id, word *code)
+{
+    MemHandle mh = 0;
+    int len = 0;
+    Boolean fail = FALSE;
+
+    if (!AccessPointGetStringPropertyBlock(id, (char *) (unsigned long) APSP_MODEM_INIT,
+					   &mh, &len) && mh) {
+	if (len) {
+	    char *s = MemLock(mh);
+
+	    fail = ModemString(DR_MODEM_INIT_MODEM, s, (word) len, code);
+	    MemUnlock(mh);
+	}
+	MemFree(mh);
+    }
+    if (fail)
+	return TRUE;
+    {
+	AccessPointDialingOptions o;
+
+	AccessPointGetDialingOptions(&o);
+	if (!o.APDO_waitForDialtone)
+	    fail = IniModemInit("dialtone", code);
+    }
+    return fail;
+}
+
+/* PPPErrorTable: the ModemResultCode as the socket driver error */
+static word
+ModemError(word code)
+{
+    static const word errors[] = {
+	0, SSDE_CALL_FAILED, SSDE_DEVICE_BUSY, SSDE_DEVICE_TIMEOUT,
+	SSDE_CALL_FAILED, 0, SSDE_DIAL_ERROR, SSDE_LINE_BUSY,
+	SSDE_NO_DIALTONE, SSDE_NO_ANSWER, SSDE_NO_CARRIER, 0, 0, 0, 0, 0,
+	SSDE_BLACKLISTED, SSDE_DELAYED, SSDE_DIAL_ABORTED
+    };
+
+    return code < sizeof(errors) / sizeof(errors[0]) ? errors[code] :
+	SSDE_CALL_FAILED;
+}
+
+/*
+ * PPPModemOpen: load the modem driver, open the port, reset and
+ * initialize the modem (the init file's strings, the access point's)
+ * and dial.  Called with the access (taskSem) held, which it gives up
+ * for the time, so the user can cancel; with it held again on return.
+ * 0, or the error: an SSDE_ (not a ModemResultCode), SDE_INTERRUPTED.
+ */
+static word
+ModemOpenAndDial(const char *phone, word plen, word accId)
+{
+    DriverRegs r;
+    word code = 0, error;
+    Boolean fail = FALSE, translate = TRUE;
+    int tries;
+
+    ThreadVSem(taskSem);
+    error = LoadSerialDriver();
+    if (error)
+	goto regain;
+    if (LoadModemDriver()) {
+	error = SSDE_DEVICE_NOT_FOUND;
+	goto regain;
+    }
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = STREAM_OPEN_NO_BLOCK;
+    r.DR_bx = port;
+    r.DR_cx = r.DR_dx = PPP_SERIAL_BUFFER_SIZE;
+    r.DR_si = serialDr;
+    if (ModemCall(DR_MODEM_OPEN, &r)) {
+	CloseAndUnloadModem(0);
+	error = SSDE_DEVICE_BUSY;
+	goto regain;
+    }
+    /* PPPConfigurePort */
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = (SERIAL_PARITY_NONE << SERIAL_FORMAT_PARITY_OFFSET) |
+	      (SERIAL_LENGTH_8 << SERIAL_FORMAT_LENGTH_OFFSET) |
+	      ((word) SM_RARE << 8);
+    r.DR_bx = port;
+    r.DR_cx = baud;
+    (void) SerialCall(DR_SERIAL_SET_FORMAT, &r);
+    /* the data of the port, once it is in data mode, wake the thread */
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = SNT_READER | (SNE_DATA << SNT_EVENT_OFFSET) | SNM_ROUTINE;
+    r.DR_bx = port;
+    r.DR_farPtr = (void *) ModemDataWake;
+    (void) ModemCall(DR_MODEM_SET_NOTIFY, &r);
+    /* PPPResetModem: ATZ twice if it fails, then the factory setup */
+    for (tries = 0; tries < 2; tries++) {
+	memset(&r, 0, sizeof(r));
+	r.DR_bx = port;
+	fail = ModemCall(DR_MODEM_RESET, &r);
+	code = (word) r.DR_ax;
+	if (!fail)
+	    break;
+    }
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = port;
+    fail = ModemCall(DR_MODEM_FACTORY_RESET, &r);
+    code = (word) r.DR_ax;
+    /* PPPStandardModemInit, PPPInitV42Compression (the errors of this one
+     * are not looked at) */
+    if (!fail)
+	fail = IniModemInit("modemInit", &code);
+    if (!fail) {
+	word ignored;
+
+	(void) IniModemInit("v42bis", &ignored);
+	SendNotice(PPP_STATUS_DIALING);
+	if (accId)
+	    fail = AccessModemInit(accId, &code);
+    }
+    if (!fail) {
+	/* PPPCheckForInterrupt: SDE_INTERRUPTED is not translated */
+	ThreadPSem(taskSem);
+	if (clientInfo.linkState <= PLS_CLOSING) {
+	    fail = TRUE;
+	    translate = FALSE;
+	    error = SDE_INTERRUPTED;
+	}
+	ThreadVSem(taskSem);
+    }
+    if (!fail) {
+	fail = ModemString(DR_MODEM_DIAL, phone, plen, &code);
+	if (!fail) {
+	    /* the connection: its rate */
+	    memset(&r, 0, sizeof(r));
+	    r.DR_bx = port;
+	    (void) ModemCall(DR_MODEM_GET_BAUD_RATE, &r);
+	    modemBaud = (word) r.DR_ax;
+	    viaModem = TRUE;
+	    /* check again for a cancel, and hold the access so that the
+	     * state changes before the user can interrupt (the caller
+	     * sets it) */
+	    ThreadPSem(taskSem);
+	    if (clientInfo.linkState == PLS_OPENING)
+		return 0;
+	    CloseAndUnloadModem(DR_MODEM_HANGUP);
+	    return SDE_INTERRUPTED;
+	}
+    }
+    /* failed: close the port and unload the modem driver; the error is
+     * the modem's result (or the interruption) */
+    CloseAndUnloadModem(DR_MODEM_CLOSE);
+    error = translate ? ModemError(code) : error;
+    if (!error)
+	error = SDE_LINK_OPEN_FAILED;
+regain:
+    ThreadPSem(taskSem);
+    return error;
+}
+
+/* ---- the glue ops: the line, the client ---- */
+
+static void
+OpWrite(void *ctx, const byte *data, word len)
+{
+    DriverRegs r;
+
+    (void) ctx;
+    if (!(clientInfo.status & CS_DEVICE_OPENED))
+	return;
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = STREAM_BLOCK;
+    r.DR_bx = port;
+    r.DR_cx = len;
+    r.DR_dsSi = (void *) data;
+    (void) SerialCall(DR_STREAM_WRITE, &r);
+}
+
+/* PPPDeviceClose: the serial port closed once */
+static void
+OpCloseDevice(void *ctx)
+{
+    DriverRegs r;
+
+    (void) ctx;
+    clientInfo.status &= ~CS_DEVICE_OPENED;
+    if (modemDr) {
+	CloseAndUnloadModem(DR_MODEM_HANGUP);
+	return;
+    }
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = STREAM_DISCARD;
+    r.DR_bx = port;
+    (void) SerialCall(DR_STREAM_CLOSE, &r);
+}
+
+static void
+NotifyClient(word op, word ax, word cx, word dx)
+{
+    DriverRegs r;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = ax;
+    r.DR_bx = clientInfo.domain;
+    r.DR_cx = cx;
+    r.DR_dx = dx;
+    clientInfo.client(op, &r);
+}
+
+static void
+OpLinkOpened(void *ctx)
+{
+    (void) ctx;
+    ThreadPSem(taskSem);
+    clientInfo.timer = 0;
+    if (clientInfo.linkState != PLS_CLOSING) {
+	clientInfo.linkState = PLS_OPEN;
+	if (clientInfo.accpnt)
+	    PPPSetAccessDNS(clientInfo.accpnt);
+	SendNotice(PPP_STATUS_OPEN);
+	if (clientInfo.status & CS_PASSIVE) {
+	    /* opened passively: PPPMediumActivated is waiting; the client
+	     * is told of an incoming link (SCO_LINK_OPENED: our address) */
+	    unsigned long a = GetLocalIPAddr();
+	    byte addr[4];
+
+	    addr[0] = (byte) (a >> 24);
+	    addr[1] = (byte) (a >> 16);
+	    addr[2] = (byte) (a >> 8);
+	    addr[3] = (byte) a;
+	    clientInfo.status &= ~CS_BLOCKED;
+	    ThreadVSem(closeSem);
+	    if (clientInfo.client) {
+		DriverRegs r;
+
+		memset(&r, 0, sizeof(r));
+		r.DR_ax = PPP_CONNECTION_HANDLE;
+		r.DR_bx = clientInfo.domain;
+		r.DR_cx = sizeof(addr);
+		r.DR_dsSi = addr;
+		clientInfo.client(SCO_LINK_OPENED, &r);
+	    }
+	} else if (clientInfo.client)
+	    NotifyClient(SCO_CONNECT_CONFIRMED, PPP_CONNECTION_HANDLE, 0, 0);
+    }
+    ThreadVSem(taskSem);
+}
+
+static void
+CleanupAccessInfo(void)
+{
+    if (!clientInfo.accpnt)
+	return;
+    AccessPointDestroyProperty(clientInfo.accpnt,
+			       (char *) (unsigned long) (APSP_AUTOMATIC | APSP_ADDRESS));
+    AccessPointDestroyProperty(clientInfo.accpnt,
+			       (char *) (unsigned long) (APSP_AUTOMATIC | APSP_DNS1));
+    AccessPointDestroyProperty(clientInfo.accpnt,
+			       (char *) (unsigned long) (APSP_AUTOMATIC | APSP_DNS2));
+    AccessPointUnlock(clientInfo.accpnt);
+    clientInfo.accpnt = 0;
+}
+
+static void
+OpLinkClosed(void *ctx, int error)
+{
+    byte former, status;
+    word err;
+
+    (void) ctx;
+    ThreadPSem(taskSem);
+    if ((byte) clientInfo.error != SDE_INTERRUPTED) {
+	err = (word) error;
+	if (err && !(byte) err)
+	    err |= SDE_CONNECTION_RESET;
+	clientInfo.error = err;
+    }
+    CleanupAccessInfo();
+    clientInfo.timer = 0;
+    former = clientInfo.linkState;
+    clientInfo.linkState = PLS_CLOSED;
+    status = clientInfo.status;
+    clientInfo.status &= ~CS_BLOCKED;
+    SendNotice(PPP_STATUS_CLOSED);
+    if (status & CS_BLOCKED)
+	ThreadVSem(closeSem);
+    else if (clientInfo.client) {
+	word op = SCO_LINK_CLOSED, dx;
+
+	ThreadPSem(regSem);
+	dx = clientInfo.error;
+	if (!(byte) dx)
+	    dx |= SDE_CONNECTION_RESET;
+	if ((byte) dx == SDE_INTERRUPTED || former == PLS_NEGOTIATING)
+	    op = SCO_CONNECT_FAILED;
+	NotifyClient(op, PPP_CONNECTION_HANDLE, SCT_FULL, dx);
+	ThreadVSem(regSem);
+    }
+    ThreadVSem(taskSem);
+}
+
+/* PPPDeliverPacket: the buffer itself to the client (cut to its data) */
+static void
+OpDeliverPacket(void *ctx, optr buffer, word size)
+{
+    DriverRegs r;
+
+    (void) ctx;
+    bytesReceived += size;
+    if (!clientInfo.client) {
+	HugeLMemFree(buffer);
+	return;
+    }
+    memset(&r, 0, sizeof(r));
+    r.DR_cx = OptrToHandle(buffer);
+    r.DR_dx = OptrToChunk(buffer);
+    clientInfo.client(SCO_RECEIVE_PACKET, &r);
+}
+
+static PppGlueOps ops = {
+    OpWrite, OpCloseDevice, OpLinkOpened, OpLinkClosed, NULL, NULL,
+    OpDeliverPacket
+};
+
+/* ---- the access point (PPPSetAccessInfo) ---- */
+
+static unsigned long
+ParseAddr(const char *s)
+{
+    unsigned long a = 0;
+    int parts = 0;
+
+    while (parts < 4) {
+	unsigned v = 0;
+	Boolean any = FALSE;
+
+	while (*s >= '0' && *s <= '9') {
+	    v = v * 10 + (unsigned) (*s++ - '0');
+	    any = TRUE;
+	}
+	if (!any || v > 255)
+	    return 0;
+	a = (a << 8) | v;
+	parts++;
+	if (parts < 4) {
+	    if (*s != '.')
+		return 0;
+	    s++;
+	}
+    }
+    return *s ? 0 : a;
+}
+
+/* a string property in a block of ours, 0 if there is none */
+static Handle
+AccString(word id, word prop, int *len)
+{
+    MemHandle mh = 0;
+    int l = 0;
+
+    if (AccessPointGetStringPropertyBlock(id, (char *) (unsigned long) prop, &mh, &l)
+	|| !mh)
+	return 0;
+    if (!l) {
+	MemFree(mh);
+	return 0;
+    }
+    HandleModifyOwner(mh, GeodeGetCodeProcessHandle());
+    *len = l;
+    return mh;
+}
+
+static word
+SetAccessInfo(const byte *addr, word size)
+{
+    word id;
+    Handle h;
+    int len;
+    MemHandle mh;
+
+    if (size < 3 || addr[0] != LT_ID)
+	return 0;
+    id = addr[1] | (addr[2] << 8);
+    AccessPointLock(id);
+    clientInfo.accpnt = id;
+    SendNotice(PPP_STATUS_ACCPNT);
+    /* the local address, which the peer may override */
+    if (!AccessPointGetStringPropertyBlock(id, (char *) (unsigned long) APSP_ADDRESS,
+					   &mh, &len) && mh) {
+	char *s = MemLock(mh);
+	unsigned long a = len ? ParseAddr(s) : 0;
+
+	MemUnlock(mh);
+	MemFree(mh);
+	if (a)
+	    SetIPAddrs(0, a, 0L, TRUE, TRUE);
+    }
+    h = AccString(id, APSP_USER, &len);
+    if (h)
+	PPPSetUsername(0, h, len);
+    h = AccString(id, APSP_SECRET, &len);
+    if (h)
+	PPPSetSecret(0, h, len);
+    return 0;
+}
+
+/* ---- the work of the driver's thread ---- */
+
+static void
+FailOpen(word error)
+{
+    byte status;
+
+    ThreadPSem(taskSem);
+    if (!(byte) error)
+	error |= SDE_LINK_OPEN_FAILED;
+    clientInfo.error = error;
+    CleanupAccessInfo();
+    clientInfo.timer = 0;
+    clientInfo.linkState = PLS_CLOSED;
+    SendNotice(PPP_STATUS_CLOSED);
+    status = clientInfo.status;
+    clientInfo.status &= ~(CS_BLOCKED | CS_DEVICE_OPENED);
+    ThreadVSem(taskSem);
+    if (status & CS_BLOCKED)
+	ThreadVSem(closeSem);
+    else if (clientInfo.client)
+	NotifyClient(SCO_CONNECT_FAILED, PPP_CONNECTION_HANDLE, 0, error);
+}
+
+/* PPPDeviceOpen: no address is a plain serial line; a phone number
+ * (LT_ADDR, without its null: the asm dialled the byte after it too) or
+ * the phone number of the access point (LT_ID) the modem driver's dial */
+static word
+DeviceOpen(const byte *addr, word size)
+{
+    viaModem = FALSE;
+    if (size && addr[0] == LT_ADDR_TYPE) {
+	word len = size - 1;
+
+	if (len && !addr[len])
+	    len--;
+	return ModemOpenAndDial((const char *) addr + 1, len, 0);
+    }
+    if (size >= 3 && addr[0] == LT_ID_TYPE) {
+	word id = addr[1] | (addr[2] << 8);
+	MemHandle mh = 0;
+	int len = 0;
+
+	if (AccessPointGetPhoneStringWithOptions(id, &mh, &len) && mh) {
+	    word e = 0;
+	    const char *s = MemLock(mh);
+
+	    if (len && !s[len - 1])
+		len--;
+	    if (len)
+		e = ModemOpenAndDial(s, (word) len, id);
+	    else
+		e = PppSerialOpen();
+	    MemUnlock(mh);
+	    MemFree(mh);
+	    return e;
+	}
+	if (mh)
+	    MemFree(mh);
+    }
+    return PppSerialOpen();
+}
+
+/* PPPOpenLink */
+static void
+DoOpen(const PppMsg *m)
+{
+    word e;
+
+    PPPReset();
+    ThreadPSem(taskSem);
+    if (clientInfo.linkState <= PLS_CLOSING) {
+	ThreadVSem(taskSem);
+	FailOpen(SDE_INTERRUPTED);
+	return;
+    }
+    e = SetAccessInfo(m->addr, m->size);
+    if (!e)
+	e = DeviceOpen(m->addr, m->size);
+    if (e) {
+	ThreadVSem(taskSem);
+	FailOpen(e);
+	return;
+    }
+    clientInfo.status |= CS_DEVICE_OPENED;
+    PppGlueDeviceOpened();
+    clientInfo.linkState = PLS_NEGOTIATING;
+    SendNotice(PPP_STATUS_CONNECTING);
+    ThreadVSem(taskSem);
+    PPPSetIdleTimeout();
+    lcp_open(0);
+    lcp_lowerup(0);
+}
+
+/* PPPSendFrame */
+static void
+DoSend(optr buffer)
+{
+    PACKET *p;
+
+    HugeLMemLock(OptrToHandle(buffer));
+    p = (PACKET *) LMemDeref(buffer);
+    PppGlueSetOptr(p, buffer);
+    ppp_ip_output(0, p);
+}
+
+/* PPPTimeout */
+static void
+Tick(void)
+{
+    if (clientInfo.timer && !--clientInfo.timer) {
+	lcp_client_timeout();
+	return;
+    }
+    PPPHandleTimeout();
+}
+
+static word
+PppThread(word arg)
+{
+    dword last = TimerGetCount();
+
+    (void) arg;
+    for (;;) {
+	PppMsg m;
+	dword now;
+
+	ThreadPTimedSem(wakeSem, PPP_POLL_TICKS);
+	while (Take(&m)) {
+	    switch (m.kind) {
+	    case MSG_OPEN:
+		DoOpen(&m);
+		break;
+	    case MSG_CLOSE:
+		lcp_close(0);
+		break;
+	    case MSG_SEND:
+		DoSend(m.buffer);
+		break;
+	    case MSG_QUIT:
+		goto out;
+	    }
+	}
+	SerialPoll();
+	now = TimerGetCount();
+	while (now - last >= PPP_TIMEOUT_INTERVAL) {
+	    last += PPP_TIMEOUT_INTERVAL;
+	    Tick();
+	}
+    }
+out:
+    ThreadVSem(goneSem);
+    return 0;
+}
+
+/* ---- the socket driver functions ---- */
+
+static SemaphoreHandle
+NewSem(word v)
+{
+    SemaphoreHandle s = ThreadAllocSem(v);
+
+    HandleModifyOwner(s, GeodeGetCodeProcessHandle());
+    return s;
+}
+
+static Boolean
+DrInit(void)
+{
+    GetPortSettings();
+    taskSem = NewSem(1);
+    regSem = NewSem(1);
+    qSem = NewSem(1);
+    closeSem = NewSem(0);
+    wakeSem = NewSem(0);
+    goneSem = NewSem(0);
+    PppGlueAttach(&ops);
+    PPPSetup();
+    return FALSE;
+}
+
+static void
+StopThread(void)
+{
+    if (pppThread) {
+	PppMsg m;
+
+	memset(&m, 0, sizeof(m));
+	m.kind = MSG_QUIT;
+	Post(&m);
+	ThreadPSem(goneSem);
+	TimerSleep(2);
+	pppThread = 0;
+    }
+}
+
+static Boolean
+DrExit(void)
+{
+    StopThread();
+    PppGlueDetach();
+    if (serialDr) {
+	GeodeFreeDriver(serialDr);
+	serialDr = 0;
+    }
+    return FALSE;
+}
+
+static Boolean
+DrRegister(DriverRegs *r)
+{
+    Boolean fail = FALSE;
+    word err = SDE_NO_ERROR;
+
+    ThreadPSem(regSem);
+    if (clientInfo.status & CS_REGISTERED) {
+	err = clientInfo.client == (SocketClientStrategy *) r->DR_farPtr ?
+	    SDE_ALREADY_REGISTERED : SDE_MEDIUM_BUSY;
+	fail = TRUE;
+    } else {
+	clientInfo.status |= CS_REGISTERED;
+	clientInfo.domain = (word) r->DR_bx;
+	clientInfo.client = (SocketClientStrategy *) r->DR_farPtr;
+	PppGlueSetDomain(clientInfo.domain);
+	clientInfo.linkState = PLS_CLOSED;
+	clientInfo.error = 0;
+	qHead = qTail = 0;
+	quitting = FALSE;
+	pppThread = ThreadCreate(PRIORITY_STANDARD, 0, PppThread, 8192,
+				 GeodeGetCodeProcessHandle());
+	if (!pppThread) {
+	    clientInfo.status &= ~CS_REGISTERED;
+	    clientInfo.client = NULL;
+	    err = SDE_INSUFFICIENT_MEMORY;
+	    fail = TRUE;
+	}
+    }
+    ThreadVSem(regSem);
+    r->DR_bx = PPP_CLIENT_HANDLE;
+    r->DR_cx = PPP_MIN_HDR_SIZE;
+    r->DR_ax = err;
+    return fail;
+}
+
+static Boolean
+DrUnregister(DriverRegs *r)
+{
+    Boolean fail = FALSE;
+
+    ThreadPSem(regSem);
+    if (!(clientInfo.status & CS_REGISTERED) ||
+	clientInfo.linkState != PLS_CLOSED)
+	fail = TRUE;
+    else {
+	word domain = clientInfo.domain;
+
+	StopThread();
+	memset(&clientInfo, 0, sizeof(clientInfo));
+	r->DR_bx = domain;
+    }
+    ThreadVSem(regSem);
+    return fail;
+}
+
+static Boolean
+DrAllocConnection(DriverRegs *r)
+{
+    Boolean fail = FALSE;
+
+    ThreadPSem(taskSem);
+    if (clientInfo.status & CS_BLOCKED) {
+	r->DR_ax = SDE_MEDIUM_BUSY;
+	fail = TRUE;
+    } else {
+	if (clientInfo.linkState == PLS_CLOSED) {
+	    clientInfo.linkState = PLS_OPENING;
+	    clientInfo.error = SDE_NO_ERROR;
+	    bytesSent = bytesReceived = 0;
+	    SendNotice(PPP_STATUS_OPENING);
+	}
+	r->DR_ax = PPP_CONNECTION_HANDLE;
+    }
+    ThreadVSem(taskSem);
+    return fail;
+}
+
+static Boolean
+DrLinkConnectRequest(DriverRegs *r)
+{
+    Boolean fail = FALSE;
+    word size = (word) r->DR_ax, ticks = (word) r->DR_cx;
+    PppMsg m;
+
+    ThreadPSem(taskSem);
+    if (clientInfo.status & CS_BLOCKED) {
+	r->DR_ax = SSDE_DEVICE_BUSY | SDE_LINK_OPEN_FAILED;
+	fail = TRUE;
+    } else if (clientInfo.linkState == PLS_OPEN) {
+	r->DR_ax = SDE_CONNECTION_EXISTS;
+	fail = TRUE;
+    } else if (clientInfo.linkState < PLS_OPENING) {
+	r->DR_ax = SDE_CONNECTION_EXISTS;
+	fail = TRUE;
+    } else if (clientInfo.linkState == PLS_OPENING) {
+	bytesSent = bytesReceived = 0;
+	clientInfo.timer = (ticks + PPP_TIMEOUT_INTERVAL - 1) /
+			   PPP_TIMEOUT_INTERVAL;
+	memset(&m, 0, sizeof(m));
+	m.kind = MSG_OPEN;
+	m.size = size > sizeof(m.addr) ? sizeof(m.addr) : size;
+	if (size)
+	    memcpy(m.addr, r->DR_dsSi, m.size);
+	Post(&m);
+    }
+    ThreadVSem(taskSem);
+    return fail;
+}
+
+static Boolean
+DrStopLinkConnect(DriverRegs *r)
+{
+    Boolean close = FALSE;
+
+    (void) r;
+    ThreadPSem(taskSem);
+    if (clientInfo.linkState > PLS_CLOSING) {
+	byte was = clientInfo.linkState;
+
+	clientInfo.linkState = PLS_CLOSING;
+	clientInfo.error = SDE_INTERRUPTED;
+	SendNotice(PPP_STATUS_CLOSING);
+	close = was >= PLS_NEGOTIATING;
+    }
+    ThreadVSem(taskSem);
+    if (close) {
+	PppMsg m;
+
+	memset(&m, 0, sizeof(m));
+	m.kind = MSG_CLOSE;
+	Post(&m);
+    }
+    return FALSE;
+}
+
+static Boolean
+DrDisconnectRequest(DriverRegs *r)
+{
+    PppMsg m;
+
+    ThreadPSem(taskSem);
+    if (clientInfo.linkState != PLS_OPEN) {
+	ThreadVSem(taskSem);
+	r->DR_ax = SDE_NO_ERROR;
+	return clientInfo.linkState == PLS_CLOSED;
+    }
+    clientInfo.status |= CS_BLOCKED;
+    clientInfo.linkState = PLS_CLOSING;
+    SendNotice(PPP_STATUS_CLOSING);
+    ThreadVSem(taskSem);
+    memset(&m, 0, sizeof(m));
+    m.kind = MSG_CLOSE;
+    Post(&m);
+    (void) ThreadPTimedSem(closeSem, PPP_CLOSE_WAIT_TICKS);
+    r->DR_ax = SDE_NO_ERROR;
+    return FALSE;
+}
+
+static Boolean
+DrSendDatagram(DriverRegs *r)
+{
+    PppMsg m;
+
+    memset(&m, 0, sizeof(m));
+    m.kind = MSG_SEND;
+    m.buffer = ConstructOptr((word) r->DR_dx, (word) r->DR_bp);
+    m.size = (word) r->DR_cx;
+    bytesSent += (word) r->DR_cx;
+    Post(&m);
+    return FALSE;
+}
+
+/*
+ * PPPMediumActivated: the medium of the line was activated by a call
+ * coming in (the asm: the lurker, or an application that saw the call):
+ * PPP opens the link passively, with the peer's configure request first,
+ * and tells its client when it is open.  DR_farPtr = the MediumAndUnit:
+ * a unit that is not the port of PPP is refused (the cell modem aside).
+ * Only with a client (registered): the asm made a thread and a client
+ * of its own for the lurker, which is not here.
+ */
+static Boolean
+DrMediumActivated(DriverRegs *r)
+{
+    const MediumAndUnit *mau = r->DR_farPtr;
+    PppMsg m;
+    Boolean ok;
+
+    ThreadPSem(taskSem);
+    if (!(clientInfo.status & CS_REGISTERED) || !clientInfo.client ||
+	clientInfo.linkState != PLS_CLOSED || !mau ||
+	(mau->MU_medium.MET_id != GMID_CELL_MODEM && mau->MU_unit != port)) {
+	ThreadVSem(taskSem);
+	r->DR_ax = SDE_MEDIUM_BUSY;
+	return TRUE;
+    }
+    /* (no wakeup left over from an earlier wait) */
+    while (ThreadPTimedSem(closeSem, 0) == SE_NO_ERROR)
+	;
+    clientInfo.status |= CS_PASSIVE | CS_BLOCKED;
+    clientInfo.linkState = PLS_OPENING;
+    clientInfo.error = SDE_NO_ERROR;
+    clientInfo.timer = PPP_DEFAULT_OPEN_TIMEOUT;
+    bytesSent = bytesReceived = 0;
+    SendNotice(PPP_STATUS_OPENING);
+    PPPPassiveMode();
+    ThreadVSem(taskSem);
+    memset(&m, 0, sizeof(m));
+    m.kind = MSG_OPEN;
+    Post(&m);
+    /* until the link is open (OpLinkOpened) or the open failed */
+    (void) ThreadPTimedSem(closeSem, (PPP_DEFAULT_OPEN_TIMEOUT + 4) *
+				     PPP_TIMEOUT_INTERVAL);
+    ThreadPSem(taskSem);
+    clientInfo.status &= ~(CS_PASSIVE | CS_BLOCKED);
+    ok = clientInfo.linkState == PLS_OPEN;
+    ThreadVSem(taskSem);
+    if (!ok)
+	r->DR_ax = SDE_LINK_OPEN_FAILED;
+    return !ok;
+}
+
+/* ---- the functions of the dialup application (CInclude/Internal/ppp.h) ---- */
+
+static Boolean
+DrForceDisconnect(void)
+{
+    byte state;
+
+    ThreadPSem(taskSem);
+    state = clientInfo.linkState;
+    ThreadVSem(taskSem);
+    if (state <= PLS_CLOSING)
+	return FALSE;
+    /* a dial in progress is aborted; if it is too late (the modem is
+     * connected) the call is ended; with no modem there is nothing to do */
+    if (state == PLS_OPENING) {
+	DriverRegs r;
+
+	if (!modemDr)
+	    return FALSE;
+	memset(&r, 0, sizeof(r));
+	if (ModemCall(DR_MODEM_ABORT_DIAL, &r))
+	    return DrStopLinkConnect(NULL);
+	return FALSE;
+    }
+    if (state != PLS_OPEN)
+	return DrStopLinkConnect(NULL);
+    /* an open link: closed as if the client had asked, without waiting */
+    {
+	PppMsg m;
+
+	ThreadPSem(taskSem);
+	clientInfo.linkState = PLS_CLOSING;
+	SendNotice(PPP_STATUS_CLOSING);
+	ThreadVSem(taskSem);
+	memset(&m, 0, sizeof(m));
+	m.kind = MSG_CLOSE;
+	Post(&m);
+    }
+    return FALSE;
+}
+
+static Boolean
+DrIdFunction(word function, DriverRegs *r)
+{
+    switch (function) {
+    case PPP_ID_GET_BAUD_RATE:
+	r->DR_dx = 0;
+	r->DR_ax = viaModem ? modemBaud : baud ? (word) (115200UL / baud) : 0;
+	return FALSE;
+    case PPP_ID_GET_BYTES_SENT:
+	r->DR_dx = (word) (bytesSent >> 16);
+	r->DR_ax = (word) bytesSent;
+	return FALSE;
+    case PPP_ID_GET_BYTES_RECEIVED:
+	r->DR_dx = (word) (bytesReceived >> 16);
+	r->DR_ax = (word) bytesReceived;
+	return FALSE;
+    case PPP_ID_REGISTER:
+	idRegistered = TRUE;
+	return FALSE;
+    case PPP_ID_UNREGISTER:
+	ThreadPSem(taskSem);
+	idRegistered = FALSE;
+	ThreadVSem(taskSem);
+	return FALSE;
+    case PPP_ID_FORCE_DISCONNECT:
+	return DrForceDisconnect();
+    }
+    r->DR_ax = SDE_UNSUPPORTED_FUNCTION;
+    return TRUE;
+}
+
+extern Boolean PppGetAddrCtrl(DriverRegs *r);
+
+static Boolean
+DrGetInfo(DriverRegs *r)
+{
+    switch (r->DR_ax) {
+    case SGIT_ADDR_CTRL:
+	return PppGetAddrCtrl(r);
+    case SGIT_MEDIUM_AND_UNIT:
+	r->DR_cx = MANUFACTURER_ID_GEOWORKS;
+	r->DR_dx = GMID_SERIAL_CABLE;
+	r->DR_bx = MUT_INT;
+	r->DR_bp = port;
+	return FALSE;
+    case SGIT_LOCAL_ADDR: {
+	unsigned long a;
+	byte *p = r->DR_farPtr;
+
+	if ((word) r->DR_dx < 4 || !(a = GetLocalIPAddr()))
+	    return TRUE;
+	p[0] = (byte) (a >> 24);
+	p[1] = (byte) (a >> 16);
+	p[2] = (byte) (a >> 8);
+	p[3] = (byte) a;
+	r->DR_ax = 4;
+	return FALSE;
+    }
+    case SGIT_MTU:
+	r->DR_ax = GetInterfaceMTU();
+	return FALSE;
+    }
+    return TRUE;
+}
+
+Boolean
+PppSocketStrategy(word function, DriverRegs *r)
+{
+    switch (function) {
+    case DR_INIT:
+	return DrInit();
+    case DR_EXIT:
+	return DrExit();
+    case DR_SUSPEND:
+    case DR_UNSUSPEND:
+	return FALSE;
+    case DR_SOCKET_REGISTER:
+	return DrRegister(r);
+    case DR_SOCKET_UNREGISTER:
+	return DrUnregister(r);
+    case DR_SOCKET_ALLOC_CONNECTION:
+	return DrAllocConnection(r);
+    case DR_SOCKET_LINK_CONNECT_REQUEST:
+	return DrLinkConnectRequest(r);
+    case DR_SOCKET_STOP_LINK_CONNECT:
+	return DrStopLinkConnect(r);
+    case DR_SOCKET_DISCONNECT_REQUEST:
+	return DrDisconnectRequest(r);
+    case DR_SOCKET_RESET_REQUEST:
+	r->DR_bx = r->DR_ax;
+	return DrDisconnectRequest(r);
+    case DR_SOCKET_SEND_DATAGRAM:
+	return DrSendDatagram(r);
+    case DR_SOCKET_GET_INFO:
+	return DrGetInfo(r);
+    case DR_SOCKET_RESOLVE_ADDR:
+	if ((word) r->DR_ax >= (word) r->DR_cx)
+	    memcpy(r->DR_esDi, r->DR_dsSi, (word) r->DR_cx);
+	return FALSE;
+    case DR_SOCKET_MEDIUM_ACTIVATED:
+	return DrMediumActivated(r);
+    case DR_SOCKET_DATA_CONNECT_REQUEST:
+    case DR_SOCKET_SEND_DATA:
+    case DR_SOCKET_STOP_SEND_DATA:
+    case DR_SOCKET_ATTACH:
+    case DR_SOCKET_REJECT:
+    case DR_SOCKET_SET_OPTION:
+    case DR_SOCKET_GET_OPTION:
+    case DR_SOCKET_STOP_RESOLVE:
+    case DR_SOCKET_CLOSE_MEDIUM:
+    case DR_SOCKET_MEDIUM_CONNECT_REQUEST:
+    case DR_SOCKET_SET_MEDIUM_OPTION:
+    case DR_SOCKET_RESOLVE_LINK_LEVEL_ADDRESS:
+	return FALSE;
+    }
+    if (function >= SOCKET_DR_FIRST_SPEC_FUNC)
+	return DrIdFunction(function, r);
+    r->DR_ax = SDE_UNSUPPORTED_FUNCTION;
+    return TRUE;
+}

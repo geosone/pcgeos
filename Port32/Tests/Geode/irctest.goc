@@ -1,0 +1,288 @@
+/*
+ * irctest.goc -- the driver of the app.tlounge test
+ * (Port32/Tests/Appl/test_tlounge.c): a process of its own with a small
+ * IRC server (a thread of it, on the port the Teacher's Lounge connects to
+ * by default), and the steps of a user of the Teacher's Lounge
+ * (Appl/EduApps/TLounge, the application of "[ui] execOnStartup"): the
+ * connect box filled and answered, the welcome and the message of the day
+ * and the channel's names and topic and a message shown, a line typed and
+ * sent, the application quit (it says QUIT).  The Lounge's objects are
+ * found by their resource and chunk (the constants of its uic and goc
+ * output, TLOUNGE_res.h and TLOUNGE_objs.h of its build directory).  The
+ * checks made here count in irctState, the test prints them.
+ */
+@include <stdapp.goh>
+@include <socket.goh>
+#include "TLOUNGE_res.h"
+#include "TLOUNGE_objs.h"
+#include <thread.h>
+#include <string.h>
+#include <stdio.h>
+
+#define IRC_PORT	6667
+
+typedef struct {
+    GeodeHandle	ITS_process;
+    word	ITS_attached;
+    word	ITS_checks, ITS_fails, ITS_failLine;
+    word	ITS_failLines[32];
+    word	ITS_vals[16];		/* of the last step, to print */
+    char	ITS_text[800];		/* of the last step, to print */
+    /* the server: what it saw */
+    word	ITS_connections;
+    word	ITS_gotUser, ITS_gotNick, ITS_gotJoin, ITS_gotPong;
+    word	ITS_gotPrivmsg, ITS_gotQuit, ITS_serverDone;
+    char	ITS_userLine[80], ITS_nickLine[80], ITS_joinLine[80];
+    char	ITS_msgLine[200];
+} ITState;
+
+ITState irctState;
+
+#define CHECK(c) \
+    do { irctState.ITS_checks++; if (!(c)) { \
+	if (irctState.ITS_fails < 32) \
+	    irctState.ITS_failLines[irctState.ITS_fails] = __LINE__; \
+	irctState.ITS_fails++; \
+	if (!irctState.ITS_failLine) irctState.ITS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(irctState.ITS_vals[i] = (word) (v))
+
+@class IRCTProcessClass, GenProcessClass;
+    @message void MSG_IRCT_STEP(word step);
+@endc
+@classdecl IRCTProcessClass, neverSaved;
+
+/* the Lounge's geode */
+static GeodeHandle irc;
+
+/* an object of the Lounge's by its name in its source */
+#define IRC(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(irc, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method IRCTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    irctState.ITS_process = GeodeGetProcessHandle();
+    irctState.ITS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * The IRC server
+ * ------------------------------------------------------------------- */
+
+static volatile word stopServer;
+static char glBuf[512];
+static word glHave;
+
+static void SendStr(Socket s, const char *str)
+{
+    SocketSend(s, (void *) str, strlen(str), 0, NULL);
+}
+
+/* a line of the connection (without the end of line); -1: closed */
+static int GetLine(Socket s, char *line, int size)
+{
+    int i;
+
+    for (;;) {
+	for (i = 0; i < glHave; i++)
+	    if (glBuf[i] == '\n') {
+		int n = i;
+
+		if (n && glBuf[n - 1] == '\r')
+		    n--;
+		if (n >= size)
+		    n = size - 1;
+		memcpy(line, glBuf, n);
+		line[n] = 0;
+		memmove(glBuf, glBuf + i + 1, glHave - i - 1);
+		glHave -= i + 1;
+		return n;
+	    }
+	i = SocketRecv(s, glBuf + glHave, sizeof(glBuf) - glHave, 600, 0,
+		       NULL);
+	if (i <= 0)
+	    return -1;
+	glHave += i;
+    }
+}
+
+static word ServerThread(word arg)
+{
+    Socket l, c;
+    SocketPort port;
+    char line[300], out[300], nick[16] = "";
+    Boolean welcomed;
+    int n;
+
+    (void) arg;
+    port.SP_port = IRC_PORT;
+    port.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+    l = SocketCreate(SDT_STREAM);
+    SocketBind(l, port, 0);
+    SocketListen(l, 1);
+    for (;;) {
+	c = SocketAccept(l, 200);
+	if (!c) {
+	    if (stopServer)
+		break;
+	    continue;
+	}
+	glHave = 0;
+	welcomed = FALSE;
+	irctState.ITS_connections++;
+	while ((n = GetLine(c, line, sizeof(line))) >= 0) {
+	    if (!strncmp(line, "USER ", 5)) {
+		irctState.ITS_gotUser++;
+		strncpy(irctState.ITS_userLine, line, 79);
+	    } else if (!strncmp(line, "NICK ", 5)) {
+		irctState.ITS_gotNick++;
+		strncpy(irctState.ITS_nickLine, line, 79);
+		strncpy(nick, line + 5, sizeof(nick) - 1);
+	    } else if (!strncmp(line, "JOIN ", 5)) {
+		irctState.ITS_gotJoin++;
+		strncpy(irctState.ITS_joinLine, line, 79);
+		sprintf(out, ":%s!u@h JOIN :#test\r\n", nick);
+		SendStr(c, out);
+		SendStr(c, ":irc.test 332 tester #test :the test topic\r\n");
+		sprintf(out, ":irc.test 353 %s = #test :%s @op other\r\n", nick,
+			nick);
+		SendStr(c, out);
+		SendStr(c, ":irc.test 366 tester #test :End of NAMES\r\n");
+		SendStr(c, ":other!u@h PRIVMSG #test :hello from other\r\n");
+	    } else if (!strncmp(line, "PONG", 4))
+		irctState.ITS_gotPong++;
+	    else if (!strncmp(line, ":", 1) && strstr(line, "PRIVMSG")) {
+		irctState.ITS_gotPrivmsg++;
+		strncpy(irctState.ITS_msgLine, line, 199);
+	    } else if (!strncmp(line, "QUIT", 4)) {
+		irctState.ITS_gotQuit++;
+		break;
+	    }
+	    if (!welcomed && irctState.ITS_gotUser && irctState.ITS_gotNick) {
+		welcomed = TRUE;
+		sprintf(out, ":irc.test 001 %s :Welcome to the test net\r\n",
+			nick);
+		SendStr(c, out);
+		SendStr(c, ":irc.test 375 tester :- irc.test message of the day -\r\n");
+		SendStr(c, ":irc.test 372 tester :- be nice\r\n");
+		SendStr(c, ":irc.test 376 tester :End of MOTD\r\n");
+		SendStr(c, "PING :irctest\r\n");
+	    }
+	}
+	SocketClose(c);
+    }
+    SocketClose(l);
+    irctState.ITS_serverDone = 1;
+    return 0;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the text of the text object o in irctState.ITS_text */
+static void Text(optr o)
+{
+    irctState.ITS_text[0] = 0;
+    (void) @call o::MSG_VIS_TEXT_GET_ALL_PTR(irctState.ITS_text);
+}
+
+@method IRCTProcessClass, MSG_IRCT_STEP
+{
+    memset(irctState.ITS_vals, 0, sizeof(irctState.ITS_vals));
+    if (!irc)
+	irc = GeodeFind("tlounge ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* the server up */
+	if (!irctState.ITS_serverDone && !stopServer) {
+	    static Boolean started;
+
+	    if (!started) {
+		started = TRUE;
+		CHECK(ThreadCreate(PRIORITY_STANDARD, 0, ServerThread, 8192,
+				   GeodeGetProcessHandle()) != 0);
+	    }
+	}
+	VAL(0, irc != 0);
+	break;
+    case 2:
+	/* the connect box up: its objects, filled and answered (the
+	 * site and port are not usable in the box, they are the
+	 * Lounge's own) */
+	VAL(0, irc != 0 && Realized(IRC(IRCConnectDialog)));
+	if (!irctState.ITS_vals[0])
+	    break;
+	@call IRC(ConnectSiteName)::MSG_VIS_TEXT_REPLACE_ALL_PTR("127.0.0.1", 0);
+	@call IRC(ConnectSiteNick)::MSG_VIS_TEXT_REPLACE_ALL_PTR("tester", 0);
+	@call IRC(ConnectSiteChannel)::MSG_VIS_TEXT_REPLACE_ALL_PTR("#test", 0);
+	Text(IRC(ConnectSitePort));
+	VAL(1, !strcmp(irctState.ITS_text, "6667"));
+	@send IRC(IRCConnectDialog)::MSG_GEN_GUP_INTERACTION_COMMAND(IC_OK);
+	break;
+    case 3:
+	/* connected: what the server saw, and the messages shown */
+	Text(IRC(IRCText));
+	VAL(0, irctState.ITS_connections);
+	VAL(1, irctState.ITS_gotUser && irctState.ITS_gotNick);
+	VAL(2, irctState.ITS_gotPong);
+	VAL(3, irctState.ITS_gotJoin);
+	VAL(4, strstr(irctState.ITS_text, "hello from other") != NULL);
+	VAL(5, strstr(irctState.ITS_text, "be nice") != NULL);
+	break;
+    case 4: {
+	/* the channel header and the names */
+	static char hdr[120];
+
+	(void) @call IRC(IRCChannelHeader)::MSG_VIS_TEXT_GET_ALL_PTR(hdr);
+	VAL(0, strstr(hdr, "#test") != NULL);
+	VAL(1, strstr(hdr, "the test topic") != NULL);
+	VAL(2, @call IRC(IRCList)::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS());
+	break;
+    }
+    case 5:
+	/* a line typed (Enter) */
+	@call IRC(IRCEntry)::MSG_VIS_TEXT_REPLACE_ALL_PTR("hi there", 0);
+	@call IRC(IRCEntry)::MSG_GEN_TEXT_SET_MODIFIED_STATE(TRUE);
+	@call IRC(IRCEntry)::MSG_GEN_APPLY();
+	break;
+    case 6:
+	/* sent: what the server saw */
+	VAL(0, irctState.ITS_gotPrivmsg);
+	VAL(1, strstr(irctState.ITS_msgLine, "PRIVMSG #test :hi there") != NULL);
+	break;
+    case 20:
+	/* quit */
+	if (irc)
+	    @send IRC(IRCApp)::MSG_META_QUIT();
+	break;
+    case 21:
+	stopServer = 1;
+	VAL(0, irctState.ITS_serverDone);
+	break;
+    }
+}
+
+/* a step on the process thread, from the test (MF_CALL) */
+void IRCTStep(word step)
+{
+    @call ConstructOptr(irctState.ITS_process, 0)::MSG_IRCT_STEP(step);
+}

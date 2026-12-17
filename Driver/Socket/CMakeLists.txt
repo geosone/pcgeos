@@ -2,3 +2,4 @@
 # and the TCP/IP driver (TCPIP).  PPP follows.
 add_subdirectory(Loopback)
 add_subdirectory(TCPIP)
+add_subdirectory(PPP)

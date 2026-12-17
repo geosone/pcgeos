@@ -12,7 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if EXTERNAL_LEVELS
+#if EXTERNAL_LEVELS || LEVEL_EDITOR
 
 #define MAX_INPUT_SIZE		((MAX_COLUMNS + 2) * MAX_ROWS)
 
@@ -23,13 +23,21 @@ static const char levelsPath[] = "Sokoban Levels";
 #define INVALID_LEVEL_MESSAGE	"External level \001 is invalid"
 #define PATH_ERROR_MESSAGE	"Can't access the external levels folder."
 #define READ_ERROR_MESSAGE	"Can't read from external level \001."
+#define CREATE_ERROR_MESSAGE	"Can't create folder for external levels."
+#define WRITE_ERROR_MESSAGE	"Can't write to external level \001."
+#define UNBOUNDED_MESSAGE	"Level \001 is not completely enclosed."
+#define NO_PLAYER_MESSAGE	"Level \001 does not contain a player."
+#define MULTI_PLAYER_MESSAGE	"Level \001 contains multiple players."
+#define TOO_MANY_BAGS_MESSAGE	"Level \001 contains more bags then safe spots."
+#define TOO_FEW_BAGS_MESSAGE	"Level \001 contains more safe spots then bags."
+#define ZERO_BAGS_MESSAGE	"Level \001 contains no bags."
 
 /***********************************************************************
  *		SokobanLevelError
  ***********************************************************************
  * SYNOPSIS:	An error box with the level number as its argument.
  ***********************************************************************/
-static void
+void
 SokobanLevelError(const char *message, word lev)
 {
     char number[8];
@@ -145,6 +153,10 @@ done:
     return error;
 }
 
+#endif	/* EXTERNAL_LEVELS || LEVEL_EDITOR */
+
+#if EXTERNAL_LEVELS
+
 /***********************************************************************
  *		SokobanPlayExternalLevel
  ***********************************************************************
@@ -183,3 +195,224 @@ done:
 }
 
 #endif	/* EXTERNAL_LEVELS */
+
+#if LEVEL_EDITOR
+
+#define VISITED			128
+
+/* a square type as the character of the file: SOKOBAN_SQUARE_TYPE_CHARS */
+static const char convertString[] = "################@&$* _.";
+
+/***********************************************************************
+ *		SokobanFindEmptyLevel
+ ***********************************************************************
+ * SYNOPSIS:	The number of the first level without a file (999 if there
+ *		is none, 1 if the folder is not there).
+ ***********************************************************************/
+word
+SokobanFindEmptyLevel(void)
+{
+    word lev = 1;
+    char name[16];
+
+    FilePushDir();
+    if (FileSetCurrentPath(SP_DOCUMENT, levelsPath)) {
+	for (lev = 1; lev < 999; lev++) {
+	    FileHandle fh;
+
+	    BuildLevelFilename(lev, name);
+	    fh = FileOpen(name, FILE_DENY_NONE | FILE_ACCESS_R);
+	    if (!fh) {
+		if (ThreadGetError() == ERROR_FILE_NOT_FOUND)
+		    break;
+		continue;
+	    }
+	    FileClose(fh, TRUE);
+	}
+    }
+    FilePopDir();
+    return lev;
+}
+
+/***********************************************************************
+ *		ValidateCounts
+ ***********************************************************************
+ * SYNOPSIS:	The counts of a map made by the editor (the man's place,
+ *		bags, saved bags); TRUE (and a box) if the level cannot be
+ *		played: no or many men, bags and safe spots not the same
+ *		number, none.  All of M_data counts, also the part beyond
+ *		the size (as the asm).
+ ***********************************************************************/
+static Boolean
+ValidateCounts(Map *map, word lev)
+{
+    word i, safes = 0;
+    Boolean found = FALSE;
+    const char *message;
+
+    map->M_header.MH_position.P_x = -1;
+    map->M_header.MH_position.P_y = -1;
+    map->M_header.MH_packets = 0;
+    map->M_header.MH_saved = 0;
+    for (i = 0; i < MAX_ROWS * MAX_COLUMNS; i++) {
+	byte sq = map->M_data[i];
+
+	if (sq == SST_PLAYER || sq == SST_SAFE_PLAYER) {
+	    if (found) {
+		SokobanLevelError(MULTI_PLAYER_MESSAGE, lev);
+		return TRUE;
+	    }
+	    found = TRUE;
+	    map->M_header.MH_position.P_x = i % MAX_COLUMNS;
+	    map->M_header.MH_position.P_y = i / MAX_COLUMNS;
+	}
+	if (sq == SST_BAG)
+	    map->M_header.MH_packets++;
+	if (sq == SST_SAFE || sq == SST_SAFE_PLAYER)
+	    safes++;
+	if (sq == SST_SAFE_BAG) {
+	    safes++;
+	    map->M_header.MH_packets++;
+	    map->M_header.MH_saved++;
+	}
+    }
+    if (!found)
+	message = NO_PLAYER_MESSAGE;
+    else if ((byte) safes > map->M_header.MH_packets)
+	message = TOO_FEW_BAGS_MESSAGE;
+    else if ((byte) safes < map->M_header.MH_packets)
+	message = TOO_MANY_BAGS_MESSAGE;
+    else if (!safes)
+	message = ZERO_BAGS_MESSAGE;
+    else
+	return FALSE;
+    SokobanLevelError(message, lev);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		FillGrassLow
+ ***********************************************************************
+ * SYNOPSIS:	The squares reachable from (x, y) marked VISITED; TRUE if
+ *		the level is not closed (the way leaves the map).
+ ***********************************************************************/
+static Boolean
+FillGrassLow(Map *map, sword x, sword y)
+{
+    byte *sq;
+
+    if (x < 0 || y < 0 || x >= map->M_header.MH_columns ||
+	y >= map->M_header.MH_rows)
+	return TRUE;
+    sq = &map->M_data[y * MAX_COLUMNS + x];
+    if ((*sq & VISITED) || *sq <= SST_WALL_NSEW)
+	return FALSE;
+    *sq |= VISITED;
+    return FillGrassLow(map, x - 1, y) || FillGrassLow(map, x + 1, y) ||
+	   FillGrassLow(map, x, y - 1) || FillGrassLow(map, x, y + 1);
+}
+
+/***********************************************************************
+ *		FillGrass
+ ***********************************************************************
+ * SYNOPSIS:	All the floor the man reaches stays floor (and grass in
+ *		it becomes floor), the floor outside becomes grass; TRUE
+ *		if the level is not closed.
+ ***********************************************************************/
+static Boolean
+FillGrass(Map *map)
+{
+    word i;
+    Boolean open = FillGrassLow(map, map->M_header.MH_position.P_x,
+				map->M_header.MH_position.P_y);
+
+    for (i = 0; i < MAX_ROWS * MAX_COLUMNS; i++) {
+	byte sq = map->M_data[i];
+
+	if (open) {
+	    map->M_data[i] = sq & ~VISITED;
+	    continue;
+	}
+	if (sq == SST_GROUND)
+	    sq = SST_GRASS;
+	else if (sq == (SST_GRASS | VISITED))
+	    sq = SST_GROUND;
+	map->M_data[i] = sq & ~VISITED;
+    }
+    return open;
+}
+
+/***********************************************************************
+ *		SokobanMapToAscii
+ ***********************************************************************
+ * SYNOPSIS:	The rows of the map as text (CR LF after each); its size.
+ ***********************************************************************/
+static word
+SokobanMapToAscii(const Map *map, char *buf)
+{
+    word r, c, n = 0;
+
+    for (r = 0; r < map->M_header.MH_rows; r++) {
+	for (c = 0; c < map->M_header.MH_columns; c++)
+	    buf[n++] = convertString[map->M_data[r * MAX_COLUMNS + c]];
+	buf[n++] = 0x0d;
+	buf[n++] = 0x0a;
+    }
+    return n;
+}
+
+/***********************************************************************
+ *		SaveUserLevel
+ ***********************************************************************
+ * SYNOPSIS:	The level of the editor as the file of level lev (the
+ *		folder made if it is not there); TRUE (and a box) if it
+ *		cannot be saved.
+ ***********************************************************************/
+Boolean
+SaveUserLevel(word lev, Map *map)
+{
+    char name[16];
+    char *buf;
+    FileHandle fh;
+    word size;
+    Boolean error = TRUE;
+
+    FilePushDir();
+    if (ValidateCounts(map, lev))
+	goto done;
+    if (FillGrass(map)) {
+	SokobanLevelError(UNBOUNDED_MESSAGE, lev);
+	goto done;
+    }
+    if (!FileSetCurrentPath(SP_DOCUMENT, levelsPath)) {
+	if (ThreadGetError() != ERROR_PATH_NOT_FOUND) {
+	    SokobanLevelError(PATH_ERROR_MESSAGE, lev);
+	    goto done;
+	}
+	/* no folder yet: made */
+	if (!FileSetCurrentPath(SP_DOCUMENT, "") ||
+	    FileCreateDir(levelsPath) ||
+	    !FileSetCurrentPath(SP_DOCUMENT, levelsPath)) {
+	    SokobanLevelError(CREATE_ERROR_MESSAGE, lev);
+	    goto done;
+	}
+    }
+    BuildLevelFilename(lev, name);
+    fh = FileCreate(name, (FILE_DENY_RW | FILE_ACCESS_W) |
+			   FCF_NATIVE | FILE_CREATE_TRUNCATE, 0);
+    if (!fh) {
+	SokobanLevelError(WRITE_ERROR_MESSAGE, lev);
+	goto done;
+    }
+    buf = (char *) malloc(MAX_INPUT_SIZE);
+    size = SokobanMapToAscii(map, buf);
+    FileWrite(fh, buf, size, TRUE);
+    FileClose(fh, TRUE);
+    free(buf);
+    error = FALSE;
+done:
+    FilePopDir();
+    return error;
+}
+
+#endif	/* LEVEL_EDITOR */

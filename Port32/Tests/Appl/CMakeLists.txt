@@ -397,7 +397,7 @@ if(TARGET geode_apptest)
     mflash:mflash:treplib numbers:numbers: pvault:pvault: thinker:thinker:
     ttkr:ttkr:basicdb wsm:wsm: wsplay:wsplay: xwplay:xwplay: xwm:xwm:
     oliner:oliner:basicdb+treplib+spell ttype:ttype:treplib
-    tgen:tgen:basicdb+treplib bkrt:bkrt:bckrst bounce:bounce: cwrite:cwrite:spline+bitmap+grobj+impex iconed:iconed:spline+bitmap+grobj+impex+bmptools+rsftool+icmtool picalbum:picalbum:extgraph+streamc+photopc cgtest:cgtest:cgadget gadgtest:gadgtest:ansic+gadgets sbutest:sbutest:sbarutil mktest:mktest:easyarr+plugcol+text+styles+ruler+color+ansic+math wwtest:wwtest:winword8+wfwlib+sstor+impex+ansic+math hstest:hstest:spline+bitmap+grobj+hotspot+ansic+math fontmgck:FontMgck:gsol taide:taide:basicdb+treplib+gridlib oliner_old:oliner:basicdb+extui)
+    tgen:tgen:basicdb+treplib bkrt:bkrt:bckrst bounce:bounce: cwrite:cwrite:spline+bitmap+grobj+impex arabicwp:arabicwp:spline+bitmap+grobj+impex+arabtool iconed:iconed:spline+bitmap+grobj+impex+bmptools+rsftool+icmtool picalbum:picalbum:extgraph+streamc+photopc cgtest:cgtest:cgadget gadgtest:gadgtest:ansic+gadgets h4ptest:h4ptest:ansic+extgraph+text+html4par dose:dose:ansic+gadgets+math+text ipactest:ipactest:ansic+socket+netutils+tcpip+lnkdrv+resolver+accpnt+config:sockini  pppactest:pppactest:ansic+socket+netutils+tcpip+ppp+resolver+accpnt+config:pppini sbutest:sbutest:sbarutil mktest:mktest:easyarr+plugcol+text+styles+ruler+color+ansic+math wwtest:wwtest:winword8+wfwlib+sstor+impex+ansic+math hstest:hstest:spline+bitmap+grobj+hotspot+ansic+math fontmgck:FontMgck:gsol taide:taide:basicdb+treplib+gridlib oliner_old:oliner:basicdb+extui)
   foreach(_a IN LISTS _apps _apps_inst _apps_bb)
     string(REPLACE ":" ";" _p "${_a}")
     list(GET _p 0 _t)
@@ -517,9 +517,26 @@ if(TARGET geode_hearts AND TARGET geode_cards AND TARGET embed_deck)
   # minute on the host, three on qemu)
   set_property(TEST app.hearts APPEND PROPERTY ENVIRONMENT DOSRUN_TIMEOUT=400)
 endif()
-# app.ipactest (Geode/ipactest.goc, the sockini ini of test_apps.c): the
-# TCP/IP driver's address controller in a program.  Its checks all pass; it
-# is not registered while the shutdown of an application that holds an
-# object of a driver's class crashes (the driver is unloaded at the free of
-# the object, a thread of the socket library is still in it):
-#   ipactest:ipactest:ansic+socket+netutils+tcpip+lnkdrv+resolver+accpnt:sockini
+# The Teacher's Lounge (Appl/EduApps/TLounge, an IRC client) started as the
+# UI starts an application, the TCP/IP domain over the test link driver;
+# the driver irctest has a small IRC server it talks to over the loopback,
+# fills the connect box, looks at what the server saw and the Lounge shows,
+# types a line, quits (it says QUIT)
+if(TARGET geode_tlounge AND TARGET geode_irctest AND TARGET geode_tcpip
+   AND TARGET geode_lnkdrv AND TARGET geode_resolver AND TARGET geode_accpnt)
+  foreach(_e ui motif hostvid vidmem styles text ruler color spool math ansic
+             compress irctest tlounge socket netutils tcpip lnkdrv resolver
+             accpnt config berkeley)
+    geos_test_embed(${_e})
+  endforeach()
+  add_executable(test_tlounge test_tlounge.c)
+  set_target_properties(test_tlounge PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${GEOS_TESTS_DIR})
+  target_link_libraries(test_tlounge PRIVATE geos_kernel)
+  foreach(_e ui motif hostvid vidmem styles text ruler color spool math ansic
+             compress irctest tlounge socket netutils tcpip lnkdrv resolver
+             accpnt config berkeley)
+    target_link_libraries(test_tlounge PRIVATE embed_${_e})
+  endforeach()
+  geos_add_test(app.tlounge test_tlounge DISPLAY)
+endif()

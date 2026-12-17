@@ -44,8 +44,8 @@ are obsolete for Port32 by design (marked *obsolete*).
 | accpnt | Library/AccPnt | 8297 | C port (13cv), both |
 | net | Library/Net | 6027 | both |
 | netutils | Library/NetUtils | 4832 | C port (13cw), both |
-| ppp | Driver/Socket/PPP | 12658 / 21997 C | dos32 |
-| modem | Driver/Modem | 5320 | dos32 (serial) |
+| ppp | Driver/Socket/PPP | 12658 / 21997 C | C port (13dm, 13dn): protocol core, MS-CHAP, socket link driver + serial side; address controller, passive mode, counters, CCP Predictor 1; modem, PAD, ECI, password dialog open |
+| modem | Driver/Modem | 5320 / 1480 C | C port (13ds): Hayes dialer, response parser, notifiers; PPP dials over it; PAD, ECI open |
 | modemc | Library/ModemC | 1046 | both |
 | dhcp | Library/DHCP | 1432 | dos32 |
 | etherpkt | Driver/Socket/EtherPKT | 2160 | dos32 |
@@ -54,13 +54,15 @@ are obsolete for Port32 by design (marked *obsolete*).
 | idialc | Library/IDialC | 1443 | both |
 | streamc | Library/StreamC | 4386 | both |
 | ssl | Library/SSL | 0 / 54299 C | both |
-| cookies | Library/Cookies | 0 / 1834 C | both |
+| cookies | Library/Cookies | 1834 C | 13du, amd64 + djgpp |
 | mailhub, mailpop3, mailsmtp | Library/Mail/* | 0 / 9377 C | both |
-| inetmsg | Library/Breadbox/INetMsg | 0 / 3900 C | both |
+| inetmsg | Library/Breadbox/INetMsg | 3900 C | 13dq, amd64 + djgpp |
+| urldrv (wmg3ext, wmg3ftp, wmg3http) | Library/Breadbox/UrlDrv | ~7500 C | 13dr (ftp: amd64, djgpp download open), 13du (http without ssl: amd64 + djgpp) |
+| tlounge | Appl/EduApps/TLounge | 2900 C | 13dt, amd64 + djgpp |
 | ftplib | Library/Breadbox/ftplib | 2024 C | 13de, all five |
 | sitelist, flllib | Library/Breadbox/* | 0 / 7600 C | both |
 | wmg3http, wmg3ftp, wmg3ext | Library/Breadbox/UrlDrv/* | 22 / 7118 C | both |
-| html4par | Library/Breadbox/Html4Par | 284 / 30622 C | both (WebMagick, the dos32 browser) |
+| html4par | Library/Breadbox/Html4Par | 284 / 30622 C | both (WebMagick, the dos32 browser); built on Port32 (HTMLParseData, ABI 13do), test app.h4ptest |
 | ibms | Library/Breadbox/Ibms | 0 / 1211 C | both |
 | bbxmlib | Library/dil/bbxmail | 0 / 8261 C | both |
 
@@ -192,8 +194,8 @@ gaps among them.
 
 ## Proposed order (dependencies first)
 
-(Sokoban: play, document control and high scores ported (ABI.md 13dg);
-   its level editor and external levels are open.)
+(Sokoban: fully ported, with document control, high scores, external
+   levels and the level editor (ABI.md 13dg to 13di).)
 
 1. **Games base:** `game`, `cards`, `wav` (≈ 20k asm), then the asm
    games:
@@ -477,8 +479,8 @@ Fixes in shared sources (under GEOS_PORT32 or neutral): `unsigned long` -> `dwor
   near pointers).  Sort order of the subject column can therefore differ
   from the DOS build.  `StuDefaultsCallBack` (FNCTNS.goc) was renamed
   `StuDefaultsCallback` (16-bit pascal names are case-insensitive).
-- **TLounge:** blocked on `Library/Socket` and `Library/AccPnt` (asm only,
-  not ported); waits for the network stack.
+- **TLounge:** ported, 13dt (IRC client; `app.tlounge` against an in-test
+  IRC server, amd64 + djgpp).
 
 ## Preferences modules, savers, keyboards (status)
 
@@ -537,8 +539,8 @@ Fixes in shared sources (under GEOS_PORT32 or neutral): `unsigned long` -> `dwor
 - **Not ported (and why):** `radiolib` (FM radio chip over ISA ports,
   `FMOutportByte`), `CDAudio` (MSCDEX interrupts and 110 lines of asm),
   `X10DRVR`/`CDADOS` (asm only). Still open, the big ones: flllib,
-  INetMsg, Meta, UrlDrv, Html4Par, NViewLib, Impex/RTF, sitelist, ImpGraph,
-  VCImpex (INetMsg: AEL has pointer-sized handles and inline asm; UrlDrv and TLounge not started).
+  Meta, UrlDrv, Html4Par, NViewLib, Impex/RTF, sitelist, ImpGraph,
+  VCImpex (INetMsg is done, 13dq; UrlDrv ext/ftp 13dr; TLounge 13dt).
 - **WFWLib and WinWord8** (Library/Breadbox/Impex): `wfwlib.geo` reads a
   Word 97 document (OLE2 docfile through sstor) into a VisText;
   `winword8.geo` is its translator (Manager.asm is `winword8Main.goc`:
@@ -567,10 +569,10 @@ per app in `Port32/Tests/Appl` (`_apps_bb`), amd64 and djgpp.
 | bbgrmt (Gourmet) | built, `app.bbgrmt` passes (amd64, djgpp) |
 | frotz (GeoFrotz) | built (C files Highlev/Lowlev/Geos with `__GEOS__`, `far=`; opcode calls direct instead of ProcCallFixedOrMovable_cdecl), `app.frotz` passes (amd64, djgpp). No story file in the tree, so no interpreter run |
 | gpcbnkr | NOT built: library bnkrdraw (Library/TDraw, GIF art) is not in the tree, and about 55 FloatNum operator uses (Act/Fnctns/Imp/Mlt/Rcn/Rpt/Trn) need the Float* routines (Bnkr30 is the same code). Notes in GPCBnkr/CMakeLists.txt |
-| dose | NOT built: needs library gadgets (Library/Gadgets, 14,600 lines asm/.ui, not ported). Notes in Dose/CMakeLists.txt |
-| gadgets (Library/Gadgets) | UPDATE: TimeInput, DateInput, DateSelector and Timer are ported with their .ui files and tested in app.gadgtest (amd64); Stopwatch is dead code in the original; BatteryIndicator still to do (see ABI.md 13dk). Earlier: stages 1-3 of the C port: mainVisMonikerUtil, uiRepeatTrigger (RepeatTriggerClass), uiCommon (child block, dates and times, strings, GCN, output action) and uiStrings.ui (uic), uiTimeInputParse (the time parser), uiTimeInputText (TimeInputTextClass: keys, empty text, paste size, the filter; the date input's key maps and KeyToMsg) and only the class record of uiTimeInput built as gadgets.geo; the date/time/string helpers are exported for the test, `app.gadgtest` passes (amd64, djgpp); the rest (uiTimeInput's methods, DateSelector, DateInput, Stopwatch, Timer, BatteryIndicator, the .ui files, about 14,000 asm lines) still to do; gadgets.goh got `word repeats` for MSG_REPEAT_TRIGGER_GET_REPEAT_RATE. Library/CGadget is the Breadbox C morph (cgadget.goh) of the same classes |
+| dose | built (geos_c_game, test app.dose on amd64+djgpp): library gadgets exists now; 32-bit fixes in process.goc/graph.goc |
+| gadgets (Library/Gadgets) | UPDATE: TimeInput, DateInput, DateSelector and Timer are ported with their .ui files and tested in app.gadgtest (amd64); Stopwatch is dead code in the original; BatteryIndicator ported too (13dk+). Earlier: stages 1-3 of the C port: mainVisMonikerUtil, uiRepeatTrigger (RepeatTriggerClass), uiCommon (child block, dates and times, strings, GCN, output action) and uiStrings.ui (uic), uiTimeInputParse (the time parser), uiTimeInputText (TimeInputTextClass: keys, empty text, paste size, the filter; the date input's key maps and KeyToMsg) and only the class record of uiTimeInput built as gadgets.geo; the date/time/string helpers are exported for the test, `app.gadgtest` passes (amd64, djgpp); the rest (uiTimeInput's methods, DateSelector, DateInput, Stopwatch, Timer, BatteryIndicator, the .ui files, about 14,000 asm lines) still to do; gadgets.goh got `word repeats` for MSG_REPEAT_TRIGGER_GET_REPEAT_RATE. Library/CGadget is the Breadbox C morph (cgadget.goh) of the same classes |
 | bnkrdraw (Library/TDraw) | source not in the tree or its git history (only CInclude/bnkrdraw.h): not portable, so gpcbnkr/Bnkr30 cannot load |
-| arabicwp | NOT built: a fork of the asm GeoWrite (about 20 files differ: right-to-left on the master page, ini category "arabicwp", no spell/thesaurus controls, font 0x1FCC, .ui changes); a port needs the C GeoWrite with these deltas as defines or copies |
+| arabicwp | built from GeoWrite's C with ARABIC_WP and the fork's own UI (ABI 13do), test app.arabicwp; earlier note: a fork of the asm GeoWrite (about 20 files differ: right-to-left on the master page, ini category "arabicwp", no spell/thesaurus controls, font 0x1FCC, .ui changes); a port needs the C GeoWrite with these deltas as defines or copies |
 
 Tool changes for this: gpres/gpscan find `@include` files case-insensitively
 on Unix; "@start x, data" makes a plain LMem resource even if the .gp says

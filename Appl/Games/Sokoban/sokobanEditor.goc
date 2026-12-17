@@ -1,0 +1,453 @@
+/***********************************************************************
+ * sokobanEditor.goc -- after sokobanEditor.asm: the level editor.  A
+ * dialog with the map of the level being made (editorMap), the tools
+ * (grass, wall, ground, safe spot, man, bag) and the level number to
+ * save as; the saved level is a file of the external levels
+ * (sokobanLevels.goc).  Port32/ABI.md 13di.
+ ***********************************************************************/
+@include "sokobanInt.goh"
+@include "sokobanObjs.goh"
+#include <string.h>
+
+#if LEVEL_EDITOR
+
+Map		editorMap;
+byte		currentTool = SST_WALL;
+
+/***********************************************************************
+ *		UpdateEditorSize
+ ***********************************************************************
+ * SYNOPSIS:	The content as large as the board (the view follows it,
+ *		or becomes scrollable).
+ ***********************************************************************/
+static void
+UpdateEditorSize(void)
+{
+    @send EditorContent::MSG_VIS_SET_SIZE(
+		bitmapWidth * editorMap.M_header.MH_columns,
+		bitmapHeight * editorMap.M_header.MH_rows);
+    @send EditorContent::MSG_VIS_MARK_INVALID(VOF_GEOMETRY_INVALID, VUM_NOW);
+}
+
+static void
+ChangeDirtyFlag(byte dirty)
+{
+    @send EditorContent::MSG_EDIT_CONTENT_SET_DIRTY_FLAG(dirty);
+}
+
+/***********************************************************************
+ *		EditorPurge
+ ***********************************************************************
+ * SYNOPSIS:	Before the editor's level is replaced: if it was changed, a
+ *		box asks whether to save it; TRUE if the replacing is to be
+ *		given up (cancelled, or the save failed).
+ ***********************************************************************/
+static Boolean
+EditorPurge(void)
+{
+    static const struct {
+	word				n;
+	StandardDialogResponseTriggerEntry t[3];
+    } triggers = {
+	3, { { 0, IC_YES }, { 0, IC_NO }, { 0, IC_DISMISS } }
+    };
+    word answer;
+
+    @send,forceQueue ReturnTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+    if (!(byte) @call EditorContent::MSG_EDIT_CONTENT_GET_DIRTY_FLAG())
+	return FALSE;
+    MemLock(OptrToHandle(@ReplaceWarning));
+    answer = UserStandardDialog(NULL, (char *) &triggers, NULL, NULL,
+		(char *) LMemDeref(@ReplaceWarning),
+		(CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_MULTIPLE_RESPONSE << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(OptrToHandle(@ReplaceWarning));
+    if (answer == IC_NO)
+	return FALSE;
+    if (answer != IC_YES)
+	return TRUE;
+    return SaveUserLevel((word) @call EditorLevel::MSG_GEN_VALUE_GET_INTEGER_VALUE(),
+			 &editorMap);
+}
+
+/***********************************************************************
+ *		SokobanCreateLevel
+ ***********************************************************************
+ * SYNOPSIS:	MSG_SOKOBAN_CREATE_LEVEL: a level of the size of the
+ *		values, all floor, under the first free number.
+ ***********************************************************************/
+@extern method SokobanProcessClass, MSG_SOKOBAN_CREATE_LEVEL
+{
+    @send CreateDialog::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    if (EditorPurge())
+	return;
+    editorMap.M_header.MH_rows =
+	(byte) @call YSizeValue::MSG_GEN_VALUE_GET_INTEGER_VALUE();
+    editorMap.M_header.MH_columns =
+	(byte) @call XSizeValue::MSG_GEN_VALUE_GET_INTEGER_VALUE();
+    editorMap.M_header.MH_packets = 0;
+    editorMap.M_header.MH_saved = 0;
+    editorMap.M_header.MH_position.P_x = -1;
+    editorMap.M_header.MH_position.P_y = -1;
+    memset(editorMap.M_data, SST_GROUND, sizeof(editorMap.M_data));
+    UpdateEditorSize();
+    ChangeDirtyFlag(TRUE);
+    @send EditorLevel::MSG_GEN_VALUE_SET_INTEGER_VALUE(
+					SokobanFindEmptyLevel(), FALSE);
+    @send EditorDialog::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *		SokobanEditLevel
+ ***********************************************************************
+ * SYNOPSIS:	MSG_SOKOBAN_EDIT_LEVEL: the level of the file named by
+ *		EditLevel into the editor.
+ ***********************************************************************/
+@extern method SokobanProcessClass, MSG_SOKOBAN_EDIT_LEVEL
+{
+    Map loaded;
+    word lev;
+
+    @send EditDialog::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    if (EditorPurge())
+	return;
+    lev = (word) @call EditLevel::MSG_GEN_VALUE_GET_INTEGER_VALUE();
+    /* (a smaller level over a bigger one: the rest of the squares grass) */
+    memset(&loaded, 0, sizeof(loaded));
+    memset(loaded.M_data, SST_GRASS, sizeof(loaded.M_data));
+    if (LoadUserLevel(lev, &loaded))
+	return;
+    editorMap = loaded;
+    @send EditorLevel::MSG_GEN_VALUE_SET_INTEGER_VALUE(lev, FALSE);
+    UpdateEditorSize();
+    ChangeDirtyFlag(FALSE);
+    @send EditorDialog::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *		EditContentSelectTool
+ ***********************************************************************/
+@extern method EditContentClass, MSG_EDIT_CONTENT_SELECT_TOOL
+{
+    (void) numSelections; (void) stateFlags;
+    currentTool = (byte) selection;
+}
+
+/***********************************************************************
+ *		EditContentUpdateSquare
+ ***********************************************************************
+ * SYNOPSIS:	Redraw one square (grass: the colour of the area).
+ ***********************************************************************/
+static void
+EditContentUpdateSquare(GStateHandle gs, word col, word row, byte sq)
+{
+    word x, y;
+
+    ConvertPositionToPixels(col, row, &x, &y);
+    if (sq == SST_GRASS) {
+	GrFillRect(gs, x, y, x + bitmapWidth, y + bitmapHeight);
+    } else {
+	const Bitmap *bm = GetCorrectBitmapFromCharacter(sq, FALSE);
+
+	if (bm)
+	    GrDrawBitmap(gs, x, y, bm, NULL);
+    }
+}
+
+/***********************************************************************
+ *		EditContentVisDraw
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_DRAW: all the squares of the editor's map.
+ ***********************************************************************/
+@extern method EditContentClass, MSG_VIS_DRAW
+{
+    word x = 0, y = 0, column = 0, i;
+
+    (void) drawFlags;
+    for (i = 0; i < MAX_ROWS * MAX_COLUMNS; i++) {
+	const Bitmap *bm = GetCorrectBitmapFromCharacter(editorMap.M_data[i],
+							 FALSE);
+
+	if (bm)
+	    GrDrawBitmap(gstate, x, y, bm, NULL);
+	if (++column >= MAX_COLUMNS) {
+	    column = 0;
+	    x = 0;
+	    y += bitmapHeight;
+	} else
+	    x += bitmapWidth;
+    }
+}
+
+/***********************************************************************
+ *		EditContentUpdateRegion
+ ***********************************************************************
+ * SYNOPSIS:	The square at (col, row) was changed (old = what it was):
+ *		the walls around it follow (the bits of the sides that
+ *		meet), the man is only once on the map, and everything that
+ *		changed is redrawn.
+ ***********************************************************************/
+static void
+EditContentUpdateRegion(GStateHandle gs, byte old, word col, word row)
+{
+    byte *d = editorMap.M_data;
+    word idx = row * MAX_COLUMNS + col;
+
+    if (old == SST_PLAYER) {
+	if (d[idx] != SST_PLAYER) {
+	    editorMap.M_header.MH_position.P_x = -1;
+	    editorMap.M_header.MH_position.P_y = -1;
+	}
+    } else if (d[idx] == SST_PLAYER) {
+	/* the man was elsewhere: that square is floor now */
+	sword px = editorMap.M_header.MH_position.P_x;
+	sword py = editorMap.M_header.MH_position.P_y;
+
+	if (px != -1) {
+	    d[py * MAX_COLUMNS + px] = SST_GROUND;
+	    EditContentUpdateSquare(gs, px, py, SST_GROUND);
+	}
+	editorMap.M_header.MH_position.P_x = col;
+	editorMap.M_header.MH_position.P_y = row;
+    }
+    if (old <= SST_WALL_NSEW) {
+	if (d[idx] > SST_WALL_NSEW) {
+	    /* a wall no more: the neighbours lose their bit towards it */
+	    if (col && d[idx - 1] <= SST_WALL_NSEW) {
+		d[idx - 1] &= ~EAST;
+		EditContentUpdateSquare(gs, col - 1, row, d[idx - 1]);
+	    }
+	    if (col < MAX_COLUMNS - 1 && d[idx + 1] <= SST_WALL_NSEW) {
+		d[idx + 1] &= ~WEST;
+		EditContentUpdateSquare(gs, col + 1, row, d[idx + 1]);
+	    }
+	    if (row && d[idx - MAX_COLUMNS] <= SST_WALL_NSEW) {
+		d[idx - MAX_COLUMNS] &= ~SOUTH;
+		EditContentUpdateSquare(gs, col, row - 1, d[idx - MAX_COLUMNS]);
+	    }
+	    if (row < MAX_ROWS - 1 && d[idx + MAX_COLUMNS] <= SST_WALL_NSEW) {
+		d[idx + MAX_COLUMNS] &= ~NORTH;
+		EditContentUpdateSquare(gs, col, row + 1, d[idx + MAX_COLUMNS]);
+	    }
+	}
+    } else if (d[idx] <= SST_WALL_NSEW) {
+	/* a wall now: it meets the walls beside it */
+	d[idx] = 0;
+	if (col && d[idx - 1] <= SST_WALL_NSEW) {
+	    d[idx - 1] |= EAST;
+	    d[idx] |= WEST;
+	    EditContentUpdateSquare(gs, col - 1, row, d[idx - 1]);
+	}
+	if (col < MAX_COLUMNS - 1 && d[idx + 1] <= SST_WALL_NSEW) {
+	    d[idx + 1] |= WEST;
+	    d[idx] |= EAST;
+	    EditContentUpdateSquare(gs, col + 1, row, d[idx + 1]);
+	}
+	if (row && d[idx - MAX_COLUMNS] <= SST_WALL_NSEW) {
+	    d[idx - MAX_COLUMNS] |= SOUTH;
+	    d[idx] |= NORTH;
+	    EditContentUpdateSquare(gs, col, row - 1, d[idx - MAX_COLUMNS]);
+	}
+	if (row < MAX_ROWS - 1 && d[idx + MAX_COLUMNS] <= SST_WALL_NSEW) {
+	    d[idx + MAX_COLUMNS] |= NORTH;
+	    d[idx] |= SOUTH;
+	    EditContentUpdateSquare(gs, col, row + 1, d[idx + MAX_COLUMNS]);
+	}
+    }
+    EditContentUpdateSquare(gs, col, row, d[idx]);
+}
+
+/***********************************************************************
+ *		EditContentStartSelect
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_START_SELECT, MSG_META_PTR: with the button down
+ *		the square under the pointer becomes the tool (a wall of
+ *		any shape is "a wall").
+ ***********************************************************************/
+static void
+EditSelect(sword x, sword y, word inputState)
+{
+    word col, row, idx;
+    byte old, was;
+    GStateHandle gs;
+
+    if (!(inputState & BI_B0_DOWN))
+	return;
+    if (!ConvertDocCoordsToMapIndices(x, y, &col, &row))
+	return;
+    if (row >= editorMap.M_header.MH_rows ||
+	col >= editorMap.M_header.MH_columns)
+	return;
+    idx = ConvertArrayCoordinates(col, row);
+    was = editorMap.M_data[idx];
+    old = was <= SST_WALL_NSEW ? SST_WALL : was;
+    if (old == currentTool)
+	return;
+    editorMap.M_data[idx] = currentTool;
+    ChangeDirtyFlag(TRUE);
+    gs = @call EditorContent::MSG_VIS_VUP_CREATE_GSTATE();
+    GrSetAreaColor(gs, CF_INDEX, colorOption, 0, 0);
+    EditContentUpdateRegion(gs, was, col, row);
+    GrDestroyState(gs);
+}
+
+@extern method EditContentClass, MSG_META_START_SELECT
+{
+    EditSelect(xPosition, yPosition, inputState);
+    retVal->flags = MRF_PROCESSED;
+}
+
+@extern method EditContentClass, MSG_META_PTR
+{
+    EditSelect(xPosition, yPosition, inputState);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		EditContentSaveLevel
+ ***********************************************************************
+ * SYNOPSIS:	MSG_EDIT_CONTENT_SAVE_LEVEL: the level as the file of the
+ *		number in EditorLevel; clean if it was saved.
+ ***********************************************************************/
+@extern method EditContentClass, MSG_EDIT_CONTENT_SAVE_LEVEL
+{
+    word lev = (word) @call EditorLevel::MSG_GEN_VALUE_GET_INTEGER_VALUE();
+
+    if (!SaveUserLevel(lev, &editorMap))
+	ChangeDirtyFlag(FALSE);
+    @send EditorContent::MSG_VIS_INVALIDATE();
+}
+
+/***********************************************************************
+ *		The dirty flag
+ ***********************************************************************/
+@extern method EditContentClass, MSG_EDIT_CONTENT_LEVEL_CHANGED
+{
+    (void) value; (void) stateFlags;
+    @call oself::MSG_EDIT_CONTENT_SET_DIRTY_FLAG(TRUE);
+}
+
+@extern method EditContentClass, MSG_EDIT_CONTENT_SET_DIRTY_FLAG
+{
+    if (dirty == pself->ECI_dirty)
+	return;
+    pself->ECI_dirty = dirty;
+    if (dirty)
+	@send EditorSave::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@send EditorSave::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+@extern method EditContentClass, MSG_EDIT_CONTENT_GET_DIRTY_FLAG
+{
+    return pself->ECI_dirty;
+}
+
+/***********************************************************************
+ *		EditContentQuit
+ ***********************************************************************
+ * SYNOPSIS:	The application quits: the box about an unsaved level may
+ *		stop it.
+ ***********************************************************************/
+@extern method EditContentClass, MSG_META_QUIT_OBJECT
+{
+    Boolean abort = EditorPurge();
+
+    @send obj::MSG_META_QUIT_ACK(0, abort ? (word) -1 : 0);
+}
+
+/***********************************************************************
+ *		EditContentInitiateResize
+ ***********************************************************************
+ * SYNOPSIS:	The resize box, its values the size of the level.
+ ***********************************************************************/
+@extern method EditContentClass, MSG_EDIT_CONTENT_INITIATE_RESIZE
+{
+    @send EditorResizeRowsValue::MSG_GEN_VALUE_SET_INTEGER_VALUE(
+				editorMap.M_header.MH_rows, FALSE);
+    @send EditorResizeColumnsValue::MSG_GEN_VALUE_SET_INTEGER_VALUE(
+				editorMap.M_header.MH_columns, FALSE);
+    @send EditorResizeDialog::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *		UpdateWallsForResize
+ ***********************************************************************
+ * SYNOPSIS:	The level shrinks to rows x columns: the walls on the new
+ *		last row lose their bit towards the south, those in the
+ *		new last column theirs towards the east.
+ ***********************************************************************/
+static void
+UpdateWallsForResize(word rows, word columns)
+{
+    byte *d = editorMap.M_data;
+    word i;
+
+    if (rows < editorMap.M_header.MH_rows) {
+	for (i = 0; i < editorMap.M_header.MH_columns; i++) {
+	    byte *sq = &d[(rows - 1) * MAX_COLUMNS + i];
+
+	    if (*sq <= SST_WALL_NSEW)
+		*sq &= ~SOUTH;
+	}
+    }
+    if (columns < editorMap.M_header.MH_columns) {
+	for (i = 0; i < editorMap.M_header.MH_rows; i++) {
+	    byte *sq = &d[i * MAX_COLUMNS + columns - 1];
+
+	    if (*sq <= SST_WALL_NSEW)
+		*sq &= ~EAST;
+	}
+    }
+}
+
+/***********************************************************************
+ *		ResizeLevel
+ ***********************************************************************
+ * SYNOPSIS:	The map rows x columns: the squares between the old and
+ *		the new size all floor (those cut off too).  The man's
+ *		place is forgotten (and the walls at the cut follow) only
+ *		when he is outside the new size (as the asm).
+ ***********************************************************************/
+static void
+ResizeLevel(word rows, word columns)
+{
+    Map *m = &editorMap;
+    word oldCols = m->M_header.MH_columns, oldRows = m->M_header.MH_rows;
+    word lo, hi, r;
+
+    if ((sword) columns <= m->M_header.MH_position.P_x ||
+	(sword) rows <= m->M_header.MH_position.P_y) {
+	m->M_header.MH_position.P_x = -1;
+	m->M_header.MH_position.P_y = -1;
+	UpdateWallsForResize(rows, columns);
+    }
+    m->M_header.MH_columns = columns;
+    if (oldCols != columns) {
+	lo = oldCols < columns ? oldCols : columns;
+	hi = oldCols < columns ? columns : oldCols;
+	for (r = 0; r < oldRows; r++)
+	    memset(&m->M_data[r * MAX_COLUMNS + lo], SST_GROUND, hi - lo);
+    }
+    m->M_header.MH_rows = rows;
+    if (oldRows != rows) {
+	lo = oldRows < rows ? oldRows : rows;
+	hi = oldRows < rows ? rows : oldRows;
+	memset(&m->M_data[lo * MAX_COLUMNS], SST_GROUND,
+	       (hi - lo) * MAX_COLUMNS);
+    }
+}
+
+@extern method EditContentClass, MSG_EDIT_CONTENT_RESIZE_LEVEL
+{
+    word rows, columns;
+
+    ChangeDirtyFlag(TRUE);
+    @send,forceQueue EditorResizeDialog::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    rows = (word) @call EditorResizeRowsValue::MSG_GEN_VALUE_GET_INTEGER_VALUE();
+    columns = (word) @call EditorResizeColumnsValue::MSG_GEN_VALUE_GET_INTEGER_VALUE();
+    ResizeLevel(rows, columns);
+    UpdateEditorSize();
+}
+
+#endif	/* LEVEL_EDITOR */

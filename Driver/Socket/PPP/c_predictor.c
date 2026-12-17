@@ -76,6 +76,7 @@
 
 #define PRED_LEN_MASK	0x7fff
 #define PRED_COMP_BIT	0x8000
+static void ReturnSpace (ReservationHandle token);
 
 #define PRED_TABLE_SIZE	65536
 #define PRED_TABLE_SIZE_K    64		    /* 65536 divided by 1024 */
@@ -269,14 +270,14 @@ void predictor1_down (int unit)
     if (pred_tx_db) {
 	predictor1_free_table(pred_tx_db);
 	if (pred_compSpaceToken) {
-	    GeodeReturnSpace(pred_compSpaceToken);
+	    ReturnSpace(pred_compSpaceToken);
 	}
     }
 
     if (pred_rx_db) {
 	predictor1_free_table(pred_rx_db);
 	if (pred_decompSpaceToken) {
-	    GeodeReturnSpace(pred_decompSpaceToken);
+	    ReturnSpace(pred_decompSpaceToken);
 	}
     }
 
@@ -311,13 +312,11 @@ void predictor1_reset (int unit, Handle db_block)
     db -> hash = 0;
 
     /*
-     * Zero out the table.  Set tbl_ptr to point to dwords so we
-     * loop less.
+     * Zero out the two halves of the table (the original looped over
+     * unsigned longs, which are 8 bytes on a 64-bit host).
      */
-    for (i = 0; i < EIGTH_PRED_TABLE_SIZE; i++) {
-	((unsigned long *)(db -> tbl1_ptr))[i] = 0L;
-    	((unsigned long *)(db -> tbl2_ptr))[i] = 0L;
-    }
+    memset(db -> tbl1_ptr, 0, HALF_PRED_TABLE_SIZE);
+    memset(db -> tbl2_ptr, 0, HALF_PRED_TABLE_SIZE);
 
     predictor1_unlock_table(db_block);
 }
@@ -457,10 +456,27 @@ word predictor1_init (Handle *db_block,
  *	jwu	8/22/96		Initial Revision
  *
  ***********************************************************************/
+/* The space is reserved for the UI application (the kernel takes only an
+ * application): with no UI in the system (a test, a server) it is not
+ * reserved, and the token is this one. */
+#define NO_RESERVATION	((ReservationHandle) 0xfffe)
+
+static ReservationHandle RequestSpace (void)
+{
+    GeodeHandle h = (GeodeHandle) SysGetInfo(SGIT_UI_PROCESS);
+
+    return h ? GeodeRequestSpace(PRED_TABLE_SIZE_K, h) : NO_RESERVATION;
+}
+
+static void ReturnSpace (ReservationHandle token)
+{
+    if (token != NO_RESERVATION)
+	GeodeReturnSpace(token);
+}
+
 int predictor1_initcomp (int unit, int mru)
 {
-    pred_compSpaceToken = GeodeRequestSpace(PRED_TABLE_SIZE_K,
-					    SysGetInfo(SGIT_UI_PROCESS));
+    pred_compSpaceToken = RequestSpace();
 
     if (pred_compSpaceToken && predictor1_init(&pred_tx_db, mru)) {
 	/*
@@ -477,7 +493,7 @@ int predictor1_initcomp (int unit, int mru)
 	 * If reserved space, return it now. Signal failure.
 	 */
 	if ( pred_compSpaceToken ) {
-	    GeodeReturnSpace(pred_compSpaceToken );
+	    ReturnSpace(pred_compSpaceToken);
 	    pred_compSpaceToken = NullHandle;
 	}
 
@@ -510,8 +526,7 @@ int predictor1_initcomp (int unit, int mru)
  ***********************************************************************/
 int predictor1_initdecomp (int unit, int mru)
 {
-    pred_decompSpaceToken = GeodeRequestSpace(PRED_TABLE_SIZE_K,
-					      SysGetInfo(SGIT_UI_PROCESS));
+    pred_decompSpaceToken = RequestSpace();
 
     if (pred_decompSpaceToken && predictor1_init(&pred_rx_db, mru)) {
 	/*
@@ -527,7 +542,7 @@ int predictor1_initdecomp (int unit, int mru)
 	 * If reserved space, return it now.  Signal failure.
 	 */
 	if ( pred_decompSpaceToken ) {
-	    GeodeReturnSpace(pred_decompSpaceToken);
+	    ReturnSpace(pred_decompSpaceToken);
 	    pred_decompSpaceToken = NullHandle;
 	}
 
@@ -1032,8 +1047,8 @@ fin:
      *	Ensure that the IP header is at a longword boundary by
      *  shifting packet contents forward, if necessary.
      */
-    if ((dword)rptr & 3) {
-	int offset = (dword)rptr & 3;
+    if ((unsigned long)(size_t)rptr & 3) {
+	int offset = (int)((unsigned long)(size_t)rptr & 3);
 
 	memmove(rptr - offset, rptr, (word)(wptr - rptr));
 	dmsg -> MH_dataOffset -= offset;

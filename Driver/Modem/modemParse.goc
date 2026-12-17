@@ -1,0 +1,482 @@
+/*
+ * modemParse.goc -- after modemParse.asm: the data notification of the
+ * serial port (MSG_MODEM_RECEIVE_DATA): in command mode the modem's
+ * responses are built from the bytes and parsed (the parser of the
+ * command that is waiting for one), in data mode the client's notifier
+ * is called.
+ *
+ * A response is what is between <CR><LF> and <CR><LF> (a modem may
+ * leave the first pair out); the final <CR> is in the response.  The
+ * echo of a command (it begins with AT or +) is a response up to its
+ * <CR> too.  The parsers return TRUE (carry) while there may be more to
+ * come, FALSE if the command has its response.
+ *
+ * The baud rate behind a CONNECT is read as the asm's 16 bit number
+ * (larger: 0); the asm's loop for it ran on the response's last
+ * character (the <CR>), here the digits end the number.
+ */
+@include "modem.goh"
+
+static const char responseOk[] = "OK";
+static const char responseError[] = "ERROR";
+static const char responseBusy[] = "BUSY";
+static const char responseNoDialtone[] = "NO DIALTONE";
+static const char responseNoAnswer[] = "NO ANSWER";
+static const char responseNoCarrier[] = "NO CARRIER";
+static const char responseConnect[] = "CONNECT";
+static const char responseBlacklisted[] = "BLACKLISTED";
+static const char responseDelayed[] = "DELAYED";
+#define LEN(s)	((word) (sizeof(s) - 1))
+
+/* the response is the string (it is as long as it, at least) */
+static Boolean
+Is(const char *s, word len)
+{
+    return modem.responseSize >= len && !memcmp(modem.responseBuf, s, len);
+}
+#define IS(s)	Is(s, LEN(s))
+
+/* ------------------------------------------------ building a response */
+
+/* the byte handlers: TRUE (carry): more bytes; *si the place of the next
+ * in the buffer, *st the state */
+static Boolean ResponseDoNone(byte al, word *si, byte *st);
+
+static Boolean
+ResponseDoSawBeginCR(byte al, word *si, byte *st)
+{
+    /* a <LF> follows the <CR> of the opening pair */
+    *st = MRS_RECV_RESPONSE;
+    if (al == C_LF)
+	return TRUE;
+    /* the <CR> was noise: again from none, with this byte (it may be a
+     * <CR>) */
+    *st = MRS_NONE;
+    return ResponseDoNone(al, si, st);
+}
+
+static Boolean
+ResponseDoNone(byte al, word *si, byte *st)
+{
+    if (al == C_CR) {
+	*st = MRS_SAW_BEGIN_CR;
+	return TRUE;
+    }
+    /* an A or + begins the echo of a command; else the modem begins the
+     * response without the <CR><LF> (a <LF> is only the state) */
+    *st = MRS_SAW_BEGIN_ECHO;
+    if (al != 'A' && al != '+') {
+	*st = MRS_RECV_RESPONSE;
+	if (al == C_LF)
+	    return TRUE;
+    }
+    modem.responseBuf[(*si)++] = al;
+    return TRUE;
+}
+
+static Boolean
+ResponseDoRecvResponse(byte al, word *si, byte *st)
+{
+    /* no response is as long as the buffer: it is noise */
+    if (*si >= RESPONSE_BUFFER_SIZE) {
+	*si = 0;
+	*st = MRS_NONE;
+	return ResponseDoNone(al, si, st);
+    }
+    modem.responseBuf[(*si)++] = al;
+    if (al == C_CR)
+	*st = MRS_SAW_END_CR;
+    return TRUE;
+}
+
+static Boolean
+ResponseDoSawEndCR(byte al, word *si, byte *st)
+{
+    if (al == C_LF) {
+	/* the <CR> alone: the start of the next response, the <LF> goes
+	 * with it */
+	if (*si > 1)
+	    return FALSE;
+	(*si)--;
+	*st = MRS_RECV_RESPONSE;
+	return TRUE;
+    }
+    /* the <CR> was in the response, this byte too (it may be a <CR>) */
+    *st = MRS_RECV_RESPONSE;
+    return ResponseDoRecvResponse(al, si, st);
+}
+
+static Boolean
+ResponseDoSawBeginEcho(byte al, word *si, byte *st)
+{
+    if (al == 'T' || al == '+') {
+	modem.responseBuf[(*si)++] = al;
+	*st = MRS_RECV_ECHO;
+	return TRUE;
+    }
+    /* the A was not one: away with it, and this byte again */
+    (*si)--;
+    *st = MRS_NONE;
+    return ResponseDoNone(al, si, st);
+}
+
+static Boolean
+ResponseDoRecvEcho(byte al, word *si, byte *st)
+{
+    /* an AT or ++ in the data may have begun the "echo" of noise */
+    if (*si >= RESPONSE_BUFFER_SIZE) {
+	*si = 0;
+	*st = MRS_NONE;
+	return ResponseDoNone(al, si, st);
+    }
+    modem.responseBuf[(*si)++] = al;
+    return al != C_CR;
+}
+
+/* the response so far, from the serial port: FALSE (carry clear) if it
+ * is whole */
+static Boolean
+ModemBuildResponse(void)
+{
+    word si = modem.responseSize;
+    byte st = modem.respState;
+    Boolean more = TRUE;
+
+    for (;;) {
+	DriverRegs r;
+	byte al;
+
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = STREAM_NO_BLOCK;
+	r.DR_bx = modem.portNum;
+	if (SerialCall(DR_STREAM_READ_BYTE, &r))
+	    break;
+	al = (byte) r.DR_ax;
+	switch (st) {
+	case MRS_SAW_BEGIN_CR:
+	    more = ResponseDoSawBeginCR(al, &si, &st);
+	    break;
+	case MRS_RECV_RESPONSE:
+	    more = ResponseDoRecvResponse(al, &si, &st);
+	    break;
+	case MRS_SAW_END_CR:
+	    more = ResponseDoSawEndCR(al, &si, &st);
+	    break;
+	case MRS_SAW_BEGIN_ECHO:
+	    more = ResponseDoSawBeginEcho(al, &si, &st);
+	    break;
+	case MRS_RECV_ECHO:
+	    more = ResponseDoRecvEcho(al, &si, &st);
+	    break;
+	default:
+	    more = ResponseDoNone(al, &si, &st);
+	    break;
+	}
+	if (!more)
+	    break;
+    }
+    modem.respState = st;
+    modem.responseSize = si;
+    return more;
+}
+
+/* ------------------------------------------------ the notifiers */
+
+/* the data to the client: the serial driver's notification */
+static void
+ModemDataNotify(word count, StreamToken stream, word side)
+{
+    StreamNotifier *n = &modem.dataNotify;
+
+    if (n->SN_type == SNM_ROUTINE)
+	((StreamGeneralNotifyRoutine *) n->SN_dest.SND_routine)
+	    (n->SN_data, count, side);
+    else {
+	StreamNotifyMessageParams p;
+
+	p.SNMP_value = count;
+	p.SNMP_stream = stream;
+	p.SNMP_side = side;
+	CObjMessageP(MF_FORCE_QUEUE, n->SN_dest.SND_message,
+		     (Message) n->SN_data, &p, sizeof(p), NULL, 0);
+    }
+}
+
+/* the response to the client: a routine gets the buffer, a message a
+ * block of its own */
+static void
+ModemResponseNotify(void)
+{
+    StreamNotifier *n = &modem.respNotify;
+    word size = modem.responseSize;
+
+    if (n->SN_type == SNM_ROUTINE)
+	((ModemResponseRoutine *) n->SN_dest.SND_routine)
+	    (n->SN_data, size, modem.responseBuf);
+    else {
+	ModemResponseParams p;
+	MemHandle mh = MemAlloc(size, HF_SHARABLE | HF_SWAPABLE, 0);
+
+	if (!mh)
+	    return;
+	memcpy(MemDeref(mh), modem.responseBuf, size);
+	p.MRP_size = size;
+	p.MRP_block = mh;
+	CObjMessageP(MF_FORCE_QUEUE, n->SN_dest.SND_message,
+		     (Message) n->SN_data, &p, sizeof(p), NULL, 0);
+    }
+}
+
+/* ------------------------------------------------ MSG_MODEM_RECEIVE_DATA */
+
+/*
+ * The serial driver has data.  In command mode build and parse the
+ * responses (and tell the client's notifier of each); a response that is
+ * the command's wakes the client and stops the timer.  In data mode tell
+ * the client's notifier, or flush the data if it has none (the notifier
+ * of the stream does not come again until a byte is read).
+ */
+@extern method ModemProcessClass, MSG_MODEM_RECEIVE_DATA
+{
+    /* a notification that came after the thread was told to go */
+    if (!modem.thread)
+	return;
+    for (;;) {
+	Boolean more;
+
+	if (!modem.commandMode) {
+	    if (modem.dataNotify.SN_type != SNM_NONE) {
+		ModemDataNotify(count, stream, side);
+		return;
+	    }
+	    /* (the port is closed when portNum is -1) */
+	    if (modem.portNum != -1) {
+		DriverRegs r;
+
+		memset(&r, 0, sizeof(r));
+		r.DR_ax = STREAM_READ;
+		r.DR_bx = modem.portNum;
+		(void) SerialCall(DR_STREAM_FLUSH, &r);
+	    }
+	    return;
+	}
+	if (ModemBuildResponse())
+	    return;
+	if (modem.respNotify.SN_type != SNM_NONE)
+	    ModemResponseNotify();
+	more = modem.parser ? modem.parser() : TRUE;
+	modem.respState = MRS_NONE;
+	modem.responseSize = 0;
+	if (more)
+	    continue;
+	/* the response to the command: wake the client, if any, and stop
+	 * the timer unless it has run out */
+	if (!modem.clientBlocked)
+	    return;
+	ModemStopResponseTimer();
+	modem.clientBlocked = FALSE;
+	ThreadVSem(modem.responseSem);
+    }
+}
+
+/* ------------------------------------------------ the parsers */
+
+/* ModemCheckCommandEcho: TRUE if the response is the echo of a command:
+ * AT, or the escape sequence's + (no response begins with either) */
+static Boolean
+CheckCommandEcho(void)
+{
+    byte al = (byte) modem.responseBuf[0];
+    byte ah = modem.responseSize > 1 ? (byte) modem.responseBuf[1] : 0;
+
+    if (al == 'A')
+	return ah == 'T';
+    return al == '+';
+}
+
+/* ModemParseConnectBaud: the rate behind a CONNECT (the response is
+ * "CONNECT 9600"), the ModemResultCode of it */
+static word
+ParseConnectBaud(void)
+{
+    word i = LEN(responseConnect), size = modem.responseSize;
+    dword v = 0;
+    word code = MRC_CONNECT;
+
+    if (size <= i)
+	return MRC_CONNECT;
+    /* past the space (the asm: any character) */
+    i++;
+    while (i < size && modem.responseBuf[i] >= '0' &&
+	   modem.responseBuf[i] <= '9') {
+	v = v * 10 + (dword) (modem.responseBuf[i] - '0');
+	if (v > 0xffff) {
+	    /* too big for a word: no rate */
+	    v = 0;
+	    break;
+	}
+	i++;
+    }
+    modem.baudRate = (word) v;
+    switch (v) {
+    case 1200:
+	code = MRC_CONNECT_1200;
+	break;
+    case 2400:
+	code = MRC_CONNECT_2400;
+	break;
+    case 4800:
+	code = MRC_CONNECT_4800;
+	break;
+    case 9600:
+	code = MRC_CONNECT_9600;
+	break;
+    }
+    return code;
+}
+
+/*
+ * ModemParseConnectResponse: does the response describe the state of a
+ * connection: ERROR, CONNECT (which is data mode from now on) or NO
+ * CARRIER?  TRUE (carry) if not; *code the ModemResultCode if it does.
+ */
+Boolean
+ModemParseConnectResponse(word *code)
+{
+    if (IS(responseError)) {
+	*code = MRC_ERROR;
+	return FALSE;
+    }
+    if (IS(responseConnect)) {
+	*code = ParseConnectBaud();
+	modem.commandMode = FALSE;
+	modem.modeUncertain = FALSE;
+	return FALSE;
+    }
+    if (IS(responseNoCarrier)) {
+	*code = MRC_NO_CARRIER;
+	return FALSE;
+    }
+    return TRUE;
+}
+
+/* the result of the parser that is not the end: an echo is nothing, any
+ * other response is not what it waits for; keep looking */
+static Boolean
+KeepLooking(void)
+{
+    modem.result = CheckCommandEcho() ? 0 : MRC_UNKNOWN_RESPONSE;
+    return TRUE;
+}
+
+/* a response that ends the parser's work: the result, carry clear;
+ * *stop the parser too */
+static Boolean
+Stop(word code, Boolean noParser)
+{
+    if (noParser)
+	modem.parser = ModemParseNoConnection;
+    modem.result = code;
+    return FALSE;
+}
+
+/* ModemParseNoConnection: look for a CONNECT (an incoming call, say),
+ * drop the rest */
+Boolean
+ModemParseNoConnection(void)
+{
+    if (modem.responseSize < LEN(responseConnect) || !IS(responseConnect))
+	return TRUE;
+    modem.result = ParseConnectBaud();
+    modem.commandMode = FALSE;
+    modem.modeUncertain = FALSE;
+    return FALSE;
+}
+
+/* ModemParseBasicResponse: the echo of the command, OK or ERROR (NO
+ * CARRIER is one, as a modem that is hung up often gives it to the
+ * first command: no need to wait for the timeout) */
+Boolean
+ModemParseBasicResponse(void)
+{
+    if (modem.responseSize < LEN(responseOk))
+	return KeepLooking();
+    if (IS(responseOk))
+	return Stop(MRC_OK, TRUE);
+    if (IS(responseNoCarrier) || IS(responseError))
+	return Stop(MRC_ERROR, TRUE);
+    return KeepLooking();
+}
+
+/*
+ * ModemParseEscapeResponse: the response to the escape sequence: OK
+ * (or NO CARRIER, which a hangup needs) sends the second command, if
+ * there is one; then the parser is the basic one.  ERROR ends it.
+ */
+Boolean
+ModemParseEscapeResponse(void)
+{
+    word code = MRC_OK;
+
+    if (modem.responseSize < LEN(responseOk))
+	return KeepLooking();
+    if (!IS(responseOk)) {
+	Boolean none = TRUE;
+
+	if (modem.responseSize >= LEN(responseNoCarrier)) {
+	    none = ModemParseConnectResponse(&code);
+	}
+	if (none || code != MRC_NO_CARRIER) {
+	    if (modem.responseSize >= LEN(responseError) &&
+		IS(responseError))
+		return Stop(MRC_ERROR, TRUE);
+	    return KeepLooking();
+	}
+    }
+    /* the escape sequence was (relatively) successful: stop the timer,
+     * send the second part of the command */
+    ModemStopResponseTimer();
+    if (ModemSendEscapeSecondCmd(&code))
+	return Stop(code, TRUE);	/* none, or it failed */
+    modem.result = code;
+    return TRUE;
+}
+
+/*
+ * ModemParseDialResponse: the responses to a dial: CONNECT, NO CARRIER,
+ * ERROR, BUSY, NO ANSWER, NO DIALTONE (and the GSM modems' DELAYED and
+ * BLACKLISTED)
+ */
+Boolean
+ModemParseDialResponse(void)
+{
+    word code;
+
+    if (!ModemParseConnectResponse(&code))
+	return Stop(code, FALSE);
+    /* an OK when the dial is being aborted is a NO CARRIER */
+    if (modem.abortDial && IS(responseOk))
+	return Stop(MRC_NO_CARRIER, FALSE);
+    if (IS(responseBusy))
+	return Stop(MRC_BUSY, FALSE);
+    if (IS(responseNoAnswer))
+	return Stop(MRC_NO_ANSWER, FALSE);
+    if (IS(responseNoDialtone))
+	return Stop(MRC_NO_DIALTONE, FALSE);
+    if (IS(responseDelayed))
+	return Stop(MRC_DELAYED, FALSE);
+    if (IS(responseBlacklisted))
+	return Stop(MRC_BLACKLISTED, FALSE);
+    return KeepLooking();
+}
+
+/* ModemParseAnswerCallResponse: CONNECT, NO CARRIER or ERROR */
+Boolean
+ModemParseAnswerCallResponse(void)
+{
+    word code;
+
+    if (!ModemParseConnectResponse(&code))
+	return Stop(code, FALSE);
+    return KeepLooking();
+}

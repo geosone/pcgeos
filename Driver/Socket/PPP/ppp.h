@@ -72,6 +72,8 @@
 #include <file.h>
 #include <ec.h>
 #include <char.h>
+#include <driver.h>
+#include <geosdriver.h>
 #include <Internal/socketDr.h>
 #include <Ansi/string.h>
 #include <Ansi/stdio.h>
@@ -119,7 +121,7 @@
 # define	PPP_FCS(fcs, c)	(((fcs) >> 8) ^ fcstab[((fcs) ^ (c)) & 0xff])
 
 extern unsigned short fcstab[];
-extern unsigned short pppfcs();
+extern unsigned short pppfcs(unsigned short fcs, unsigned char *cp, int len);
 
 /*
  *	Async HDLC values
@@ -153,9 +155,9 @@ extern unsigned short pppfcs();
 
 # define PUTSHORT(s, cp) { \
 			 ECCheckBounds(cp); \
-			*(cp)++ = (s) >> 8; \
+			*(cp)++ = (unsigned char) ((s) >> 8); \
 			 ECCheckBounds(cp); \
-			*(cp)++ = (s); \
+			*(cp)++ = (unsigned char) (s); \
 			}
 
 # define GETLONG(l, cp)	{ \
@@ -169,11 +171,11 @@ extern unsigned short pppfcs();
 
 # define PUTLONG(l, cp)	{ \
 			 ECCheckBounds(cp); \
-			*(cp)++ = (l) >> 24; \
-			*(cp)++ = (l) >> 16; \
-			*(cp)++ = (l) >> 8; \
+			*(cp)++ = (unsigned char) ((l) >> 24); \
+			*(cp)++ = (unsigned char) ((l) >> 16); \
+			*(cp)++ = (unsigned char) ((l) >> 8); \
 			 ECCheckBounds(cp); \
-			*(cp)++ = (l); \
+			*(cp)++ = (unsigned char) (l); \
 			}
 
 # define INCPTR(n, cp)	((cp) += (n))
@@ -191,8 +193,8 @@ extern unsigned short pppfcs();
 			}
 
 # define PUTSHORT(s, cp) { \
-			*(cp)++ = (s) >> 8; \
-			*(cp)++ = (s); \
+			*(cp)++ = (unsigned char) ((s) >> 8); \
+			*(cp)++ = (unsigned char) (s); \
 			}
 
 # define GETLONG(l, cp)	{ \
@@ -203,10 +205,10 @@ extern unsigned short pppfcs();
 			}
 
 # define PUTLONG(l, cp)	{ \
-			*(cp)++ = (l) >> 24; \
-			*(cp)++ = (l) >> 16; \
-			*(cp)++ = (l) >> 8; \
-			*(cp)++ = (l); \
+			*(cp)++ = (unsigned char) ((l) >> 24); \
+			*(cp)++ = (unsigned char) ((l) >> 16); \
+			*(cp)++ = (unsigned char) ((l) >> 8); \
+			*(cp)++ = (unsigned char) (l); \
 			}
 
 # define INCPTR(n, cp)	((cp) += (n))
@@ -266,6 +268,26 @@ extern unsigned short pppfcs();
  * 	Define these macros rather than changing all the MST code
  *	to use GEOS buffer code.
  */
+#ifdef GEOS_PORT32
+/*
+ * The 32-bit port calls the protocol callbacks directly (the C functions of
+ * the core take their arguments in the C way, not the pascal movable way):
+ * the last argument is the function.
+ */
+#define PPP_C1(f) (f)()
+#define PPP_C2(a, f) (f)(a)
+#define PPP_C3(a, b, f) (f)(a, b)
+#define PPP_C4(a, b, c, f) (f)(a, b, c)
+#define PPP_C5(a, b, c, d, f) (f)(a, b, c, d)
+#define PPP_C6(a, b, c, d, e, f) (f)(a, b, c, d, e)
+#define PPP_C7(a, b, c, d, e, g, f) (f)(a, b, c, d, e, g)
+#define PPP_C8(a, b, c, d, e, g, h, f) (f)(a, b, c, d, e, g, h)
+#define PPP_CSEL_(_1, _2, _3, _4, _5, _6, _7, _8, n, ...) n
+#define ProcCallFixedOrMovable_pascal(...) \
+    PPP_CSEL_(__VA_ARGS__, PPP_C8, PPP_C7, PPP_C6, PPP_C5, PPP_C4, PPP_C3, \
+	      PPP_C2, PPP_C1, 0)(__VA_ARGS__)
+#endif
+
 # define PACKET     	    	MbufHeader
 # define PACKET_DATA(p)	    	(unsigned char *)mtod(p)
 # define PACKET_FREE(p)	    	PPPFreeBuffer(p)
@@ -315,7 +337,10 @@ extern unsigned long last_time;
 extern PACKET *frame_buffer, *fsm_packet;
 
 extern void EndNetworkPhase (), BeginNetworkPhase (), SetEscapeMap (),
-    SetProtoCompression (), PPPSendPacket (), PPPReset ();
+    SetProtoCompression (), PPPReset ();
+extern void PPPSendPacket (int unit, PACKET *packet, unsigned short protocol);
+extern void fsm_sdata (fsm *f, byte code, byte id, unsigned char *data,
+		       PACKET *p, int datalen);
 
 extern void demuxprotrej (int unit, unsigned short protocol);
 extern void SetVJCompression (int unit, int rx_slots, int tx_slots,
