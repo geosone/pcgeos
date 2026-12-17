@@ -377,10 +377,10 @@ static void Info(void)
     MemHandle mh;
     int n;
 
-    /* the address size and no address controller (Port32: not yet) */
+    /* the address size and the address controller class (AddrCtrl: the
+     * class itself is covered by app.ipactest) */
     CHECK(F(SizeFn, E_ADDRSIZE)("tcpip") == 4);
-    CHECK(F(CtrlFn, E_ADDRCTRL)("tcpip") == NULL &&
-	  Err() == SE_INFO_NOT_AVAILABLE);
+    CHECK(F(CtrlFn, E_ADDRCTRL)("tcpip") != NULL);
 
     /* resolving a dotted address: the link size, the IP address */
     memset(res, 0xee, sizeof(res));
