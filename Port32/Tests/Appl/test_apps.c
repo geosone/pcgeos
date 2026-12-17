@@ -288,7 +288,7 @@ int main(int argc, char **argv)
     CHECK(SysGetInfo(SGIT_UI_PROCESS) != 0);
     /* the geode's name as the kernel has it: the target name padded
      * (APP_GEODE_NAME is the .gp's, up to 8 characters) */
-    snprintf(name, sizeof(name), "%-8s", APP_GEODE_NAME);
+    snprintf(name, sizeof(name), "%-8.8s", APP_GEODE_NAME);
     WAIT_FOR(Find(name));
     app = Find(name);
     printf("%s: %s\n", name, app ? "loaded" : "NOT LOADED");

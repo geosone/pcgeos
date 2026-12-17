@@ -335,7 +335,7 @@ int main(int argc, char **argv)
     step(13);
     printf("yes: draw number %u, hand %u, talon %u, dealt %u, no donor"
 	   " %u, box gone %u, list %u\n", V(0), V(1), V(2), V(3), V(4), V(5),
-	   V(6), V(7));
+	   V(6));
     CHECK(V(0) == 3 && V(1) == 24 && V(2) == 0 && V(3) && V(4) == 0 && V(5));
 
     /* 14. vegas */
