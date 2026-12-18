@@ -423,6 +423,7 @@ static void FreeOwned(GeodeHandle gh)
 {
     Handle h;
 
+    TimerKillOwned(gh);
     CORE(gh)->GC_savedBlocks = 0;
     while ((h = (Handle) HandleEnum(OwnedVM, &gh)) != 0)
 	VMFreeHandle(h);

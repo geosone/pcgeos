@@ -284,3 +284,34 @@ void TimerSleep(word ticks)
     KSemInit(&s, 0);
     KSemP(&s, ticks);
 }
+
+/* a geode that goes takes its timers with it (they are owned by it): the
+ * pending ones would fire at a destination that is gone.  They end like
+ * TimerStop's, with no owner; TimerReap makes them spares again */
+void TimerKillOwned(GeodeHandle owner)
+{
+    KTimer **lists[2];
+    KTimer *t;
+    int i;
+
+    lists[0] = &timeListPtr;
+    lists[1] = &realTimeListPtr;
+    ghal_crit_enter();
+    for (i = 0; i < 2; i++) {
+	KTimer **p = lists[i];
+
+	while (*p) {
+	    t = *p;
+	    if (HandleEntryOf(t->TI_handle)->HE_owner == owner) {
+		*p = t->TI_next;
+		t->TI_next = endedList;
+		endedList = t;
+	    } else
+		p = &t->TI_next;
+	}
+    }
+    for (t = endedList; t; t = t->TI_next)
+	if (HandleEntryOf(t->TI_handle)->HE_owner == owner)
+	    HandleEntryOf(t->TI_handle)->HE_owner = 0;
+    ghal_crit_leave();
+}

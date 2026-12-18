@@ -394,6 +394,8 @@ void KernelGetDateTime(struct ghal_datetime *dt);
 dword KernelRealTimeNow(dword tick);
 /* frees what interrupt code could not (deferred); not from interrupts */
 void TimerReap(void);
+/* a geode that goes: ends its timers (timerList.c) */
+void TimerKillOwned(GeodeHandle owner);
 /* Event timers send a message; the message system sets this.  Until it
  * does, events are counted in kernelTimerEventsDropped. */
 extern void (*kernelTimerEventHook)(optr dest, Message msg, dword tick,
