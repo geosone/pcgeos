@@ -375,6 +375,8 @@ int main(int argc, char **argv)
     CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(app, 0), KMSG_META_DETACH,
 		 &dp, sizeof(dp), NULL, 0);
     WAIT_FOR(!GeodeFind("textobj ", GEODE_NAME_SIZE, 0, 0));
+    WAIT_FOR(!GeodeFind("text    ", GEODE_NAME_SIZE, 0, 0));
+    WAIT_FOR(!GeodeFind("ui      ", GEODE_NAME_SIZE, 0, 0));
     CHECK(!GeodeFind("textobj ", GEODE_NAME_SIZE, 0, 0));
     CHECK(!GeodeFind("text    ", GEODE_NAME_SIZE, 0, 0));
     CHECK(!GeodeFind("ui      ", GEODE_NAME_SIZE, 0, 0));
