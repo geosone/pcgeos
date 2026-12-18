@@ -1,0 +1,558 @@
+/***********************************************************************
+ * cwordHWR.goc -- after cwordHWR.asm (Port32/ABI.md 13dj, the pen): what
+ * the Board does with the handwriting library.
+ *
+ * While the ink is written, each stroke is offered to the library as a
+ * gesture (HwrCheckIfCwordGesture, the ink's callback): a character, a
+ * mode character (Graffiti), the character that replaces the last one,
+ * a delete or the end of a macro goes to the Board as a message.  What
+ * is not a gesture comes to the Board as ink (GWNT_INK): a dot is a
+ * period and a short level stroke a minus without the library
+ * (HwrDoPreRecognition), the rest is recognized as characters by the
+ * library (HwrDoHWR), which tells the filter of each one (the
+ * characters the puzzle accepts); the filter puts the character and
+ * the center of its bounds into the queue the Board then works off.
+ *
+ * Port32: the library's entries are called through the types of hwr.h.
+ * The character filter's callback data is the address of the queue's
+ * handle, kept here while the library recognizes (one interaction at a
+ * time: HWRR_BEGIN_INTERACTION).  The queue is a block of its own (the
+ * asm had a chunk array in an LMem block); a character does not come as
+ * a 16-bit value but as the library's wchar.  The asm left the library's
+ * interaction open when its filter could not be set up and the queue
+ * allocated when the ink was not recognized; the C ends them.
+ ***********************************************************************/
+@include "cwordClasses.goh"
+@include "cwordObjs.goh"
+#include <hwr.h>
+#include <input.h>
+#include <char.h>
+#include <string.h>
+
+/* the minus sign: a stroke at least four points wide and at most six high,
+ * with the slope under +-.5 (twice its height under its width); a period:
+ * at most three points each way */
+#define HWR_SLOPE_FACTOR	2
+#define HWR_MIN_WIDTH		4
+#define HWR_MAX_HEIGHT		6
+#define HWR_PERIOD_SIZE		3
+/* the x of a point without the end of stroke flag */
+#define IXC_X_COORD		0x7fff
+
+static void *HWREntry(GeodeHandle lib, word entry)
+{
+    return ProcGetLibraryEntry(lib, entry);
+}
+
+/***********************************************************************
+ *		the queue of the recognized characters
+ ***********************************************************************/
+#define QUEUE_FIRST_SIZE	8
+
+typedef struct {
+    word	TQ_count;
+    word	TQ_size;		/* the room, in TextInfos */
+    TextInfo	TQ_info[1];
+} TextQueue;
+
+#define QUEUE_BYTES(n)	(sizeof(TextQueue) + ((n) - 1) * sizeof(TextInfo))
+
+/* the queue the filter appends to while the library recognizes */
+static MemHandle hwrQueue;
+
+MemHandle
+HwrCreateTextQueue(void)
+{
+    MemHandle mh = MemAlloc(QUEUE_BYTES(QUEUE_FIRST_SIZE), HF_DYNAMIC, 0);
+    TextQueue *q;
+
+    if (!mh) {
+	CwordPopUpDialogBox(WARN_N_CONT, @HWRLowMemWarn);
+	return 0;
+    }
+    q = MemLock(mh);
+    q->TQ_count = 0;
+    q->TQ_size = QUEUE_FIRST_SIZE;
+    MemUnlock(mh);
+    return mh;
+}
+
+void
+HwrDestroyTextQueue(MemHandle queue)
+{
+    MemFree(queue);
+}
+
+/* the character at the end of the queue (the block may move: no
+ * pointer is kept); FALSE if there is no room */
+static Boolean
+HwrAppendInfoToQueue(MemHandle mh, sword x, sword y, word character)
+{
+    TextQueue *q = MemLock(mh);
+
+    EC_ERROR_IF(!CheckIfHWRChar(character), -1);
+    if (q->TQ_count == q->TQ_size) {
+	word size = q->TQ_size + QUEUE_FIRST_SIZE;
+
+	MemUnlock(mh);
+	if (!MemReAlloc(mh, QUEUE_BYTES(size), 0)) {
+	    CwordPopUpDialogBox(WARN_N_CONT, @HWRTextQueueAppendWarn);
+	    return FALSE;
+	}
+	q = MemLock(mh);
+	q->TQ_size = size;
+    }
+    q->TQ_info[q->TQ_count].TI_center.P_x = x;
+    q->TQ_info[q->TQ_count].TI_center.P_y = y;
+    q->TQ_info[q->TQ_count].TI_character = character;
+    q->TQ_count++;
+    MemUnlock(mh);
+    return TRUE;
+}
+
+word
+HwrGetInfoFromQueue(MemHandle mh, TextInfo *info)
+{
+    TextQueue *q = MemLock(mh);
+    word count = q->TQ_count;
+
+    if (count) {
+	*info = q->TQ_info[0];
+	memmove(&q->TQ_info[0], &q->TQ_info[1],
+		(count - 1) * sizeof(TextInfo));
+	q->TQ_count--;
+    }
+    MemUnlock(mh);
+    return count;
+}
+
+/***********************************************************************
+ *		the center of a character's bounds
+ ***********************************************************************/
+
+/* a negative side of the bounds raised to 0 (the right or the bottom too
+ * if they are negative: a point has both sides equal) */
+void
+HwrZeroOutNegative(Rectangle *r)
+{
+    if (r->R_left < 0) {
+	r->R_left = 0;
+	if (r->R_right < 0)
+	    r->R_right = 0;
+    }
+    if (r->R_top < 0) {
+	r->R_top = 0;
+	if (r->R_bottom < 0)
+	    r->R_bottom = 0;
+    }
+}
+
+void
+HwrFindCenterOfBounds(const Rectangle *r, sword *x, sword *y)
+{
+    *x = (sword) ((r->R_left + r->R_right) >> 1);
+    *y = (sword) ((r->R_top + r->R_bottom) >> 1);
+}
+
+/* the point forced into the grid */
+static void
+HwrClipDC(sword *x, sword *y)
+{
+    dword r = @call Board::MSG_CWORD_BOARD_CLIP_DC(*x, *y);
+
+    *x = (sword) (r >> 16);
+    *y = (sword) r;
+}
+
+/* the point (on the screen) as the document has it, inside the grid */
+void
+HwrUntransformPoint(sword *x, sword *y)
+{
+    GStateHandle gs = @call Board::MSG_VIS_VUP_CREATE_GSTATE();
+    XYValueAsDWord v = GrUntransform(gs, *x, *y);
+    Rectangle r;
+
+    *x = DWORD_X(v);
+    *y = DWORD_Y(v);
+    /* (a point: both corners the same) */
+    r.R_left = r.R_right = *x;
+    r.R_top = r.R_bottom = *y;
+    HwrZeroOutNegative(&r);
+    *x = r.R_left;
+    *y = r.R_top;
+    HwrClipDC(x, y);
+    GrDestroyState(gs);
+}
+
+/* the center of the bounds of the character the library just recognized
+ * (from its character callback), in the document; FALSE if the library
+ * has no bounds to tell */
+static Boolean
+HwrGetCenterPoint(GeodeHandle lib, sword *x, sword *y)
+{
+    MemHandle mh = ((HWRHandleRoutine *) HWREntry(lib, HWRR_GET_CHAR_BOUNDS))();
+    Rectangle r;
+
+    if (!mh)
+	return FALSE;
+    r = *(Rectangle *) MemLock(mh);
+    MemFree(mh);
+    HwrFindCenterOfBounds(&r, x, y);
+    HwrUntransformPoint(x, y);
+    HwrClipDC(x, y);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		HwrCharCallbackFilter
+ ***********************************************************************
+ * The library's callback for each character it recognized: the first of
+ * its choices (the most likely), if it is one of the puzzle, upcased, is
+ * put into the queue with the center of its ink; nothing is chosen
+ * (0), the characters are the queue's.  The spaces the library puts
+ * between characters written far apart are left out.
+ ***********************************************************************/
+static wchar _pascal
+HwrCharCallbackFilter(word numChoices, word firstPoint, word lastPoint,
+		      wchar *charChoices, void *callbackData)
+{
+    MemHandle queue = *(MemHandle *) callbackData;
+    GeodeHandle lib;
+    wchar c;
+    sword x, y;
+
+    (void) firstPoint;
+    (void) lastPoint;
+    if (!numChoices)
+	return 0;
+    c = charChoices[0];
+    if (c == C_SPACE || !CheckIfHWRChar(c))
+	return 0;
+    lib = UserGetHWRLibraryHandle();
+    EC_ERROR_IF(!lib, -1);		/* HWR_NO_HWR_LIBRARY_LOADED */
+    c = LocalUpcaseChar(c);
+    if (HwrGetCenterPoint(lib, &x, &y))
+	(void) HwrAppendInfoToQueue(queue, x, y, c);
+    return 0;
+}
+
+/***********************************************************************
+ *		the filter of the library
+ ***********************************************************************/
+
+/* The library is reset to recognize the characters of the puzzle: '?',
+ * '-', '.', the space and the ranges of HWREnabledChars (pairs of the
+ * first and the last character).  TRUE if it could not be set up. */
+static Boolean
+HwrSetupFilter(GeodeHandle lib, MemHandle queue)
+{
+    MemHandle strings = OptrToHandle(@HWREnabledChars);
+    const byte *ranges;
+    word size, i;
+
+    hwrQueue = queue;
+    ((HWRSetCharFilterCallbackRoutine *)
+     HWREntry(lib, HWRR_SET_CHAR_FILTER_CALLBACK))(HwrCharCallbackFilter,
+						    &hwrQueue);
+    ((HWRCharRangeRoutine *) HWREntry(lib, HWRR_DISABLE_CHAR_RANGE))(0, 0xffff);
+#define ENABLE(a, b) ((HWRCharRangeRoutine *) \
+		      HWREntry(lib, HWRR_ENABLE_CHAR_RANGE))((a), (b))
+    ENABLE(C_QUESTION_MARK, C_QUESTION_MARK);
+    ENABLE(C_MINUS, C_MINUS);
+    ENABLE(C_PERIOD, C_PERIOD);
+    ENABLE(C_SPACE, C_SPACE);
+    MemLock(strings);
+    ranges = LMemDerefHandles(strings, OptrToChunk(@HWREnabledChars));
+    for (size = 0; size < LMemGetChunkSize(@HWREnabledChars) && ranges[size];
+	 size++)
+	;
+    /* (a string of an odd size, or a range that ends before it starts, is
+     * a fault of the .ui file) */
+    EC_ERROR_IF(size & 1, -1);		/* CWORD_BAD_CHARACTER_RANGE_FOR_HWR */
+    for (i = 0; i + 1 < size; i += 2) {
+	EC_ERROR_IF(ranges[i + 1] < ranges[i], -1);
+	ENABLE(ranges[i], ranges[i + 1]);
+    }
+    MemUnlock(strings);
+#undef ENABLE
+    return FALSE;
+}
+
+/***********************************************************************
+ *		what the ink is without the library
+ ***********************************************************************/
+
+/* the strokes of the ink: the points that end one */
+static word
+HwrCountInkStrokes(const InkHeader *ih)
+{
+    const InkPoint *p = &ih->IH_data;
+    word i, n = 0;
+
+    for (i = 0; i < ih->IH_count; i++)
+	if (p[i].IP_x & IXC_TERMINATE_STROKE)
+	    n++;
+    return n;
+}
+
+/* a dot */
+static Boolean
+HwrCheckIfPeriod(const Rectangle *r)
+{
+    EC_ERROR_IF(r->R_right < r->R_left || r->R_bottom < r->R_top, -1);
+    return r->R_right - r->R_left <= HWR_PERIOD_SIZE &&
+	   r->R_bottom - r->R_top <= HWR_PERIOD_SIZE;
+}
+
+/* a short level stroke */
+static Boolean
+HwrCheckIfMinusSign(const Rectangle *r)
+{
+    sword width = r->R_right - r->R_left;
+    sword height = r->R_bottom - r->R_top;
+
+    EC_ERROR_IF(width < 0 || height < 0, -1);
+    return width >= HWR_MIN_WIDTH && height <= HWR_MAX_HEIGHT &&
+	   HWR_SLOPE_FACTOR * height < width;
+}
+
+/* the character and the bounds of the ink (or of a gesture) to the Board:
+ * kind 0 sets the character in the cell of the bounds, 1 makes it the
+ * mode character, 2 replaces the last character with it */
+static void
+HwrSendGesture(word kind, word character, const Rectangle *bounds)
+{
+    CwordGesture g;
+
+    g.CG_character = character;
+    g.CG_bounds = *bounds;
+    if (kind == 0)
+	@send Board::MSG_CWORD_BOARD_GESTURE_CHAR(&g);
+    else if (kind == 1)
+	@send Board::MSG_CWORD_BOARD_GESTURE_SET_MODE_CHAR(&g);
+    else
+	@send Board::MSG_CWORD_BOARD_GESTURE_REPLACE_LAST_CHAR(&g);
+}
+
+/* One stroke that is a dot or a short level one is a period or a minus
+ * sign; the Board has the character with the ink's bounds.  FALSE if
+ * the ink is neither. */
+static Boolean
+HwrDoPreRecognition(MemHandle ink)
+{
+    InkHeader *ih = MemLock(ink);
+    Rectangle r;
+    Boolean done = FALSE;
+    word strokes = HwrCountInkStrokes(ih);
+
+    EC_ERROR_IF(!strokes, -1);	/* HWR_NO_STROKES_DETECTED_IN_INK_DATABLOCK */
+    if (strokes <= 1) {
+	r = ih->IH_bounds;
+	HwrZeroOutNegative(&r);
+	if (HwrCheckIfPeriod(&r)) {
+	    HwrSendGesture(0, C_PERIOD, &r);
+	    done = TRUE;
+	} else if (HwrCheckIfMinusSign(&r)) {
+	    HwrSendGesture(0, C_MINUS, &r);
+	    done = TRUE;
+	}
+    }
+    MemUnlock(ink);
+    return done;
+}
+
+/***********************************************************************
+ *		HwrDoHWR
+ ***********************************************************************
+ * The ink (a block of the flow: InkHeader and its points) recognized:
+ * a dot or a minus goes to the Board at once, the rest to the library,
+ * whose characters come to the queue.  TRUE if the library could not be
+ * set up (the queue is not to be worked off).
+ ***********************************************************************/
+Boolean
+HwrDoHWR(MemHandle ink, MemHandle queue)
+{
+    GeodeHandle lib = UserGetHWRLibraryHandle();
+    InkHeader *ih;
+    MemHandle mh;
+    Boolean failed;
+
+    if (!lib || HwrDoPreRecognition(ink))
+	return FALSE;
+    /* exclusive use of the library, its buffers and filters cleared */
+    if (((HWRBeginInteractionRoutine *)
+	 HWREntry(lib, HWRR_BEGIN_INTERACTION))())
+	return FALSE;
+    ((HWRVoidRoutine *) HWREntry(lib, HWRR_RESET))();
+    failed = HwrSetupFilter(lib, queue);
+    if (!failed) {
+	ih = MemLock(ink);
+	((HWRAddPointsRoutine *) HWREntry(lib, HWRR_ADD_POINTS))(
+					ih->IH_count, &ih->IH_data);
+	MemUnlock(ink);
+	mh = ((HWRDoMultipleCharRecognitionRoutine *)
+	      HWREntry(lib, HWRR_DO_MULTIPLE_CHAR_RECOGNITION))();
+	if (mh)
+	    MemFree(mh);
+    }
+    ((HWRVoidRoutine *) HWREntry(lib, HWRR_END_INTERACTION))();
+    return failed;
+}
+
+/***********************************************************************
+ *		the gestures
+ ***********************************************************************/
+
+/* the library of a version that has the bounds of the gesture (2.1) */
+static Boolean
+HwrCheckIfCurrentAPI(GeodeHandle lib)
+{
+    ProtocolNumber pn;
+
+    GeodeGetInfo(lib, GGIT_GEODE_PROTOCOL, &pn);
+    return pn.PN_major >= HWRLIB_PROTO_MAJOR_FOR_2_1;
+}
+
+/* the bounds of the gesture from the library; FALSE if it has none */
+static Boolean
+HwrGetGestureBoundsFromLibrary(GeodeHandle lib, Rectangle *bounds)
+{
+    MemHandle mh;
+
+    if (!HwrCheckIfCurrentAPI(lib))
+	return FALSE;
+    mh = ((HWRHandleRoutine *) HWREntry(lib, HWRR_GET_GESTURE_BOUNDS))();
+    if (!mh)
+	return FALSE;
+    *bounds = *(Rectangle *) MemLock(mh);
+    MemFree(mh);
+    return TRUE;
+}
+
+/* the bounds of the points */
+static void
+HwrGetGestureBoundsFromInkPoints(const InkPoint *p, word n, Rectangle *bounds)
+{
+    word i;
+
+    bounds->R_left = bounds->R_right = (sword) (p[0].IP_x & IXC_X_COORD);
+    bounds->R_top = bounds->R_bottom = (sword) p[0].IP_y;
+    for (i = 1; i < n; i++) {
+	sword x = (sword) (p[i].IP_x & IXC_X_COORD), y = (sword) p[i].IP_y;
+
+	if (x < bounds->R_left)
+	    bounds->R_left = x;
+	if (x > bounds->R_right)
+	    bounds->R_right = x;
+	if (y < bounds->R_top)
+	    bounds->R_top = y;
+	if (y > bounds->R_bottom)
+	    bounds->R_bottom = y;
+    }
+}
+
+/* One stroke offered to the library as a gesture; TRUE if it is one the
+ * Board takes (the gesture is sent to it). */
+static Boolean
+HwrCheckIfGesture(const InkPoint *points, word numPoints)
+{
+    GeodeHandle lib = UserGetHWRLibraryHandle();
+    Rectangle bounds;
+    dword data = 0;
+    word type;
+
+    if (!lib ||
+	((HWRBeginInteractionRoutine *)
+	 HWREntry(lib, HWRR_BEGIN_INTERACTION))())
+	return FALSE;
+    ((HWRVoidRoutine *) HWREntry(lib, HWRR_RESET))();
+    ((HWRAddPointsRoutine *) HWREntry(lib, HWRR_ADD_POINTS))(
+					numPoints, (InkPoint *) points);
+    type = ((HWRDoGestureRecognitionRoutine *)
+	    HWREntry(lib, HWRR_DO_GESTURE_RECOGNITION))(&data);
+    if (!HwrGetGestureBoundsFromLibrary(lib, &bounds))
+	HwrGetGestureBoundsFromInkPoints(points, numPoints, &bounds);
+    ((HWRVoidRoutine *) HWREntry(lib, HWRR_END_INTERACTION))();
+    EC_ERROR_IF(type > GT_REPLACE_LAST_CHAR, -1);	/* HWR_INVALID_GESTURE */
+    switch (type) {
+    case GT_DELETE_SELECTION:
+    case GT_BACKSPACE:
+	/* the cell is cleared (the minus's action) */
+	HwrSendGesture(0, C_MINUS, &bounds);
+	return TRUE;
+    case GT_CHAR:
+	HwrSendGesture(0, (word) data, &bounds);
+	return TRUE;
+    case GT_MODE_CHAR:
+	HwrSendGesture(1, (word) data,
+		       &bounds);
+	return TRUE;
+    case GT_REPLACE_LAST_CHAR:
+	HwrSendGesture(2, (word) data,
+		       &bounds);
+	return TRUE;
+    case GT_IGNORE_GESTURE:
+	@send Board::MSG_CWORD_BOARD_GESTURE_RESET_MACRO();
+	return TRUE;
+    }
+    /* (no gesture, or one the Board has no use for: the selection, the
+     * crossouts, a string macro, copy, paste and cut) */
+    return FALSE;
+}
+
+/*
+ * HwrCheckIfCwordGesture: the ink's callback (the first call, or one
+ * stroke): the strokes from the first that are gestures, the number of
+ * their points.  Later calls are ignored: what was not a gesture then is
+ * not one now.
+ */
+Boolean _pascal
+HwrCheckIfCwordGesture(Point *points, word numPoints, word numStrokes)
+{
+    const InkPoint *p = (const InkPoint *) points;
+    word total = 0, count;
+
+    if (!(numStrokes & GCF_FIRST_CALL) && numStrokes != 1)
+	return 0;
+    while (numPoints) {
+	/* the points of the next stroke: up to the one that ends it */
+	count = 0;
+	do {
+	    count++;
+	    numPoints--;
+	} while (numPoints && !(p[count - 1].IP_x & IXC_TERMINATE_STROKE));
+	if (!HwrCheckIfGesture(p, count))
+	    break;
+	total += count;
+	p += count;
+    }
+    return (Boolean) total;
+}
+
+/***********************************************************************
+ *		the macro of the library
+ ***********************************************************************/
+
+/*
+ * HwrResetMacro: the macro (Graffiti's mode character) the library has in
+ * progress is ended.  TRUE if there was one; FALSE if there was not, or
+ * if there is no library of a version that can (2.1), or it is busy.
+ */
+Boolean
+HwrResetMacro(void)
+{
+    GeodeHandle lib = UserGetHWRLibraryHandle();
+    MemHandle mh;
+
+    if (!lib || !HwrCheckIfCurrentAPI(lib) ||
+	((HWRBeginInteractionRoutine *)
+	 HWREntry(lib, HWRR_BEGIN_INTERACTION))())
+	return FALSE;
+    /* (the block is what undoes what the macro displayed: the Board has
+     * its own cell drawn again) */
+    mh = ((HWRHandleRoutine *) HWREntry(lib, HWRR_RESET_MACRO))();
+    ((HWRVoidRoutine *) HWREntry(lib, HWRR_END_INTERACTION))();
+    if (mh)
+	MemFree(mh);
+    return mh != 0;
+}

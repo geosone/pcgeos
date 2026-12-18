@@ -118,6 +118,12 @@ if(TARGET geode_tlounge)
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/EduApps/TLounge/goc/TLOUNGE)
   add_dependencies(geode_irctest geode_tlounge)
 endif()
+# the driver of app.bbxbrow.http (with the HTTP server it talks to)
+if(TARGET geode_bbxbrow)
+  geos_geode(bbxtest GP bbxtest.gp GOC bbxtest.goc
+             INCLUDES ${CMAKE_BINARY_DIR}/Appl/Breadbox/BbxBrow/goc/bbxbrow)
+  add_dependencies(geode_bbxtest geode_bbxbrow)
+endif()
 # the driver of app.scrapbook, as gwtest GeoWrite's
 if(TARGET geode_scrapbk)
   geos_geode(sbtest GP sbtest.gp GOC sbtest.goc
@@ -236,6 +242,10 @@ geos_geode(uisys GP uisys.gp GOC uisys.goc)
 # an application's life: GenProcessClass, GenApplicationClass
 geos_geode(uahost GP uahost.gp GOC uahost.goc)
 geos_geode(uiapp GP uiapp.gp GOC uiapp.goc)
+# the servers of the IACP launches of Crossword (a real file of the token
+# each: the Word Matcher's, a Web Browser's)
+geos_geode(wmatsrv GP wmatsrv.gp GOC iacpsrv.goc)
+geos_geode(glbisrv GP glbisrv.gp GOC iacpsrv.goc)
 geos_geode(uaspace GP uaspace.gp GOC uaspace.goc)
 # the token database
 geos_geode(uitoken GP uitoken.gp GOC uitoken.goc)
@@ -257,7 +267,7 @@ endif()
 geos_geode(impexobj GP impexobj.gp GOC impexobj.goc
            INCLUDES ${PROJECT_SOURCE_DIR}/Library/Impex)
 # the handwriting library of "[ui] hwr" in library.ui.boot.hwr
-geos_geode(thwr thwr.c GP thwr.gp)
+geos_geode(thwr thwr.c GP thwr.gp REV thwr.rev)
 # the parallel and serial port driver of library.spool.ports
 geos_geode(tport tport.c GP tport.gp)
 # the application of library.pref.intl and .font: the International and

@@ -15196,9 +15196,47 @@ VERIFY_WORD, CLEAR_X_CELLS, CLEAR_PUZZLE, FIND_EMPTY_CELL.  The BSD random
 generator and its table are the asm's (same numbers for the same seed); the
 particles are a C array (at most 1024, malloc) instead of a chunk array;
 fade masks are the asm's, drawn inverted.  cword now has `library wav`.
-Not yet: the pen's gesture reset before each check (handwriting stage).
+The pen's gesture reset before each check is stage 2i.
 Tests: app.cword.board steps 80-84 (check, clear wrong, find empty, clear,
 check word, the end of the game).
+
+### 13dj, stage 2i: the pen, handwriting and the IACP launches (`cwordHWR.goc`, `cwordBoardHWR.goc`, `cwordVisContent.goc`, `cwordGenView.goc`, `cwordBoardOpenClose.goc`)
+
+`cwordHWR.goc` (after cwordHWR.asm): the text queue (a plain block, grown by
+eight), `HwrDoHWR` (a dot, or a short level stroke of one stroke of ink, goes
+to the Board at once as `.` / `-`; the rest to the handwriting library of
+`UserGetHWRLibraryHandle`, with the filter of the characters of the puzzle:
+`? - .` space and `HWREnabledChars`), the gesture callback
+`HwrCheckIfCwordGesture` (the library's `HWRR_DO_GESTURE_RECOGNITION`: a
+character, a mode character (Graffiti's modifier), a replacement of the
+last character, "ignore" which ends the macro; backspace and delete clear
+the cell like a minus) and `HwrResetMacro` (needs a library of protocol 2.x,
+the bounds of a gesture likewise, else those of its points).
+`cwordBoardHWR.goc` (after cwordBoardHWR.asm): the Board's
+MSG_META_NOTIFY_WITH_DATA_BLOCK for GWNT_INK / GWNT_INK_GESTURE (the ink is
+recognized, the queue worked off with the highlights away and the video
+exclusive waited for), the gesture messages, `MSG_CWORD_BOARD_SET_PEN_MODE`,
+`MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK` and `BoardGestureResetMacroProc`,
+called before the selection moves, on losing the focus, by the switch to the
+keyboard and before each check.  `cwordVisContent.goc` and the view answer
+`MSG_META_QUERY_IF_PRESS_IS_INK` (the Board is the destination, with the
+gesture callback).  `cwordBoardOpenClose.goc`: `LaunchWordMatcher`
+(token "WMat") and `LaunchWebBrowser` ("GlbI", URL of the INI key
+`[cword] url`, none: nothing is launched) by IACP, `AllocateURLBlock`.
+Differences: the queue is freed after the library interaction (the asm leaked
+it); the pen's quick tips are `PEN_POSSIBLE` (FALSE in cword.def, as in the
+product) and so not built.  A dot of the pen's ink is wider than 3 by 3
+because the brush is in `IH_bounds` (imPen.c, as the asm's input manager):
+as on the original, the period comes in practice as the Board's gesture.
+Not ported: `Appl/WordMat` (no CMake yet, needs `wmlib`); no app of the
+repository has the token "GlbI" (BbxBrow's is "WMK3"): the tests use small
+real servers of those tokens (`Geode/iacpsrv.goc`, `wmatsrv`, `glbisrv`).
+`thwr` (the test library) now has protocol 2.0 (`thwr.rev`) and knows the
+gestures by their shape, bounds of characters and gestures and a macro.
+Tests: `app.cword.pen` (`test_cword_pen.c`, cwordtest steps 100-105: strokes
+through the input manager onto a real puzzle: letter, hint, minus, period,
+mode character, its replacement, a gesture that is nothing, the macro
+reset by the switch to the keyboard), `app.cword.board` (both launches).
 
 ## 13dx. ConView, the book reader library (`Library/ConView`, `CInclude/conview.goh`)
 
@@ -15498,3 +15536,29 @@ application comes up with its window and quits.  Port changes:
 - Not done: functional tests against in-test HTTP/FTP servers (page load,
   images, cookies, bookmarks).
 
+
+## 13ea. BbxBrow loads a page from an in-test HTTP server
+
+`app.bbxbrow.http` (`Port32/Tests/Appl/test_bbxbrow.c`, driver geode
+`Port32/Tests/Geode/bbxtest.goc`): the browser fetches /index.html through
+`wmg3http.geo` from a server thread of the test and shows its title and URL.
+Port32 fixes found on the way:
+
+- BbxBrow: handles and optrs that were `word`/`dword` (`G_allocBlock`,
+  `extraData`, `htmlMsg`, `loadProgressData`, `ret` of LoadURLToFile,
+  LoadURLByDriver, LoadFILEURL) are `MemHandle`/`optr`; HandleHTMLError
+  resolves `htmlMsg` with `GOCR_RESOLVE`.
+- Html4Par: `T_cellArrayHandle`/`T_tableArrayHandle` are optrs (the
+  `CAH_`/`TAH_` macros use OptrToHandle/OptrToChunk); the empty page state
+  resets the single-attribute flags.
+- Text library: `MSG_VIS_TEXT_CREATE_STORAGE` creates the region array
+  (regionFlag), `MSG_VIS_TEXT_FREE_STORAGE` frees it,
+  `MSG_VIS_TEXT_FREE_ALL_STORAGE` is ported (textInstance.goc, was missing),
+  `MSG_VIS_LARGE_TEXT_CREATE_DATA_STRUCTURES` frees old lines,
+  ElementArrayLock sets HF_LMEM temporarily on chainified element blocks.
+- Kernel: `GeodeUseLibrary`/`GeodeUseCommon` write `*err` only on failure
+  (callers preset it, as with the 16-bit kernel).
+- URL drivers wmg3ext/wmg3ftp/wmg3http are built with PROTOCOL 7.0 (the
+  browser's URL_DRV_PROTOMAJOR).
+- Not done: navigation/history/cache, download dialog, frames, Graphvwr,
+  ftpc server test.

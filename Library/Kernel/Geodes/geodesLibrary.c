@@ -276,7 +276,9 @@ GeodeHandle GeodeUseCommon(const char *name, Boolean permName,
 	}
     }
     GeodeUnlock();
-    if (err)
+    /* as the 16-bit kernel: *err is written only when the call fails (the
+     * callers set it to -1 first and test for that) */
+    if (err && e != GLE_OK)
 	*err = e;
     return gh;
 }

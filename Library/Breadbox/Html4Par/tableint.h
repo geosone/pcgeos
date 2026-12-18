@@ -384,8 +384,13 @@ void IHideCells(T_layoutStack *p_stack, word startCell, word endCell) ;
 /* To use this header, you must decide if you are using cells in a huge */
 /* array or in a chunk array.  There can only be one way. */
 #if COMPILE_OPTION_HUGE_ARRAY_CELLS
+#ifdef GEOS_PORT32
+#define CAH_file(cah)  ((VMFileHandle)OptrToHandle(cah))
+#define CAH_block(cah) ((VMBlockHandle)OptrToChunk(cah))
+#else
 #define CAH_file(cah)  ((VMFileHandle)(((word *)&(cah))[1]))
 #define CAH_block(cah) ((VMBlockHandle)(((word *)&(cah))[0]))
+#endif
 #define CellArrayStartAccess(cah)  /* Do nothing */
 #define CellArrayEndAccess(cah)  /* Do nothing */
 #define CellLock(cah, index, pp_cell, p_size) HAL_EC(\
@@ -410,8 +415,13 @@ void IHideCells(T_layoutStack *p_stack, word startCell, word endCell) ;
 /* To use this header, you must decide if you are using tables in a huge */
 /* array or in a chunk array.  There can only be one way. */
 #if COMPILE_OPTION_HUGE_ARRAY_TABLES
+#ifdef GEOS_PORT32
+#define TAH_file(tah)  ((VMFileHandle)OptrToHandle(tah))
+#define TAH_block(tah) ((VMBlockHandle)OptrToChunk(tah))
+#else
 #define TAH_file(tah)  ((VMFileHandle)(((word *)&(tah))[1]))
 #define TAH_block(tah) ((VMBlockHandle)(((word *)&(tah))[0]))
+#endif
 #define TableArrayStartAccess(tah)  /* Do nothing */
 #define TableArrayEndAccess(tah)  /* Do nothing */
 void ITableLock(void) ;

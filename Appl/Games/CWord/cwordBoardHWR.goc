@@ -1,0 +1,341 @@
+/***********************************************************************
+ * cwordBoardHWR.goc -- after cwordBoardHWR.asm (Port32/ABI.md 13dj, the
+ * pen): the Board's side of the handwriting.  The ink the flow brings
+ * (GWNT_INK) is recognized into a queue of characters and the centers
+ * of their ink (cwordHWR.goc), and each one is worked off: a letter is
+ * written into the cell it is over, a minus or a space clears it, a '?'
+ * hints it, a '.' makes it the selected square (with the keyboard's
+ * virtual keys, the selected word).  The gestures come as messages:
+ * a character into the cell of its bounds, a mode character (shown in
+ * the cell until the next character replaces it), the character that
+ * replaces the last one, and the end of a macro of the library.
+ *
+ * Port32: the gesture messages carry the character with the bounds
+ * (CwordGesture); the asm had the character in cx and the Rectangle on the
+ * stack.  Without the video driver's exclusive nothing is drawn (the
+ * asm waited for it: the ink being drawn has it).
+ ***********************************************************************/
+@include "cwordClasses.goh"
+@include "cwordObjs.goh"
+#include <input.h>
+#include <char.h>
+
+#define BP(o)	((CwordBoardInstance *) ObjDerefVis(o))
+
+/***********************************************************************
+ *		the cell of the ink
+ ***********************************************************************/
+
+/* the center of the bounds (on the screen) in the document */
+static void
+MapScreenBoundsToCenterPtDC(const Rectangle *bounds, sword *x, sword *y)
+{
+    Rectangle r = *bounds;
+
+    HwrZeroOutNegative(&r);
+    HwrFindCenterOfBounds(&r, x, y);
+    HwrUntransformPoint(x, y);
+}
+
+static CellToken
+MapScreenBoundsToCellToken(optr o, const Rectangle *bounds)
+{
+    sword x, y;
+
+    MapScreenBoundsToCenterPtDC(bounds, &x, &y);
+    return BoardPointToCellToken(o, x, y);
+}
+
+/***********************************************************************
+ *		the actions of a recognized character
+ ***********************************************************************/
+
+/* a letter into the cell its center is over */
+static void
+DoActionLetter(optr o, const TextInfo *ti, GStateHandle gs)
+{
+    BoardSetLetterInCell(o, gs,
+			 BoardPointToCellToken(o, ti->TI_center.P_x,
+					       ti->TI_center.P_y),
+			 ti->TI_character);
+}
+
+/* the cell cleared (a minus or a space) */
+static void
+DoActionMinus(optr o, const TextInfo *ti, GStateHandle gs)
+{
+    BoardClearCell(o, gs, BoardPointToCellToken(o, ti->TI_center.P_x,
+						ti->TI_center.P_y));
+}
+
+/* the cell hinted: the right letter, in the color of the hints */
+static void
+DoActionQuestion(optr o, const TextInfo *ti, GStateHandle gs)
+{
+    BoardHintCell(o, gs, BoardPointToCellToken(o, ti->TI_center.P_x,
+					       ti->TI_center.P_y));
+}
+
+/* the cell the selected square; with the keyboard (the virtual one on a pen
+ * system) the word of the cell, the selected cell again turning it */
+static void
+DoActionPeriod(optr o, const TextInfo *ti, GStateHandle gs)
+{
+    CwordBoardInstance *b = BP(o);
+    CellToken cell;
+
+    (void) gs;
+    if (b->CBI_system == SYS_KEYBOARD) {
+	BoardSetSelectedWordFromPoint(o, ti->TI_center.P_x, ti->TI_center.P_y,
+				      b->CBI_direction);
+	return;
+    }
+    cell = BoardPointToCellToken(o, ti->TI_center.P_x, ti->TI_center.P_y);
+    if (cell != BP(o)->CBI_cell)
+	(void) BoardMoveSelectedSquare(o, cell);
+}
+
+/* the action of the character: the others are letters */
+static void
+CallActionRoutines(optr o, const TextInfo *ti, GStateHandle gs)
+{
+    switch (ti->TI_character) {
+    case C_PERIOD:
+	DoActionPeriod(o, ti, gs);
+	break;
+    case C_QUESTION_MARK:
+	DoActionQuestion(o, ti, gs);
+	break;
+    case C_MINUS:
+    case C_SPACE:
+	DoActionMinus(o, ti, gs);
+	break;
+    default:
+	DoActionLetter(o, ti, gs);
+	break;
+    }
+}
+
+/* The character into the cell of the gesture's bounds, if it is one of
+ * the puzzle; the highlights are away while the cell is drawn. */
+static void
+GestureProcessChar(optr o, word character, const Rectangle *bounds)
+{
+    GStateHandle gs;
+    TextInfo ti;
+    sword x, y;
+
+    if (!CheckIfHWRChar(character))
+	return;
+    gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+    BoardEraseHiLiteSelectedWord(o, gs);
+    BoardEraseHiLiteSelectedSquare(o, gs);
+    MapScreenBoundsToCenterPtDC(bounds, &x, &y);
+    ti.TI_center.P_x = x;
+    ti.TI_center.P_y = y;
+    ti.TI_character = character;
+    CallActionRoutines(o, &ti, gs);
+    BoardDrawHiLiteSelectedWord(o, gs);
+    BoardDrawHiLiteSelectedSquare(o, gs);
+    GrDestroyState(gs);
+}
+
+/* Don't draw while the ink holds the video exclusive: the drawing
+ * invalidates most of the screen then. */
+static void
+WaitForVideoExcl(void)
+{
+    while (GrGetExclusive(0))
+	TimerSleep(5);			/* (chosen arbitrarily) */
+}
+
+/* the queue worked off, one character after the other (the pen: the
+ * highlights are away meanwhile) */
+static void
+ProcessTextQueue(optr o, MemHandle queue)
+{
+    GStateHandle gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+    TextInfo ti;
+    word left;
+
+    BoardEraseHiLiteSelectedWord(o, gs);
+    BoardEraseHiLiteSelectedSquare(o, gs);
+    while ((left = HwrGetInfoFromQueue(queue, &ti)) != 0) {
+	WaitForVideoExcl();
+	CallActionRoutines(o, &ti, gs);
+	if (left == 1)
+	    break;
+    }
+    BoardDrawHiLiteSelectedWord(o, gs);
+    BoardDrawHiLiteSelectedSquare(o, gs);
+    GrDestroyState(gs);
+}
+
+/***********************************************************************
+ *		MSG_META_NOTIFY_WITH_DATA_BLOCK
+ ***********************************************************************
+ * Ink (or an ink gesture) is recognized and worked off.  The
+ * highlights are kept while the user uses the virtual keyboard to select
+ * a square: the pen mode is not switched to here.  The notification is
+ * the superclass's then (the block has its reference counted for it).
+ ***********************************************************************/
+@extern method CwordBoardClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    if (pself->CBI_engine && manufID == MANUFACTURER_ID_GEOWORKS &&
+	(notificationType == GWNT_INK || notificationType == GWNT_INK_GESTURE)) {
+	MemHandle queue = HwrCreateTextQueue();
+
+	if (queue) {
+	    if (!HwrDoHWR(data, queue))
+		ProcessTextQueue(oself, queue);
+	    HwrDestroyTextQueue(queue);
+	}
+    }
+    (void) MemIncRefCount(data);
+    @callsuper();
+    (void) MemDecRefCount(data);
+}
+
+/***********************************************************************
+ *		the gestures
+ ***********************************************************************/
+
+/* the recognized character with its bounds handled */
+@extern method CwordBoardClass, MSG_CWORD_BOARD_GESTURE_HANDLE_INK_CHAR
+{
+    if (pself->CBI_engine)
+	GestureProcessChar(oself, gesture->CG_character, &gesture->CG_bounds);
+}
+
+/* A character written in the cell of its bounds: the last cell is there
+ * and no mode character is shown. */
+@extern method CwordBoardClass, MSG_CWORD_BOARD_GESTURE_CHAR
+{
+    CellToken cell;
+
+    if (!pself->CBI_engine || !CheckIfHWRChar(gesture->CG_character))
+	return;
+    cell = MapScreenBoundsToCellToken(oself, &gesture->CG_bounds);
+    pself = BP(oself);
+    pself->CBI_lastCell = cell;
+    pself->CBI_currModeChar = 0;
+    GestureProcessChar(oself, gesture->CG_character, &gesture->CG_bounds);
+}
+
+/* The mode character (Graffiti: the first stroke of a character with a
+ * modifier) is shown in the cell of its bounds; over a hole or a cell
+ * outside the puzzle it ends the macro instead. */
+@extern method CwordBoardClass, MSG_CWORD_BOARD_GESTURE_SET_MODE_CHAR
+{
+    GStateHandle gs;
+    CellToken cell;
+
+    if (!pself->CBI_engine)
+	return;
+    EC_ERROR_IF(!gesture->CG_character, -1);  /* BOARD_UNACCEPTABLE_VALUE_FOR_MODE_CHAR */
+    gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    BoardEraseHiLiteSelectedWord(oself, gs);
+    BoardEraseHiLiteSelectedSquare(oself, gs);
+    cell = MapScreenBoundsToCellToken(oself, &gesture->CG_bounds);
+    pself = BP(oself);
+    if (EngineGetCellFlags(pself->CBI_engine, cell) &
+	BOARD_NOT_SELECTABLE_CELL) {
+	BoardGestureResetMacroProc(oself);
+    } else {
+	pself->CBI_lastCell = cell;
+	pself->CBI_currModeChar = gesture->CG_character;
+	BoardDrawModeCharCell(oself, gs, TRUE);
+    }
+    GrDestroyState(gs);
+}
+
+/* The last character replaced: a mode character on the board is taken off
+ * (its cell drawn again) and the character goes into the cell of the new
+ * bounds; with none the character of the last cell is replaced (an accent
+ * to a letter, say). */
+@extern method CwordBoardClass, MSG_CWORD_BOARD_GESTURE_REPLACE_LAST_CHAR
+{
+    if (!pself->CBI_engine || pself->CBI_lastCell == INVALID_CELL_TOKEN)
+	return;
+    if (pself->CBI_currModeChar) {
+	GStateHandle gs;
+	CellToken cell = pself->CBI_lastCell, last;
+
+	pself->CBI_currModeChar = 0;
+	gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+	BoardEraseHiLiteSelectedWord(oself, gs);
+	BoardEraseHiLiteSelectedSquare(oself, gs);
+	BoardRedrawCell(oself, gs, cell);
+	GrDestroyState(gs);
+	last = MapScreenBoundsToCellToken(oself, &gesture->CG_bounds);
+	BP(oself)->CBI_lastCell = last;
+    }
+    GestureProcessChar(oself, gesture->CG_character, &gesture->CG_bounds);
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_GESTURE_RESET_MACRO
+{
+    if (pself->CBI_engine)
+	BoardGestureResetMacroProc(oself);
+}
+
+/* The macro the user started is given up: the mode character is taken
+ * off its cell, which is drawn again.  Not for the keyboard, nor without
+ * a mode character, nor if the library has no macro in progress. */
+void
+BoardGestureResetMacroProc(optr o)
+{
+    CwordBoardInstance *b = BP(o);
+    GStateHandle gs;
+    CellToken cell;
+
+    if (b->CBI_system != SYS_PEN || b->CBI_lastCell == INVALID_CELL_TOKEN ||
+	!b->CBI_currModeChar)
+	return;
+    if (!HwrResetMacro())
+	return;
+    b = BP(o);
+    b->CBI_currModeChar = 0;
+    cell = b->CBI_lastCell;
+    if (!b->CBI_engine)
+	return;
+    gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+    BoardRedrawCell(o, gs, cell);
+    GrDestroyState(gs);
+}
+
+/***********************************************************************
+ *		the pen mode
+ ***********************************************************************/
+
+/* From the keyboard to the pen: the pen's highlights (the square) */
+static void
+SwitchToPenMode(optr o)
+{
+    GStateHandle gs;
+    CwordBoardInstance *b;
+
+    if (BP(o)->CBI_system == SYS_PEN)
+	return;
+    gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+    BoardEraseHiLiteSelectedWord(o, gs);
+    BoardEraseHiLiteSelectedSquare(o, gs);
+    b = BP(o);
+    b->CBI_system = SYS_PEN;
+    b->CBI_drawOptions &= ~BOARD_INPUT_DRAW_OPTIONS;
+    b->CBI_drawOptions |= BOARD_PEN_DRAW_OPTIONS;
+    BoardDrawHiLiteSelectedWord(o, gs);
+    BoardDrawHiLiteSelectedSquare(o, gs);
+    GrDestroyState(gs);
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_SET_PEN_MODE
+{
+    SwitchToPenMode(oself);
+}
+
+/* the Board takes ink where it is (VisObjectHandlesInkReply) */
+@extern method CwordBoardClass, MSG_VIS_QUERY_IF_OBJECT_HANDLES_INK
+{
+    VisObjectHandlesInkReply(oself, data);
+}

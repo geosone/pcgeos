@@ -35,7 +35,8 @@ geos_geode(cword TREE "WORLD/Games" GP cword32.gp REV cword.rev
                ${cd}/cwordBoard.goc ${cd}/cwordBoardKbd.goc
                ${cd}/cwordClueList.goc ${cd}/cwordBoardClueList.goc
                ${cd}/cwordBoardOpenClose.goc ${cd}/cwordVictory.goc
-               ${cd}/cwordFileSel.goc
+               ${cd}/cwordFileSel.goc ${cd}/cwordHWR.goc ${cd}/cwordBoardHWR.goc
+               ${cd}/cwordVisContent.goc
                ${cwordObjs_UI_GOC}
            GOC_DEPENDS ${cwordObjs_UI_GOH} ${cd}/cwordInt.goh
                        ${cd}/cwordClasses.goh ${cd}/cwordUIClasses.goh

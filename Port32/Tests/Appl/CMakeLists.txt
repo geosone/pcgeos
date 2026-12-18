@@ -345,13 +345,21 @@ endif()
 # sample puzzles of the product given to the Board, which draws them into a
 # bitmap (whole and clipped) that is compared with what the engine says of
 # each cell, a letter written (Port32/ABI.md 13dj)
-if(TARGET geode_cword AND TARGET geode_cwordtest AND TARGET embed_sample_c)
+if(TARGET geode_cword AND TARGET geode_cwordtest AND TARGET embed_sample_c
+   AND TARGET geode_wmatsrv AND TARGET geode_glbisrv)
   geos_test_program(test_cword
                     EMBED ui motif hostvid vidmem styles text ruler color
                           spool math ansic wav sound stream cword cwordtest
                           compress berkeley sample_c crossw_r housewor
-                          minced_w)
+                          minced_w wmatsrv glbisrv)
   geos_add_test(app.cword.board test_cword DISPLAY)
+  # the pen of it: a handwriting library (thwr) and strokes on the cells
+  geos_test_program(test_cword_pen
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic wav sound stream cword cwordtest
+                          compress berkeley sample_c thwr pen
+                    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(app.cword.pen test_cword_pen DISPLAY)
 endif()
 # Pyramid (Appl/Games/Pyramid) the same way, driven by pyrtest: the deal,
 # the hand, pairs that sum to 13 and 14, the undo, the Options menu, a win
@@ -551,4 +559,32 @@ if(TARGET geode_tlounge AND TARGET geode_irctest AND TARGET geode_tcpip
     target_link_libraries(test_tlounge PRIVATE embed_${_e})
   endforeach()
   geos_add_test(app.tlounge test_tlounge DISPLAY)
+endif()
+# WebMagick (Appl/Breadbox/BbxBrow, the Breadbox web browser) started as
+# the UI starts an application, the TCP/IP domain over the test link
+# driver, the HTTP URL driver in SYSTEM/www; the driver bbxtest has a small
+# HTTP server it talks to over the loopback, types an address and looks at
+# what the server saw and the browser shows (Port32/ABI.md 13dz)
+set(_bbx_geodes ui motif hostvid vidmem styles text ruler color spool math
+    ansic compress bbxtest bbxbrow socket netutils tcpip lnkdrv resolver
+    accpnt config extgraph html4par ibms cookies parentc idialc sound stream
+    wav mailhub wmg3http berkeley)
+set(_bbx_ok TRUE)
+foreach(_e ${_bbx_geodes})
+  if(NOT _e STREQUAL "berkeley" AND NOT TARGET geode_${_e})
+    set(_bbx_ok FALSE)
+  endif()
+endforeach()
+if(_bbx_ok)
+  foreach(_e ${_bbx_geodes})
+    geos_test_embed(${_e})
+  endforeach()
+  add_executable(test_bbxbrow test_bbxbrow.c)
+  set_target_properties(test_bbxbrow PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${GEOS_TESTS_DIR})
+  target_link_libraries(test_bbxbrow PRIVATE geos_kernel)
+  foreach(_e ${_bbx_geodes})
+    target_link_libraries(test_bbxbrow PRIVATE embed_${_e})
+  endforeach()
+  geos_add_test(app.bbxbrow.http test_bbxbrow DISPLAY)
 endif()

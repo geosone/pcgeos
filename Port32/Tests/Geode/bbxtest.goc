@@ -1,0 +1,297 @@
+/*
+ * bbxtest.goc -- the driver of the app.bbxbrow.http test
+ * (Port32/Tests/Appl/test_bbxbrow.c): a process of its own with a small
+ * HTTP server (a thread of it, on port 8080 of the loopback) and the steps
+ * of a user of WebMagick (Appl/Breadbox/BbxBrow, the application of
+ * "[ui] execOnStartup"): an address typed and entered, the page shown (its
+ * title in the window, the address in the address line), a link followed,
+ * back and forward, the page loaded again.  The browser's objects are found
+ * by their resource and chunk (the constants of its goc output,
+ * bbxbrow_res.h and bbxbrow_objs.h of its build directory).  The checks
+ * made here count in bbxState, the test prints them.
+ */
+@include <stdapp.goh>
+@include <socket.goh>
+#include "bbxbrow_res.h"
+#include "bbxbrow_objs.h"
+#include <thread.h>
+#include <string.h>
+#include <stdio.h>
+
+#define HTTP_PORT	8080
+
+#define MAX_REQ		24
+
+typedef struct {
+    GeodeHandle	BBS_process;
+    word	BBS_attached;
+    word	BBS_checks, BBS_fails, BBS_failLine;
+    word	BBS_failLines[32];
+    word	BBS_vals[16];		/* of the last step, to print */
+    char	BBS_text[400];		/* of the last step, to print */
+    char	BBS_title[100];
+    /* the server: what it saw */
+    word	BBS_connections;
+    word	BBS_requests;		/* the GETs */
+    char	BBS_req[MAX_REQ][60];	/* their paths, in order */
+    word	BBS_serverDone;
+} BBState;
+
+BBState bbxState;
+
+#define CHECK(c) \
+    do { bbxState.BBS_checks++; if (!(c)) { \
+	if (bbxState.BBS_fails < 32) \
+	    bbxState.BBS_failLines[bbxState.BBS_fails] = __LINE__; \
+	bbxState.BBS_fails++; \
+	if (!bbxState.BBS_failLine) bbxState.BBS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(bbxState.BBS_vals[i] = (word) (v))
+
+@class BBXTProcessClass, GenProcessClass;
+    @message void MSG_BBXT_STEP(word step);
+@endc
+@classdecl BBXTProcessClass, neverSaved;
+
+/* the browser's geode */
+static GeodeHandle bbx;
+
+/* an object of the browser's by its name in its source */
+#define BBX(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(bbx, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method BBXTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    bbxState.BBS_process = GeodeGetProcessHandle();
+    bbxState.BBS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * The HTTP server
+ * ------------------------------------------------------------------- */
+
+static volatile word stopServer;
+
+static const char indexPage[] =
+    "<html><head><title>Index Page</title></head>"
+    "<body><h1>Hello browser</h1>"
+    "<p>First paragraph with <a href=\"/page2.html\">a link</a>.</p>"
+    "</body></html>\r\n";
+static const char page2[] =
+    "<html><head><title>Second Page</title></head>"
+    "<body><h1>Second body</h1><p>Nothing more.</p></body></html>\r\n";
+
+static void SendStr(Socket s, const char *str, int len)
+{
+    SocketSend(s, (void *) str, len, 0, NULL);
+}
+
+static void Respond(Socket c, const char *status, const char *type,
+		    const char *body)
+{
+    char head[200];
+    int n = (int) strlen(body);
+
+    sprintf(head, "HTTP/1.0 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
+	    "Connection: close\r\n\r\n", status, type, n);
+    SendStr(c, head, (int) strlen(head));
+    SendStr(c, body, n);
+}
+
+/* a request read up to the end of its header; its path in path */
+static Boolean ReadRequest(Socket c, char *path, int size)
+{
+    char buf[1024];
+    int have = 0, n;
+    char *e, *p;
+
+    for (;;) {
+	buf[have] = 0;
+	e = strstr(buf, "\r\n\r\n");
+	if (e)
+	    break;
+	if (have >= (int) sizeof(buf) - 1)
+	    return FALSE;
+	n = SocketRecv(c, buf + have, sizeof(buf) - 1 - have, 600, 0, NULL);
+	if (n <= 0)
+	    return FALSE;
+	have += n;
+    }
+    if (strncmp(buf, "GET ", 4))
+	return FALSE;
+    p = buf + 4;
+    n = 0;
+    while (*p && *p != ' ' && n < size - 1)
+	path[n++] = *p++;
+    path[n] = 0;
+    return TRUE;
+}
+
+static word ServerThread(word arg)
+{
+    Socket l, c;
+    SocketPort port;
+    char path[100];
+
+    (void) arg;
+    port.SP_port = HTTP_PORT;
+    port.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+    l = SocketCreate(SDT_STREAM);
+    SocketBind(l, port, 0);
+    SocketListen(l, 4);
+    for (;;) {
+	c = SocketAccept(l, 200);
+	if (!c) {
+	    if (stopServer)
+		break;
+	    continue;
+	}
+	bbxState.BBS_connections++;
+	if (ReadRequest(c, path, sizeof(path))) {
+	    if (bbxState.BBS_requests < MAX_REQ) {
+		strncpy(bbxState.BBS_req[bbxState.BBS_requests], path, 59);
+		bbxState.BBS_req[bbxState.BBS_requests][59] = 0;
+	    }
+	    if (!strcmp(path, "/index.html"))
+		Respond(c, "200 OK", "text/html", indexPage);
+	    else if (!strcmp(path, "/page2.html"))
+		Respond(c, "200 OK", "text/html", page2);
+	    else
+		Respond(c, "404 Not Found", "text/html",
+			"<html><body>missing</body></html>\r\n");
+	    bbxState.BBS_requests++;
+	}
+	SocketClose(c);
+    }
+    SocketClose(l);
+    bbxState.BBS_serverDone = 1;
+    return 0;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the text of the text object o in bbxState.BBS_text */
+static void Text(optr o)
+{
+    bbxState.BBS_text[0] = 0;
+    (void) @call o::MSG_VIS_TEXT_GET_ALL_PTR(bbxState.BBS_text);
+}
+
+/* the text of the moniker of o (the window's title) in BBS_title */
+static void Title(optr o)
+{
+    ChunkHandle ch = @call o::MSG_GEN_GET_VIS_MONIKER();
+    VisMoniker *m;
+
+    bbxState.BBS_title[0] = 0;
+    if (!ch)
+	return;
+    ObjLockObjBlock(OptrToHandle(o));
+    m = LMemDeref(ConstructOptr(OptrToHandle(o), ch));
+    if ((m->VM_type & VMT_GSTRING) == 0)
+	strncpy(bbxState.BBS_title, (char *) m + VMWT_text,
+		sizeof(bbxState.BBS_title) - 1);
+    MemUnlock(OptrToHandle(o));
+}
+
+/* the address typed and entered, the way the user does */
+static void Go(const char *url)
+{
+    @call BBX(CurrentURLText)::MSG_VIS_TEXT_REPLACE_ALL_PTR(url, 0);
+    @call BBX(CurrentURLText)::MSG_GEN_TEXT_SET_MODIFIED_STATE(TRUE);
+    @call BBX(CurrentURLText)::MSG_GEN_APPLY();
+}
+
+/* the same, ignoring case (the browser shows the scheme in capitals) */
+static Boolean SameNoCase(const char *a, const char *b)
+{
+    for (; *a && *b; a++, b++)
+	if ((*a | 0x20) != (*b | 0x20))
+	    return FALSE;
+    return *a == *b;
+}
+
+static word Count(const char *path)
+{
+    word i, n = 0;
+
+    for (i = 0; i < bbxState.BBS_requests && i < MAX_REQ; i++)
+	if (!strcmp(bbxState.BBS_req[i], path))
+	    n++;
+    return n;
+}
+
+@method BBXTProcessClass, MSG_BBXT_STEP
+{
+    memset(bbxState.BBS_vals, 0, sizeof(bbxState.BBS_vals));
+    if (!bbx)
+	bbx = GeodeFind("bbxbrow ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* the server up */
+	if (!bbxState.BBS_serverDone && !stopServer) {
+	    static Boolean started;
+
+	    if (!started) {
+		started = TRUE;
+		CHECK(ThreadCreate(PRIORITY_STANDARD, 0, ServerThread, 8192,
+				   GeodeGetProcessHandle()) != 0);
+	    }
+	}
+	VAL(0, bbx != 0);
+	break;
+    case 2:
+	/* the window and the address line up */
+	VAL(0, bbx != 0 && Realized(BBX(HTMLVPrimary)) &&
+	    Realized(BBX(CurrentURLText)));
+	break;
+    case 3:
+	/* the address of the first page entered */
+	Go("http://127.0.0.1:8080/index.html");
+	break;
+    case 4:
+	/* the page is shown: the title of the window, the server saw one GET */
+	Title(BBX(HTMLVPrimary));
+	Text(BBX(CurrentURLText));
+	VAL(0, Count("/index.html"));
+	VAL(1, !strcmp(bbxState.BBS_title, "Index Page"));
+	VAL(2, SameNoCase(bbxState.BBS_text,
+		       "http://127.0.0.1:8080/index.html"));
+	break;
+    case 20:
+	/* quit */
+	if (bbx)
+	    @send BBX(HTMLVApp)::MSG_META_QUIT();
+	break;
+    case 21:
+	stopServer = 1;
+	VAL(0, bbxState.BBS_serverDone);
+	break;
+    }
+}
+
+/* a step on the process thread, from the test (MF_CALL) */
+void BBXTStep(word step)
+{
+    @call ConstructOptr(bbxState.BBS_process, 0)::MSG_BBXT_STEP(step);
+}

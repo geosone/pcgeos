@@ -14,6 +14,7 @@
 #include <initfile.h>
 #include <sysstats.h>
 #include <system.h>
+#include <iapp.h>
 #include "ghal.h"
 
 #include <stdio.h>
@@ -29,7 +30,7 @@
 #define TP_EMBEDDED(X) \
     X(ui) X(motif) X(hostvid) X(vidmem) X(styles) X(text) X(ruler) \
     X(color) X(spool) X(math) X(ansic) X(wav) X(sound) X(stream) \
-    X(cword) X(cwordtest) X(compress)
+    X(cword) X(cwordtest) X(compress) X(wmatsrv) X(glbisrv)
 #define TP_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 TP_EMBEDDED(TP_DECL)
@@ -58,6 +59,20 @@ static void Check(int ok, int line, const char *what)
     }
 }
 #define CHECK(c) Check(!!(c), __LINE__, #c)
+
+/* a string of the INI file ("" if there is none) */
+static void ReadStr(const char *cat, const char *key, char *out, size_t size)
+{
+    MemHandle mh;
+    word len;
+
+    out[0] = 0;
+    if (InitFileReadStringBlock(cat, key, &mh, 0, &len) == 0 && mh) {
+	strncpy(out, (const char *) MemLock(mh), size - 1);
+	out[size - 1] = 0;
+	MemFree(mh);
+    }
+}
 
 #define WAIT_FOR(cond) \
     do { int n_; for (n_ = 0; n_ < 500 && !(cond); n_++) TimerSleep(1); \
@@ -232,6 +247,9 @@ int main(int argc, char **argv)
     Put("USERDATA/FONT", NULL, 0);
     Put("USERDATA/FONT/Berkeley.fnt", berkeley_fnt, berkeley_fnt_size);
     Put("WORLD", NULL, 0);
+    /* (the servers of the IACP launches: real files of their tokens) */
+    Put("WORLD/wmatsrv.geo", wmatsrv_geode, wmatsrv_geode_size);
+    Put("WORLD/glbisrv.geo", glbisrv_geode, glbisrv_geode_size);
     Put("DOCUMENT", NULL, 0);
     Put("DOCUMENT/Crossword Puzzles", NULL, 0);
     ClearDir("DOCUMENT/Crossword Puzzles");
@@ -385,6 +403,48 @@ int main(int argc, char **argv)
 	   "saved %u\n", V(0), V(1), V(3), V(4));
     CHECK(V(0) && !V(1) && V(2));
 
+    /* the IACP launches: the Word Matcher (a server of its token is a file
+     * in WORLD): launched with the name of Crossword; the Web Browser with
+     * no URL in the INI file is not launched at all, with one it gets it */
+    {
+	word v = 0, got = 0;
+	char s[80];
+
+	step(110);
+	for (i = 0; i < 400 && !got; i++) {
+	    TimerSleep(5);
+	    got = InitFileReadInteger("cwiacpmat", "launched", &v) == 0 && v;
+	}
+	s[0] = 0;
+	ReadStr("cwiacpmat", "from", s, sizeof(s));
+	printf("word matcher: launched %u, asker \"%s\"\n", got, s);
+	CHECK(got && !strncmp(s, "cword", 5));
+	CHECK(InitFileReadInteger("cwiacpmat", "flags", &v) == 0 &&
+	      v == 0x08);	/* ALF_OVERRIDE_MULTIPLE_INSTANCE */
+	step(111);
+	TimerSleep(120);
+	CHECK(InitFileReadInteger("cwiacpweb", "launched", &v) != 0);
+	InitFileWriteString("cword", "url", "http://cword.test/puzzles");
+	step(111);
+	got = 0;
+	for (i = 0; i < 400 && !got; i++) {
+	    TimerSleep(5);
+	    got = InitFileReadInteger("cwiacpweb", "launched", &v) == 0 && v;
+	}
+	s[0] = 0;
+	ReadStr("cwiacpweb", "url", s, sizeof(s));
+	printf("web browser: launched %u, url \"%s\"\n", got, s);
+	CHECK(got && !strcmp(s, "http://cword.test/puzzles"));
+	s[0] = 0;
+	ReadStr("cwiacpweb", "from", s, sizeof(s));
+	CHECK(!strncmp(s, "cword", 5));
+	CHECK(InitFileReadInteger("cwiacpweb", "type", &v) == 0 &&
+	      v == IADT_URL);
+    }
+
+    step(112);
+    WAIT_FOR(!Find("wmatsrv ") && !Find("glbisrv "));
+    CHECK(!Find("wmatsrv ") && !Find("glbisrv "));
     /* quit: the game goes and the UI with it */
     step(90);
     WAIT_FOR(!Find("cword   "));
