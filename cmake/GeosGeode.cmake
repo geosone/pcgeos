@@ -66,7 +66,7 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
 endif()
 
 function(geos_geode name)
-  cmake_parse_arguments(PARSE_ARGV 1 ARG "" "GP;REV;PROTOCOL;TREE;FILE"
+  cmake_parse_arguments(PARSE_ARGV 1 ARG "FOLLOW_IFDEF" "GP;REV;PROTOCOL;TREE;FILE"
                         "GOC;GOC_DEPENDS;GOC_DEFINES;INCLUDES;DEFINITIONS;OPTIONS")
   set(sources ${ARG_UNPARSED_ARGUMENTS})
   # FILE: the file is <file name>.geo (two geodes of one name: the PDF
@@ -121,9 +121,18 @@ function(geos_geode name)
       list(APPEND rev_args --local-mk ${gp_dir}/local.mk)
       set(mk_dep ${gp_dir}/local.mk)
     endif()
+    # (the goc -D names: gpgeode follows @ifdef/@ifndef with them)
+    set(gp_defs)
+    if(ARG_FOLLOW_IFDEF)
+      # (the resources of @ifdef parts not compiled are none)
+      list(APPEND gp_defs --follow-ifdef)
+    endif()
+    foreach(d IN LISTS ARG_GOC_DEFINES)
+      list(APPEND gp_defs -D${d})
+    endforeach()
     add_custom_command(OUTPUT ${module_c}
       COMMAND ${CMAKE_COMMAND} -E make_directory ${dir}
-      COMMAND ${GEOS_GPGEODE} -o ${module_c} ${rev_args} --res ${geode}_res.h
+      COMMAND ${GEOS_GPGEODE} -o ${module_c} ${gp_defs} ${rev_args} --res ${geode}_res.h
               --objs ${geode}_objs.h ${gp} ${gocs}
       DEPENDS ${gp} ${gocs} ${rev} ${mk_dep} ${GEOS_GPGEODE} geos_host_tools
       COMMENT "gpgeode ${geode}"

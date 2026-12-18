@@ -1004,7 +1004,9 @@ static uint64_t pit_counts_now(void)
 {
     static uint32_t last_ticks;
     static uint64_t day_offset;
+    static int started;
     uint32_t ticks, acc, reload, count;
+    uint64_t doff;
     int pending;
     ghal_crit_enter();
     if (!pit_mode2)
@@ -1017,6 +1019,24 @@ static uint64_t pit_counts_now(void)
     count |= (uint32_t)inp(PIT_CH0) << 8;
     outp(PIC1_CMD, PIC_READ_IRR);
     pending = inp(PIC1_CMD) & 1;                /* IRQ0 not yet served */
+    /* The BIOS midnight wrap: the tick count falls by about a day.  Decided
+     * inside the critical section: a caller that read an older tick count
+     * and was interrupted by a newer reading (the timer interrupt, another
+     * thread) must not take a count that is merely a few ticks behind for
+     * the wrap (that added a day to the clock now and then). */
+    if (!started) {
+        started = 1;
+        last_ticks = ticks;
+    }
+    doff = day_offset;
+    if (ticks < last_ticks && last_ticks - ticks > TICKS_PER_DAY / 2) {
+        day_offset += (uint64_t)TICKS_PER_DAY * 65536u;    /* the wrap */
+        doff = day_offset;
+        last_ticks = ticks;
+    } else if (ticks > last_ticks && ticks - last_ticks > TICKS_PER_DAY / 2) {
+        doff -= (uint64_t)TICKS_PER_DAY * 65536u;         /* read before the wrap */
+    } else if (ticks > last_ticks)
+        last_ticks = ticks;
     ghal_crit_leave();
     if (count == 0)
         count = 65536u;
@@ -1027,10 +1047,7 @@ static uint64_t pit_counts_now(void)
      * still from the old period (small).  Only a freshly reloaded counter
      * (upper half) belongs to the new period. */
     pending = pending && count > reload / 2;
-    if (ticks < last_ticks)                     /* BIOS midnight wrap */
-        day_offset += (uint64_t)TICKS_PER_DAY * 65536u;
-    last_ticks = ticks;
-    return day_offset + (uint64_t)ticks * 65536u + acc
+    return doff + (uint64_t)ticks * 65536u + acc
          + (reload - count) + (pending ? reload : 0);
 }
 

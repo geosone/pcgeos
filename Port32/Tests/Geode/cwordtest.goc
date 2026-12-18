@@ -1,0 +1,932 @@
+/*
+ * cwordtest.goc -- the driver of the app.cword.board test
+ * (Port32/Tests/Appl/test_cword.c): a process of its own that works
+ * Crossword (Appl/Games/CWord, the application of "[ui] execOnStartup")
+ * with the real sample puzzles of the product: a puzzle is loaded with the
+ * application's exported file reader, given to the Board, and the Board
+ * draws it into a bitmap, which is compared with what the engine says of
+ * each cell.  The checks made here count in cwtState, the test prints them.
+ */
+@include <stdapp.goh>
+@include "cwordClasses.goh"
+#include "cword32_res.h"
+#include "cword32_objs.h"
+#include <string.h>
+#include <chunkarr.h>
+
+typedef struct {
+    GeodeHandle	CWTS_process;
+    word	CWTS_attached;
+    word	CWTS_checks, CWTS_fails, CWTS_failLine;
+    word	CWTS_failLines[32];
+    word	CWTS_vals[16];		/* of the last step, to print */
+    char	CWTS_name[48];		/* the puzzle to open (its long name) */
+    word	CWTS_mode;		/* the selector's mode to open it in */
+    word	CWTS_index;		/* the puzzle of the samples that is typed */
+    char	CWTS_text[80];		/* a text to print */
+} CWTState;
+
+CWTState cwtState;
+
+#define CHECK(c) \
+    do { cwtState.CWTS_checks++; if (!(c)) { \
+	if (cwtState.CWTS_fails < 32) \
+	    cwtState.CWTS_failLines[cwtState.CWTS_fails] = __LINE__; \
+	cwtState.CWTS_fails++; \
+	if (!cwtState.CWTS_failLine) cwtState.CWTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(cwtState.CWTS_vals[i] = (word) (v))
+
+@class CWTProcessClass, GenProcessClass;
+    @message void MSG_CWT_STEP(word step);
+@endc
+@classdecl CWTProcessClass, neverSaved;
+
+#define BLACK	0UL
+#define WHITE	0xffffffUL
+#define BORDERC	0x555555UL	/* C_DARK_GRAY */
+
+/* cword.geo's exports after its nine classes (cword32.gp's order) */
+static GeodeHandle cw;
+#define XENTRY(n)	ProcGetLibraryEntry(cw, n)
+typedef Boolean (*LoadFn)(FileHandle, PuzzleHeader *, EngineToken *);
+typedef void (*DimFn)(EngineToken, byte *, byte *);
+typedef byte (*FlagsFn)(EngineToken, CellToken);
+typedef CellToken (*MapFn)(EngineToken, byte, byte);
+typedef void (*SetFn)(EngineToken, CellToken, byte);
+typedef CellToken (*FirstFn)(EngineToken);
+#define X_LOAD		((LoadFn) XENTRY(9))
+#define X_DIMS		((DimFn) XENTRY(10))
+#define X_FLAGS		((FlagsFn) XENTRY(11))
+#define X_MAP		((MapFn) XENTRY(12))
+#define X_SOLN		((FlagsFn) XENTRY(13))
+#define X_SETUSER	((SetFn) XENTRY(14))
+#define X_FIRST		((FirstFn) XENTRY(15))
+#define X_USER		((FlagsFn) XENTRY(16))
+typedef void (*ClueMapFn)(EngineToken, CellToken, ClueToken *, ClueToken *);
+typedef word (*ClueTextFn)(EngineToken, word, ClueToken, byte *);
+typedef ClueToken (*FirstClueFn)(EngineToken);
+typedef ClueToken (*NextClueFn)(EngineToken, ClueToken);
+#define X_CLUES		((ClueMapFn) XENTRY(17))
+#define X_CLUETEXT	((ClueTextFn) XENTRY(18))
+#define X_FIRSTCLUE	((FirstClueFn) XENTRY(19))
+#define X_NEXTCLUE	((NextClueFn) XENTRY(20))
+
+#define ACROSS_LIST	ConstructOptr(GeodeGetGeodeResourceHandle(cw, \
+			__goc_xrs_AcrossClueList), __goc_xch_AcrossClueList)
+#define DOWN_LIST	ConstructOptr(GeodeGetGeodeResourceHandle(cw, \
+			__goc_xrs_DownClueList), __goc_xch_DownClueList)
+
+#define BOARD_O	ConstructOptr(GeodeGetGeodeResourceHandle(cw, __goc_xrs_Board), \
+			      __goc_xch_Board)
+static VMFileHandle vm;
+static EngineToken engine;
+static byte rows, cols;
+
+/* the Board's instance data (the driver is on the thread of the UI, the
+ * Board's thread is idle: nothing else touches it) */
+#define B()	((CwordBoardInstance *) ObjDerefVis(BOARD_O))
+
+/* a 24 bit bitmap, white, with the gstate */
+static GStateHandle NewBitmap(word w, word h)
+{
+    GStateHandle g;
+
+    (void) GrCreateBitmap(BMF_24BIT, w, h, vm, 0, &g);
+    return g;
+}
+
+static word Dark(GStateHandle g, sword l, sword t, sword r, sword b)
+{
+    sword x, y;
+    word n = 0;
+
+    for (y = t; y <= b; y++)
+	for (x = l; x <= r; x++)
+	    n += GrGetPoint(g, x, y) != WHITE;
+    return n;
+}
+
+@method CWTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    cwtState.CWTS_process = GeodeGetProcessHandle();
+    cwtState.CWTS_attached++;
+}
+
+/* the objects of the file box (the real path of a puzzle to the Board) */
+#define OBJ(n)	ConstructOptr(GeodeGetGeodeResourceHandle(cw, __goc_xrs_##n), \
+			      __goc_xch_##n)
+#define BOX_O	OBJ(SelectorBox)
+#define SEL_O	OBJ(CwordSelector)
+#define SELIA_O	OBJ(SelectorInteraction)
+#define OK_O	OBJ(Ok)
+#define LETS_O	OBJ(LetsPlayButton)
+#define FBI()	((CwordFileBoxInstance *) ObjDeref(BOX_O, 0))
+/* (read, not called: the UI thread may be busy) */
+#define UDOC()	(((CwordFileSelectorInteractionInstance *) ObjDerefGen(SELIA_O))->CFSII_userDocFileHandle)
+#define SELMODE()	(((CwordFilteredFileSelectorInstance *) ObjDerefGen(SEL_O))->CFFSI_mode)
+
+/* the puzzle the file box has opened is the test's: the cells of 23 points,
+ * the first cell selected (the keyboard's highlights) */
+static void AdoptPuzzle(void)
+{
+    CwordBoardInstance *b;
+
+    cw = GeodeFind("cword   ", GEODE_NAME_SIZE, 0, 0);
+    CHECK(FBI()->CFBI_puzzleIsOpen);
+    engine = FBI()->CFBI_engine;
+    CHECK(engine != 0);
+    X_DIMS(engine, &rows, &cols);
+    b = B();
+    CHECK(b->CBI_engine == engine);
+    /* (the view's geometry may have chosen a size: the test's is 23) */
+    @call BOARD_O::MSG_CWORD_BOARD_SET_CELL_SIZE(BOARD_DEFAULT_CELL_SIZE);
+    b = B();
+    b->CBI_drawOptions |= DO_COLOR;
+    b->CBI_highlightStatus = BOARD_KEYBOARD_HIGHLIGHT_STATUS;
+}
+
+/* the puzzle box up: V0 the user document of the box is open, V1 the mode */
+static void BoxState(void)
+{
+    VAL(0, UDOC() != 0);
+    VAL(1, SELMODE());
+}
+
+/* the puzzle named is selected in the mode (CWTS_name, CWTS_mode) and
+ * played: the buttons of the box, as a user does */
+static void SelectAndPlay(void)
+{
+    char sel[48];
+    Boolean notFound;
+
+    @call SEL_O::MSG_CFFS_SET_MODE(cwtState.CWTS_mode);
+    notFound = @call SEL_O::MSG_GEN_FILE_SELECTOR_SET_SELECTION(
+							cwtState.CWTS_name);
+    CHECK(!notFound);
+    VAL(2, !notFound);
+    (void) (@call SEL_O::MSG_GEN_FILE_SELECTOR_GET_SELECTION(sel));
+    CHECK(!strcmp(sel, cwtState.CWTS_name));
+    VAL(3, !strcmp(sel, cwtState.CWTS_name));
+    if (!notFound)
+	@send OK_O::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+}
+
+/* the box has played it: the file box has it open, the Board has it, the
+ * box is down */
+static void PlayedState(void)
+{
+    CwordFileBoxInstance *f = FBI();
+
+    VAL(1, f->CFBI_puzzleIsOpen);
+    VAL(2, !strcmp(f->CFBI_sourceFile, cwtState.CWTS_name));
+    VAL(3, B()->CBI_engine == f->CFBI_engine && f->CFBI_engine);
+    VAL(4, UDOC() != 0);
+    VAL(5, ((word (*)(void)) XENTRY(23))());
+    VAL(6, (word) (uintptr_t) f->CFBI_filePath.GFP_disk);
+    strncpy(cwtState.CWTS_text, f->CFBI_filePath.GFP_path, sizeof(cwtState.CWTS_text) - 1);
+    VAL(0, f->CFBI_puzzleIsOpen && !strcmp(f->CFBI_sourceFile,
+					   cwtState.CWTS_name) &&
+	   B()->CBI_engine == f->CFBI_engine && f->CFBI_engine &&
+	   !UDOC());
+}
+
+/* the Board drawn into a bitmap (the whole of it, or inside the clip
+ * rectangle given) */
+static GStateHandle DrawBoard(const Rectangle *clip)
+{
+    CwordBoardInstance *b = B();
+    word w = b->VI_bounds.R_right - b->VI_bounds.R_left;
+    word hgt = b->VI_bounds.R_bottom - b->VI_bounds.R_top;
+    GStateHandle g = NewBitmap(w, hgt);
+
+    if (clip)
+	GrSetClipRect(g, PCT_REPLACE, clip->R_left, clip->R_top,
+		      clip->R_right, clip->R_bottom);
+    @call BOARD_O::MSG_VIS_DRAW(DF_EXPOSED, g);
+    return g;
+}
+
+/* what the cells look like, by what the engine says of each */
+/* the cell's bounds (the Board has them from the upper left) */
+static void CellRect(word col, word row, Rectangle *r)
+{
+    CwordBoardInstance *b = B();
+
+    r->R_left = col * b->CBI_cellWidth + b->CBI_upLeftCoord.P_x +
+		BOARD_BORDER_WIDTH;
+    r->R_top = row * b->CBI_cellHeight + b->CBI_upLeftCoord.P_y +
+	       BOARD_BORDER_WIDTH;
+    r->R_right = r->R_left + b->CBI_cellWidth - 1;
+    r->R_bottom = r->R_top + b->CBI_cellHeight - 1;
+}
+
+static void CheckCells(GStateHandle g, const Rectangle *only)
+{
+    word row, col, drawn = 0, holes = 0, lines = 0, bad = 0, white = 0;
+    word badLine = 0, badHole = 0, badSel = 0, badEmpty = 0;
+    CwordBoardInstance *b = B();
+    CellToken sel = b->CBI_cell;
+
+    for (row = 0; row < rows; row++)
+	for (col = 0; col < cols; col++) {
+	    CellToken c = X_MAP(engine, col, row);
+	    byte flags = X_FLAGS(engine, c);
+	    Rectangle r;
+
+	    CellRect(col, row, &r);
+	    if (only && (r.R_left < only->R_left || r.R_right > only->R_right ||
+			 r.R_top < only->R_top || r.R_bottom > only->R_bottom))
+		continue;
+	    if (flags & CF_NON_EXISTENT)
+		continue;
+	    drawn++;
+	    /* the line at the cell's right and bottom (in the last column and
+	     * row the border of the grid, not black with colors) */
+	    if (GrGetPoint(g, r.R_right, (r.R_top + r.R_bottom) / 2 + 3) ==
+		    (col == cols - 1 ? BORDERC : BLACK) &&
+		GrGetPoint(g, (r.R_left + r.R_right) / 2 + 3, r.R_bottom) ==
+		    (row == rows - 1 ? BORDERC : BLACK))
+		lines++;
+	    else
+		badLine++, bad++;
+	    if (flags & CF_HOLE) {
+		holes++;
+		if (GrGetPoint(g, (r.R_left + r.R_right) / 2,
+			       (r.R_top + r.R_bottom) / 2) == WHITE)
+		    badHole++, bad++;
+	    } else if (c == sel) {
+		/* the selected square is inverted: a white cell black (the
+		 * middle, off the word's frame and the number) */
+		if (GrGetPoint(g, (r.R_left + r.R_right) / 2,
+			       (r.R_top + r.R_bottom) / 2) != BLACK)
+		    badSel++, bad++;
+	    } else if (flags & CF_EMPTY) {
+		word dark = Dark(g, r.R_left + 4, r.R_top + 13, r.R_right - 4,
+				 r.R_bottom - 4);
+
+		/* nothing in a cell without a letter (its middle) */
+		if (dark)
+		    badEmpty++, bad++;
+		else
+		    white++;
+	    }
+	}
+    VAL(0, drawn);
+    VAL(1, holes);
+    VAL(2, lines);
+    VAL(3, bad);
+    VAL(4, white);
+    VAL(6, badLine);
+    VAL(7, badHole);
+    VAL(8, badSel);
+    VAL(9, badEmpty);
+}
+
+/* where the cell is in the grid */
+static void CellPos(CellToken c, word *col, word *row)
+{
+    word r, k;
+
+    *col = *row = 0xffff;
+    for (r = 0; r < rows; r++)
+	for (k = 0; k < cols; k++)
+	    if (X_MAP(engine, k, r) == c)
+		*col = k, *row = r;
+}
+
+/* an ordinary cell: it can be selected */
+static Boolean Plain(word col, word row)
+{
+    return col < cols && row < rows &&
+	   !(X_FLAGS(engine, X_MAP(engine, col, row)) &
+	     (CF_HOLE | CF_NON_EXISTENT));
+}
+
+/* the selection moves where the engine's grid says: next and previous
+ * cell, a hole, the edge; the clues of the cell; the clue's first cell */
+static void SelectionTest(void)
+{
+    word col, row, ac = 0xffff, ar, hc = 0xffff, hr, st;
+    CellToken c;
+
+    CHECK(@call BOARD_O::MSG_CWORD_BOARD_CHECK_PUZZLE_COMPLETION_STATUS() ==
+	  PCS_EMPTY);
+    for (row = 0; row < rows; row++)
+	for (col = 0; col + 1 < cols; col++) {
+	    if (ac == 0xffff && Plain(col, row) && Plain(col + 1, row))
+		ac = col, ar = row;
+	    if (hc == 0xffff && Plain(col, row) && col + 1 < cols &&
+		(X_FLAGS(engine, X_MAP(engine, col + 1, row)) & CF_HOLE))
+		hc = col, hr = row;
+	}
+    CHECK(ac != 0xffff);
+    if (ac == 0xffff)
+	return;
+    /* across: to the next cell and back */
+    c = X_MAP(engine, ac, ar);
+    @call BOARD_O::MSG_CWORD_BOARD_SET_SELECTED_CELL_TOKEN(c);
+    st = @call BOARD_O::MSG_CWORD_BOARD_INCREMENT_SELECTED_SQUARE(ACROSS);
+    CHECK(st == MS_MOVED);
+    CHECK(B()->CBI_cell == X_MAP(engine, ac + 1, ar));
+    CHECK(B()->CBI_acrossClue != INVALID_CLUE_TOKEN);
+    CHECK(B()->CBI_downClue != INVALID_CLUE_TOKEN);
+    st = @call BOARD_O::MSG_CWORD_BOARD_DECREMENT_SELECTED_SQUARE(ACROSS);
+    CHECK(st == MS_MOVED);
+    CHECK(B()->CBI_cell == c);
+    /* down, if there is a cell below */
+    if (Plain(ac, ar + 1)) {
+	st = @call BOARD_O::MSG_CWORD_BOARD_INCREMENT_SELECTED_SQUARE(DOWN);
+	CHECK(st == MS_MOVED);
+	CHECK(B()->CBI_cell == X_MAP(engine, ac, ar + 1));
+	(void) (@call BOARD_O::MSG_CWORD_BOARD_DECREMENT_SELECTED_SQUARE(DOWN));
+	CHECK(B()->CBI_cell == c);
+    }
+    /* a hole in the way: no move */
+    if (hc != 0xffff) {
+	c = X_MAP(engine, hc, hr);
+	@call BOARD_O::MSG_CWORD_BOARD_SET_SELECTED_CELL_TOKEN(c);
+	st = @call BOARD_O::MSG_CWORD_BOARD_INCREMENT_SELECTED_SQUARE(ACROSS);
+	CHECK(st == MS_HOLE);
+	CHECK(B()->CBI_cell == c);
+	VAL(3, 1);
+    }
+    /* the edge of the grid: no move */
+    for (col = cols - 1; col > 0 && !Plain(col, 0); col--)
+	;
+    if (col == cols - 1) {
+	c = X_MAP(engine, col, 0);
+	@call BOARD_O::MSG_CWORD_BOARD_SET_SELECTED_CELL_TOKEN(c);
+	st = @call BOARD_O::MSG_CWORD_BOARD_INCREMENT_SELECTED_SQUARE(ACROSS);
+	CHECK(st == MS_EDGE);
+	CHECK(B()->CBI_cell == c);
+	VAL(4, 1);
+    }
+    /* the word's start: the clue's first cell is selected, the direction too */
+    c = X_MAP(engine, ac, ar);
+    @call BOARD_O::MSG_CWORD_BOARD_SET_SELECTED_CELL_TOKEN(c);
+    (void) (@call BOARD_O::MSG_CWORD_BOARD_INCREMENT_SELECTED_SQUARE(ACROSS));
+    (void) (@call BOARD_O::MSG_CWORD_BOARD_DECREMENT_SELECTED_SQUARE(ACROSS));
+    {
+	word clue = B()->CBI_acrossClue;
+
+	@call BOARD_O::MSG_CWORD_BOARD_TRACK_CELL(clue, DOWN);
+	CHECK(B()->CBI_direction == DOWN);
+	CHECK(B()->CBI_downClue == clue);
+	@call BOARD_O::MSG_CWORD_BOARD_TRACK_CELL(clue, ACROSS);
+	CHECK(B()->CBI_direction == ACROSS);
+	CHECK(B()->CBI_acrossClue == clue);
+	CellPos(B()->CBI_cell, &col, &row);
+	CHECK(col == 0 || !Plain(col - 1, row));
+    }
+    @call BOARD_O::MSG_CWORD_BOARD_SET_DIRECTION(DOWN);
+    CHECK(@call BOARD_O::MSG_CWORD_BOARD_GET_DIRECTION() == DOWN);
+    @call BOARD_O::MSG_CWORD_BOARD_SET_DIRECTION(ACROSS);
+    CHECK(@call BOARD_O::MSG_CWORD_BOARD_GET_DIRECTION() == ACROSS);
+    VAL(0, 1);
+}
+
+/* a key to the Board (the press of the character) */
+static void Key(word character, word shiftState)
+{
+    @call BOARD_O::MSG_META_KBD_CHAR(character, (shiftState << 8) | CF_FIRST_PRESS, 0);
+}
+
+#define KEY_CHAR(c)	(c)
+#define KEY_VC(v)	(0xff00 | (v))
+
+/* typing: letters, the arrows, space, delete, backspace, "?" and "." */
+static void KeyboardTest(void)
+{
+    word col, row, ac = 0xffff, ar = 0, c2 = 0, r2 = 0;
+    CellToken a, b;
+
+    for (row = 0; row < rows && ac == 0xffff; row++)
+	for (col = 0; col + 1 < cols; col++)
+	    if (Plain(col, row) && Plain(col + 1, row) && Plain(col, row + 1)) {
+		ac = col, ar = row;
+		break;
+	    }
+    CHECK(ac != 0xffff);
+    if (ac == 0xffff)
+	return;
+    a = X_MAP(engine, ac, ar);
+    b = X_MAP(engine, ac + 1, ar);
+    @call BOARD_O::MSG_CWORD_BOARD_SET_SELECTED_CELL_TOKEN(a);
+    @call BOARD_O::MSG_CWORD_BOARD_SET_DIRECTION(ACROSS);
+    @call BOARD_O::MSG_CWORD_BOARD_SET_SELECTED_CELL_TOKEN(a);
+    /* a letter is written in upper case, the selection goes on */
+    Key(KEY_CHAR('q'), 0);
+    CHECK(X_USER(engine, a) == 'Q');
+    CHECK(B()->CBI_cell == b);
+    CHECK(B()->CBI_system == SYS_KEYBOARD);
+    /* a digit is no letter of the puzzle */
+    Key(KEY_CHAR('5'), 0);
+    CHECK(B()->CBI_cell == b);
+    CHECK(X_USER(engine, b) != '5');
+    /* the arrows move the square, down a cell of the other word */
+    Key(KEY_VC(VC_LEFT), 0);
+    CHECK(B()->CBI_cell == a);
+    Key(KEY_VC(VC_RIGHT), 0);
+    CHECK(B()->CBI_cell == b);
+    Key(KEY_VC(VC_DOWN), 0);
+    CHECK(B()->CBI_direction == ACROSS);
+    if (Plain(ac + 1, ar + 1))
+	CHECK(B()->CBI_cell == X_MAP(engine, ac + 1, ar + 1));
+    Key(KEY_VC(VC_UP), 0);
+    CHECK(B()->CBI_cell == b);
+    /* the space and delete clear the cell, backspace goes back and clears */
+    Key(KEY_VC(VC_LEFT), 0);
+    CHECK(B()->CBI_cell == a);
+    Key(KEY_VC(VC_DEL), 0);
+    CHECK(X_USER(engine, a) == 0 || (X_FLAGS(engine, a) & CF_EMPTY));
+    CHECK(B()->CBI_cell == a);
+    Key(KEY_CHAR('x'), 0);
+    Key(KEY_CHAR('y'), 0);
+    CHECK(X_USER(engine, b) == 'Y');
+    Key(KEY_VC(VC_BACKSPACE), 0);
+    CHECK(X_FLAGS(engine, b) & CF_EMPTY || B()->CBI_cell != b);
+    Key(KEY_CHAR(C_SPACE), 0);
+    /* ("?" and "." are physical keys: the keyboard driver's, not in this test) */
+    /* Shift with an arrow and the "." turn the word */
+    Key(KEY_VC(VC_DOWN), SS_LSHIFT);
+    CHECK(B()->CBI_direction == DOWN);
+    @call BOARD_O::MSG_CWORD_BOARD_SET_DIRECTION(ACROSS);
+    CHECK(B()->CBI_direction == ACROSS);
+    (void) c2; (void) r2;
+    VAL(0, 1);
+}
+
+/* the whole puzzle typed from its solution: it is right, then one wrong */
+static CellToken savedCell[4];
+static word savedDir[4];
+
+static void TypeSolution(void)
+{
+    word col, row, typed = 0;
+    CellToken first = 0xffff, typedCell;
+
+    for (row = 0; row < rows; row++)
+	for (col = 0; col < cols; col++)
+	    if (Plain(col, row)) {
+		CellToken c = X_MAP(engine, col, row);
+		byte l = X_SOLN(engine, c);
+
+		@call BOARD_O::MSG_CWORD_BOARD_SET_SELECTED_CELL_TOKEN(c);
+		if (first == 0xffff)
+		    first = c;
+		if (X_FLAGS(engine, c) & CF_EMPTY) {
+		    if ((l >= 'A' && l <= 'Z') || (l >= 'a' && l <= 'z'))
+			Key(l, 0);
+		    else
+			X_SETUSER(engine, c, l);
+		    typed++;
+		}
+	    }
+    {
+	word bad = 0, ex = 0;
+
+	for (row = 0; row < rows; row++)
+	    for (col = 0; col < cols; col++)
+		if (Plain(col, row)) {
+		    CellToken c = X_MAP(engine, col, row);
+
+		    if (X_USER(engine, c) != X_SOLN(engine, c)) {
+			bad++;
+			ex = (X_USER(engine, c) << 8) | X_SOLN(engine, c);
+		    }
+		}
+	VAL(3, bad);
+	VAL(4, ex);
+    }
+    VAL(0, typed);
+    typedCell = B()->CBI_cell;
+    VAL(1, @call BOARD_O::MSG_CWORD_BOARD_CHECK_PUZZLE_COMPLETION_STATUS());
+    CHECK(cwtState.CWTS_vals[1] == PCS_CORRECT);
+    /* a wrong letter */
+    @call BOARD_O::MSG_CWORD_BOARD_SET_SELECTED_CELL_TOKEN(first);
+    X_SETUSER(engine, first, X_SOLN(engine, first) == 'Z' ? 'Y' : 'Z');
+    VAL(2, @call BOARD_O::MSG_CWORD_BOARD_CHECK_PUZZLE_COMPLETION_STATUS());
+    CHECK(cwtState.CWTS_vals[2] == PCS_FILLED);
+    /* the right letter back, the selection where it is: what is saved */
+    X_SETUSER(engine, first, X_SOLN(engine, first));
+    @call BOARD_O::MSG_CWORD_BOARD_SET_SELECTED_CELL_TOKEN(typedCell);
+    savedCell[cwtState.CWTS_index & 3] = B()->CBI_cell;
+    savedDir[cwtState.CWTS_index & 3] = B()->CBI_direction;
+}
+
+/* the lines of the ClueLists: one for every clue and the lines it needs
+ * more, the clues in the engine's order, the selection on the clue of the
+ * cell; the texts of the lines put together are the clue's */
+static void ClueListTest(void)
+{
+    optr lists[2];
+    word d, nonSplit = 0, split = 0, clues = 0;
+    GStateHandle gs;
+
+    lists[0] = ACROSS_LIST;
+    lists[1] = DOWN_LIST;
+    gs = @call BOARD_O::MSG_VIS_VUP_CREATE_GSTATE();
+    for (d = 0; d < 2; d++) {
+	CwordClueListInstance *c = ObjDerefGen(lists[d]);
+	optr map = ConstructOptr(OptrToHandle(lists[d]), c->CCLI_map);
+	word n, numItems, i, tokens = 0, sel, expect, width;
+	ClueToken t, last = 0xfffe, clue;
+
+	CHECK(c->CCLI_map != 0);
+	CHECK(c->CCLI_direction == (d ? DOWN : ACROSS));
+	width = c->CCLI_lineWidth;
+	CHECK(width > 0);
+	if (!c->CCLI_map)
+	    continue;
+	n = ChunkArrayGetCount(map);
+	numItems = @call lists[d]::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS();
+	CHECK(n == numItems);
+	/* (the lists settled: a call after the sends) */
+	for (i = 0; i < n; i++) {
+	    t = *(word *) ChunkArrayElementToPtr(map, i, NULL);
+	    if (t != last)
+		tokens++;
+	    last = t;
+	}
+	CHECK(tokens > 0 && tokens <= n);
+	clue = d ? B()->CBI_downClue : B()->CBI_acrossClue;
+	for (expect = 0; expect < n && *(word *) ChunkArrayElementToPtr(map, expect, NULL) != clue; expect++)
+	    ;
+	sel = @call lists[d]::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+	if (d == 0 && B()->CBI_direction == ACROSS)
+	    CHECK(sel == expect);
+	else if (d == 1 && B()->CBI_direction == ACROSS)
+	    CHECK(sel == GIGS_NONE);
+	if (d == 0) {
+	    /* the first clues' lines: the text made of the lines is the clue's */
+	    ClueToken ct;
+	    word shown = 0;
+
+	    for (ct = X_FIRSTCLUE(engine); ct != ENGINE_LAST_CLUE && shown < 40;
+		 ct = X_NEXTCLUE(engine, ct), shown++) {
+		byte orig[ENGINE_MAX_LENGTH_FOR_CLUE_TEXT + 1];
+		char got[400], want[ENGINE_MAX_LENGTH_FOR_CLUE_TEXT + 1];
+		word size, lines = 0, k, w = 0, g = 0;
+
+		for (i = 0; i < n; i++)
+		    if (*(word *) ChunkArrayElementToPtr(map, i, NULL) == ct)
+			lines++;
+		clues++;
+		size = X_CLUETEXT(engine, ACROSS, ct, orig);
+		orig[size] = 0;
+		for (k = 0; k < size; k++)
+		    if (orig[k] != ' ' && orig[k] != '~')
+			want[w++] = orig[k];
+		want[w] = 0;
+		for (k = 1; k <= lines; k++) {
+		    ClueListGetSplitParams p;
+		    byte buf[ENGINE_MAX_LENGTH_FOR_CLUE_TEXT + 1];
+		    const char *s;
+
+		    memcpy(buf, orig, size + 1);
+		    p.CLGSP_gState = gs;
+		    p.CLGSP_splitNumber = lines > 1 ? (k | LII_SPLIT) : 1;
+		    p.CLGSP_strPtr = buf;
+		    p.CLGSP_strHandle = 0;
+		    p.CLGSP_status = CLSS_NO_SPLIT;
+		    @call lists[0]::MSG_CWORD_CLUE_LIST_GET_NTH_SPLIT(&p);
+		    if (p.CLGSP_status == CLSS_SPLIT) {
+			CHECK(p.CLGSP_strHandle != 0);
+			s = MemLock(p.CLGSP_strHandle);
+		    } else
+			s = (const char *) p.CLGSP_strPtr;
+		    for (; *s && g < sizeof(got) - 1; s++)
+			if (*s != ' ' && *s != '~')
+			    got[g++] = *s;
+		    if (p.CLGSP_status == CLSS_SPLIT)
+			MemFree(p.CLGSP_strHandle);
+		}
+		got[g] = 0;
+		if (lines > 1)
+		    split++;
+		else
+		    nonSplit++;
+		/* (a clue of the most lines is cut short: the text is a start) */
+		if (lines >= CLUE_DEF_NUM_WRAP_ROWS)
+		    CHECK(strncmp(got, want, strlen(got)) == 0 && strlen(got) > 0);
+		else
+		    CHECK(strcmp(got, want) == 0);
+	    }
+	}
+	VAL(5 + d, width);
+	if (d == 0)
+	    VAL(0, n);
+	else
+	    VAL(1, n);
+    }
+    GrDestroyState(gs);
+    VAL(2, clues);
+    VAL(3, split);
+    VAL(4, nonSplit);
+}
+
+/* the steps: 10-13 the four samples (cell sizes 23), whole and clipped;
+ * 20 a letter in a cell */
+@method CWTProcessClass, MSG_CWT_STEP
+{
+    GStateHandle g;
+    CwordBoardInstance *b;
+    Rectangle clip;
+
+    switch (step) {
+    case 1: {
+	/* the file */
+	VMFileHandle f = VMOpen("CWBITMAP.VM", 0, VMO_CREATE_TRUNCATE, 0);
+
+	vm = f;
+	VAL(0, f != 0);
+	/* (the process's open has done the Board's) */
+	cw = GeodeFind("cword   ", GEODE_NAME_SIZE, 0, 0);
+	break;
+    }
+    case 10: case 11: case 12: case 13:
+	AdoptPuzzle();
+	b = B();
+	VAL(0, rows);
+	VAL(1, cols);
+	VAL(2, b->CBI_cellWidth);
+	VAL(3, b->VI_bounds.R_right - b->VI_bounds.R_left);
+	VAL(5, b->VI_bounds.R_left);
+	VAL(6, b->VI_bounds.R_top);
+	VAL(7, b->CBI_drawOptions);
+	VAL(4, b->CBI_lowRightCoord.P_x);
+	break;
+    case 20:
+	/* the Board drawn whole */
+	g = DrawBoard(NULL);
+	CheckCells(g, NULL);
+	GrDestroyBitmap(g, BMD_KILL_DATA);
+	break;
+    case 21:
+	/* drawn inside a clip rectangle: what is out of it is not drawn */
+	clip.R_left = 50;
+	clip.R_top = 50;
+	clip.R_right = 120;
+	clip.R_bottom = 120;
+	g = DrawBoard(&clip);
+	CheckCells(g, &clip);
+	VAL(5, Dark(g, 2, 2, 25, 25) == 0);	/* the corner outside is empty */
+	GrDestroyBitmap(g, BMD_KILL_DATA);
+	break;
+    case 2:
+	/* the process's open is done (the Board's draw options are set) */
+	VAL(0, (B()->CBI_drawOptions & DO_SELECTED_SQUARE) != 0);
+	VAL(1, B()->CBI_drawOptions);
+	VAL(2, B()->CBI_system);
+	break;
+    case 3:
+	/* "Let's Play" of the quick tips: the last puzzle, there is none:
+	 * the puzzle box */
+	@send LETS_O::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 4:
+	BoxState();
+	break;
+    case 5:
+	PlayedState();
+	break;
+    case 40:
+	/* the "Puzzles ..." of the menu without its question */
+	@send BOX_O::MSG_CFB_PUZZLES_SAVE();
+	break;
+    case 50:
+	SelectAndPlay();
+	break;
+    case 34: {
+	/* the puzzle cleared (the engine's cells) */
+	typedef void (*ClearFn)(EngineToken);
+
+	((ClearFn) XENTRY(22))(engine);
+	break;
+    }
+    case 35: {
+	/* the puzzle again from the user document: every letter, and the
+	 * selection, as they were saved */
+	word col, row, bad = 0, plain = 0;
+
+	for (row = 0; row < rows; row++)
+	    for (col = 0; col < cols; col++)
+		if (Plain(col, row)) {
+		    CellToken c = X_MAP(engine, col, row);
+
+		    plain++;
+		    if (X_USER(engine, c) != X_SOLN(engine, c))
+			bad++;
+		}
+	VAL(0, plain);
+	VAL(1, bad);
+	VAL(2, B()->CBI_cell == savedCell[0] &&
+	       B()->CBI_direction == savedDir[0]);
+	VAL(3, B()->CBI_cell);
+	VAL(4, savedCell[0]);
+	CHECK(plain && !bad && cwtState.CWTS_vals[2]);
+	break;
+    }
+    case 70:
+	/* completed: the puzzle leaves the user document's puzzles for its
+	 * completed ones, the puzzle box comes up */
+	@send BOX_O::MSG_CFB_MARK_COMPLETED();
+	break;
+    case 71:
+	/* the puzzle box shows it among the completed puzzles, and not
+	 * among those in progress */
+    {
+	char sel[48];
+	Boolean nf;
+
+	@call SEL_O::MSG_CFFS_SET_MODE(CFFST_COMPLETED);
+	nf = @call SEL_O::MSG_GEN_FILE_SELECTOR_SET_SELECTION(cwtState.CWTS_name);
+	VAL(0, !nf);
+	(void) (@call SEL_O::MSG_GEN_FILE_SELECTOR_GET_SELECTION(sel));
+	VAL(1, !strcmp(sel, cwtState.CWTS_name));
+	@call SEL_O::MSG_CFFS_SET_MODE(CFFST_IN_PROGRESS);
+	nf = @call SEL_O::MSG_GEN_FILE_SELECTOR_SET_SELECTION(cwtState.CWTS_name);
+	(void) (@call SEL_O::MSG_GEN_FILE_SELECTOR_GET_SELECTION(sel));
+	VAL(2, nf || strcmp(sel, cwtState.CWTS_name));
+	@call SEL_O::MSG_CFFS_SET_MODE(CFFST_NEVER_STARTED);
+	nf = @call SEL_O::MSG_GEN_FILE_SELECTOR_SET_SELECTION(cwtState.CWTS_name);
+	(void) (@call SEL_O::MSG_GEN_FILE_SELECTOR_GET_SELECTION(sel));
+	VAL(3, nf || strcmp(sel, cwtState.CWTS_name));
+	CHECK(cwtState.CWTS_vals[0] && cwtState.CWTS_vals[1] &&
+	      cwtState.CWTS_vals[2] && cwtState.CWTS_vals[3]);
+	break;
+    }
+    case 80: {
+	/* Check Puzzle: one square wrong, the others empty -> it is marked,
+	 * and Clear Wrong Squares empties it */
+	word col, row, n = 0, wrongs = 0, marked = 0;
+	CellToken first = 0xffff, c;
+
+	@call BOARD_O::MSG_CWORD_BOARD_CLEAR_PUZZLE();
+	for (row = 0; row < rows && first == 0xffff; row++)
+	    for (col = 0; col < cols; col++)
+		if (Plain(col, row)) {
+		    first = X_MAP(engine, col, row);
+		    break;
+		}
+	X_SETUSER(engine, first, X_SOLN(engine, first) == 'Z' ? 'Y' : 'Z');
+	@call BOARD_O::MSG_CWORD_BOARD_VERIFY();
+	marked = (X_FLAGS(engine, first) & CF_WRONG) != 0;
+	for (row = 0; row < rows; row++)
+	    for (col = 0; col < cols; col++)
+		if (Plain(col, row)) {
+		    c = X_MAP(engine, col, row);
+		    n++;
+		    if (X_FLAGS(engine, c) & CF_WRONG)
+			wrongs++;
+		}
+	VAL(0, marked);
+	VAL(1, wrongs);
+	VAL(2, n);
+	@call BOARD_O::MSG_CWORD_BOARD_CLEAR_X_CELLS();
+	VAL(3, !(X_FLAGS(engine, first) & CF_WRONG) &&
+	       (X_FLAGS(engine, first) & CF_EMPTY));
+	VAL(4, first);
+	CHECK(marked && wrongs == 1 && cwtState.CWTS_vals[3]);
+	break;
+    }
+    case 81: {
+	/* Find Empty Square: the first one by the grid; Clear Puzzle:
+	 * everything empty */
+	word col, row, empty = 0, sel;
+	CellToken want = 0xffff, c;
+	Boolean written = FALSE;
+
+	for (row = 0; row < rows; row++)
+	    for (col = 0; col < cols; col++)
+		if (Plain(col, row)) {
+		    c = X_MAP(engine, col, row);
+		    /* the first square is written, the first empty one is the next */
+		    if (!written) {
+			X_SETUSER(engine, c, X_SOLN(engine, c));
+			written = TRUE;
+		    } else if (want == 0xffff && (X_FLAGS(engine, c) & CF_EMPTY)) {
+			want = c;
+		    }
+		}
+	@call BOARD_O::MSG_CWORD_BOARD_FIND_EMPTY_CELL();
+	sel = B()->CBI_cell;
+	VAL(0, want != 0xffff && sel == want);
+	VAL(1, sel);
+	VAL(2, want);
+	for (row = 0; row < rows; row++)
+	    for (col = 0; col < cols; col++)
+		if (Plain(col, row)) {
+		    c = X_MAP(engine, col, row);
+		    X_SETUSER(engine, c, X_SOLN(engine, c));
+		}
+	@call BOARD_O::MSG_CWORD_BOARD_CLEAR_PUZZLE();
+	for (row = 0; row < rows; row++)
+	    for (col = 0; col < cols; col++)
+		if (Plain(col, row) &&
+		    !(X_FLAGS(engine, X_MAP(engine, col, row)) & CF_EMPTY))
+		    empty++;
+	VAL(3, empty);
+	CHECK(cwtState.CWTS_vals[0] && !empty);
+	break;
+    }
+    case 82: {
+	/* Check Word: a wrong letter in the selected word is marked, the
+	 * others stay */
+	CellToken sel = B()->CBI_cell;
+	word col, row, wrongs = 0;
+
+	X_SETUSER(engine, sel, X_SOLN(engine, sel) == 'Z' ? 'Y' : 'Z');
+	@call BOARD_O::MSG_CWORD_BOARD_VERIFY_WORD();
+	for (row = 0; row < rows; row++)
+	    for (col = 0; col < cols; col++)
+		if (Plain(col, row) &&
+		    (X_FLAGS(engine, X_MAP(engine, col, row)) & CF_WRONG))
+		    wrongs++;
+	VAL(0, wrongs);
+	VAL(1, (X_FLAGS(engine, sel) & CF_WRONG) != 0);
+	CHECK(wrongs == 1 && cwtState.CWTS_vals[1]);
+	break;
+    }
+    case 83: {
+	/* the puzzle right: the end of the game plays (the word, the stars)
+	 * and the Congratulations box is up */
+	word col, row;
+
+	for (row = 0; row < rows; row++)
+	    for (col = 0; col < cols; col++)
+		if (Plain(col, row)) {
+		    CellToken c = X_MAP(engine, col, row);
+
+		    X_SETUSER(engine, c, X_SOLN(engine, c));
+		}
+	@call BOARD_O::MSG_CWORD_BOARD_VERIFY();
+	VAL(0, 1);
+	break;
+    }
+    case 84:
+	/* the Congratulations box goes (the player chose none of its
+	 * buttons) */
+	@send OBJ(CompletedInteraction)::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	break;
+    case 90: {
+	optr app = ConstructOptr(GeodeGetGeodeResourceHandle(cw,
+							     __goc_xrs_CwordApp),
+					 __goc_xch_CwordApp);
+
+	@send app::MSG_META_QUIT();
+	break;
+    }
+    case 33:
+	ClueListTest();
+	break;
+    case 30:
+	SelectionTest();
+	break;
+    case 31:
+	KeyboardTest();
+	break;
+    case 32:
+	TypeSolution();
+	break;
+    case 23:
+	/* one letter written: neither empty nor done */
+	VAL(0, @call BOARD_O::MSG_CWORD_BOARD_CHECK_PUZZLE_COMPLETION_STATUS());
+	CHECK(cwtState.CWTS_vals[0] == PCS_PARTIALLY_FILLED);
+	break;
+    case 22:
+	/* a letter in a cell (the solution's): the cell looks written */
+	{
+	    CellToken c = X_MAP(engine, 3, 4);
+	    byte flags = X_FLAGS(engine, c);
+	    Rectangle r;
+	    word before, after;
+
+	    CellRect(3, 4, &r);
+	    g = DrawBoard(NULL);
+	    before = Dark(g, r.R_left + 4, r.R_top + 4, r.R_right - 2,
+			  r.R_bottom - 2);
+	    GrDestroyBitmap(g, BMD_KILL_DATA);
+	    if (!(flags & (CF_HOLE | CF_NON_EXISTENT))) {
+		X_SETUSER(engine, c, X_SOLN(engine, c));
+		g = DrawBoard(NULL);
+		after = Dark(g, r.R_left + 4, r.R_top + 4, r.R_right - 2,
+			     r.R_bottom - 2);
+		GrDestroyBitmap(g, BMD_KILL_DATA);
+		VAL(0, before);
+		VAL(1, after);
+		VAL(2, 1);
+	    }
+	}
+	break;
+    }
+}
+
+void CWTStep(word step)
+{
+    @call ConstructOptr(cwtState.CWTS_process, 0)::MSG_CWT_STEP(step);
+}

@@ -215,3 +215,836 @@ FileLoadPuzzleSource(FileHandle file, PuzzleHeader *header, EngineToken *token)
     MemFree(buf);
     return err;
 }
+
+@ifdef CWORD_APP
+/***********************************************************************
+ * The application's part: the file box (CwordFileBoxClass) with the
+ * user document, the file of the solutions (a VM file in PRIVDATA).  Its
+ * map block (an LMem block of the DOS16 layout, see ABI.md) has two chunk
+ * arrays: the puzzles that were played (PuzzleData, the last one first,
+ * at most MAX_NUM_SAVED_PUZZLES) and the names of the completed ones.
+ * Each puzzle has a VM block of its own with the cells (letter and
+ * flags, two bytes each), then the direction, the number of the first
+ * cell of the selected word, the offset of the selected cell in it, and
+ * the numbers of the selected across and down clues.
+ ***********************************************************************/
+@include "cwordClasses.goh"
+@include "cwordObjs.goh"
+
+#define FB(o)	((CwordFileBoxInstance *) ObjDeref((o), 0))
+
+/* the map block locked, the arrays in it (the block moves when an
+ * array grows: dereferenced each time) */
+#define MAP_HDR(mh)	((VMUserBlockHeader *) MemDeref(mh))
+#define ORDERED(mh)	ConstructOptr((mh), MAP_HDR(mh)->VMUBH_orderedPuzzleChunkHandle)
+#define COMPLETED(mh)	ConstructOptr((mh), MAP_HDR(mh)->VMUBH_completedPuzzleChunkHandle)
+
+static MemHandle
+LockMap(VMFileHandle vm)
+{
+    MemHandle mh;
+
+    (void) VMLock(vm, VMGetMapBlock(vm), &mh);
+    return mh;
+}
+
+/***********************************************************************
+ *		FileInitializeMapBlock
+ ***********************************************************************/
+static Boolean
+FileInitializeMapBlock(VMFileHandle vm, VMBlockHandle block)
+{
+    MemHandle mh;
+    ChunkHandle ordered, completed;
+
+    (void) VMLock(vm, block, &mh);
+    ordered = ChunkArrayCreate(mh, sizeof(PuzzleData), 0, 0);
+    completed = ordered ? ChunkArrayCreate(mh, 0, 0, 0) : 0;
+    if (!ordered || !completed) {
+	VMUnlock(mh);
+	return CwordHandleError(CHUNK_ARRAY_ERR);
+    }
+    MAP_HDR(mh)->VMUBH_orderedPuzzleChunkHandle = ordered;
+    MAP_HDR(mh)->VMUBH_completedPuzzleChunkHandle = completed;
+    VMDirty(mh);
+    VMUnlock(mh);
+    return FALSE;
+}
+
+/* the user document made (the thread is in PRIVDATA) */
+static Boolean
+CreateUserDocument(const char *name, VMFileHandle *out)
+{
+    VMFileHandle vm;
+    VMBlockHandle block;
+    ProtocolNumber proto;
+
+    vm = VMOpen((char *) name, VMAF_FORCE_READ_WRITE, VMO_CREATE_ONLY, 0);
+    if (!vm || ThreadGetError() != VM_CREATE_OK)
+	return CwordHandleError(CREATE_VM_ERR);
+    block = VMAllocLMem(vm, LMEM_TYPE_GENERAL, sizeof(VMUserBlockHeader));
+    if (FileInitializeMapBlock(vm, block)) {
+	VMClose(vm, TRUE);
+	return TRUE;
+    }
+    VMSetMapBlock(vm, block);
+    proto.PN_major = USER_DOC_PROTOCOL_MAJOR;
+    proto.PN_minor = USER_DOC_PROTOCOL_MINOR;
+    (void) FileSetHandleExtAttributes(vm, FEA_PROTOCOL, &proto, sizeof(proto));
+    *out = vm;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		FileOpenUserDocument
+ ***********************************************************************
+ * SYNOPSIS:	The user document opened (made if it is not there).  A
+ *		document of an older protocol is deleted (after a warning)
+ *		and made again, one of a newer one ends the application.
+ * RETURN:	TRUE for an error (the box is up)
+ ***********************************************************************/
+Boolean
+FileOpenUserDocument(VMFileHandle *out)
+{
+    char name[48];
+    ProtocolNumber proto;
+    VMFileHandle vm;
+    Boolean err = FALSE, create = FALSE;
+
+    CwordStringOf(@UserDocName, name, sizeof(name));
+    FilePushDir();
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    for (;;) {
+	if (!create) {
+	    Boolean old = FALSE, newer = FALSE;
+
+	    vm = VMOpen(name, VMAF_FORCE_READ_WRITE, VMO_OPEN, 0);
+	    if (!vm) {
+		if (ThreadGetError() != VM_FILE_NOT_FOUND) {
+		    err = CwordHandleError(CREATE_VM_ERR);
+		    break;
+		}
+		create = TRUE;
+		continue;
+	    }
+	    if (FileGetHandleExtAttributes(vm, FEA_PROTOCOL, &proto,
+					   sizeof(proto)))
+		old = TRUE;
+	    else if (proto.PN_major > USER_DOC_PROTOCOL_MAJOR ||
+		     (proto.PN_major == USER_DOC_PROTOCOL_MAJOR &&
+		      proto.PN_minor > USER_DOC_PROTOCOL_MINOR))
+		newer = TRUE;
+	    else if (proto.PN_major < USER_DOC_PROTOCOL_MAJOR ||
+		     proto.PN_minor < USER_DOC_PROTOCOL_MINOR)
+		old = TRUE;
+	    if (newer) {
+		VMClose(vm, TRUE);
+		CwordPopUpDialogBox(WARN_N_CONT, @UpgradeErr);
+		CwordExit();
+		err = TRUE;
+		break;
+	    }
+	    if (old) {
+		VMClose(vm, TRUE);
+		(void) FileDelete(name);
+		CwordPopUpDialogBox(WARN_N_CONT, @DeleteUserProtocolErr);
+		create = TRUE;
+		continue;
+	    }
+	    *out = vm;
+	    break;
+	}
+	err = CreateUserDocument(name, out);
+	break;
+    }
+    FilePopDir();
+    return err;
+}
+
+/***********************************************************************
+ *		the arrays of the map block
+ ***********************************************************************/
+static word
+FindName(optr arr, const char *name, Boolean completed)
+{
+    word n = ChunkArrayGetCount(arr), i;
+
+    for (i = 0; i < n; i++) {
+	void *e = ChunkArrayElementToPtr(arr, i, NULL);
+	const char *s = completed ? (const char *) e
+				  : ((PuzzleData *) e)->PD_puzzleName;
+
+	if (!strcmp(s, name))
+	    return i;
+    }
+    return CA_NULL_ELEMENT;
+}
+
+Boolean
+FileFindPuzzleInMapBlockLow(VMFileHandle vm, const char *name)
+{
+    MemHandle mh = LockMap(vm);
+    word i = FindName(ORDERED(mh), name, FALSE);
+
+    VMUnlock(mh);
+    return i != CA_NULL_ELEMENT;
+}
+
+Boolean
+FileFindCompletedPuzzleInMapBlockLow(VMFileHandle vm, const char *name)
+{
+    MemHandle mh = LockMap(vm);
+    word i = FindName(COMPLETED(mh), name, TRUE);
+
+    VMUnlock(mh);
+    return i != CA_NULL_ELEMENT;
+}
+
+/* a puzzle's element and block gone from the ordered puzzles (the map
+ * block locked) */
+static void
+FileDeletePuzzleFromMainArray(VMFileHandle vm, MemHandle mh, word idx)
+{
+    optr arr = ORDERED(mh);
+    PuzzleData *p = (PuzzleData *) ChunkArrayElementToPtr(arr, idx, NULL);
+
+    VMFree(vm, p->PD_puzzleHandle);
+    ChunkArrayDelete(arr, p);
+    VMDirty(mh);
+    (void) VMUpdate(vm);
+}
+
+/* a new first element of the ordered puzzles */
+static PuzzleData *
+InsertFirst(optr arr)
+{
+    if (!ChunkArrayGetCount(arr))
+	return (PuzzleData *) ChunkArrayAppend(arr, sizeof(PuzzleData));
+    return (PuzzleData *) ChunkArrayInsertAt(arr,
+		ChunkArrayElementToPtr(arr, 0, NULL), sizeof(PuzzleData));
+}
+
+/***********************************************************************
+ *		FileWriteActualUserData
+ ***********************************************************************
+ * SYNOPSIS:	The puzzle's VM block written: the cells of the engine,
+ *		then the selected word (the Board's, or the first one of a
+ *		new puzzle) and the selected clues.
+ ***********************************************************************/
+static Boolean
+FileWriteActualUserData(VMFileHandle vm, VMBlockHandle block,
+			EngineToken engine, word usage)
+{
+    MemHandle mh;
+    byte *buf, rows, columns;
+    word at;
+
+    EngineGetPuzzleDimensions(engine, &rows, &columns);
+    buf = (byte *) VMLock(vm, block, &mh);
+    EngineWriteCellData(engine, buf);
+    at = 2 * (word) rows * columns;
+    if (usage == NEW_PUZZLE) {
+	CellToken first = EngineGetFirstExistentNonHoleCell(engine);
+	byte number = EngineGetCellNumber(engine, first);
+
+	buf[at++] = ACROSS;
+	buf[at++] = number;
+	buf[at++] = 0;
+	buf[at++] = number;
+	buf[at++] = number;
+    } else {
+	dword w = @call Board::MSG_CWORD_BOARD_GET_SELECTED_WORD();
+	CellToken cell = (CellToken) (w >> 16), first, last;
+	word dir = (word) w;
+	ClueToken across, down;
+
+	EngineGetFirstAndLastCellsInWord(engine, cell, dir, &first, &last);
+	buf[at++] = (byte) dir;
+	buf[at++] = EngineGetCellNumber(engine, first);
+	buf[at++] = (byte) EngineGetOffsetOfSelectedCellInSelectedWord(engine,
+							first, dir, cell);
+	across = @call Board::MSG_CWORD_BOARD_GET_SELECTED_ACROSS_CLUE_TOKEN();
+	buf[at++] = EngineMapClueTokenToClueNumber(engine, ACROSS, across);
+	down = @call Board::MSG_CWORD_BOARD_GET_SELECTED_DOWN_CLUE_TOKEN();
+	buf[at++] = EngineMapClueTokenToClueNumber(engine, DOWN, down);
+    }
+    VMDirty(mh);
+    if (VMUpdate(vm)) {
+	VMUnlock(mh);
+	return CwordHandleError(VM_ERR);
+    }
+    VMUnlock(mh);
+    return FALSE;
+}
+
+/* a puzzle's data new at the front of the ordered puzzles (the map block
+ * locked); the block, 0 for an error */
+static VMBlockHandle
+FileCreateNewPuzzleData(optr oself, VMFileHandle vm, MemHandle mh,
+			EngineToken engine)
+{
+    optr arr = ORDERED(mh);
+    PuzzleData *p;
+    VMBlockHandle block;
+    byte rows, columns;
+    word size;
+
+    /* (too many puzzles: the last one goes) */
+    if (ChunkArrayGetCount(arr) >= MAX_NUM_SAVED_PUZZLES)
+	FileDeletePuzzleFromMainArray(vm, mh, MAX_NUM_SAVED_PUZZLES - 1);
+    EngineGetPuzzleDimensions(engine, &rows, &columns);
+    size = 2 * (word) rows * columns + 8;
+    if (size < VM_BLOCK_SIZE)
+	size = VM_BLOCK_SIZE;
+    p = InsertFirst(arr);
+    if (!p) {
+	CwordHandleError(MEM_ERR);
+	return 0;
+    }
+    memcpy(&p->PD_filePath, &FB(oself)->CFBI_filePath, sizeof(GenFilePath));
+    memcpy(p->PD_puzzleName, FB(oself)->CFBI_sourceFile, sizeof(FileLongName));
+    block = VMAlloc(vm, size, 0);
+    /* (the array of the block may have moved: the element again) */
+    p = (PuzzleData *) ChunkArrayElementToPtr(ORDERED(mh), 0, NULL);
+    p->PD_puzzleHandle = block;
+    if (FileWriteActualUserData(vm, block, engine, NEW_PUZZLE))
+	return 0;
+    return block;
+}
+
+/* the puzzle (of the file box) found in the ordered puzzles and moved to
+ * the front, with the path it has now, or made; the block, 0 for an
+ * error */
+static VMBlockHandle
+FileGetUserDocPuzzleBlockHandle(optr oself, VMFileHandle vm,
+				EngineToken engine)
+{
+    MemHandle mh = LockMap(vm);
+    optr arr = ORDERED(mh);
+    word idx = FindName(arr, FB(oself)->CFBI_sourceFile, FALSE);
+    VMBlockHandle block;
+
+    if (idx != CA_NULL_ELEMENT) {
+	PuzzleData *p = (PuzzleData *) ChunkArrayElementToPtr(arr, idx, NULL);
+	PuzzleData copy;
+
+	copy = *p;
+	if (idx) {
+	    ChunkArrayDelete(arr, p);
+	    p = InsertFirst(arr);
+	    if (!p) {
+		VMUnlock(mh);
+		CwordHandleError(MEM_ERR);
+		return 0;
+	    }
+	    *p = copy;
+	}
+	/* (the path the file selector has now) */
+	memcpy(&p->PD_filePath, &FB(oself)->CFBI_filePath,
+	       sizeof(GenFilePath));
+	block = copy.PD_puzzleHandle;
+    } else {
+	block = FileCreateNewPuzzleData(oself, vm, mh, engine);
+	if (!block) {
+	    VMUnlock(mh);
+	    return 0;
+	}
+    }
+    VMDirty(mh);
+    if (VMUpdate(vm)) {
+	VMUnlock(mh);
+	CwordHandleError(VM_ERR);
+	return 0;
+    }
+    VMUnlock(mh);
+    return block;
+}
+
+/***********************************************************************
+ *		FileGiveDataToEngine
+ ***********************************************************************
+ * SYNOPSIS:	The user's cells given to the engine, the selected word and
+ *		clues of the document for the Board
+ ***********************************************************************/
+static void
+FileGiveDataToEngine(VMFileHandle vm, VMBlockHandle block, EngineToken engine,
+		     BoardInitializeData *bid)
+{
+    MemHandle mh;
+    const byte *buf = (const byte *) VMLock(vm, block, &mh);
+    byte rows, columns;
+    word at;
+    CellToken cell;
+
+    EngineGetPuzzleDimensions(engine, &rows, &columns);
+    EngineReadCellData(engine, buf);
+    at = 2 * (word) rows * columns;
+    bid->BID_direction = buf[at++];
+    cell = EngineMapCellNumberToCellToken(engine, buf[at++]);
+    bid->BID_cell = EngineGetCellTokenGivenOffsetAndDirection(engine, cell,
+					buf[at++], bid->BID_direction);
+    bid->BID_acrossClue = EngineMapClueNumberToClueToken(engine, ACROSS,
+							 buf[at++]);
+    bid->BID_downClue = EngineMapClueNumberToClueToken(engine, DOWN, buf[at]);
+    VMUnlock(mh);
+}
+
+/***********************************************************************
+ *		FileReadUserDocument
+ ***********************************************************************
+ * SYNOPSIS:	The puzzle's data of the user document (made if the puzzle
+ *		is new) given to the engine and the Board
+ * RETURN:	TRUE for an error (the box is up)
+ ***********************************************************************/
+static Boolean
+FileReadUserDocument(optr oself, EngineToken engine)
+{
+    BoardInitializeData bid;
+    VMFileHandle vm;
+    VMBlockHandle block;
+
+    memset(&bid, 0, sizeof(bid));
+    bid.BID_engine = engine;
+    if (FileOpenUserDocument(&vm))
+	return TRUE;
+    block = FileGetUserDocPuzzleBlockHandle(oself, vm, engine);
+    if (!block) {
+	(void) VMClose(vm, TRUE);
+	return TRUE;
+    }
+    FileGiveDataToEngine(vm, block, engine, &bid);
+    if (VMClose(vm, FALSE))
+	return CwordHandleError(VM_ERR);
+    if (@call Board::MSG_CWORD_BOARD_INITIALIZE_BOARD(&bid) == IRV_FAILURE)
+	return CwordHandleError(CWORD_INIT_FAILED_ERR);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		FileWriteUserDocument
+ ***********************************************************************
+ * SYNOPSIS:	The open puzzle saved: the first puzzle of the user
+ *		document is the one that is open
+ * RETURN:	TRUE for an error
+ ***********************************************************************/
+static Boolean
+FileWriteUserDocument(optr oself)
+{
+    VMFileHandle vm;
+    MemHandle mh;
+    EngineToken engine = FB(oself)->CFBI_engine;
+    VMBlockHandle block;
+    Boolean err;
+
+    if (FileOpenUserDocument(&vm))
+	return TRUE;
+    mh = LockMap(vm);
+    if (!ChunkArrayGetCount(ORDERED(mh))) {
+	block = FileCreateNewPuzzleData(oself, vm, mh, engine);
+	if (!block) {
+	    VMUnlock(mh);
+	    (void) VMClose(vm, TRUE);
+	    return TRUE;
+	}
+    }
+    block = ((PuzzleData *) ChunkArrayElementToPtr(ORDERED(mh), 0, NULL))
+							->PD_puzzleHandle;
+    VMUnlock(mh);
+    err = FileWriteActualUserData(vm, block, engine, USED_PUZZLE);
+    if (VMClose(vm, FALSE) && !err)
+	err = CwordHandleError(VM_ERR);
+    return err;
+}
+
+/* the name and the path of the first puzzle of the user document are
+ * the file box's; TRUE if there is none */
+static Boolean
+FileGetNameAndPathOfFirstPuzzle(optr oself, VMFileHandle vm)
+{
+    MemHandle mh = LockMap(vm);
+    optr arr = ORDERED(mh);
+    PuzzleData *p;
+
+    if (!ChunkArrayGetCount(arr)) {
+	VMUnlock(mh);
+	return TRUE;
+    }
+    p = (PuzzleData *) ChunkArrayElementToPtr(arr, 0, NULL);
+    memcpy(FB(oself)->CFBI_sourceFile, p->PD_puzzleName, sizeof(FileLongName));
+    memcpy(&FB(oself)->CFBI_filePath, &p->PD_filePath, sizeof(GenFilePath));
+    VMUnlock(mh);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		the puzzle file
+ ***********************************************************************/
+
+/* the five lines of the header as the texts of the intro */
+static void
+SetIntroTexts(const PuzzleHeader *h)
+{
+    if (h->PH_copyright[0])
+	@call CopyrightText::MSG_VIS_TEXT_REPLACE_ALL_PTR(h->PH_copyright, 0);
+    if (h->PH_title[0])
+	@call TitleText::MSG_VIS_TEXT_REPLACE_ALL_PTR(h->PH_title, 0);
+    if (h->PH_author[0])
+	@call AuthorText::MSG_VIS_TEXT_REPLACE_ALL_PTR(h->PH_author, 0);
+    if (h->PH_source[0])
+	@call SourceText::MSG_VIS_TEXT_REPLACE_ALL_PTR(h->PH_source, 0);
+    if (h->PH_rating[0])
+	@call RatingText::MSG_VIS_TEXT_REPLACE_ALL_PTR(h->PH_rating, 0);
+}
+
+/* the name of the puzzle is the title of the primary */
+static void
+FileSetPuzzleNameInPrimary(optr oself)
+{
+    (void) @call CwordPrimary::MSG_GEN_PRIMARY_REPLACE_LONG_TERM_MONIKER(VUM_NOW,
+		0, 0, 0, VMDT_TEXT, VMST_FPTR,
+		(VisMonikerSource) (uintptr_t) FB(oself)->CFBI_sourceFile);
+}
+
+/***********************************************************************
+ *		FileLoadPuzzle
+ ***********************************************************************
+ * SYNOPSIS:	The puzzle of the source file of the file box: opened,
+ *		its protocol checked, read, its user data read, given to the
+ *		Board.  The old engine goes.
+ * RETURN:	TRUE for an error (the box is up)
+ ***********************************************************************/
+static Boolean
+FileLoadPuzzle(optr oself)
+{
+    FileHandle fh;
+    ProtocolNumber proto;
+    PuzzleHeader header;
+    EngineToken engine, old;
+    CwordFileBoxInstance *p = FB(oself);
+
+    /* the source file */
+    FilePushDir();
+    if (!FileSetCurrentPath(p->CFBI_filePath.GFP_disk,
+			   p->CFBI_filePath.GFP_path)) {
+	FilePopDir();
+	return CwordHandleError(PATH_ERR);
+    }
+    fh = FileOpen(p->CFBI_sourceFile, FILE_DENY_W | FILE_ACCESS_R);
+    FilePopDir();
+    if (!fh)
+	return CwordHandleError(FILE_ERR);
+    p->CFBI_fileHandle = fh;
+    if (FileGetHandleExtAttributes(fh, FEA_PROTOCOL, &proto, sizeof(proto)) ||
+	proto.PN_major != SOURCE_PROTOCOL_MAJOR ||
+	proto.PN_minor != SOURCE_PROTOCOL_MINOR) {
+	FileClose(fh, FALSE);
+	return CwordHandleError(PROT_ERR);
+    }
+    if (FileLoadPuzzleSource(fh, &header, &engine)) {
+	FileClose(fh, FALSE);
+	return TRUE;
+    }
+    SetIntroTexts(&header);
+    if (FileReadUserDocument(oself, engine)) {
+	FileClose(fh, FALSE);
+	return TRUE;
+    }
+    p = FB(oself);
+    old = p->CFBI_engine;
+    p->CFBI_puzzleIsOpen = TRUE;
+    p->CFBI_engine = engine;
+    EngineCleanUp(old);
+    if (FileClose(fh, FALSE))
+	return CwordHandleError(FILE_ERR);
+    FileSetPuzzleNameInPrimary(oself);
+    return FALSE;
+}
+
+/* the name the selector has selected is the buffer's; TRUE for an error */
+static Boolean
+FileReadPuzzleSelectionToBuffer(char *buffer)
+{
+    dword s = @call CwordSelector::MSG_GEN_FILE_SELECTOR_GET_SELECTION(buffer);
+
+    if (GFS_GET_ENTRY_FLAGS(s) & GFSEF_NO_ENTRIES)
+	return CwordHandleError(FILE_ERR);
+    return FALSE;
+}
+
+/* the path of the selector is the file box's */
+static void
+FileGetSourceFilePathToInstanceData(optr oself)
+{
+    GenFilePath path;
+    DiskHandle disk;
+
+    memset(&path, 0, sizeof(path));
+    (void) @call CwordSelector::MSG_GEN_PATH_GET(path.GFP_path,
+						 sizeof(path.GFP_path));
+    disk = @call CwordSelector::MSG_GEN_PATH_GET_DISK_HANDLE();
+    path.GFP_disk = disk;
+    FB(oself)->CFBI_filePath = path;
+}
+
+/* the puzzle's name out of the completed puzzles (the user document) */
+static void
+CFBRemoveFromCompletedArray(optr oself)
+{
+    VMFileHandle vm;
+    MemHandle mh;
+    word idx;
+
+    if ((byte) (@call CwordSelector::MSG_CFFS_GET_MODE()) != CFFST_COMPLETED)
+	return;
+    if (FileOpenUserDocument(&vm))
+	return;
+    mh = LockMap(vm);
+    idx = FindName(COMPLETED(mh), FB(oself)->CFBI_sourceFile, TRUE);
+    if (idx != CA_NULL_ELEMENT) {
+	optr arr = COMPLETED(mh);
+
+	ChunkArrayDelete(arr, ChunkArrayElementToPtr(arr, idx, NULL));
+	VMDirty(mh);
+	(void) VMUpdate(vm);
+    }
+    VMUnlock(mh);
+    (void) VMClose(vm, FALSE);
+}
+
+/* the puzzle's data out of the ordered puzzles of the user document */
+static void
+CFBRemovePuzzleFromMainArray(optr oself)
+{
+    VMFileHandle vm;
+    MemHandle mh;
+    word idx;
+
+    if (FileOpenUserDocument(&vm))
+	return;
+    mh = LockMap(vm);
+    idx = FindName(ORDERED(mh), FB(oself)->CFBI_sourceFile, FALSE);
+    if (idx != CA_NULL_ELEMENT)
+	FileDeletePuzzleFromMainArray(vm, mh, idx);
+    VMUnlock(mh);
+    (void) VMClose(vm, FALSE);
+}
+
+/* the open puzzle taken from the user document and the Board */
+static void
+CFBDisposeOfPuzzle(optr oself)
+{
+    if (!FB(oself)->CFBI_puzzleIsOpen)
+	return;
+    FB(oself)->CFBI_puzzleIsOpen = FALSE;
+    CFBRemovePuzzleFromMainArray(oself);
+    @send Board::MSG_CWORD_BOARD_CLEAN_UP();
+}
+
+/* the name of the open puzzle is in the completed puzzles of the user
+ * document */
+static void
+FileAddCompletedPuzzle(optr oself)
+{
+    VMFileHandle vm;
+    MemHandle mh;
+    word size = strlen(FB(oself)->CFBI_sourceFile) + 1;
+    char *e;
+
+    if (FileOpenUserDocument(&vm))
+	return;
+    mh = LockMap(vm);
+    e = (char *) ChunkArrayAppend(COMPLETED(mh), size);
+    if (e) {
+	memcpy(e, FB(oself)->CFBI_sourceFile, size);
+	VMDirty(mh);
+    }
+    VMUnlock(mh);
+    (void) VMUpdate(vm);
+    (void) VMClose(vm, FALSE);
+}
+
+/***********************************************************************
+ *		the methods
+ ***********************************************************************/
+
+/* the selector starts in the folder of the puzzles (else in the documents) */
+@extern method CwordFileBoxClass, MSG_CFB_OPEN_APPLICATION
+{
+    char dir[48];
+
+    CwordStringOf(@CwordSourceDirectory, dir, sizeof(dir));
+    if (@call CwordSelector::MSG_GEN_PATH_SET(dir, SP_DOCUMENT)) {
+	CwordStringOf(@nullPath, dir, sizeof(dir));
+	(void) (@call CwordSelector::MSG_GEN_PATH_SET(dir, SP_DOCUMENT));
+    }
+}
+
+/* a file or a folder is selected: Ok is for a file, a double click opens */
+@extern method CwordFileBoxClass, MSG_CFB_FILE_SELECTED
+{
+    (void) entryNum;
+    if (entryFlags & (GFSET_SUBDIR << GFSEF_TYPE_OFFSET))
+	@send Ok::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    else if (entryFlags & GFSEF_OPEN)
+	@send Ok::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+    else
+	@send Ok::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/* Ok in the puzzle box: the selected puzzle replaces the open one (the
+ * open one saved first) */
+@extern method CwordFileBoxClass, MSG_CFB_OK
+{
+    FileLongName buffer;
+
+    @call oself::MSG_CFB_SAVE_BUTTON();
+    if (FileReadPuzzleSelectionToBuffer(buffer))
+	return;
+    if (FB(oself)->CFBI_puzzleIsOpen) {
+	if (!strcmp(buffer, FB(oself)->CFBI_sourceFile))
+	    return;
+	@call Board::MSG_CWORD_BOARD_CLEAN_UP();
+    }
+    memcpy(FB(oself)->CFBI_sourceFile, buffer, sizeof(FileLongName));
+    FileGetSourceFilePathToInstanceData(oself);
+    CFBRemoveFromCompletedArray(oself);
+    (void) FileLoadPuzzle(oself);
+}
+
+/* the open puzzle saved, the box "Saving..." up for a moment */
+@extern method CwordFileBoxClass, MSG_CFB_SAVE_BUTTON
+{
+    Boolean err;
+
+    if (!pself->CFBI_puzzleIsOpen)
+	return;
+    @call SavingInteraction::MSG_GEN_INTERACTION_INITIATE();
+    err = @call oself::MSG_CFB_SAVE();
+    if (!err)
+	TimerSleep(SAVING_PUZZLE_DELAY);
+    (void) (@call SavingInteraction::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS));
+}
+
+@extern method CwordFileBoxClass, MSG_CFB_SAVE
+{
+    if (!pself->CFBI_puzzleIsOpen)
+	return FALSE;
+    return FileWriteUserDocument(oself);
+}
+
+/* the puzzle box: a puzzle that may be completed asks first */
+@extern method CwordFileBoxClass, MSG_CFB_PUZZLES_CHECK_DONE
+{
+    word status = @call Board::MSG_CWORD_BOARD_CHECK_PUZZLE_COMPLETION_STATUS();
+
+    if (status == PCS_CORRECT || status == PCS_FILLED) {
+	@send MightBeCompletedInteraction::MSG_GEN_INTERACTION_INITIATE();
+	return;
+    }
+    if (status == PCS_EMPTY)
+	CFBDisposeOfPuzzle(oself);
+    @call oself::MSG_CFB_PUZZLES_SAVE();
+}
+
+@extern method CwordFileBoxClass, MSG_CFB_PUZZLES_SAVE
+{
+    @call oself::MSG_CFB_PUZZLES();
+}
+
+@extern method CwordFileBoxClass, MSG_CFB_PUZZLES
+{
+    @send CwordSelector::MSG_CFFS_SET_DEFAULT_MODE();
+    @send SelectorInteraction::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* the open puzzle's file deleted (a file that cannot be deleted is marked
+ * completed instead) */
+@extern method CwordFileBoxClass, MSG_CFB_DELETE
+{
+    if (pself->CFBI_puzzleIsOpen) {
+	Boolean failed = TRUE;
+
+	FilePushDir();
+	if (FileSetCurrentPath(pself->CFBI_filePath.GFP_disk,
+				pself->CFBI_filePath.GFP_path)) {
+	    FileAttrs attrs = FileGetAttributes(pself->CFBI_sourceFile);
+
+	    if (!FileSetAttributes(pself->CFBI_sourceFile,
+				   attrs & ~FA_RDONLY) &&
+		!FileDelete(pself->CFBI_sourceFile))
+		failed = FALSE;
+	}
+	FilePopDir();
+	if (failed) {
+	    @call oself::MSG_CFB_MARK_COMPLETED();
+	    return;
+	}
+	CFBDisposeOfPuzzle(oself);
+    }
+    @call oself::MSG_CFB_PUZZLES();
+}
+
+@extern method CwordFileBoxClass, MSG_CFB_MARK_COMPLETED
+{
+    if (pself->CFBI_puzzleIsOpen) {
+	FileAddCompletedPuzzle(oself);
+	CFBDisposeOfPuzzle(oself);
+    }
+    @call oself::MSG_CFB_PUZZLES();
+}
+
+/* the last puzzle played again (the first of the user document), else
+ * the puzzle box */
+@extern method CwordFileBoxClass, MSG_CFB_LOAD_LAST_PUZZLE_PLAYED
+{
+    VMFileHandle vm;
+
+    if (!FileOpenUserDocument(&vm)) {
+	if (FileGetNameAndPathOfFirstPuzzle(oself, vm)) {
+	    (void) VMClose(vm, FALSE);
+	    @call oself::MSG_CFB_PUZZLES();
+	} else if (VMClose(vm, FALSE))
+	    CwordHandleError(VM_ERR);
+	else
+	    (void) FileLoadPuzzle(oself);
+    }
+    @call LetsPlayButton::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    @call OKTipsButton::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* an error: the puzzle that was open is gone */
+@extern method CwordFileBoxClass, MSG_CFB_NOTIFY_ERROR
+{
+    if (!pself->CFBI_puzzleIsOpen)
+	return;
+    pself->CFBI_puzzleIsOpen = FALSE;
+    @call Board::MSG_CWORD_BOARD_CLEAN_UP();
+}
+
+@extern method CwordFileBoxClass, MSG_CFB_GET_SOURCE_FILE_PATH
+{
+    *path = pself->CFBI_filePath;
+}
+
+/* a puzzle given by the launch block (the path and the file): its path is
+ * the selector's, the puzzle is loaded.  (The 16-bit program also moved a
+ * file the browser had put into PRIVDATA\IMPDOC to the folder of the
+ * puzzles: that comes with the web browser's stage.) */
+@extern method CwordFileBoxClass, MSG_CFB_LOAD_PUZZLE_FROM_APP_LAUNCH_BLOCK
+{
+    AppLaunchBlock *alb = (AppLaunchBlock *) MemLock(block);
+
+    pself->CFBI_filePath.GFP_disk = (DiskHandle) alb->ALB_diskHandle;
+    memcpy(pself->CFBI_filePath.GFP_path, alb->ALB_path,
+	   sizeof(pself->CFBI_filePath.GFP_path));
+    memcpy(pself->CFBI_sourceFile, alb->ALB_dataFile, sizeof(FileLongName));
+    MemUnlock(block);
+    (void) FileLoadPuzzle(oself);
+}
+
+@extern method CwordFileBoxClass, MSG_CFB_LOAD_PUZZLE_FROM_LAUNCH_BLOCK_COPY
+{
+    @call oself::MSG_CFB_LOAD_PUZZLE_FROM_APP_LAUNCH_BLOCK(block);
+    MemFree(block);
+}
+@endif

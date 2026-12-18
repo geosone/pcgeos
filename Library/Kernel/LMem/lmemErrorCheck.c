@@ -350,6 +350,29 @@ void ECLMemValidateHandle(optr o)
 #endif
 }
 
+/* ECLMemExists (lmemCode.asm): the heap valid, the handle valid and the
+ * chunk there: a handle whose chunk pointer is 0 is ILLEGAL_HANDLE */
+void ECLMemExists(optr o)
+{
+#if ERROR_CHECK
+    MemHandle mh = OptrToHandle(o);
+    const byte *b;
+    word ch = OptrToChunk(o);
+
+    ECLMemValidateHeap(mh);
+    ECLMemValidateHandle(o);
+    if (!(SysGetECLevel(NULL) & ECF_NORMAL))
+	return;
+    b = LMemBlockOf(mh);
+    if (ch & 1 || ch < LMEM_HDR(b)->LMBH_offset ||
+	(dword) (ch - LMEM_HDR(b)->LMBH_offset) >= 2u * LMEM_HDR(b)->LMBH_nHandles ||
+	LMEM_WORD(b, ch) == 0)
+	KernelFatal(ILLEGAL_HANDLE);
+#else
+    (void) o;
+#endif
+}
+
 /* ECCheckLMemObject (CheckLMemObject of objectErrorCheck.asm): `obj' is
  * an object of a locked object block, not a process; with ECF_HIGH the
  * whole heap is validated too */

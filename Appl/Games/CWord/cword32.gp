@@ -1,83 +1,64 @@
 ##############################################################################
 #
-# cword32.gp -- Crossword (cword) in C (Port32/ABI.md 13dj): the parameters
-# for gpgeode; the 16-bit build keeps cword.gp.  Stage 1 is the engine
-# (puzzle model and source reader) as a library geode, called through its
-# entries by the test; the application (the Board, the file box, the
-# clue list, the victory) comes in the later stages and makes this an
-# appl geode with the process class.
+# cword32.gp -- Crossword (cword.app) in C (Port32/ABI.md 13dj): the
+# parameters for gpgeode; the 16-bit build keeps cword.gp.  The engine
+# as a library for its test is cwordeng32.gp.
 #
 ##############################################################################
-name cword.lib
-
-type library, single
+name cword.app
 
 longname "Crossword"
+
+type	appl, process, single
+
+class	CwordProcessClass
+
+appobj	CwordApp
+
 tokenchars "CWRD"
 tokenid 0
 
-library geos
-library ui
-library ansic
-library compress
+heapspace 68k
 
-nosort
+library	geos
+library	ui
+library	ansic
+library	compress
+library	wav
 
-export CwordHandleError
-export EngineIsValidSolutionChar
-export EngineIsEndOfLine
-export EngineMapAGCToCellToken
-export EngineGetCellAGC
-export EngineMapCellTokenToClueToken
-export EngineSetUserLetter
-export EngineGetUserLetter
-export EngineGetCellFlags
-export EngineGetSolutionLetter
-export EngineSetUserLetterHinted
-export EngineClrUserLetterVerified
-export EngineSetCellEmpty
-export EngineMapClueTokenToFirstCellToken
-export EngineGetPrevCellTokenInRow
-export EngineGetNextCellTokenInRow
-export EngineGetPrevCellTokenInColumn
-export EngineGetNextCellTokenInColumn
-export EngineGetOffsetOfSelectedCellInSelectedWord
-export EngineGetCellTokenGivenOffsetAndDirection
-export EngineGetCellNumber
-export EngineGetFirstAndLastCellsInWord
-export EngineMapClueToFirstEmptyCell
-export EngineCleanUp
-export EngineGetFirstClueTokenAcross
-export EngineGetFirstClueTokenDown
-export EngineGetNextClueTokenAcross
-export EngineGetNextClueTokenDown
-export EngineGetClueText
-export EngineGetPuzzleDimensions
-export EngineVerifyCell
-export EngineVerifyAllCells
-export EngineClearAllCells
-export EngineClearWrongCells
-export EngineCheckForAllCellsFilled
-export EngineCheckForAllCellsCorrect
-export EngineCheckForAllCellsEmpty
-export EngineFindFirstWrongCell
-export EngineFindFirstEmptyCell
-export EngineCreateEngineToken
-export EngineSetSolutionLetters
-export EngineNotificationCluesToFollow
-export EngineSetAcrossClues
-export EngineSetDownClues
-export EngineNotificationCluesDone
-export EngineWriteCellData
-export EngineReadCellData
-export EngineGetFirstExistentNonHoleCell
-export EngineMapCellNumberToCellToken
-export EngineMapClueNumberToClueToken
-export EngineMapClueTokenToClueNumber
-export StringAsciiConvertToInteger
-export cwordLastError
-export FileGetCompressedFileBytes
-export FileUncompressAndRead
-export FileParseHeader
-export FileReadSourceDocument
+resource CwordAppResource 		object
+resource CwordInterfaceResource		object
+resource CwordClueListResource		object
+resource CwordVisResource		object
+resource CwordFileResource		object
+resource CwordQuickTipsResource		object
+resource CwordStrings			lmem shared read-only
+
+resource AppSCMonikerResource 		lmem read-only shared
+
+export CwordClueListClass
+export CwordBoardClass
+export CwordFileBoxClass
+export CwordVisContentClass
+export CwordGenViewClass
+export CwordGenPenInputControlClass
+export CwordFilteredFileSelectorClass
+export CwordFileSelectorInteractionClass
+export CwordApplicationClass
+
+# what the test driver (cwordtest) uses of the engine
 export FileLoadPuzzleSource
+export EngineGetPuzzleDimensions
+export EngineGetCellFlags
+export EngineMapAGCToCellToken
+export EngineGetSolutionLetter
+export EngineSetUserLetter
+export EngineGetFirstExistentNonHoleCell
+export EngineGetUserLetter
+export EngineMapCellTokenToClueToken
+export EngineGetClueText
+export EngineGetFirstClueTokenAcross
+export EngineGetNextClueTokenAcross
+export cwordLastError
+export EngineClearAllCells
+export CwordGetLastError

@@ -51,11 +51,11 @@ are obsolete for Port32 by design (marked *obsolete*).
 | etherpkt | Driver/Socket/EtherPKT | 2160 | dos32 |
 | etherodi | Driver/Socket/EtherODI | 3266 | dos32 |
 | comm | Driver/Net/Comm | 4591 | dos32 |
-| idialc | Library/IDialC | 1443 | both |
+| idialc | Library/IDialC | 1443 | both (ported, 13dz) |
 | streamc | Library/StreamC | 4386 | both |
 | ssl | Library/SSL | 0 / 54299 C | both |
 | cookies | Library/Cookies | 1834 C | 13du, amd64 + djgpp |
-| mailhub, mailpop3, mailsmtp | Library/Mail/* | 0 / 9377 C | both |
+| mailhub, mailpop3, mailsmtp | Library/Mail/* | mailhub ported (13dz) / 9377 C | both |
 | inetmsg | Library/Breadbox/INetMsg | 3900 C | 13dq, amd64 + djgpp |
 | urldrv (wmg3ext, wmg3ftp, wmg3http) | Library/Breadbox/UrlDrv | ~7500 C | 13dr (ftp: amd64, djgpp download open), 13du (http without ssl: amd64 + djgpp) |
 | tlounge | Appl/EduApps/TLounge | 2900 C | 13dt, amd64 + djgpp |
@@ -600,4 +600,4 @@ on Unix; "@start x, data" makes a plain LMem resource even if the .gp says
   not found in the tree or git history (only Include/options.def/.uih);
   skipped.
 - PPP password dialog, IDialup, UserConfirmFieldChange, MessageComposerClass and ArabicSearchReplaceControl tests, snake, DirList (dirls11), FFind: done (ABI.md 13dy). PAD/ECI (Penelope only, libraries not in tree) and NViewLib (foam, viewer, rtflib missing) not portable.
-- Breadbox apps built with smoke tests (ABI.md 13dy addendum): snake, DirList (dirls11), FFind, GeoZip, HomeBase (hmbase), Home Inventory (hinv10), Startbar (sbarp). GeoCon3 passes everywhere (the arm failure was a test-side race, fixed in apptest.goc). Also built with smoke tests (13dy addendum 2): flllib, sitelist, ftpc, BbxChat, Webbox. NewsRead builds, no test (needs idialc, asm only, not ported). Blocked: GPCBnkr/Bnkr30 (bnkrdraw), Graphvwr (webplib), radio (radiolib), MacroR (asm only), VConvert (meta), bbxcd (cdaudio). Not started: BbxBrow (idialc, mailhub, ASMTOOLS asm).
+- Breadbox apps built with smoke tests (ABI.md 13dy addendum): snake, DirList (dirls11), FFind, GeoZip, HomeBase (hmbase), Home Inventory (hinv10), Startbar (sbarp). GeoCon3 passes everywhere (the arm failure was a test-side race, fixed in apptest.goc). Also built with smoke tests (13dy addendum 2): flllib, sitelist, ftpc, BbxChat, Webbox. idialc ported with `app.idialctest`; NewsRead, mailhub (`app.mhtest`) and BbxBrow/WebMagick have smoke tests (13dz). Blocked: GPCBnkr/Bnkr30 (bnkrdraw), Graphvwr (webplib), radio (radiolib), MacroR (asm only), VConvert (meta), bbxcd (cdaudio). Open: functional tests for NewsRead (NNTP) and BbxBrow (HTTP/FTP servers).

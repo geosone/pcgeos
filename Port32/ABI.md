@@ -14948,6 +14948,258 @@ with its number, that the number of clues equals the number of words
 (across and down), that all cells of a word carry the clue of its first
 cell, and that filling in the solution letters makes the board correct.
 
+### 13dj, stage 2b: the sizes of the board and its view (`cwordBoardBounds.goc`, `cwordGenView.goc`)
+
+The calculations of the Board and the view, called through the entries of
+`cword.geo` until their classes exist (the application is not an appl geode
+yet): `BoardCalculateDimensionsHypothetical` (document and grid size of a
+square puzzle, border 2*width-1), `BoardPointSizeForCellSize` (the text size
+of `MSG_CWORD_BOARD_SET_CELL_SIZE` with `GrUDivWWFixed`/`GrMulWWFixed`, the
+fraction cut off), `CwordCalcWholePuzzleViewSize` and
+`CwordCalcViewAndCellSize` (`SWP_YES`: whole puzzle at the integer cell
+size; `SWP_MAYBE`: that if it is at least 23, else the maximum width and 23).
+In the asm `SWP_MAYBE` was compared with `SST_LARGE` (both 0). The
+`ShowNumOptions` bits are `SHOW_NUMBER` 0x80 and `SHOW_TRIANGLE` 0x40.
+
+Test: `library.cword.engine` checks the sizes for the four samples (13, 11,
+21, 21 columns) at 300 and 600 points wide, and the point sizes.
+
+### 13dj, stage 2c: the application (`cword.geo`, `cwordeng.geo`)
+
+`cword.geo` is now the application (`cword32.gp`: `appl, process, single`,
+`CwordProcessClass`, `library geos, ui, ansic, compress`); the engine as a
+library for its test is `cwordeng.geo` (`cwordeng32.gp`, the same sources;
+`library.cword.engine` embeds `cwordeng`). `cwordClasses.goh` has the classes
+after `cword.uih` and the `.def` files (`CwordBoard`, `CwordClueList`,
+`CwordFileBox`, `CwordFileSelectorInteraction`, `CwordFilteredFileSelector`,
+`CwordGenView`, `CwordVisContent`, `CwordGenPenInputControl`,
+`CwordApplication`, `CwordProcess`); the instance data is in the order of
+`cword.uih` (uic names it by position). `cwordUIClasses.goh` is the uic
+prolog; `cword.ui` is compiled unchanged by `geos_uic` (constants as
+definitions in `CMakeLists.txt`: `BOARD_DEF_DOC_RIGHT/BOTTOM` 1252).
+`CInclude/Objects/genC.goh` got `SA_PORTRAIT` (0x0080, the bit the asm has;
+`cword.ui` uses it). The classes' methods come with their stages; the UI
+is the real one: `app.cword` (`test_apps.c`) starts it, the Primary is
+built and on the screen, MSG_META_QUIT ends it.
+
+### 13dj, stage 2d: the Board's drawing (`cwordBoard.goc`, `cwordBoardBounds.goc`, `cwordGenView.goc`)
+
+`CwordBoardClass`: `MSG_VIS_DRAW` (borders, grid lines, the cells of the
+clip rectangle only: the cell at the clip's corners and the loop of the asm;
+holes, slashes, numbers as font, as region digits for cells under 20 points
+or as the triangle, letters centered, hinted ones in blue and drawn twice),
+the highlights (the selected square inverted, the word's frame),
+`MSG_CWORD_BOARD_ERASE_HIGHLIGHTS`, `MSG_CWORD_BOARD_CLIP_DC` and
+`MSG_CWORD_BOARD_SET_CELL_SIZE`; `BoardInitBounds` sets the Board's and the
+content's size. `CwordGenViewClass`: `MSG_GEN_VIEW_CALC_WIN_SIZE` (square),
+zoom in/out/toggle, `MSG_CGV_SET_PUZZLE_DATA`. The goc files name their
+methods in `cwordManager.goc` (`@extern method ...;`: goc puts no entry in a
+class's table for a method outside the file with `@classdecl`). In the C
+port `GrGetMaskBounds` returns FALSE for an empty mask (the asm's carry), the
+asm's early exit left the saved state unrestored: the port restores it. The
+direction in `CBI_direction` is the engine's `ACROSS`/`DOWN` (18/20); the
+`.uih` default 0 is only the value before the Board is initialized.
+
+The Board's engine is poked by the driver `cwordtest` until
+`MSG_CWORD_BOARD_INITIALIZE_BOARD` comes with the clue list. The application
+exports what the driver needs of the engine (`FileLoadPuzzleSource`, ...).
+
+Test: `app.cword.board` (`test_cword.c`, driver `Geode/cwordtest.goc`): the
+four real sample puzzles are given to the Board, which draws them into a
+24 bit bitmap whole and inside a clip rectangle: the lines of every cell
+(the grid's border in the last row and column), holes not white, the
+selected square inverted, the middle of every empty cell white, a letter
+written makes the cell darker.
+
+### 13dj, stage 2e: the selection, the keyboard and the letters (`cwordBoard.goc`, `cwordBoardKbd.goc`)
+
+- Moves: `MSG_CWORD_BOARD_INCREMENT_/DECREMENT_SELECTED_SQUARE(direction = cx)`
+  return the MovedStatus in `dx` (`MS_MOVED 0`, `MS_HOLE 1`, `MS_EDGE 2`).
+  A cell inside the view is entered without scrolling (the new cell strictly
+  inside the visible rectangle of `CwordView`); else `BoardEnsureWordsVisible`
+  asks the view to make the across word's width and the down word's height of
+  the cell visible (`+3` points, no wider or higher than the view: the asm's
+  `-2` "hooey" is kept) and then the cell. Each new cell tells both ClueLists
+  its clue (`MSG_CWORD_CLUE_LIST_DISPLAY_ITEM(clue = cx, direction = dx)`:
+  `dx` 0 in pen mode highlights both).
+- The visible rectangle is the window's `GrGetWinBounds` of the view
+  (everything if the view has no window yet: then the unsigned compares of the
+  asm make every cell "not visible", as before).
+- `BoardMoveSelectedSquare/Word`, `BoardSkipOverHoles(next-cell function)`,
+  `BoardIncrement/DecrementSelectedWord`, `BoardEnsureWordsVisible` are the
+  asm's far procedures as C functions on the board's `optr`; the Increment and
+  Decrement of a word return the MovedStatus (the asm's `dx`).
+- Focus and target: gained/lost for `HS_HAS_FOCUS`/`HS_HAS_TARGET`; the focus
+  also tells the Text controls (`GWNT_TEXT_OBJECT_HAS_FOCUS` with
+  `TFF_EDITABLE_TEXT_OBJECT_HAS_FOCUS` on the application's
+  `GAGCNLT_NOTIFY_FOCUS_TEXT_OBJECT` list). The highlights are drawn or erased
+  with them. (The pen's gesture macro reset of the asm belongs to the HWR
+  stage; the spots are marked in the code.)
+- The engine's `EngineCheckForAll...` functions say TRUE for "no" (the asm's
+  carry): `MSG_CWORD_BOARD_CHECK_PUZZLE_COMPLETION_STATUS` reads them so.
+- Keyboard (`cwordBoardKbd.goc`): `MSG_META_KBD_CHAR` as the asm: Tab to the
+  across (shift: down) ClueList by a queued `MSG_META_GRAB_FOCUS_EXCL`; the
+  shortcut table is `FlowCheckKbdShortcut`'s: the arrows move (in the word's
+  direction by the move message, in the other by moving the word with the
+  cell, a hole is skipped by the engine's next-cell function), shift+arrow and
+  "." turn the word, delete/backspace/space clear (backspace first goes back
+  from an empty or hinted cell), "?" hints (`-` clears), a letter of
+  `KBDEnabledAlpha` (the chunk of the `.ui`, ranges of pairs) is written in
+  upper case and the selection goes on. A key without engine goes to the
+  superclass; the first key switches the Board to keyboard mode.
+- The mouse: select moves the word of the cell at the point in the Board's
+  direction, move-copy in the other direction; the selected cell again turns
+  the word.
+- `MSG_CWORD_BOARD_CHANGE_SHOW_NUMBER_OPTION` as the asm (the point size: the
+  scale of the cell size times the text size without the triangle).
+- `MSG_CWORD_BOARD_SET_UP_LEFT_COORD_X/Y` take `integer = dx`, `fraction = cx`.
+
+Test `app.cword.board` (driver steps 30 to 32 after the drawing): on each of
+the four samples the selection moves by the engine's grid (next, previous,
+down, hole -> `MS_HOLE`, edge -> `MS_EDGE`, a clue's first cell, the direction
+getters and setters), the board drawn after the moves is right again; typing:
+letters in upper case with the selection going on, a digit rejected, arrows,
+delete, space, backspace, shift+arrow; the whole puzzle typed from its
+solution is `PCS_CORRECT`, one wrong letter `PCS_FILLED`. The `?` and `.`
+shortcuts are physical keys that only the keyboard driver matches (not in the
+test).
+
+
+### 13dj, stage 2f: the ClueLists and the Board's puzzle (`cwordClueList.goc`, `cwordBoardClueList.goc`, `cwordBoardOpenClose.goc`, `cwordVictory.goc`, `cwordObscure.goc`)
+
+- `MSG_CWORD_BOARD_INITIALIZE_BOARD(BoardInitializeData *data = cx:dx) = ax`
+  (IRV_SUCCESS/IRV_FAILURE) and `MSG_CWORD_BOARD_CLEAN_UP` as the asm: the
+  Board takes engine, cell, direction and clues, sets the cell size (23) and
+  the point size, the bounds and the view's puzzle data (the rows, as the
+  asm's `cl`), makes the primary lay out again, scrolls the word into view,
+  then has both ClueLists build their lines (`MSG_CWORD_CLUE_LIST_INITIALIZE_OBJECT
+  (ClueListInitParams *params = cx:dx)`, called, on the UI thread) and enables
+  the feature buttons (Verify, Check, CheckWord, Clear, FindEmpty, Save).
+  Failure of a list cleans up and returns `IRV_FAILURE`. The Board's choice of
+  the cell size by the view's geometry (`CwordCalcViewAndCellSize`) follows
+  `INITIALIZE_BOARD`, so a test that needs a size calls `SET_CELL_SIZE`.
+- `MSG_CWORD_BOARD_OPEN_APPLICATION`: pen or keyboard (`SysGetPenMode`), the
+  draw options and highlights of the input, color by the display class of
+  the application's display scheme (>= `DC_COLOR_2`), the triangle instead of
+  the cell numbers (and the ShowNumberOption not usable) for a display with
+  an aspect ratio. `MSG_VIS_OPEN`/`MSG_VIS_CLOSE` grab/release focus and
+  target.
+- A ClueList's map is a chunk array in its own block (`CCLI_map`: one clue
+  token for every line of the list); a clue takes at most
+  `CLUE_DEF_NUM_WRAP_ROWS` (6) lines, longer text is cut. `lineWidth` is the
+  list's width less `CLUE_TEXT_DELTA`, kept once the map exists
+  (`MSG_VIS_RECALC_SIZE`). The lines are made with the Board's gstate
+  (`GrCharWidth` of the space is the hyphen's width; the later lines are
+  indented by `CLUE_TEXT_NUM_PAD_SPACES + 1` spaces).
+- Splitting (`SplitTextString`) is the asm's: the line ends before the last
+  space or tilde that fits, or at the last character that fits if there is
+  none (the asm scans backwards past the start of the line for it: the
+  port too, with the bound 0 of the buffer); the next line starts after the
+  spaces and tildes. A line that is the end of a hyphenated word gets a space
+  at its end; tildes are removed. Difference: a clue that begins with a
+  tilde is shown without it (the asm shows it).
+- The Board asks the lines by `MSG_CWORD_BOARD_UPDATE_CLUE_LIST(clue = cx,
+  posAndInfo = dx, direction = bp)` (the list sends it for every item it
+  needs: `dh` the ListItemInfo, `dl` the item number); the Board calls
+  `MSG_CWORD_CLUE_LIST_GET_NTH_SPLIT(ClueListGetSplitParams *params = cx:dx)`
+  of the list and sets the text with `MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT`
+  (a split line is in a block of its own: `CLGSP_strHandle`).
+- The user's choice in a list (`MSG_CWORD_CLUE_LIST_APPLY_MSG`) tracks the cell
+  of the clue (`MSG_CWORD_BOARD_TRACK_CELL`) and highlights it; the flags `dl`
+  take the place of the direction in `HighlightClue` as in the asm (a flag
+  that is not 0 or the direction deselects); nothing selected sets the
+  Board's direction. `DISPLAY_ITEM` brings the first and the last visible
+  line of the clue into view and selects its lines.
+- `CwordPopUpDialogBox(flags, optr text)` (cwordObscure) is `UserStandardDialogOptr`
+  with `ERR_N_RESTART`/`WARN_N_CONT`. `CwordEnableDisableClearXSquares`
+  (cwordVictory) enables `ClearXButton` if the puzzle has a wrong square.
+
+Test `app.cword.board` (driver step 33, per sample): the Board takes each of
+the four puzzles through `INITIALIZE_BOARD` (the driver stands in for the
+process's open: `OPEN_APPLICATION` once at the first step); the lists have a
+map and a line for every clue at least (the map is the list's item count),
+the map's tokens in the engine's order, the selection of the across list on
+the first line of the selected clue, none in the down list; the lines of the
+first 40 across clues put together (spaces and tildes removed) are the clue's
+text (a clue of 6 lines: a start of it); the line width is 220 points.
+
+### 13dj, stage 2g: the file box and the open (`cwordFile.goc`, `cwordFileSel.goc`, `cwordBoardOpenClose.goc`, `cwordObscure.goc`)
+
+- **Real path of a puzzle**: the process's `MSG_GEN_PROCESS_OPEN_APPLICATION`
+  (`cwordBoardOpenClose.goc`) starts the file box (`MSG_CFB_OPEN_APPLICATION`:
+  the selector in DOCUMENT\Crossword Puzzles, else DOCUMENT) and the Board;
+  restoring from state it loads the last puzzle, a launch block with a data
+  file loads that file, else the quick tips come up (INI `[cword]
+  noQuickTipsOnStartup`), "Let's Play" loads the last puzzle played, and with
+  none the puzzle box. `MSG_GEN_PROCESS_CLOSE_APPLICATION` keeps the tips'
+  setting and saves the open puzzle (`@call MSG_CFB_SAVE`, as a call: the
+  asm's queued send runs while the process goes). `MSG_GEN_PROCESS_INSTALL_TOKEN`
+  defines the `CW00` token (`TokenGetTokenInfo` is TRUE when found in C);
+  `MSG_META_IACP_NEW_CONNECTION` saves and loads the puzzle of a new launch
+  block. `PEN_POSSIBLE` is not set in the port: the pen's quick tips (and the
+  `SysGetPenMode` choice between them) come with the pen (HWR) stage.
+- **File box** (`cwordFile.goc`, `@ifdef CWORD_APP`): `MSG_CFB_OK` saves the
+  open puzzle, reads the selector's selection, ignores the puzzle that is
+  open already, cleans the Board up and loads the new one
+  (`FileLoadPuzzle`: path, `FileOpen` deny-write, FEA_PROTOCOL 1.0, the
+  library's `FileLoadPuzzleSource`, the header lines into the intro texts,
+  the user document, the Board's `INITIALIZE_BOARD`, the old engine freed).
+  Open and close of the puzzle box, save (the "Saving..." box and two
+  seconds), delete (a file that cannot be deleted is marked completed),
+  completed, check done (a puzzle that may be done asks first). Only the move
+  of a launch-block file from PRIVDATA\IMPDOC into the puzzle folder is not
+  ported (it belongs to the web browser's stage; the launch block's path and
+  file are loaded as they are).
+- **User document** (`Crossword Puzzle Solutions` in PRIVDATA, a VM file of
+  protocol 1.1; one made by an older version is deleted after a warning, a
+  newer one ends the application). Map block: an LMem block (DOS16 layout on
+  disk, see "LMem blocks" above) whose header has two chunk handles: the
+  ordered puzzles (`PuzzleData`: the VM block, `GenFilePath`, the long name;
+  the last played first, at most 20, the 21st goes) and the completed ones
+  (names with their null, variable size). A puzzle's block (at least 1400
+  bytes, the cells of 25x25 and the selection fit) holds the cells (letter and
+  flags, two bytes each, `EngineWriteCellData`), then direction, number of
+  the selected word's first cell, offset of the selected cell in the word and
+  the numbers of the selected across and down clue. Differences from the
+  16-bit file: `PuzzleData` holds a Port32 `DiskHandle` (32 bits; a standard
+  path, as the selector gives it, stays valid), so the map block's elements
+  are larger. The block's data (the cells, the selection) is the same bytes.
+  The box of the puzzles keeps the document open through its own
+  `VMOpen` while it is up; the file box opens it again (the same handle,
+  counted) and `VMClose` counts down.
+- **Selector** (`cwordFileSel.goc`): the three filters (in progress, new,
+  completed) answer TRUE for a file that is not listed (the asm's carry set),
+  folders are always listed; `MSG_CFFS_SET_MODE` selects the choice list's
+  item and rescans while the box is open; `RESCAN` counts the puzzles in
+  progress and switches once from "in progress" to "new" if there are none
+  (`MSG_CFFS_SET_DEFAULT_MODE` allows that).
+- **Errors** (`cwordObscure.goc`): the codes of `cwordInt.goh` map to the
+  strings of the .ui file; `CwordHandleError` puts the error box up and
+  starts the puzzle box, the file box lets go of the puzzle. The library
+  build (the engine as `cwordeng.geo`) only records `cwordLastError`.
+  `CwordGetLastError` is exported by the application for the test.
+- **Checks**: `app.cword.board` plays all four samples through the real
+  path: the box's mode is "new puzzles" because nothing is in progress, the
+  selector finds each puzzle by its long name (the header's), "Play Puzzle"
+  loads it; each puzzle is typed whole, the next play saves it; the last is
+  marked completed (the box lists it only under "completed"); the first is
+  played again from the user document: every letter and the selection are
+  back.
+
+## 13dj, stage 2h: the checks and the end of the game
+
+`cwordVictory.goc` (after cwordVictory.asm): MSG_CWORD_BOARD_VERIFY (Check
+Puzzle: wav sound, all right -> the fading word, the shooting stars, the
+Congratulations box; else the wrong squares are marked, "OK" flashes if none
+is wrong, a wrong square out of sight is brought into view),
+VERIFY_WORD, CLEAR_X_CELLS, CLEAR_PUZZLE, FIND_EMPTY_CELL.  The BSD random
+generator and its table are the asm's (same numbers for the same seed); the
+particles are a C array (at most 1024, malloc) instead of a chunk array;
+fade masks are the asm's, drawn inverted.  cword now has `library wav`.
+Not yet: the pen's gesture reset before each check (handwriting stage).
+Tests: app.cword.board steps 80-84 (check, clear wrong, find empty, clear,
+check word, the end of the game).
+
 ## 13dx. ConView, the book reader library (`Library/ConView`, `CInclude/conview.goh`)
 
 `conview.geo` after `Library/ConView` (the 16-bit `conview.gp` stays). The
@@ -15134,12 +15386,7 @@ test; amd64 and i686 run all 130 `app.*` tests green with it.
 - `MacroR`: asm only (MACROENG, MACRODEM), no C to build.
 - `VConvert`: needs the library `meta` (Library/Breadbox/Meta, not a geode).
 - `bbxcd`: needs `cdaudio` (not built; a mock CD device first).
-- `NewsRead` builds without warnings but has no test: it needs `idialc`
-  (Library/IDialC, 1235 lines of asm: IDialControlClass, IDialTriggerClass,
-  moniker kerning, flashing timer, PPP hang-up, IACP launch of IDialup), not
-  ported yet.  `BbxBrow` (27k lines, plus `ASMTOOLS` asm) needs `idialc` and
-  `mailhub` too and was not started.
-
+- `NewsRead` and `BbxBrow` have smoke tests now (13dz).
 
 ### 13dy addendum 2: flllib, sitelist, ftpc, BbxChat, Webbox, NewsRead
 
@@ -15161,9 +15408,93 @@ test; amd64 and i686 run all 130 `app.*` tests green with it.
 - `Webbox` (`bw97`, `app.webbox`): `\;`, `\|`, `\M`, `\-` in strings are the
   plain character, `tCommon.h` is `#include`d (it was `@include`d, which
   broke its line continuations), brace and signedness warnings.
-- `NewsRead` (Appl/Breadbox/NewsRead, builds, no test: see above).  Fixes:
+- `NewsRead` (Appl/Breadbox/NewsRead, smoke test since 13dz).  Fixes:
   `GrLoadGStringPtr` instead of the segment:offset `GST_PTR` call;
   `sizeof(sender_name)` of a `char *` parameter was the pointer size (the
   terminator was written at byte 3 or 7 instead of 31), now
   `sizeof(NewsSenderName)`; `threadCount` was used unset when an article but
   not the thread was discarded; pointers compared with `NullHandle`.
+
+## 13dz. idialc, the NewsRead and WebMagick (BbxBrow) smoke tests, mailhub
+
+**idialc (`Library/IDialC`, `idialc.geo`)** is `IDialControlClass` (a
+GenControl, GCN lists for PPP status) and `IDialTriggerClass` (a
+GenTrigger: CONNECT / DISCONNECT, a flashing moniker while the link goes
+down or up, PPP hang-up in a thread of its own, IACP launch of `IDialup`).
+The asm's `IDialControl.ui` is built with `uic -g` (`geos_uic`), the
+classes are in `idialcInt.goh`, the methods in `idialControl.goc`.
+
+- The monikers are gstrings drawn with `GSDrawTextOptr`, which goc cannot
+  write; under `GEOS_PORT32` the .ui has the text inline
+  (`GSDrawText x,y,<"CONNECT">`).  The Esp form of `GSSetTextAttr` has 19
+  arguments, `gstring.h`'s macro 15: `idialcUIClasses.goh` redefines it.
+- A moniker chunk holds the gstring from byte 6; the 16-bit `TextAttr`
+  after its opcode is not the C struct (not packed): unpacked by hand
+  (`UnpackTextAttr`).  `SetMonikerCharacterKerning` is called on
+  `MSG_META_ATTACH`.
+- A timer's `TIMER_EVENT_CONTINUAL` message is queued to the object's
+  thread: a test that waits inside the process thread's
+  `MSG_GEN_PROCESS_OPEN_APPLICATION` never sees it.  `idialctest` runs its
+  checks in a thread of its own and holds the quit
+  (`MSG_META_QUIT` re-posts itself until the checks are done).
+- The AUI removes the trigger feature at the advanced level: `test_apps.c`
+  has `APP_UILEVEL_INI` (`interfaceLevel = 0`, defined by the test entry's
+  `idialcui` key).
+- Test `app.idialctest`: offline at start; PPP_STATUS_OPEN gives the
+  DISCONNECT action, OPENING and other types are ignored; width between
+  20 and 400; the online action flashes (at least 3 moniker changes);
+  CLOSED gives CONNECT again and a stable moniker.  Not covered: the
+  kerning poke on attach, the hang-up thread against a real link.
+
+**Tools.** `gpgeode --follow-ifdef` (`FOLLOW_IFDEF` in `geos_geode` /
+`geos_bb_app`) evaluates `@ifdef`/`@ifndef`/`@else`/`@endif` and `@define`
+when it counts the `@start` resources (`GOC_DEFINES` are passed as `-D`);
+before, a resource in an inactive `@ifdef` (NewsRead's
+`COMPILE_OPTION_*`) was imported as `__goc_resource_X` and the geode did
+not load.  The host tools have to be rebuilt (`geos_host_tools`) on every
+configuration.  `ECLMemExists` (exported, no body before) is in
+`lmemErrorCheck.c`.  `geos_bb_app` takes `C <file.c>` for plain C sources
+(NewsRead's `BUCKETHA.c`).  `UserGetSystemShutdownStatus` (ui, asm only
+before) is in `userUtils.goc` and exported by `ui32.gp`.
+
+**NewsRead.**  `app.newsread` (smoke).  No protocol test: NewsRead talks
+NNTP from its own threads on UI actions (account dialog, group list); a
+test would have to drive that UI, the in-test NNTP server is not written.
+
+**mailhub (`Library/Mail/MailHub`, `mailhub.geo`).** The C of the hub (QP,
+Base64, UU, header parsing, address parsing, accounts, socket connect);
+`mailhub32.gp` exports the names as C names (the 16-bit gp has
+upper-case).  `PUSHDS`/`POPDS`/`SET_DS_LIB_DGROUP` of `mailhub.goh` and
+`bbxmlib.goh` are empty under `GEOS_PORT32`, the progress callback of
+`MailPutBase64Encoded` is called directly.  Test `app.mhtest`
+(QP and Base64 decode, `MailGetHdrValue` (field names in capitals, lines
+ended by CR), `MailMessageInit/Close`, the address parser).
+
+**WebMagick (`Appl/Breadbox/BbxBrow`, `app.bbxbrow`).** Smoke test: the
+application comes up with its window and quits.  Port changes:
+- `ASMTOOLS/asmtoolsManager.goc` is the C of the asm: `WakeUp`/`Block`
+  (the progressive loader's wait: `Block` returns when the load is done or
+  the bytes are there, else after one tick, the caller rechecks; the kernel
+  thread queues are asm), `SetVidBW`, `OpenConnection` (a thread asking the
+  TCP/IP domain to connect access point 1), the stack check is not needed.
+- `bbpcfm.h`: the driver entry calls (`ProcCallFixedOrMovable_pascal`
+  casts) call the entries directly under `GEOS_PORT32`.
+- A mouse event's `MouseReturnParams` is NULL (13x): the `MSG_META_PTR` /
+  `MSG_META_LARGE_PTR` / `START_SELECT` / `START_MOVE_COPY` handlers test
+  it (the busy-cursor override from the HTML pointer image needs the
+  returned image and does not work yet).
+- The fetch engine's kill loops spun on `isBusy` / `action`; the threads
+  take turns, so they sleep a tick (`FETCH_SPIN_WAIT`).
+- `NamePool`: `token + CA_NULL_ELEMENT` is an int in C (65553 for token 18):
+  wrapped to a word (`NP_ELEM`); a token that was found again (a MIME type
+  associated twice) read a wrong element and failed `EC_ERROR_IF`.
+  This is in Html4Par (`wwwtools/namepool.goc`), so it was a bug of that
+  library too.
+- Scalar vardata with braces (`ATTR_GEN_INTERACTION_GROUP_TYPE = {x}`)
+  warns in C: written `= (x)` (same goc output in 16-bit).
+- `StatText.goc` wrote through an unset pointer when the text id was bad
+  (the 16-bit build too): now the output buffer.
+- The test needs 13 embedded geodes (`test_apps.c` has `APP_E1`..`E13`).
+- Not done: functional tests against in-test HTTP/FTP servers (page load,
+  images, cookies, bookmarks).
+

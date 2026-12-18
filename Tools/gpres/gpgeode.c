@@ -802,6 +802,10 @@ main(int argc, char **argv)
 	    }
 	    continue;
 	}
+	if (strcmp(opt, "--follow-ifdef") == 0) {
+	    GpGocFollowIfdef();
+	    continue;
+	}
 	if (ac >= argc) {
 	    Usage();
 	}
@@ -856,6 +860,10 @@ main(int argc, char **argv)
 	GpStarts starts = {NULL, 0, 0};
 	int	 size = 0;
 
+	GpGocDefine("GEOS_PORT32");
+	for (i = 0; i < defines.count; i++) {
+	    GpGocDefine(defines.item[i]);
+	}
 	for (i = ac + 1; i < argc; i++) {
 	    GpGocStarts(argv[i], &starts);
 	}

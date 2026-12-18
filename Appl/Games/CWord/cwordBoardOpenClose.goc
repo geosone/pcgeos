@@ -1,0 +1,273 @@
+/***********************************************************************
+ * cwordBoardOpenClose.goc -- after cwordBoardOpenClose.asm (Port32/ABI.md
+ * 13dj): the Board gets a puzzle and lets go of it; the Board's open and
+ * the application's open for it.
+ ***********************************************************************/
+@include "cwordClasses.goh"
+@include "cwordObjs.goh"
+#include <system.h>
+
+#define BP(o)	((CwordBoardInstance *) ObjDerefVis(o))
+
+/* the buttons that work with a puzzle (_RESTRICTED_MENUS is false) */
+static void
+FeaturesUI(Boolean enable)
+{
+    if (enable) {
+	@send VerifyButton::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send CheckButton::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send CheckWordButton::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send ClearButton::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send FindEmptyButton::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send SaveButton::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@send VerifyButton::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@send CheckButton::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@send CheckWordButton::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@send ClearButton::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@send FindEmptyButton::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@send SaveButton::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+/***********************************************************************
+ *		the Board's open
+ ***********************************************************************/
+
+@extern method CwordBoardClass, MSG_VIS_OPEN
+{
+    MetaGrabFocusExclLow(oself);
+    MetaGrabTargetExclLow(oself);
+    @callsuper();
+}
+
+@extern method CwordBoardClass, MSG_VIS_CLOSE
+{
+    MetaReleaseFocusExclLow(oself);
+    MetaReleaseTargetExclLow(oself);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_CWORD_BOARD_OPEN_APPLICATION
+ ***********************************************************************
+ * The input of the system (the pen: the pen's highlights, else the
+ * keyboard's), the colors by the display, the triangle at the corner of a
+ * cell instead of its number for a display of an aspect ratio of its own.
+ ***********************************************************************/
+@extern method CwordBoardClass, MSG_CWORD_BOARD_OPEN_APPLICATION
+{
+    DisplayScheme scheme;
+
+    pself->CBI_drawOptions = BOARD_DEFAULT_DRAW_OPTIONS;
+    pself->CBI_drawOptions &= ~BOARD_INPUT_DRAW_OPTIONS;
+    if (SysGetPenMode() == TRUE) {
+	pself->CBI_system = SYS_PEN;
+	pself->CBI_drawOptions |= BOARD_PEN_DRAW_OPTIONS;
+	pself->CBI_highlightStatus = BOARD_PEN_HIGHLIGHT_STATUS;
+    } else {
+	pself->CBI_system = SYS_KEYBOARD;
+	pself->CBI_drawOptions |= BOARD_KEYBOARD_DRAW_OPTIONS;
+	pself->CBI_highlightStatus = BOARD_KEYBOARD_HIGHLIGHT_STATUS;
+    }
+    pself->CBI_drawOptions &= ~DO_COLOR;
+    @call (GeodeGetAppObject(0))::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&scheme);
+    pself = BP(oself);
+    if ((scheme.DS_displayType & DT_DISP_CLASS) >= DC_COLOR_2)
+	pself->CBI_drawOptions |= DO_COLOR;
+    if (scheme.DS_displayType & DT_DISP_ASPECT_RATIO) {
+	@send ShowNumberOption::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	BP(oself)->CBI_hideNumber = SHOW_TRIANGLE;
+    }
+}
+
+/***********************************************************************
+ *		MSG_CWORD_BOARD_INITIALIZE_BOARD / MSG_CWORD_BOARD_CLEAN_UP
+ ***********************************************************************
+ * The puzzle (the engine, the selected cell and word) is the Board's: the
+ * cell size, the bounds, the view and the primary follow, and the ClueLists
+ * get their lines.  IRV_FAILURE if a ClueList cannot.
+ ***********************************************************************/
+@extern method CwordBoardClass, MSG_CWORD_BOARD_INITIALIZE_BOARD
+{
+    ClueListInitParams p;
+    byte rows, columns;
+    GStateHandle gs;
+    word status;
+
+    if (pself->CBI_engine)
+	@call oself::MSG_CWORD_BOARD_CLEAN_UP();
+    pself = BP(oself);
+    pself->CBI_cellWidth = BOARD_DEFAULT_CELL_SIZE;
+    pself->CBI_cellHeight = BOARD_DEFAULT_CELL_SIZE;
+    pself->CBI_pointSize.WBF_int = (pself->CBI_hideNumber & SHOW_TRIANGLE)
+	? BOARD_DEFAULT_TEXT_SIZE_NO_NUMBER : BOARD_DEFAULT_TEXT_SIZE;
+    pself->CBI_pointSize.WBF_frac = 0;
+    pself->CBI_engine = data->BID_engine;
+    EngineGetPuzzleDimensions(data->BID_engine, &rows, &columns);
+    BoardSetViewPuzzleData(rows);
+    pself = BP(oself);
+    pself->CBI_upLeftCoord.P_x = BOARD_DEF_UL_COORD_X;
+    pself->CBI_upLeftCoord.P_y = BOARD_DEF_UL_COORD_Y;
+    pself->CBI_cell = data->BID_cell;
+    pself->CBI_direction = data->BID_direction;
+    pself->CBI_acrossClue = data->BID_acrossClue;
+    pself->CBI_downClue = data->BID_downClue;
+    pself->CBI_verifyMode = VM_OFF;
+    BoardInitBounds(oself);
+    BoardRedoPrimaryGeometry();
+    CwordEnableDisableClearXSquares(oself);
+    BoardEnsureWordsVisible(oself, data->BID_cell);
+    gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    pself = BP(oself);
+    p.CLIP_gState = gs;
+    p.CLIP_engine = pself->CBI_engine;
+    p.CLIP_acrossClue = pself->CBI_acrossClue;
+    p.CLIP_downClue = pself->CBI_downClue;
+    /* the pen: both lists show the clue; else the lists' direction's */
+    p.CLIP_listToHighlight = pself->CBI_system == SYS_PEN ? 0
+							  : pself->CBI_direction;
+    p.CLIP_direction = ACROSS;
+    status = @call AcrossClueList::MSG_CWORD_CLUE_LIST_INITIALIZE_OBJECT(&p);
+    if (status != IRV_FAILURE) {
+	p.CLIP_direction = DOWN;
+	status = @call DownClueList::MSG_CWORD_CLUE_LIST_INITIALIZE_OBJECT(&p);
+    }
+    GrDestroyState(gs);
+    if (status == IRV_FAILURE) {
+	@call oself::MSG_CWORD_BOARD_CLEAN_UP();
+	return IRV_FAILURE;
+    }
+    FeaturesUI(TRUE);
+    return status;
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_CLEAN_UP
+{
+    if (!pself->CBI_engine)
+	return;
+    pself->CBI_engine = 0;
+    CwordEnableDisableClearXSquares(oself);
+    @call oself::MSG_VIS_INVALIDATE();
+    @call AcrossClueList::MSG_CWORD_CLUE_LIST_CLEAN_UP();
+    @call DownClueList::MSG_CWORD_CLUE_LIST_CLEAN_UP();
+    BoardSetViewPuzzleData(0);
+    FeaturesUI(FALSE);
+}
+
+/***********************************************************************
+ *		the process: the application's open and close
+ ***********************************************************************/
+#include <initfile.h>
+#include <string.h>
+#include <token.h>
+
+/* the quick tips: the INI file says whether they are not wanted; the
+ * boolean of the box follows it.  TRUE: not wanted (the last puzzle is
+ * loaded then, else the tips come up) */
+static Boolean
+CwordCheckGetQuickTipsStartup(void)
+{
+    char category[16], key[32];
+    Boolean noTips;
+    word show = SHOW_ON_STARTUP;
+
+    CwordStringOf(@CWordCategory, category, sizeof(category));
+    CwordStringOf(@CWordStartupKey, key, sizeof(key));
+    if (!InitFileReadBoolean(category, key, &noTips) && noTips)
+	show = 0;
+    @call ShowOnStartupGroup::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(show, 0);
+    return show == 0;
+}
+
+/* the boolean of the box is the INI file's (inverted) */
+static void
+CwordCheckSetQuickTipsStartup(void)
+{
+    char category[16], key[32];
+    word shown = @call ShowOnStartupGroup::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+
+    CwordStringOf(@CWordCategory, category, sizeof(category));
+    CwordStringOf(@CWordStartupKey, key, sizeof(key));
+    InitFileWriteBoolean(category, key,
+			 (shown & SHOW_ON_STARTUP) ^ SHOW_ON_STARTUP);
+}
+
+/***********************************************************************
+ *		MSG_GEN_PROCESS_OPEN_APPLICATION
+ ***********************************************************************
+ * The file box and the Board start; the last puzzle (state), the puzzle
+ * the launch block names, else the quick tips (for the pen or the
+ * keyboard), then the last puzzle or the puzzle box.
+ ***********************************************************************/
+@extern method CwordProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    AppLaunchBlock *alb;
+    Boolean haveFile;
+
+    @callsuper();
+    @send SelectorBox::MSG_CFB_OPEN_APPLICATION();
+    @call Board::MSG_CWORD_BOARD_OPEN_APPLICATION();
+    if (attachFlags & AAF_RESTORING_FROM_STATE) {
+	@send SelectorBox::MSG_CFB_LOAD_LAST_PUZZLE_PLAYED();
+	return;
+    }
+    alb = (AppLaunchBlock *) MemLock(launchBlock);
+    haveFile = alb->ALB_dataFile[0] != 0;
+    MemUnlock(launchBlock);
+    if (haveFile) {
+	@call SelectorBox::MSG_CFB_LOAD_PUZZLE_FROM_APP_LAUNCH_BLOCK(launchBlock);
+	return;
+    }
+    /* (PEN_POSSIBLE comes with the pen: the tips of the keyboard or of the
+     * pen are the usable ones, by SysGetPenMode) */
+    if (CwordCheckGetQuickTipsStartup())
+	@send SelectorBox::MSG_CFB_LOAD_LAST_PUZZLE_PLAYED();
+    else
+	@send HelpInteraction::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* the quick tips' setting kept, the open puzzle saved */
+@extern method CwordProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    CwordCheckSetQuickTipsStartup();
+    (void) (@call SelectorBox::MSG_CFB_SAVE());
+    return 0;
+}
+
+/* the token of the data files */
+@extern method CwordProcessClass, MSG_GEN_PROCESS_INSTALL_TOKEN
+{
+    TokenFlags flags;
+
+    @callsuper();
+    if (!TokenGetTokenInfo(TOKEN_CHARS('C', 'W', (dword) '0', (dword) '0'),
+			   MANUFACTURER_ID_GEOWORKS, &flags))
+	(void) TokenDefineToken(TOKEN_CHARS('C', 'W', (dword) '0',
+					    (dword) '0'),
+				MANUFACTURER_ID_GEOWORKS,
+				@DatafileMonikerList, 0);
+}
+
+/* another puzzle opened by a launch block while the application runs */
+@extern method CwordApplicationClass, MSG_META_IACP_NEW_CONNECTION
+{
+    if (!justLaunched) {
+	AppLaunchBlock *alb = (AppLaunchBlock *) MemLock(appLaunchBlock);
+	Boolean haveFile = alb->ALB_dataFile[0] != 0;
+
+	if (haveFile) {
+	    MemHandle copy = MemAlloc(sizeof(AppLaunchBlock), HF_DYNAMIC, 0);
+
+	    @send SelectorInteraction::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	    (void) (@call SelectorBox::MSG_CFB_SAVE());
+	    if (copy) {
+		memcpy(MemLock(copy), alb, sizeof(AppLaunchBlock));
+		MemUnlock(copy);
+		@send SelectorBox::MSG_CFB_LOAD_PUZZLE_FROM_LAUNCH_BLOCK_COPY(copy);
+	    }
+	}
+	MemUnlock(appLaunchBlock);
+    }
+    @callsuper();
+}

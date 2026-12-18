@@ -680,7 +680,7 @@ foreach(s sample_c crossw_r housewor minced_w)
   geos_test_embed(${s} ${cwsamples}/${s}.000 ${s}_data)
 endforeach()
 geos_test_program(test_cword_engine
-                  EMBED cword ansic math ui compress sample_c crossw_r housewor minced_w)
+                  EMBED cwordeng ansic math ui compress sample_c crossw_r housewor minced_w)
 geos_add_test(library.cword.engine test_cword_engine)
 
 # the URL drivers of the Breadbox browser (Library/Breadbox/UrlDrv): the FTP

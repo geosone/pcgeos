@@ -341,6 +341,18 @@ if(TARGET geode_sokoban)
                           spool math ansic game wav sound stream sokoban sokotest compress berkeley)
   geos_add_test(app.sokoban test_sokoban DISPLAY)
 endif()
+# Crossword (Appl/Games/CWord) the same way, driven by cwordtest: the real
+# sample puzzles of the product given to the Board, which draws them into a
+# bitmap (whole and clipped) that is compared with what the engine says of
+# each cell, a letter written (Port32/ABI.md 13dj)
+if(TARGET geode_cword AND TARGET geode_cwordtest AND TARGET embed_sample_c)
+  geos_test_program(test_cword
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic wav sound stream cword cwordtest
+                          compress berkeley sample_c crossw_r housewor
+                          minced_w)
+  geos_add_test(app.cword.board test_cword DISPLAY)
+endif()
 # Pyramid (Appl/Games/Pyramid) the same way, driven by pyrtest: the deal,
 # the hand, pairs that sum to 13 and 14, the undo, the Options menu, a win
 if(TARGET geode_pyramid AND TARGET geode_cards AND TARGET embed_deck)
@@ -392,12 +404,12 @@ if(TARGET geode_apptest)
   set(_apps_bb
     gpcbase:gpcbase: bbgrmt:bbg10: frotz:frotz:)
   set(_apps
-    tictac:tictac: calc:calc: firstrun:firstrun::selfquit laserl:laserl::enter ffinder:FFinder: ctedit:ctedit:spell
+    tictac:tictac: cword:cword:ansic+compress+wav+sound+stream calc:calc: firstrun:firstrun::selfquit laserl:laserl::enter ffinder:FFinder: ctedit:ctedit:spell
     wavplay:wavplay:wav+sound+stream flash:flash: hangman:hangman:wmlib
     mflash:mflash:treplib numbers:numbers: pvault:pvault: thinker:thinker:
     ttkr:ttkr:basicdb wsm:wsm: wsplay:wsplay: xwplay:xwplay: xwm:xwm:
     oliner:oliner:basicdb+treplib+spell ttype:ttype:treplib
-    tgen:tgen:basicdb+treplib bkrt:bkrt:bckrst bounce:bounce: cwrite:cwrite:spline+bitmap+grobj+impex arabicwp:arabicwp:spline+bitmap+grobj+impex+arabtool iconed:iconed:spline+bitmap+grobj+impex+bmptools+rsftool+icmtool picalbum:picalbum:extgraph+streamc+photopc cgtest:cgtest:cgadget gadgtest:gadgtest:ansic+gadgets h4ptest:h4ptest:ansic+extgraph+text+html4par dose:dose:ansic+gadgets+math+text ipactest:ipactest:ansic+socket+netutils+tcpip+lnkdrv+resolver+accpnt+config:sockini  pppactest:pppactest:ansic+socket+netutils+tcpip+ppp+resolver+accpnt+config:pppini dirlapp:dirls11:ansic+text ffind:ffind:ansic+text arabsrtest:arabsr:ansic+text+arabtool geozip:geozip:ansic+minizip+zlib+dirlist+extui geocon3:geocon3:ansic+color newsread:newsread:socket+netutils+inetmsg+extui+parentc+idialc+spool+spell+config+accpnt webbox:bw97:spool+spell bbxchat:bbxchat:socket+netutils+accpnt+config+parentc ftpc:ftpc:config+extui+socket+netutils+ftplib+flllib+sitelist+parentc sbarp:sbar:ansic+text+sbarutil hmbase:hmbase:ansic+text+spool+math hinv10:hinv10:ansic+text+spool mctest:mctest:ansic+extui+inetmsg idialup:IDialup:ansic+socket+netutils+tcpip+ppp+resolver+accpnt+config:idialini sbutest:sbutest:sbarutil mktest:mktest:easyarr+plugcol+text+styles+ruler+color+ansic+math wwtest:wwtest:winword8+wfwlib+sstor+impex+ansic+math hstest:hstest:spline+bitmap+grobj+hotspot+ansic+math fontmgck:FontMgck:gsol taide:taide:basicdb+treplib+gridlib oliner_old:oliner:basicdb+extui)
+    tgen:tgen:basicdb+treplib bkrt:bkrt:bckrst bounce:bounce: cwrite:cwrite:spline+bitmap+grobj+impex arabicwp:arabicwp:spline+bitmap+grobj+impex+arabtool iconed:iconed:spline+bitmap+grobj+impex+bmptools+rsftool+icmtool picalbum:picalbum:extgraph+streamc+photopc cgtest:cgtest:cgadget gadgtest:gadgtest:ansic+gadgets h4ptest:h4ptest:ansic+extgraph+text+html4par dose:dose:ansic+gadgets+math+text ipactest:ipactest:ansic+socket+netutils+tcpip+lnkdrv+resolver+accpnt+config:sockini  pppactest:pppactest:ansic+socket+netutils+tcpip+ppp+resolver+accpnt+config:pppini dirlapp:dirls11:ansic+text ffind:ffind:ansic+text arabsrtest:arabsr:ansic+text+arabtool idialctest:idialct:ansic+socket+netutils+idialc:idialcui mhtest:mhtest:ansic+socket+netutils+mailhub geozip:geozip:ansic+minizip+zlib+dirlist+extui geocon3:geocon3:ansic+color bbxbrow:bbxbrow:socket+netutils+extgraph+html4par+ibms+cookies+config+parentc+idialc+sound+stream+wav+mailhub newsread:newsread:socket+netutils+inetmsg+extui+parentc+idialc+spool+spell+config webbox:bw97:spool+spell bbxchat:bbxchat:socket+netutils+accpnt+config+parentc ftpc:ftpc:config+extui+socket+netutils+ftplib+flllib+sitelist+parentc sbarp:sbar:ansic+text+sbarutil hmbase:hmbase:ansic+text+spool+math hinv10:hinv10:ansic+text+spool mctest:mctest:ansic+extui+inetmsg idialup:IDialup:ansic+socket+netutils+tcpip+ppp+resolver+accpnt+config:idialini sbutest:sbutest:sbarutil mktest:mktest:easyarr+plugcol+text+styles+ruler+color+ansic+math wwtest:wwtest:winword8+wfwlib+sstor+impex+ansic+math hstest:hstest:spline+bitmap+grobj+hotspot+ansic+math fontmgck:FontMgck:gsol taide:taide:basicdb+treplib+gridlib oliner_old:oliner:basicdb+extui)
   foreach(_a IN LISTS _apps _apps_inst _apps_bb)
     string(REPLACE ":" ";" _p "${_a}")
     list(GET _p 0 _t)

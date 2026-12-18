@@ -1,6 +1,6 @@
 /*
  * test_cword_engine.c -- the Crossword engine (Appl/Games/CWord,
- * cword.geo as a library of its entries, the order of cword32.gp): a
+ * cwordeng.geo as a library of its entries, the order of cwordeng32.gp): a
  * puzzle read from a source document the test builds (a solution of 5
  * columns and 4 rows with holes, the across and down clues), as
  * FileReadSourceDocument does it: the numbers of the cells, the clues
@@ -19,10 +19,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-extern const unsigned char cword_geode[], ansic_geode[], math_geode[],
+extern const unsigned char cwordeng_geode[], ansic_geode[], math_geode[],
     ui_geode[], compress_geode[], sample_c_data[], crossw_r_data[],
     housewor_data[], minced_w_data[];
-extern const unsigned long cword_geode_size, ansic_geode_size, math_geode_size,
+extern const unsigned long cwordeng_geode_size, ansic_geode_size, math_geode_size,
     ui_geode_size, compress_geode_size, sample_c_data_size, crossw_r_data_size,
     housewor_data_size, minced_w_data_size;
 
@@ -59,7 +59,7 @@ typedef unsigned short word;
 typedef short Boolean;
 typedef unsigned long Token;		/* MemHandle */
 
-/* the entries, in the order of cword32.gp */
+/* the entries, in the order of cwordeng32.gp */
 enum {
     E_HANDLE_ERROR, E_IS_VALID, E_IS_EOL, E_MAP_AGC, E_GET_AGC, E_CELL_CLUES,
     E_SET_USER, E_GET_USER, E_GET_FLAGS, E_GET_SOLN, E_HINTED, E_CLR_VERIFIED,
@@ -71,7 +71,8 @@ enum {
     E_FIND_WRONG, E_FIND_EMPTY, E_CREATE, E_SET_SOLN, E_CLUES_TO_FOLLOW,
     E_SET_ACROSS, E_SET_DOWN, E_CLUES_DONE, E_WRITE, E_READ, E_FIRST_EXIST,
     E_NUMBER_CELL, E_CLUE_NUMBER_TOKEN, E_CLUE_TOKEN_NUMBER, E_CONVERT,
-    E_LAST_ERROR, E_FILE_BYTES, E_UNCOMPRESS, E_PARSE_HEADER, E_READ_SOURCE, E_LOAD, E_COUNT
+    E_LAST_ERROR, E_FILE_BYTES, E_UNCOMPRESS, E_PARSE_HEADER, E_READ_SOURCE, E_LOAD,
+    E_BOUNDS, E_POINT_SIZE, E_WHOLE_VIEW, E_VIEW_CELL, E_COUNT
 };
 static void *fn[E_COUNT];
 
@@ -380,6 +381,7 @@ typedef struct {
  * reads it, and what has to hold for any puzzle: every clue sits at a
  * numbered cell with its number, and every word of two cells or more has
  * a clue */
+static void Geometry(Token t, int cols);
 static void Sample(const char *name, int rows, int cols, const char *title)
 {
     FileHandle fh;
@@ -402,6 +404,7 @@ static void Sample(const char *name, int rows, int cols, const char *title)
     CHECK(strstr(h.title, title) != 0);
     if (!t)
 	return;
+    Geometry(t, cols);
     cells = rows * cols;
     for (d = 0; d < 2; d++) {
 	for (clue = F(word (*)(Token), d ? E_FIRST_DOWN : E_FIRST_ACROSS)(t);
@@ -456,6 +459,48 @@ static void Sample(const char *name, int rows, int cols, const char *title)
     Void0(E_CLEANUP, t);
 }
 
+/* the view and the board of a puzzle of cols columns (Board and GenView):
+ * the sizes the 16-bit arithmetic gives, worked out by hand */
+static void Geometry(Token t, int cols)
+{
+    byte rows, c;
+    word doc, grid, cell, view, width;
+    word (*calcView)(word, word, word, word *) = fn[E_VIEW_CELL];
+    word (*whole)(word, word, word *, word *) = fn[E_WHOLE_VIEW];
+
+    F(void (*)(Token, byte *, byte *), E_DIMENSIONS)(t, &rows, &c);
+    CHECK(c == cols);
+    /* the default cell: the grid is cols*23, the border 3 points */
+    F(void (*)(word, word, word, word *, word *), E_BOUNDS)(23, c, 2, &doc, &grid);
+    CHECK(grid == 23 * cols && doc == 23 * cols + 3);
+    /* 300 wide: the cell the whole puzzle gets, and the view */
+    view = whole(300, c, &width, &cell);
+    CHECK(cell == 297 / cols && width == cell * cols && view == width + 3);
+    CHECK(calcView(300, 1, c, &cell) == view && cell == 297 / cols);
+    if (297 / cols < 23) {
+	CHECK(calcView(300, 0, c, &cell) == 300 && cell == 23);
+    } else {
+	CHECK(calcView(300, 0, c, &cell) == view && cell == 297 / cols);
+    }
+    /* 600 wide: always the whole puzzle */
+    view = calcView(600, 0, c, &cell);
+    CHECK(cell == 597 / cols && view == cell * cols + 3);
+    printf("geometry %d columns: 300 wide cell %u, 600 wide cell %u view %u\n",
+	   cols, (unsigned) (297 / cols), (unsigned) cell, (unsigned) view);
+}
+
+static void PointSizes(void)
+{
+    word (*point)(word, byte) = fn[E_POINT_SIZE];
+
+    /* the default cell has the default sizes */
+    CHECK(point(23, 0) == 12 && point(23, 0x80) == 12);
+    CHECK(point(23, 0x40) == 22);
+    /* scaled: 30/23 times 12 (15.65) and 22 (28.69), 18/23 times 12 (9.39), 12/23 (under 16: no region number) times 22 (11.48) */
+    CHECK(point(30, 0) == 15 && point(30, 0x40) == 28);
+    CHECK(point(18, 0) == 9 && point(12, 0) == 11);
+}
+
 static void Samples(void)
 {
     Sample("sample_c.000", 13, 13, "Sample Crossword");
@@ -486,7 +531,7 @@ int main(int argc, char **argv)
     strcat(top, "CWENGTOP");
     ghal_fs_mkdir(top);
     Put("SYSTEM", NULL, 0);
-    Put("SYSTEM/cword.geo", cword_geode, cword_geode_size);
+    Put("SYSTEM/cwordeng.geo", cwordeng_geode, cwordeng_geode_size);
     Put("SYSTEM/ansic.geo", ansic_geode, ansic_geode_size);
     Put("SYSTEM/math.geo", math_geode, math_geode_size);
     Put("SYSTEM/ui.geo", ui_geode, ui_geode_size);
@@ -500,10 +545,10 @@ int main(int argc, char **argv)
     ansic = GeodeUseLibrary("ansic.geo", 0, 0, &e);
     CHECK(ansic != 0);
     HandleModifyOwner(KernelThisThread(), ansic);
-    lib = GeodeUseLibrary("cword.geo", 0, 0, &e);
+    lib = GeodeUseLibrary("cwordeng.geo", 0, 0, &e);
     CHECK(lib != 0);
     if (!lib) {
-	printf("cword.geo: GeodeLoadError %d\n", (int) e);
+	printf("cwordeng.geo: GeodeLoadError %d\n", (int) e);
 	return 1;
     }
     for (i = 0; i < E_COUNT; i++) {
@@ -511,6 +556,7 @@ int main(int argc, char **argv)
 	CHECK(fn[i] != 0);
     }
     FileSetStandardPath(SP_TOP);
+    PointSizes();
     Engine();
     Samples();
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);

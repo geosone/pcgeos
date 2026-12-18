@@ -1,0 +1,1256 @@
+/***********************************************************************
+ * cwordBoard.goc -- after cwordBoard.asm (Port32/ABI.md 13dj): the
+ * Board's coordinates, drawing and highlights (stage 2d).  The Board
+ * is the puzzle's grid: CBI_upLeftCoord is where the border begins,
+ * the cells follow after the border of BOARD_BORDER_WIDTH points.
+ * The direction in CBI_direction is the engine's ACROSS or DOWN.
+ ***********************************************************************/
+@include "cwordClasses.goh"
+@include "cwordObjs.goh"
+#include <color.h>
+#include <fontID.h>
+#include <system.h>
+
+#define BP(o)	((CwordBoardInstance *) ObjDerefVis(o))
+
+/***********************************************************************
+ *		coordinates
+ ***********************************************************************/
+
+/* the upper left and the lower right of the cell: the cell has
+ * cellWidth by cellHeight points, the right and bottom are inside */
+static void
+CellBounds(const CwordBoardInstance *b, CellToken cell, Rectangle *r)
+{
+    word col, row;
+
+    EngineGetCellAGC(b->CBI_engine, cell, &col, &row);
+    r->R_left = col * b->CBI_cellWidth + b->CBI_upLeftCoord.P_x +
+		BOARD_BORDER_WIDTH;
+    r->R_top = b->CBI_upLeftCoord.P_y + row * b->CBI_cellHeight +
+	       BOARD_BORDER_WIDTH;
+    r->R_right = r->R_left + b->CBI_cellWidth - 1;
+    r->R_bottom = r->R_top + b->CBI_cellHeight - 1;
+}
+
+void
+BoardGetCellBounds(optr board, CellToken cell, Rectangle *r)
+{
+    CellBounds(BP(board), cell, r);
+}
+
+/* a point forced into the grid (inside the border) */
+static void
+ClipDC(const CwordBoardInstance *b, sword *x, sword *y)
+{
+    sword v;
+
+    v = b->CBI_upLeftCoord.P_x + BOARD_BORDER_WIDTH;
+    if (*x < v)
+	*x = v;
+    v = b->CBI_lowRightCoord.P_x - BOARD_BORDER_WIDTH;
+    if (*x > v)
+	*x = v;
+    v = b->CBI_upLeftCoord.P_y + BOARD_BORDER_WIDTH;
+    if (*y < v)
+	*y = v;
+    v = b->CBI_lowRightCoord.P_y - BOARD_BORDER_WIDTH;
+    if (*y > v)
+	*y = v;
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_CLIP_DC
+{
+    ClipDC(pself, &x, &y);
+    return ((dword) (word) x << 16) | (word) y;
+}
+
+/* the cell of the point (the point is clipped first) */
+static CellToken
+PointToCellToken(const CwordBoardInstance *b, sword x, sword y)
+{
+    word col, row;
+
+    ClipDC(b, &x, &y);
+    col = (word) (x - b->CBI_upLeftCoord.P_x - BOARD_BORDER_WIDTH) /
+	  b->CBI_cellWidth;
+    row = (word) (y - b->CBI_upLeftCoord.P_y - BOARD_BORDER_WIDTH) /
+	  b->CBI_cellHeight;
+    return EngineMapAGCToCellToken(b->CBI_engine, col, row);
+}
+
+CellToken
+BoardPointToCellToken(optr board, sword x, sword y)
+{
+    return PointToCellToken(BP(board), x, y);
+}
+
+/***********************************************************************
+ *		the highlights (the inverted cell and the word's frame)
+ ***********************************************************************/
+
+/* the selected cell inverted: inside the lines, and with the word's
+ * frame the cells at the word's ends leave the room it takes */
+static void
+HiLiteCellCommon(const CwordBoardInstance *b, GStateHandle gs, CellToken cell,
+		 word direction, byte drawOptions)
+{
+    Rectangle r;
+
+    GrSetMixMode(gs, MM_INVERT);
+    CellBounds(b, cell, &r);
+    if (!(drawOptions & DO_SELECTED_WORD)) {
+	r.R_left += BOARD_CELL_FILL_LEFT_INSET;
+	r.R_top += BOARD_CELL_FILL_TOP_INSET;
+	r.R_right -= BOARD_CELL_FILL_RIGHT_INSET;
+	r.R_bottom -= BOARD_CELL_FILL_BOTTOM_INSET;
+    } else {
+	CellToken first, last;
+
+	r.R_left += BOARD_CELL_FILL_LEFT_INSET_WITH_SW;
+	r.R_top += BOARD_CELL_FILL_TOP_INSET_WITH_SW;
+	r.R_right -= BOARD_CELL_FILL_RIGHT_INSET_WITH_SW;
+	r.R_bottom -= BOARD_CELL_FILL_BOTTOM_INSET_WITH_SW;
+	EngineGetFirstAndLastCellsInWord(b->CBI_engine, cell, direction,
+					 &first, &last);
+	if (direction == ACROSS) {
+	    if (cell != first)
+		r.R_left -= BOARD_CELL_FILL_LEFT_INSET_WITH_SW;
+	    if (cell != last)
+		r.R_right += BOARD_CELL_FILL_RIGHT_INSET_WITH_SW;
+	} else {
+	    if (cell != first)
+		r.R_top -= BOARD_CELL_FILL_TOP_INSET_WITH_SW;
+	    if (cell != last)
+		r.R_bottom += BOARD_CELL_FILL_BOTTOM_INSET_WITH_SW;
+	}
+    }
+    GrFillRect(gs, r.R_left, r.R_top, r.R_right, r.R_bottom);
+    GrSetMixMode(gs, BOARD_MIX_MODE);
+}
+
+/* the frame around the selected word, inverted */
+static void
+HiLiteWordCommon(const CwordBoardInstance *b, GStateHandle gs, CellToken cell,
+		 word direction)
+{
+    CellToken first, last;
+    Rectangle f, l;
+    sword left, top, right, bottom;
+
+    EngineGetFirstAndLastCellsInWord(b->CBI_engine, cell, direction, &first,
+				     &last);
+    CellBounds(b, first, &f);
+    CellBounds(b, last, &l);
+    left = f.R_left;
+    top = f.R_top;
+    right = l.R_right;
+    bottom = l.R_bottom;
+    GrSetMixMode(gs, MM_INVERT);
+    GrFillRect(gs, left, top, right, top + BOARD_SELECTED_WORD_THICKNESS);
+    GrFillRect(gs, left, bottom - BOARD_SELECTED_WORD_THICKNESS, right,
+	       bottom);
+    top += BOARD_SELECTED_WORD_THICKNESS;
+    bottom -= BOARD_SELECTED_WORD_THICKNESS;
+    GrFillRect(gs, left, top, left + BOARD_SELECTED_WORD_THICKNESS, bottom);
+    GrFillRect(gs, right - BOARD_SELECTED_WORD_THICKNESS, top, right, bottom);
+    GrSetMixMode(gs, BOARD_MIX_MODE);
+}
+
+/* the highlight the status says is drawn, again (after the cells were) */
+static void
+UpdateHiLites(optr board, GStateHandle gs)
+{
+    CwordBoardInstance *b = BP(board);
+
+    if (b->CBI_highlightStatus & HS_SELECTED_SQUARE)
+	HiLiteCellCommon(b, gs, b->CBI_cell, b->CBI_direction,
+			 b->CBI_drawOptions);
+    if (b->CBI_highlightStatus & HS_SELECTED_WORD)
+	HiLiteWordCommon(b, gs, b->CBI_cell, b->CBI_direction);
+}
+
+/* The four of the asm that draw or erase the selected square or word:
+ * gs is the GState to use or 0 (one is made and destroyed). */
+static void
+HiLiteSelected(optr board, GStateHandle gs, Boolean square, Boolean draw)
+{
+    CwordBoardInstance *b = BP(board);
+    GStateHandle made = 0;
+    byte bit = square ? HS_SELECTED_SQUARE : HS_SELECTED_WORD;
+    byte option = square ? DO_SELECTED_SQUARE : DO_SELECTED_WORD;
+
+    if (!b->CBI_engine)
+	return;
+    if (!gs) {
+	gs = made = @call board::MSG_VIS_VUP_CREATE_GSTATE();
+	b = BP(board);
+    }
+    if (draw) {
+	/* not if it is not to be drawn or already is */
+	if ((b->CBI_drawOptions & option) && !(b->CBI_highlightStatus & bit)) {
+	    b->CBI_highlightStatus |= bit;
+	    if (square)
+		HiLiteCellCommon(b, gs, b->CBI_cell, b->CBI_direction,
+				 b->CBI_drawOptions);
+	    else
+		HiLiteWordCommon(b, gs, b->CBI_cell, b->CBI_direction);
+	}
+    } else if (b->CBI_highlightStatus & bit) {
+	b->CBI_highlightStatus &= ~bit;
+	if (square)
+	    HiLiteCellCommon(b, gs, b->CBI_cell, b->CBI_direction,
+			     b->CBI_drawOptions);
+	else
+	    HiLiteWordCommon(b, gs, b->CBI_cell, b->CBI_direction);
+    }
+    if (made)
+	GrDestroyState(made);
+}
+
+void BoardDrawHiLiteSelectedSquare(optr board, GStateHandle gs)
+{ HiLiteSelected(board, gs, TRUE, TRUE); }
+void BoardEraseHiLiteSelectedSquare(optr board, GStateHandle gs)
+{ HiLiteSelected(board, gs, TRUE, FALSE); }
+void BoardDrawHiLiteSelectedWord(optr board, GStateHandle gs)
+{ HiLiteSelected(board, gs, FALSE, TRUE); }
+void BoardEraseHiLiteSelectedWord(optr board, GStateHandle gs)
+{ HiLiteSelected(board, gs, FALSE, FALSE); }
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_ERASE_HIGHLIGHTS
+{
+    GStateHandle gs;
+
+    if (!pself->CBI_engine)
+	return;
+    gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    BoardEraseHiLiteSelectedWord(oself, gs);
+    BoardEraseHiLiteSelectedSquare(oself, gs);
+    GrDestroyState(gs);
+}
+
+/***********************************************************************
+ *		drawing the cells
+ ***********************************************************************/
+
+/* the digits of the cell numbers when the cells are too small for the
+ * font: three by five points each */
+static const word ZeroRegion[] = { 0,0,3,5, (word) -1, EOREGREC,
+    0,0,2,EOREGREC, 3,0,0,2,2,EOREGREC, 4,0,2,EOREGREC, EOREGREC };
+static const word OneRegion[] = { 0,0,3,5, (word) -1, EOREGREC,
+    0,1,1,EOREGREC, 1,0,1,EOREGREC, 3,1,1,EOREGREC, 4,0,2,EOREGREC,
+    EOREGREC };
+static const word TwoRegion[] = { 0,0,3,5, (word) -1, EOREGREC,
+    0,0,2,EOREGREC, 1,2,2,EOREGREC, 2,0,2,EOREGREC, 3,0,0,EOREGREC,
+    4,0,2,EOREGREC, EOREGREC };
+static const word ThreeRegion[] = { 0,0,3,5, (word) -1, EOREGREC,
+    0,0,2,EOREGREC, 1,2,2,EOREGREC, 2,0,2,EOREGREC, 3,2,2,EOREGREC,
+    4,0,2,EOREGREC, EOREGREC };
+static const word FourRegion[] = { 0,0,3,5, (word) -1, EOREGREC,
+    1,0,0,2,2,EOREGREC, 2,0,2,EOREGREC, 4,2,2,EOREGREC, EOREGREC };
+static const word FiveRegion[] = { 0,0,3,5, (word) -1, EOREGREC,
+    0,0,2,EOREGREC, 1,0,0,EOREGREC, 2,0,2,EOREGREC, 3,2,2,EOREGREC,
+    4,0,2,EOREGREC, EOREGREC };
+static const word SixRegion[] = { 0,0,3,5, (word) -1, EOREGREC,
+    1,0,0,EOREGREC, 2,0,2,EOREGREC, 3,0,0,2,2,EOREGREC, 4,0,2,EOREGREC,
+    EOREGREC };
+static const word SevenRegion[] = { 0,0,3,5, (word) -1, EOREGREC,
+    0,0,2,EOREGREC, 2,2,2,EOREGREC, 4,1,1,EOREGREC, EOREGREC };
+static const word EightRegion[] = { 0,0,3,5, (word) -1, EOREGREC,
+    0,0,2,EOREGREC, 1,0,0,2,2,EOREGREC, 2,0,2,EOREGREC, 3,0,0,2,2,EOREGREC,
+    4,0,2,EOREGREC, EOREGREC };
+static const word NineRegion[] = { 0,0,3,5, (word) -1, EOREGREC,
+    0,0,2,EOREGREC, 1,0,0,2,2,EOREGREC, 2,0,2,EOREGREC, 4,2,2,EOREGREC,
+    EOREGREC };
+static const word *const regionOffsets[10] = {
+    ZeroRegion, OneRegion, TwoRegion, ThreeRegion, FourRegion, FiveRegion,
+    SixRegion, SevenRegion, EightRegion, NineRegion
+};
+
+static void
+DrawCellNumberRegion(GStateHandle gs, const Rectangle *r, word number)
+{
+    char buf[UHTA_NULL_TERM_BUFFER_SIZE];
+    const char *p;
+    sword x = r->R_left + BOARD_NUM_H_OFFSET_SCREEN;
+    sword y = r->R_top + BOARD_NUM_V_OFFSET_SCREEN;
+
+    UtilHex32ToAscii(buf, number, UHTAF_NULL_TERMINATE);
+    for (p = buf; *p; p++) {
+	GrDrawRegion(gs, x, y, (const Region *) regionOffsets[*p - '0'], 0, 0);
+	x += NUMBER_REGION_SEPARATION;
+    }
+}
+
+static void
+DrawCellNumberFont(GStateHandle gs, const Rectangle *r, word number)
+{
+    char buf[UHTA_NULL_TERM_BUFFER_SIZE];
+
+    GrSetFont(gs, BOARD_NUM_FONT, MakeWWFixed(BOARD_NUM_SIZE));
+    UtilHex32ToAscii(buf, number, UHTAF_NULL_TERMINATE);
+    GrDrawText(gs, r->R_left + BOARD_NUM_H_OFFSET,
+	       r->R_top + BOARD_NUM_V_OFFSET, buf, 0);
+}
+
+/* the triangle in the corner (the number shown by the clue) */
+static void
+DrawTriangleAtCorner(GStateHandle gs, const Rectangle *r)
+{
+    sword left = r->R_left, top = r->R_top;
+
+    GrFillRect(gs, left, top, left + 2, top + 6);
+    GrFillRect(gs, left + 2, top, left + 4, top + 4);
+    GrFillRect(gs, left + 4, top, left + 6, top + 2);
+}
+
+static void
+DrawCellNumber(const CwordBoardInstance *b, GStateHandle gs,
+	       const Rectangle *r, CellToken cell)
+{
+    byte number;
+
+    if (!(b->CBI_drawOptions & DO_NUMBER))
+	return;
+    if (b->CBI_hideNumber & SHOW_TRIANGLE) {
+	DrawTriangleAtCorner(gs, r);
+	return;
+    }
+    number = EngineGetCellNumber(b->CBI_engine, cell);
+    if (number == ENGINE_NO_NUMBER)
+	return;
+    if (b->CBI_cellWidth >= BOARD_MIN_CELL_SIZE_FOR_FONT_NUMBER) {
+	DrawCellNumberFont(gs, r, number);
+	return;
+    }
+    /* small cells: the region digits, but under 16 points only in a cell
+     * without a letter */
+    if (b->CBI_cellWidth < BOARD_MIN_CELL_SIZE_FOR_REGION_NUMBER &&
+	!(EngineGetCellFlags(b->CBI_engine, cell) & CF_EMPTY))
+	return;
+    DrawCellNumberRegion(gs, r, number);
+}
+
+static void
+DrawHole(const CwordBoardInstance *b, GStateHandle gs, const Rectangle *r)
+{
+    if (b->CBI_drawOptions & DO_COLOR)
+	GrSetAreaColor(gs, CF_INDEX, BOARD_HOLE_COLOR, 0, 0);
+    else
+	GrSetAreaMaskSys(gs, SDM_50);
+    GrFillRect(gs, r->R_left, r->R_top, r->R_right, r->R_bottom);
+    GrSetAreaMaskSys(gs, SDM_100);
+    GrSetAreaColor(gs, CF_INDEX, BOARD_DEFAULT_AREA_COLOR, 0, 0);
+}
+
+/* a letter, centered in the cell; a hinted one in blue (with colors) and
+ * drawn twice, a point apart */
+static void
+DrawCellLetter(const CwordBoardInstance *b, GStateHandle gs,
+	       const Rectangle *r, byte flags, word ch)
+{
+    word width;
+    sword x;
+    WWFixedAsDWord size;
+
+    if (flags & CF_HINTED) {
+	if (b->CBI_drawOptions & DO_COLOR)
+	    GrSetTextColor(gs, CF_INDEX, BOARD_HINTED_TEXT_COLOR, 0, 0);
+	GrSetTextStyle(gs, BOARD_HINTED_TEXT_STYLE, BOARD_TEXT_STYLE);
+    } else
+	GrSetTextStyle(gs, BOARD_TEXT_STYLE, BOARD_HINTED_TEXT_STYLE);
+    size = (((dword) b->CBI_pointSize.WBF_int) << 16) |
+	   ((word) b->CBI_pointSize.WBF_frac << 8);
+    GrSetFont(gs, BOARD_TEXT_FONT, size);
+    GrSetTextMode(gs, TM_DRAW_BASE, 0);
+    width = GrCharWidth(gs, ch) >> 16;
+    /* the left margin: half of what the cell has beyond the letter and
+     * the line */
+    x = r->R_left + ((word) (b->CBI_cellWidth - width - 1) >> 1) +
+	BOARD_TEXT_H_OFFSET;
+    GrDrawChar(gs, x, r->R_bottom + BOARD_TEXT_V_OFFSET, ch);
+    if (flags & CF_HINTED)
+	GrDrawChar(gs, x + 1, r->R_bottom + BOARD_TEXT_V_OFFSET, ch);
+    if (flags & (CF_HINTED | CF_WRONG))
+	GrSetTextColor(gs, CF_INDEX, BOARD_TEXT_COLOR, 0, 0);
+    GrSetTextMode(gs, 0, TM_DRAW_BASE);
+}
+
+static void
+DrawCellSlashed(GStateHandle gs, const Rectangle *r)
+{
+    sword left = r->R_left + BOARD_CELL_FILL_LEFT_INSET + 2;
+    sword top = r->R_top + BOARD_CELL_FILL_TOP_INSET + 2;
+    sword right = r->R_right - (BOARD_CELL_FILL_RIGHT_INSET + 2);
+    sword bottom = r->R_bottom - (BOARD_CELL_FILL_BOTTOM_INSET + 2);
+
+    GrSetLineWidth(gs, MakeWWFixed(2));
+    GrSetLineColor(gs, CF_INDEX, BOARD_SLASH_COLOR, 0, 0);
+    GrDrawLine(gs, left, top, right, bottom);
+    GrDrawLine(gs, right, top, left, bottom);
+    GrSetLineWidth(gs, MakeWWFixed(1));
+    GrSetLineColor(gs, CF_INDEX, C_BLACK, 0, 0);
+}
+
+/* the right and the bottom line of the cell */
+static void
+DrawCellBorders(GStateHandle gs, const Rectangle *r)
+{
+    GrSetLineWidth(gs, 0);
+    GrSetLineColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    GrDrawLine(gs, r->R_right, r->R_top, r->R_right, r->R_bottom + 1);
+    GrDrawLine(gs, r->R_left, r->R_bottom, r->R_right, r->R_bottom);
+}
+
+/* the cell in the grid: a hole, a number, a letter, a slash for a wrong
+ * one; the lines of the cell only for a redraw (drawBorders) */
+static void
+DrawCell(const CwordBoardInstance *b, GStateHandle gs, CellToken cell,
+	 Boolean drawBorders)
+{
+    Rectangle r;
+    byte flags = EngineGetCellFlags(b->CBI_engine, cell);
+
+    if (flags & CF_NON_EXISTENT)
+	return;
+    CellBounds(b, cell, &r);
+    if (flags & CF_HOLE)
+	DrawHole(b, gs, &r);
+    else {
+	if (flags & CF_WRONG)
+	    DrawCellSlashed(gs, &r);
+	if (flags & CF_NUMBER)
+	    DrawCellNumber(b, gs, &r, cell);
+	if (!(flags & CF_EMPTY))
+	    DrawCellLetter(b, gs, &r, flags,
+			   EngineGetUserLetter(b->CBI_engine, cell));
+    }
+    if (drawBorders)
+	DrawCellBorders(gs, &r);
+}
+
+/* the area of a cell inside the lines, white */
+static void
+EraseSquare(const CwordBoardInstance *b, GStateHandle gs, CellToken cell)
+{
+    Rectangle r;
+
+    CellBounds(b, cell, &r);
+    GrSetAreaColor(gs, CF_INDEX, C_WHITE, 0, 0);
+    GrFillRect(gs, r.R_left + BOARD_CELL_FILL_LEFT_INSET,
+	       r.R_top + BOARD_CELL_FILL_TOP_INSET,
+	       r.R_right - BOARD_CELL_FILL_RIGHT_INSET,
+	       r.R_bottom - BOARD_CELL_FILL_BOTTOM_INSET);
+    GrSetAreaColor(gs, CF_INDEX, BOARD_DEFAULT_AREA_COLOR, 0, 0);
+}
+
+void
+BoardRedrawCell(optr board, GStateHandle gs, CellToken cell)
+{
+    const CwordBoardInstance *b = BP(board);
+
+    if (EngineGetCellFlags(b->CBI_engine, cell) & CF_NON_EXISTENT)
+	return;
+    EraseSquare(b, gs, cell);
+    DrawCell(b, gs, cell, TRUE);
+}
+
+/* pen mode: the character the user entered (a mode character) in the cell
+ * it was written in */
+static void
+DrawModeCharCell(CwordBoardInstance *b, GStateHandle gs)
+{
+    Rectangle r;
+    byte flags;
+
+    if (!b->CBI_currModeChar || b->CBI_lastCell == INVALID_CELL_TOKEN)
+	return;
+    flags = EngineGetCellFlags(b->CBI_engine, b->CBI_lastCell);
+    if (flags & BOARD_NOT_SELECTABLE_CELL) {
+	b->CBI_currModeChar = 0;
+	b->CBI_lastCell = INVALID_CELL_TOKEN;
+	UserStandardSound(SST_NOTIFY);
+	return;
+    }
+    CellBounds(b, b->CBI_lastCell, &r);
+    if (b->CBI_direction)
+	EraseSquare(b, gs, b->CBI_lastCell);
+    if (flags & CF_NUMBER)
+	DrawCellNumber(b, gs, &r, b->CBI_lastCell);
+    DrawCellLetter(b, gs, &r, flags, b->CBI_currModeChar);
+    DrawCellBorders(gs, &r);
+}
+
+/***********************************************************************
+ *		MSG_VIS_DRAW
+ ***********************************************************************/
+
+/* the border of the grid: only what the clip rectangle takes */
+static void
+DrawGridBorders(const CwordBoardInstance *b, GStateHandle gs,
+		const Rectangle *clip)
+{
+    sword v;
+
+    if (b->CBI_drawOptions & DO_COLOR)
+	GrSetAreaColor(gs, CF_INDEX, BOARD_BORDER_COLOR, 0, 0);
+    v = b->CBI_upLeftCoord.P_x;
+    if (v + BOARD_BORDER_WIDTH >= clip->R_left)
+	GrFillRect(gs, v, clip->R_top, v + BOARD_BORDER_WIDTH, clip->R_bottom);
+    v = b->CBI_lowRightCoord.P_x;
+    if (v - BOARD_BORDER_WIDTH <= clip->R_right)
+	GrFillRect(gs, v - BOARD_BORDER_WIDTH, clip->R_top, v, clip->R_bottom);
+    v = b->CBI_upLeftCoord.P_y;
+    if (v + BOARD_BORDER_WIDTH >= clip->R_top)
+	GrFillRect(gs, clip->R_left, v, clip->R_right, v + BOARD_BORDER_WIDTH);
+    v = b->CBI_lowRightCoord.P_y;
+    if (v - BOARD_BORDER_WIDTH <= clip->R_bottom)
+	GrFillRect(gs, clip->R_left, v - BOARD_BORDER_WIDTH, clip->R_right, v);
+    GrSetAreaColor(gs, CF_INDEX, BOARD_DEFAULT_AREA_COLOR, 0, 0);
+}
+
+static void
+DrawGridLines(const CwordBoardInstance *b, GStateHandle gs)
+{
+    const Rectangle *vb = &b->VI_bounds;
+    sword bottom = vb->R_bottom - BOARD_BORDER_WIDTH;
+    sword left = BOARD_BORDER_WIDTH;
+    sword right = (vb->R_right - vb->R_left) - BOARD_BORDER_WIDTH * 2 + left;
+    sword top = BOARD_BORDER_WIDTH;
+    sword lowest = (vb->R_bottom - vb->R_top) - BOARD_BORDER_WIDTH * 2 + top;
+    sword y, x, farRight = vb->R_right - BOARD_BORDER_WIDTH;
+
+    GrSetLineWidth(gs, 0);
+    GrSetLineColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    for (y = b->CBI_cellHeight + BOARD_BORDER_WIDTH - 1; ;
+	 y += b->CBI_cellHeight) {
+	GrDrawLine(gs, left, y, right, y);
+	if (y + b->CBI_cellHeight >= bottom)
+	    break;
+    }
+    for (x = b->CBI_cellWidth + BOARD_BORDER_WIDTH - 1; ;
+	 x += b->CBI_cellWidth) {
+	GrDrawLine(gs, x, top, x, lowest);
+	if (x + b->CBI_cellWidth >= farRight)
+	    break;
+    }
+}
+
+/* only what the clip rectangle does not hold is drawn above the grid: the
+ * window must not be larger than the object, else it is asked again */
+static Boolean
+DrawNotYet(optr board, CwordBoardInstance *b, GStateHandle gs)
+{
+    Rectangle wb;
+
+    GrGetWinBounds(gs, &wb);
+    if ((word) (wb.R_bottom - wb.R_top) >
+	    (word) (b->VI_bounds.R_bottom - b->VI_bounds.R_top) ||
+	(word) (wb.R_right - wb.R_left) >
+	    (word) (b->VI_bounds.R_right - b->VI_bounds.R_left)) {
+	@send,forceQueue board::MSG_VIS_INVALIDATE();
+	return TRUE;
+    }
+    return FALSE;
+}
+
+@extern method CwordBoardClass, MSG_VIS_DRAW
+{
+    (void) drawFlags;
+    Rectangle clip;
+    CellToken ul, lr, ur, cell;
+    EngineToken t;
+
+    if (!pself->CBI_engine)
+	return;
+    if (DrawNotYet(oself, pself, gstate))
+	return;
+    t = pself->CBI_engine;
+    GrSaveState(gstate);
+    GrSetMixMode(gstate, BOARD_MIX_MODE);
+    GrSetAreaMaskSys(gstate, SDM_100);
+    GrSetAreaColor(gstate, CF_INDEX, BOARD_DEFAULT_AREA_COLOR, 0, 0);
+    if (!GrGetMaskBounds(gstate, &clip)) {
+	/* (the port returns FALSE for an empty mask: the asm's carry) nothing to draw (the asm left the state saved) */
+	GrRestoreState(gstate);
+	return;
+    }
+    DrawGridBorders(pself, gstate, &clip);
+    DrawGridLines(pself, gstate);
+    ul = PointToCellToken(pself, clip.R_left, clip.R_top);
+    ur = PointToCellToken(pself, clip.R_right, clip.R_top);
+    lr = PointToCellToken(pself, clip.R_right, clip.R_bottom);
+    cell = ul;
+    for (;;) {
+	DrawCell(pself, gstate, cell, FALSE);
+	if (cell != ur) {
+	    cell = EngineGetNextCellTokenInRow(t, cell);
+	    continue;
+	}
+	if (cell == lr)
+	    break;
+	/* the next row: from the left of this to the right of this */
+	ur = EngineGetNextCellTokenInColumn(t, ur);
+	ul = EngineGetNextCellTokenInColumn(t, ul);
+	cell = ul;
+    }
+    UpdateHiLites(oself, gstate);
+    pself = BP(oself);
+    if (pself->CBI_system == 0)
+	DrawModeCharCell(pself, gstate);
+    GrRestoreState(gstate);
+}
+
+/***********************************************************************
+ *		the selection: moving the square and the word
+ *
+ * Each move erases the highlights of the old cell, changes the cell and
+ * draws them on the new one; the ClueLists are told the clues of the new
+ * cell, and the view is scrolled to show the word.
+ ***********************************************************************/
+
+static word
+GetMoveStatusForDest(const CwordBoardInstance *b, CellToken cell)
+{
+    byte flags = EngineGetCellFlags(b->CBI_engine, cell);
+
+    if (flags & CF_HOLE)
+	return MS_HOLE;
+    if (flags & CF_NON_EXISTENT)
+	return MS_EDGE;
+    return MS_MOVED;
+}
+
+/* the cell becomes the selected one (a hole or a cell outside the
+ * puzzle does not); the ClueLists show its clues */
+static word
+MoveSelectedSquareCommon(optr o, CellToken cell)
+{
+    CwordBoardInstance *b = BP(o);
+    ClueToken across, down;
+    word dir, status;
+
+    /* (the pen's gesture macro is reset here: the HWR stage) */
+    status = GetMoveStatusForDest(b, cell);
+    if (status != MS_MOVED)
+	return status;
+    b->CBI_cell = cell;
+    EngineMapCellTokenToClueToken(b->CBI_engine, cell, &across, &down);
+    b->CBI_acrossClue = across;
+    b->CBI_downClue = down;
+    /* 0: highlight both ClueLists' items (the pen); else the direction's */
+    dir = b->CBI_system == SYS_PEN ? 0 : b->CBI_direction;
+    @send DownClueList::MSG_CWORD_CLUE_LIST_DISPLAY_ITEM(down, dir);
+    @send AcrossClueList::MSG_CWORD_CLUE_LIST_DISPLAY_ITEM(across, dir);
+    return MS_MOVED;
+}
+
+/***********************************************************************
+ *		making the words visible
+ ***********************************************************************/
+
+static void
+MakeRectVisible(sdword left, sdword top, sdword right, sdword bottom)
+{
+    @send CwordView::MSG_GEN_VIEW_MAKE_RECT_VISIBLE(0, MRVM_0_PERCENT, 0,
+						    MRVM_0_PERCENT, bottom,
+						    right, top, left);
+}
+
+/* the view's visible part in the board's coordinates (everything if
+ * the view has no window yet) */
+static void
+GetVisibleRect(Rectangle *r)
+{
+    WindowHandle win = @call CwordView::MSG_GEN_VIEW_GET_WINDOW();
+
+    if (!win) {
+	r->R_left = (sword) (word) MIN_COORD;
+	r->R_top = (sword) (word) MIN_COORD;
+	r->R_right = (sword) (word) MAX_COORD;
+	r->R_bottom = (sword) (word) MAX_COORD;
+    } else {
+	GStateHandle gs = GrCreateState(win);
+
+	GrGetWinBounds(gs, r);
+	GrDestroyState(gs);
+    }
+}
+
+/* the left and top of the first cell, the right and bottom of the last */
+static void
+BoundsForFirstAndLast(const CwordBoardInstance *b, CellToken first,
+		      CellToken last, Rectangle *r)
+{
+    Rectangle f, l;
+
+    CellBounds(b, first, &f);
+    CellBounds(b, last, &l);
+    r->R_left = f.R_left;
+    r->R_top = f.R_top;
+    r->R_right = l.R_right;
+    r->R_bottom = l.R_bottom;
+}
+
+/* the area asked for is not wider or higher than the view */
+static void
+CoerceVisibleBoundsAttempt(word *left, word *top, word *right, word *bottom)
+{
+    Rectangle vis;
+    word viewWidth, viewHeight;
+
+    GetVisibleRect(&vis);
+    viewWidth = vis.R_right - vis.R_left;
+    if (viewWidth < (word) (*right - *left))
+	*right = *left + viewWidth - 2;
+    viewHeight = vis.R_bottom - vis.R_top;
+    if (viewHeight < (word) (*bottom - *top))
+	*bottom = *top + viewHeight - 2;
+}
+
+/* shows the across word's width and the down word's height of the cell */
+static void
+AttemptToMakeWordsVisible(optr o, CellToken cell)
+{
+    CwordBoardInstance *b = BP(o);
+    CellToken first, last;
+    Rectangle across, down;
+    sword l, t;
+    word left, top, right, bottom;
+
+    EngineGetFirstAndLastCellsInWord(b->CBI_engine, cell, ACROSS, &first,
+				     &last);
+    BoundsForFirstAndLast(b, first, last, &across);
+    EngineGetFirstAndLastCellsInWord(b->CBI_engine, cell, DOWN, &first, &last);
+    BoundsForFirstAndLast(b, first, last, &down);
+    l = across.R_left - BOARD_VISIBLE_RECT_ENHANCEMENT;
+    if (l < 0)
+	l = 0;
+    t = down.R_top - BOARD_VISIBLE_RECT_ENHANCEMENT;
+    if (t < 0)
+	t = 0;
+    left = l;
+    top = t;
+    right = across.R_right + BOARD_VISIBLE_RECT_ENHANCEMENT;
+    bottom = down.R_bottom + BOARD_VISIBLE_RECT_ENHANCEMENT;
+    CoerceVisibleBoundsAttempt(&left, &top, &right, &bottom);
+    MakeRectVisible(left, top, right, bottom);
+}
+
+void
+BoardEnsureWordsVisible(optr o, CellToken cell)
+{
+    CwordBoardInstance *b;
+    Rectangle vis, r;
+
+    AttemptToMakeWordsVisible(o, cell);
+    GetVisibleRect(&vis);
+    b = BP(o);
+    BoundsForFirstAndLast(b, cell, cell, &r);
+    if ((word) r.R_left < (word) vis.R_left ||
+	(word) r.R_right > (word) vis.R_right ||
+	(word) r.R_top < (word) vis.R_top ||
+	(word) r.R_bottom > (word) vis.R_bottom)
+	MakeRectVisible(r.R_left, r.R_top, r.R_right, r.R_bottom);
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_ENSURE_SELECTED_WORDS_VISIBLE
+{
+    if (pself->CBI_engine)
+	BoardEnsureWordsVisible(oself, pself->CBI_cell);
+}
+
+/***********************************************************************
+ *		the moves
+ ***********************************************************************/
+
+static word
+MoveSelectedSquareNoHiLite(optr o, CellToken cell)
+{
+    word status = MoveSelectedSquareCommon(o, cell);
+
+    if (status == MS_MOVED)
+	BoardEnsureWordsVisible(o, cell);
+    return status;
+}
+
+/* the new cell is entirely inside the view: no scrolling to be done */
+static word
+MoveSelectedSquareScrollNoHiLite(optr o, CellToken cell)
+{
+    RectDWord vis;
+    Rectangle r;
+
+    @call CwordView::MSG_GEN_VIEW_GET_VISIBLE_RECT(&vis);
+    CellBounds(BP(o), cell, &r);
+    if ((sdword) r.R_left <= vis.RD_left || (sdword) r.R_top <= vis.RD_top ||
+	(sdword) r.R_right >= vis.RD_right ||
+	(sdword) r.R_bottom >= vis.RD_bottom)
+	return MoveSelectedSquareNoHiLite(o, cell);
+    return MoveSelectedSquareCommon(o, cell);
+}
+
+static word
+MoveSelectedSquareScroll(optr o, CellToken cell)
+{
+    word status;
+
+    BoardEraseHiLiteSelectedWord(o, 0);
+    BoardEraseHiLiteSelectedSquare(o, 0);
+    status = MoveSelectedSquareScrollNoHiLite(o, cell);
+    BoardDrawHiLiteSelectedWord(o, 0);
+    BoardDrawHiLiteSelectedSquare(o, 0);
+    return status;
+}
+
+word
+BoardMoveSelectedSquare(optr o, CellToken cell)
+{
+    GStateHandle gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+    word status;
+
+    BoardEraseHiLiteSelectedWord(o, gs);
+    BoardEraseHiLiteSelectedSquare(o, gs);
+    status = MoveSelectedSquareNoHiLite(o, cell);
+    BoardDrawHiLiteSelectedWord(o, gs);
+    BoardDrawHiLiteSelectedSquare(o, gs);
+    GrDestroyState(gs);
+    return status;
+}
+
+/* the cell after or before the selected one; dx the MovedStatus */
+static word
+DecIncSelectedSquare(optr o, word direction, Boolean increment)
+{
+    CwordBoardInstance *b = BP(o);
+    CellToken next;
+    byte flags;
+
+    if (direction == ACROSS)
+	next = increment ? EngineGetNextCellTokenInRow(b->CBI_engine, b->CBI_cell)
+			 : EngineGetPrevCellTokenInRow(b->CBI_engine, b->CBI_cell);
+    else
+	next = increment ? EngineGetNextCellTokenInColumn(b->CBI_engine,
+							  b->CBI_cell)
+			 : EngineGetPrevCellTokenInColumn(b->CBI_engine,
+							  b->CBI_cell);
+    if (next == ENGINE_GRID_EDGE)
+	return MS_EDGE;
+    flags = EngineGetCellFlags(b->CBI_engine, next);
+    if (flags & CF_HOLE)
+	return MS_HOLE;
+    if (flags & CF_NON_EXISTENT)
+	return MS_EDGE;
+    return MoveSelectedSquareScrollNoHiLite(o, next);
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_INCREMENT_SELECTED_SQUARE
+{
+    return DecIncSelectedSquare(oself, direction, TRUE);
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_DECREMENT_SELECTED_SQUARE
+{
+    return DecIncSelectedSquare(oself, direction, FALSE);
+}
+
+/* the next selectable cell by the engine's next-cell function */
+word
+BoardSkipOverHoles(optr o, CellToken (*next)(EngineToken, CellToken))
+{
+    CwordBoardInstance *b = BP(o);
+    EngineToken engine = b->CBI_engine;
+    CellToken cell = b->CBI_cell;
+
+    for (;;) {
+	cell = next(engine, cell);
+	if (cell == ENGINE_GRID_EDGE)
+	    return MS_EDGE;
+	if (!(EngineGetCellFlags(engine, cell) & BOARD_NOT_SELECTABLE_CELL))
+	    return MoveSelectedSquareScroll(o, cell);
+    }
+}
+
+/* the cell becomes the selected one with the word of the direction */
+word
+BoardMoveSelectedWord(optr o, CellToken cell, word direction)
+{
+    word status;
+
+    BoardEraseHiLiteSelectedWord(o, 0);
+    BoardEraseHiLiteSelectedSquare(o, 0);
+    status = GetMoveStatusForDest(BP(o), cell);
+    if (status == MS_MOVED) {
+	BP(o)->CBI_direction = direction;
+	status = MoveSelectedSquareNoHiLite(o, cell);
+    }
+    BoardDrawHiLiteSelectedWord(o, 0);
+    BoardDrawHiLiteSelectedSquare(o, 0);
+    return status;
+}
+
+word
+BoardIncrementSelectedWord(optr o, word direction)
+{
+    GStateHandle gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+    word status;
+
+    BoardEraseHiLiteSelectedWord(o, gs);
+    BoardEraseHiLiteSelectedSquare(o, gs);
+    status = @call o::MSG_CWORD_BOARD_INCREMENT_SELECTED_SQUARE(direction);
+    BoardDrawHiLiteSelectedWord(o, gs);
+    BoardDrawHiLiteSelectedSquare(o, gs);
+    GrDestroyState(gs);
+    return status;
+}
+
+word
+BoardDecrementSelectedWord(optr o, word direction)
+{
+    GStateHandle gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+    word status;
+
+    BoardEraseHiLiteSelectedWord(o, gs);
+    BoardEraseHiLiteSelectedSquare(o, gs);
+    status = @call o::MSG_CWORD_BOARD_DECREMENT_SELECTED_SQUARE(direction);
+    BoardDrawHiLiteSelectedWord(o, gs);
+    BoardDrawHiLiteSelectedSquare(o, gs);
+    GrDestroyState(gs);
+    return status;
+}
+
+/* the clue's first empty cell (else its first cell) becomes the selected
+ * one in the clue's direction: the ClueLists' selection */
+@extern method CwordBoardClass, MSG_CWORD_BOARD_TRACK_CELL
+{
+    EngineToken engine = pself->CBI_engine;
+    CellToken cell;
+    GStateHandle gs;
+
+    cell = EngineMapClueToFirstEmptyCell(engine, direction, clue);
+    if (cell == ENGINE_NO_EMPTY_CELL)
+	cell = EngineMapClueTokenToFirstCellToken(engine, direction, clue);
+    gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    BoardEraseHiLiteSelectedWord(oself, gs);
+    BoardEraseHiLiteSelectedSquare(oself, gs);
+    pself = BP(oself);
+    pself->CBI_direction = direction;
+    if (direction == ACROSS)
+	pself->CBI_acrossClue = clue;
+    else
+	pself->CBI_downClue = clue;
+    MoveSelectedSquareNoHiLite(oself, cell);
+    BoardDrawHiLiteSelectedWord(oself, gs);
+    BoardDrawHiLiteSelectedSquare(oself, gs);
+    GrDestroyState(gs);
+}
+
+/***********************************************************************
+ *		the state of the puzzle
+ ***********************************************************************/
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_CHECK_PUZZLE_COMPLETION_STATUS
+{
+    EngineToken engine = pself->CBI_engine;
+
+    if (!engine)
+	return PCS_EMPTY;
+    /* (the engine's functions say TRUE for "no") */
+    if (!EngineCheckForAllCellsEmpty(engine))
+	return PCS_EMPTY;
+    if (!EngineCheckForAllCellsCorrect(engine))
+	return PCS_CORRECT;
+    if (!EngineCheckForAllCellsFilled(engine))
+	return PCS_FILLED;
+    return PCS_PARTIALLY_FILLED;
+}
+
+/***********************************************************************
+ *		the focus and the target
+ ***********************************************************************/
+
+/* the text object has the focus (what the Text controls ask for) */
+static void
+SendFocusNotification(word flags)
+{
+    EventHandle ev;
+    word sendFlags = GCNLSF_SET_STATUS;
+
+    ev = @record null::MSG_META_NOTIFY(MANUFACTURER_ID_GEOWORKS,
+				       GWNT_TEXT_OBJECT_HAS_FOCUS, flags);
+    if (!(flags & TFF_EDITABLE_TEXT_OBJECT_HAS_FOCUS))
+	sendFlags |= GCNLSF_IGNORE_IF_STATUS_TRANSITIONING;
+    @send ConstructOptr(GeodeGetProcessHandle(), 0)::
+		MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST(sendFlags, ev, 0,
+				GAGCNLT_NOTIFY_FOCUS_TEXT_OBJECT,
+				MANUFACTURER_ID_GEOWORKS);
+}
+
+static void
+Gained(optr o, byte bit)
+{
+    GStateHandle gs;
+
+    if (bit == HS_HAS_FOCUS)
+	SendFocusNotification(TFF_EDITABLE_TEXT_OBJECT_HAS_FOCUS);
+    BP(o)->CBI_highlightStatus |= bit;
+    if (!BP(o)->CBI_engine)
+	return;
+    gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+    BoardDrawHiLiteSelectedWord(o, gs);
+    BoardDrawHiLiteSelectedSquare(o, gs);
+    GrDestroyState(gs);
+}
+
+@extern method CwordBoardClass, MSG_META_GAINED_SYS_FOCUS_EXCL
+{
+    @callsuper();
+    Gained(oself, HS_HAS_FOCUS);
+}
+
+@extern method CwordBoardClass, MSG_META_GAINED_SYS_TARGET_EXCL
+{
+    @callsuper();
+    Gained(oself, HS_HAS_TARGET);
+}
+
+static void
+Lost(optr o, byte bit)
+{
+    CwordBoardInstance *b;
+
+    /* (the pen's gesture macro is reset here: the HWR stage) */
+    if (bit == HS_HAS_FOCUS)
+	SendFocusNotification(0);
+    b = BP(o);
+    b->CBI_highlightStatus &= ~bit;
+    if (b->CBI_engine &&
+	!(b->CBI_highlightStatus & (HS_HAS_TARGET | HS_HAS_FOCUS))) {
+	GStateHandle gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+
+	BoardEraseHiLiteSelectedWord(o, gs);
+	BoardEraseHiLiteSelectedSquare(o, gs);
+	GrDestroyState(gs);
+    }
+}
+
+@extern method CwordBoardClass, MSG_META_LOST_SYS_FOCUS_EXCL
+{
+    Lost(oself, HS_HAS_FOCUS);
+    @callsuper();
+}
+
+@extern method CwordBoardClass, MSG_META_LOST_SYS_TARGET_EXCL
+{
+    Lost(oself, HS_HAS_TARGET);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		getting and setting the instance data
+ ***********************************************************************/
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_GET_DIRECTION
+{
+    return pself->CBI_direction;
+}
+
+/* the direction changes: the word the selected cell is in changes */
+@extern method CwordBoardClass, MSG_CWORD_BOARD_SET_DIRECTION
+{
+    GStateHandle gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+
+    BoardEraseHiLiteSelectedWord(oself, gs);
+    BoardEraseHiLiteSelectedSquare(oself, gs);
+    BP(oself)->CBI_direction = value;
+    BoardMoveSelectedSquare(oself, BP(oself)->CBI_cell);
+    BoardDrawHiLiteSelectedWord(oself, gs);
+    BoardDrawHiLiteSelectedSquare(oself, gs);
+    GrDestroyState(gs);
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_GET_SYSTEM_TYPE
+{
+    return pself->CBI_system;
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_SET_UP_LEFT_COORD_X
+{
+    (void) fraction;
+    (void) flags;
+    pself->CBI_upLeftCoord.P_x = integer;
+    BoardInitBounds(oself);
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_SET_UP_LEFT_COORD_Y
+{
+    (void) fraction;
+    (void) flags;
+    pself->CBI_upLeftCoord.P_y = integer;
+    BoardInitBounds(oself);
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_GET_SELECTED_WORD
+{
+    return ((dword) pself->CBI_cell << 16) | pself->CBI_direction;
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_SET_SELECTED_WORD
+{
+    pself->CBI_cell = cell;
+    pself->CBI_direction = direction;
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_GET_VERIFICATION_MODE
+{
+    return pself->CBI_verifyMode;
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_SET_VERIFICATION_MODE
+{
+    pself->CBI_verifyMode = value;
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_GET_SELECTED_CELL_TOKEN
+{
+    return pself->CBI_cell;
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_SET_SELECTED_CELL_TOKEN
+{
+    pself->CBI_cell = value;
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_GET_SELECTED_DOWN_CLUE_TOKEN
+{
+    return pself->CBI_downClue;
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_SET_SELECTED_DOWN_CLUE_TOKEN
+{
+    pself->CBI_downClue = value;
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_GET_SELECTED_ACROSS_CLUE_TOKEN
+{
+    return pself->CBI_acrossClue;
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_SET_SELECTED_ACROSS_CLUE_TOKEN
+{
+    pself->CBI_acrossClue = value;
+}
+
+/***********************************************************************
+ *		the letters of the cells
+ ***********************************************************************/
+
+/* the letter is the cell's (a cell that is not writable stays as it is) */
+Boolean
+BoardSetLetterInCell(optr o, GStateHandle gs, CellToken cell, word character)
+{
+    EngineToken engine = BP(o)->CBI_engine;
+
+    if (EngineGetCellFlags(engine, cell) & BOARD_NOT_WRITABLE_CELL)
+	return FALSE;
+    EngineSetUserLetter(engine, cell, (byte) LocalUpcaseChar(character));
+    BoardRedrawCell(o, gs, cell);
+    return TRUE;
+}
+
+Boolean
+BoardClearCell(optr o, GStateHandle gs, CellToken cell)
+{
+    EngineToken engine = BP(o)->CBI_engine;
+
+    if (EngineGetCellFlags(engine, cell) & BOARD_NOT_ERASABLE_CELL)
+	return FALSE;
+    EngineSetCellEmpty(engine, cell);
+    BoardRedrawCell(o, gs, cell);
+    return TRUE;
+}
+
+/* the solution's letter, marked as hinted */
+Boolean
+BoardHintCell(optr o, GStateHandle gs, CellToken cell)
+{
+    EngineToken engine = BP(o)->CBI_engine;
+
+    if (EngineGetCellFlags(engine, cell) & BOARD_NOT_HINTABLE_CELL)
+	return FALSE;
+    EngineSetUserLetter(engine, cell, EngineGetSolutionLetter(engine, cell));
+    EngineClrUserLetterVerified(engine, cell);
+    EngineSetUserLetterHinted(engine, cell);
+    BoardRedrawCell(o, gs, cell);
+    return TRUE;
+}
+
+/* the character is in the ranges (pairs of the first and the last) of
+ * the chunk of the strings of the .ui file */
+static Boolean
+InCharacterSet(word character, optr set)
+{
+    MemHandle mem = OptrToHandle(set);
+    const byte *ranges;
+    word size, i;
+    Boolean in = FALSE;
+
+    MemLock(mem);
+    ranges = LMemDerefHandles(mem, OptrToChunk(set));
+    /* (the string without its null) */
+    for (size = 0; size < LMemGetChunkSize(set) && ranges[size]; size++)
+	;
+    /* (the ranges of an odd size are no pairs: none of them is in) */
+    for (i = 0; i + 1 < size && !(size & 1); i += 2)
+	if ((sbyte) character >= (sbyte) ranges[i] &&
+	    (sbyte) character <= (sbyte) ranges[i + 1])
+	    in = TRUE;
+    MemUnlock(mem);
+    return in;
+}
+
+/* a letter of the keyboard */
+Boolean
+CheckIfCwordAlpha(word character)
+{
+    return InCharacterSet(character, @KBDEnabledAlpha);
+}
+
+/* the characters the puzzle has besides the letters: - ? . and the space */
+Boolean
+CheckIfCwordPunct(word character)
+{
+    return character == C_MINUS || character == C_QUESTION_MARK ||
+	   character == C_PERIOD || character == C_SPACE;
+}
+
+/* a character of the pen's recognizer */
+Boolean
+CheckIfHWRChar(word character)
+{
+    return CheckIfCwordPunct(character) ||
+	   InCharacterSet(character, @HWREnabledChars);
+}
+
+/* the numbers of the cells: shown or the triangle at the corner */
+@extern method CwordBoardClass, MSG_CWORD_BOARD_CHANGE_SHOW_NUMBER_OPTION
+{
+    word selection;
+    WWFixedAsDWord scale;
+    word base;
+
+    (void) flags;
+    selection = @call NumberOptions::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    pself = BP(oself);
+    pself->CBI_hideNumber = (byte) selection;
+    pself->CBI_pointSize.WBF_int = BOARD_DEFAULT_TEXT_SIZE_NO_NUMBER;
+    if (!(selection & SHOW_TRIANGLE)) {
+	scale = GrUDivWWFixed(MakeWWFixed(pself->CBI_cellWidth),
+			      MakeWWFixed(BOARD_DEFAULT_CELL_SIZE));
+	base = pself->CBI_cellWidth >= BOARD_MIN_CELL_SIZE_FOR_REGION_NUMBER ?
+	       BOARD_DEFAULT_TEXT_SIZE : BOARD_DEFAULT_TEXT_SIZE_NO_NUMBER;
+	pself->CBI_pointSize.WBF_int =
+		IntegerOf(GrMulWWFixed(scale, MakeWWFixed(base)));
+    }
+    @send,forceQueue Board::MSG_VIS_INVALIDATE();
+}

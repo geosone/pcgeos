@@ -1,0 +1,330 @@
+/***********************************************************************
+ * cwordBoardKbd.goc -- after cwordBoardKbd.asm (Port32/ABI.md 13dj): the
+ * Board's keyboard and mouse.  The arrow keys move the selected square
+ * (the cell the word is not in: the cell by the key's axis), shift and
+ * the arrows turn the word, a letter is written into the cell and the
+ * selection goes to the next one, delete and backspace clear, "?" hints.
+ ***********************************************************************/
+@include "cwordClasses.goh"
+@include "cwordObjs.goh"
+#include <input.h>
+#include <char.h>
+
+#define BP(o)	((CwordBoardInstance *) ObjDerefVis(o))
+
+/***********************************************************************
+ *		the mode
+ ***********************************************************************/
+
+/* the keyboard works: the highlights of the keyboard, the square and the
+ * word */
+static void
+SwitchToKeyboardMode(optr o)
+{
+    GStateHandle gs;
+    CwordBoardInstance *b;
+
+    if (BP(o)->CBI_system == SYS_KEYBOARD)
+	return;
+    gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+    BoardEraseHiLiteSelectedWord(o, gs);
+    BoardEraseHiLiteSelectedSquare(o, gs);
+    /* (the pen's gesture macro is reset here: the HWR stage) */
+    b = BP(o);
+    b->CBI_system = SYS_KEYBOARD;
+    b->CBI_drawOptions &= ~BOARD_INPUT_DRAW_OPTIONS;
+    b->CBI_drawOptions |= BOARD_KEYBOARD_DRAW_OPTIONS;
+    BoardDrawHiLiteSelectedWord(o, gs);
+    BoardDrawHiLiteSelectedSquare(o, gs);
+    GrDestroyState(gs);
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_SET_KEYBOARD_MODE
+{
+    SwitchToKeyboardMode(oself);
+}
+
+/***********************************************************************
+ *		the word's direction
+ ***********************************************************************/
+
+static void
+ToggleDirectionNoHiLite(optr o)
+{
+    CwordBoardInstance *b = BP(o);
+    word direction = b->CBI_direction == ACROSS ? DOWN : ACROSS;
+
+    b->CBI_direction = direction;
+    BoardMoveSelectedWord(o, b->CBI_cell, direction);
+}
+
+static void
+ToggleDirection(optr o)
+{
+    GStateHandle gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+
+    BoardEraseHiLiteSelectedWord(o, gs);
+    BoardEraseHiLiteSelectedSquare(o, gs);
+    ToggleDirectionNoHiLite(o);
+    BoardDrawHiLiteSelectedWord(o, gs);
+    BoardDrawHiLiteSelectedSquare(o, gs);
+    GrDestroyState(gs);
+}
+
+/***********************************************************************
+ *		the keys
+ ***********************************************************************/
+
+/* the key of an axis: the cell after or before in the axis.  In the
+ * word's direction that is the cell of the word; in the other direction
+ * the cell of the other word, and a hole in the way is skipped. */
+static void
+KbdMove(optr o, word axis, Boolean increment)
+{
+    word status;
+    CellToken (*skip)(EngineToken, CellToken);
+
+    if (BP(o)->CBI_direction == axis) {
+	GStateHandle gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+
+	BoardEraseHiLiteSelectedWord(o, gs);
+	BoardEraseHiLiteSelectedSquare(o, gs);
+	if (increment)
+	    status = @call o::MSG_CWORD_BOARD_INCREMENT_SELECTED_SQUARE(axis);
+	else
+	    status = @call o::MSG_CWORD_BOARD_DECREMENT_SELECTED_SQUARE(axis);
+	BoardDrawHiLiteSelectedWord(o, gs);
+	BoardDrawHiLiteSelectedSquare(o, gs);
+	GrDestroyState(gs);
+    } else if (increment)
+	status = BoardIncrementSelectedWord(o, axis);
+    else
+	status = BoardDecrementSelectedWord(o, axis);
+    if (status == MS_MOVED)
+	return;
+    if (status == MS_HOLE) {
+	if (axis == DOWN)
+	    skip = increment ? EngineGetNextCellTokenInColumn
+			     : EngineGetPrevCellTokenInColumn;
+	else
+	    skip = increment ? EngineGetNextCellTokenInRow
+			     : EngineGetPrevCellTokenInRow;
+	if (BoardSkipOverHoles(o, skip) == MS_MOVED)
+	    return;
+    }
+    UserStandardSound(SST_WARNING);
+}
+
+/* the selected cell is empty again */
+static void
+ClearSelectedCell(optr o, GStateHandle gs)
+{
+    CwordBoardInstance *b = BP(o);
+
+    BoardClearCell(o, gs, b->CBI_cell);
+}
+
+static void
+NextCell(optr o)
+{
+    word direction = BP(o)->CBI_direction;
+
+    (void) (@call o::MSG_CWORD_BOARD_INCREMENT_SELECTED_SQUARE(direction));
+}
+
+static void
+KbdDelete(optr o)
+{
+    GStateHandle gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+
+    BoardEraseHiLiteSelectedWord(o, gs);
+    BoardEraseHiLiteSelectedSquare(o, gs);
+    ClearSelectedCell(o, gs);
+    BoardDrawHiLiteSelectedWord(o, gs);
+    BoardDrawHiLiteSelectedSquare(o, gs);
+    GrDestroyState(gs);
+}
+
+/* an empty or hinted cell: the selection goes back (and clears the cell
+ * it gets to, not a hinted one); else this cell is cleared */
+static void
+KbdBackspace(optr o)
+{
+    CwordBoardInstance *b = BP(o);
+    byte flags = EngineGetCellFlags(b->CBI_engine, b->CBI_cell);
+    GStateHandle gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+
+    BoardEraseHiLiteSelectedWord(o, gs);
+    BoardEraseHiLiteSelectedSquare(o, gs);
+    if (flags & (CF_EMPTY | CF_HINTED)) {
+	word direction = BP(o)->CBI_direction;
+
+	(void) (@call o::MSG_CWORD_BOARD_DECREMENT_SELECTED_SQUARE(direction));
+	if (!(flags & CF_HINTED))
+	    ClearSelectedCell(o, gs);
+    } else
+	ClearSelectedCell(o, gs);
+    BoardDrawHiLiteSelectedWord(o, gs);
+    BoardDrawHiLiteSelectedSquare(o, gs);
+    GrDestroyState(gs);
+}
+
+/* the space clears the cell and the selection goes on */
+static void
+KbdSpace(optr o)
+{
+    GStateHandle gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+
+    BoardEraseHiLiteSelectedWord(o, gs);
+    BoardEraseHiLiteSelectedSquare(o, gs);
+    ClearSelectedCell(o, gs);
+    NextCell(o);
+    BoardDrawHiLiteSelectedWord(o, gs);
+    BoardDrawHiLiteSelectedSquare(o, gs);
+    GrDestroyState(gs);
+}
+
+/* "?" hints the cell (the solution's letter), "-" clears it */
+static void
+KbdPunctuation(optr o, word character)
+{
+    GStateHandle gs;
+    CellToken cell;
+
+    if (character == C_PERIOD)
+	return;
+    gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+    BoardEraseHiLiteSelectedWord(o, gs);
+    BoardEraseHiLiteSelectedSquare(o, gs);
+    cell = BP(o)->CBI_cell;
+    if (character == C_MINUS)
+	BoardClearCell(o, gs, cell);
+    else
+	BoardHintCell(o, gs, cell);
+    NextCell(o);
+    BoardDrawHiLiteSelectedWord(o, gs);
+    BoardDrawHiLiteSelectedSquare(o, gs);
+    GrDestroyState(gs);
+}
+
+/* a letter is written into the cell and the selection goes on; TRUE if
+ * the character is not a letter of the puzzle */
+static Boolean
+KbdLetters(optr o, word character, word flags)
+{
+    GStateHandle gs;
+
+    if (!(flags & CF_FIRST_PRESS))
+	return FALSE;
+    if (!CheckIfCwordAlpha(character))
+	return TRUE;
+    gs = @call o::MSG_VIS_VUP_CREATE_GSTATE();
+    BoardEraseHiLiteSelectedWord(o, gs);
+    BoardEraseHiLiteSelectedSquare(o, gs);
+    BoardSetLetterInCell(o, gs, BP(o)->CBI_cell, character);
+    NextCell(o);
+    BoardDrawHiLiteSelectedWord(o, gs);
+    BoardDrawHiLiteSelectedSquare(o, gs);
+    GrDestroyState(gs);
+    return FALSE;
+}
+
+/* <physical, alt, ctrl, shift, character set, character> */
+#define KBD_CTRL	0xf
+static const KeyboardShortcut BoardKbdShortcuts[] = {
+    GOC_KeyboardShortcut(1, 0, 0, 0, KBD_CTRL, VC_DOWN),
+    GOC_KeyboardShortcut(1, 0, 0, 0, KBD_CTRL, VC_UP),
+    GOC_KeyboardShortcut(1, 0, 0, 0, KBD_CTRL, VC_RIGHT),
+    GOC_KeyboardShortcut(1, 0, 0, 0, KBD_CTRL, VC_LEFT),
+    GOC_KeyboardShortcut(1, 0, 0, 1, KBD_CTRL, VC_DOWN),
+    GOC_KeyboardShortcut(1, 0, 0, 1, KBD_CTRL, VC_UP),
+    GOC_KeyboardShortcut(1, 0, 0, 1, KBD_CTRL, VC_RIGHT),
+    GOC_KeyboardShortcut(1, 0, 0, 1, KBD_CTRL, VC_LEFT),
+    GOC_KeyboardShortcut(1, 0, 0, 0, KBD_CTRL, VC_DEL),
+    GOC_KeyboardShortcut(0, 0, 0, 0, KBD_CTRL, VC_BACKSPACE),
+    GOC_KeyboardShortcut(0, 0, 0, 0, 0x0, C_SPACE),
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0x0, C_PERIOD),
+    GOC_KeyboardShortcut(1, 0, 0, 0, 0x0, C_QUESTION_MARK)
+};
+
+@extern method CwordBoardClass, MSG_META_KBD_CHAR
+{
+    word index;
+
+    if ((byte) character == C_TAB) {
+	/* the tab goes to a ClueList: Shift Tab to the other one */
+	if ((byte) flags == CF_RELEASE)
+	    return;
+	if ((flags >> 8) & (SS_LSHIFT | SS_RSHIFT))
+	    @send,forceQueue DownClueList::MSG_META_GRAB_FOCUS_EXCL();
+	else
+	    @send,forceQueue AcrossClueList::MSG_META_GRAB_FOCUS_EXCL();
+	return;
+    }
+    if (!pself->CBI_engine) {
+	@callsuper();
+	return;
+    }
+    SwitchToKeyboardMode(oself);
+    index = FlowCheckKbdShortcut((KeyboardShortcut *) BoardKbdShortcuts,
+				 sizeof(BoardKbdShortcuts) /
+					sizeof(BoardKbdShortcuts[0]),
+				 character, flags, state);
+    if (index != (word) -1) {
+	index /= sizeof(KeyboardShortcut);
+	if (flags & CF_FIRST_PRESS)
+	    switch (index) {
+	    case 0: KbdMove(oself, DOWN, TRUE); break;
+	    case 1: KbdMove(oself, DOWN, FALSE); break;
+	    case 2: KbdMove(oself, ACROSS, TRUE); break;
+	    case 3: KbdMove(oself, ACROSS, FALSE); break;
+	    case 4: case 5: case 6: case 7: case 11:
+		ToggleDirection(oself);
+		break;
+	    case 8: KbdDelete(oself); break;
+	    case 9: KbdBackspace(oself); break;
+	    case 10: KbdSpace(oself); break;
+	    case 12: KbdPunctuation(oself, character); break;
+	    }
+	return;
+    }
+    if (KbdLetters(oself, character, flags))
+	@callsuper();
+}
+
+/***********************************************************************
+ *		the mouse
+ ***********************************************************************/
+
+/* the cell at the point is the selected one, its word in the direction;
+ * the selected cell again turns the word */
+static void
+SetSelectedWordFromPoint(optr o, sword x, sword y, word direction)
+{
+    CellToken cell = BoardPointToCellToken(o, x, y);
+
+    if (cell == BP(o)->CBI_cell)
+	ToggleDirection(o);
+    else
+	BoardMoveSelectedWord(o, cell, direction);
+}
+
+@extern method CwordBoardClass, MSG_META_START_SELECT
+{
+    (void) inputState;
+    if (pself->CBI_engine)
+	SetSelectedWordFromPoint(oself, xPosition, yPosition,
+				 pself->CBI_direction);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/* the other mouse button: the other direction */
+@extern method CwordBoardClass, MSG_META_START_MOVE_COPY
+{
+    (void) inputState;
+    if (pself->CBI_engine)
+	SetSelectedWordFromPoint(oself, xPosition, yPosition,
+				 pself->CBI_direction == ACROSS ? DOWN
+								: ACROSS);
+    retVal->flags = MRF_PROCESSED;
+}

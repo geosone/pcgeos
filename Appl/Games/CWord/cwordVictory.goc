@@ -1,0 +1,756 @@
+/***********************************************************************
+ * cwordVictory.goc -- after cwordVictory.asm (Port32/ABI.md 13dj): the
+ * checks of the puzzle (Check Puzzle, Check Word, Clear Wrong Squares,
+ * Clear Puzzle, Find Empty Square) and the end of the game: the fading
+ * word, the shooting stars with their sparks.
+ *
+ * The pen (the gesture reset before each of them) comes with the
+ * handwriting stage.
+ ***********************************************************************/
+@include "cwordClasses.goh"
+@include "cwordObjs.goh"
+@include <wav.goh>
+#include <stdlib.h>
+#include <string.h>
+
+#define BP(o)	((CwordBoardInstance *) ObjDerefVis(o))
+
+/* the trigger works if the puzzle has a wrong square */
+void
+CwordEnableDisableClearXSquares(optr board)
+{
+    EngineToken engine = BP(board)->CBI_engine;
+    CellToken cell;
+
+    if (engine && EngineFindFirstWrongCell(engine, &cell))
+	@send ClearXButton::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@send ClearXButton::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/***********************************************************************
+ *		the random numbers (the BSD generator of the asm, with
+ *		the same table: the same numbers for the same seed)
+ ***********************************************************************/
+
+#define RAND_DEG	31
+#define RAND_SEP	3
+#define RAND_MULT	1103515245UL
+#define RAND_ADD	12345UL
+
+static word randFront = RAND_SEP + 1;
+static word randRear = 1;
+static dword randTbl[RAND_DEG + 1] = {
+    3,		/* generator type */
+    0x9a319039UL, 0x32d9c024UL, 0x9b663182UL, 0x5da1f342UL,
+    0xde3b81e0UL, 0xdf0a6fb5UL, 0xf103bc02UL, 0x48f340fbUL,
+    0x7449e56bUL, 0xbeb1dbb0UL, 0xab5c5918UL, 0x946554fdUL,
+    0x8c2e680fUL, 0xeb3d799fUL, 0xb11ee0b7UL, 0x2d436b86UL,
+    0xda672e2aUL, 0x1588ca88UL, 0xe369735dUL, 0x904f35f7UL,
+    0xd7158fd6UL, 0x6fa6f051UL, 0x616e6b96UL, 0xac94efdcUL,
+    0x36413f93UL, 0xc622c298UL, 0xf5a42ab8UL, 0x8a88d77bUL,
+    0xf5ad9d0eUL, 0x8999220bUL, 0x27fb47b9UL
+};
+
+/* a number in 0 ... range - 1 */
+static word
+GameRandom(word range)
+{
+    dword v = randTbl[randFront] = randTbl[randFront] + randTbl[randRear];
+    word r = (word) (v >> 1);
+
+    randFront++;
+    randRear++;
+    if (randFront >= RAND_DEG + 1)
+	randFront = 1;
+    else if (randRear >= RAND_DEG + 1)
+	randRear = 1;
+    return range ? r % range : 0;
+}
+
+static void
+GameSeedRandom(dword seed)
+{
+    word i;
+
+    for (i = 1; i <= RAND_DEG; i++) {
+	randTbl[i] = seed;
+	seed = RAND_MULT * seed + RAND_ADD;
+    }
+    randFront = RAND_SEP + 1;
+    randRear = 1;
+    for (i = 0; i < 10 * RAND_DEG; i++)
+	GameRandom(0xffff);
+}
+
+/* min ... max */
+static word
+ChooseRandom(word max, word min)
+{
+    return GameRandom(max - min + 1) + min;
+}
+
+/* TRUE with the chance of percent */
+static Boolean
+PercentageChance(word percent)
+{
+    return percent >= GameRandom(100) + 1;
+}
+
+/***********************************************************************
+ *		the cells
+ ***********************************************************************/
+
+/* the callback gets TRUE from the cell it stops at */
+typedef Boolean (*CellCallback)(optr board, CellToken cell, GStateHandle gs,
+				Rectangle *visible);
+
+/* all cells: the first row left to right, the next right to left, ... */
+static Boolean
+EnumerateCells(optr board, CellCallback cb, GStateHandle gs,
+	       Rectangle *visible)
+{
+    EngineToken e = BP(board)->CBI_engine;
+    CellToken cell = 0, next;
+    Boolean forward = TRUE;
+
+    for (;;) {
+	if (cb(board, cell, gs, visible))
+	    return TRUE;
+	next = forward ? EngineGetNextCellTokenInRow(e, cell) :
+			 EngineGetPrevCellTokenInRow(e, cell);
+	if (next == ENGINE_GRID_EDGE) {
+	    next = EngineGetNextCellTokenInColumn(e, cell);
+	    if (next == ENGINE_GRID_EDGE)
+		return FALSE;
+	    forward = !forward;
+	}
+	cell = next;
+    }
+}
+
+/* the cells of the word of the cell in the direction */
+static void
+EnumerateCellsInWord(optr board, CellToken cell, word dir, CellCallback cb,
+		     GStateHandle gs)
+{
+    EngineToken e = BP(board)->CBI_engine;
+    CellToken first, last, c;
+
+    EngineGetFirstAndLastCellsInWord(e, cell, dir, &first, &last);
+    for (c = first;;) {
+	if (cb(board, c, gs, NULL))
+	    return;
+	if (c == last)
+	    return;
+	c = dir == ACROSS ? EngineGetNextCellTokenInRow(e, c) :
+			    EngineGetNextCellTokenInColumn(e, c);
+	if (c == ENGINE_GRID_EDGE)
+	    return;
+    }
+}
+
+/* the part of the board in the view (everything while it has no window) */
+static void
+VisibleRect(Rectangle *r)
+{
+    WindowHandle win = @call CwordView::MSG_GEN_VIEW_GET_WINDOW();
+
+    if (!win) {
+	r->R_left = (sword) (word) MIN_COORD;
+	r->R_top = (sword) (word) MIN_COORD;
+	r->R_right = (sword) (word) MAX_COORD;
+	r->R_bottom = (sword) (word) MAX_COORD;
+    } else {
+	GStateHandle gs = GrCreateState(win);
+
+	GrGetWinBounds(gs, r);
+	GrDestroyState(gs);
+    }
+}
+
+/* a wrong cell: redrawn */
+static Boolean
+RedrawWrongCell(optr board, CellToken cell, GStateHandle gs,
+		Rectangle *visible)
+{
+    (void) visible;
+    if (EngineVerifyCell(BP(board)->CBI_engine, cell))
+	BoardRedrawCell(board, gs, cell);
+    return FALSE;
+}
+
+/* a wrong cell in the visible rectangle stops it */
+static Boolean
+IsWrongCellOnScreen(optr board, CellToken cell, GStateHandle gs,
+		    Rectangle *visible)
+{
+    Rectangle r;
+
+    (void) gs;
+    if (!(EngineGetCellFlags(BP(board)->CBI_engine, cell) & CF_WRONG))
+	return FALSE;
+    BoardGetCellBounds(board, cell, &r);
+    return !(r.R_left > visible->R_right || r.R_right < visible->R_left ||
+	     r.R_top > visible->R_bottom || r.R_bottom < visible->R_top);
+}
+
+/* TRUE: a wrong cell is in the view, at least half a cell inside */
+static Boolean
+DetermineIfWrongCellOnScreen(optr board)
+{
+    Rectangle vis;
+    sword half = BP(board)->CBI_cellWidth >> 1;
+
+    VisibleRect(&vis);
+    vis.R_left += half;
+    vis.R_top += half;
+    vis.R_right -= half;
+    vis.R_bottom -= half;
+    return EnumerateCells(board, IsWrongCellOnScreen, 0, &vis);
+}
+
+/* the selection to the first wrong cell */
+static void
+GetWrongCellOnScreen(optr board)
+{
+    CellToken cell;
+
+    if (EngineFindFirstWrongCell(BP(board)->CBI_engine, &cell))
+	BoardMoveSelectedSquare(board, cell);
+}
+
+/***********************************************************************
+ *		the sound and the flashes
+ ***********************************************************************/
+
+#define SOUND_CWORD_CHECK_OK	0
+
+static void
+PlaySound(void)
+{
+    GeodeToken token;
+
+    GeodeGetInfo(GeodeGetProcessHandle(), GGIT_TOKEN_ID, &token);
+    WavPlayInitSound(&token, SOUND_CWORD_CHECK_OK);
+}
+
+/* the area flashes (inverted) and is back */
+static void
+FlashRect(GStateHandle gs, const Rectangle *r)
+{
+    GrSetMixMode(gs, MM_INVERT);
+    GrFillRect(gs, r->R_left, r->R_top, r->R_right, r->R_bottom);
+    TimerSleep(15);
+    GrFillRect(gs, r->R_left, r->R_top, r->R_right, r->R_bottom);
+    GrSetMixMode(gs, MM_COPY);
+}
+
+/***********************************************************************
+ *		a word fading in over the board
+ ***********************************************************************/
+
+/* the fade masks of the asm (16 of 8 bytes, drawn inverted) */
+static const byte fadeMasks[16][8] = {
+    {0xfd,0xff,0xdf,0xff,0xbf,0xfb,0xff,0xff},
+    {0xff,0xef,0xff,0xfe,0x7f,0xff,0xdf,0xff},
+    {0xef,0xff,0xf7,0xff,0xff,0x7f,0xff,0xfd},
+    {0xff,0xfd,0xff,0xf7,0xff,0xff,0xbf,0xef},
+    {0xfe,0xff,0xfd,0xff,0xff,0xbf,0xff,0xf7},
+    {0xdf,0xff,0x7f,0xff,0xff,0xdf,0xff,0xfb},
+    {0xff,0xfe,0xff,0xef,0xdf,0xff,0xfd,0xff},
+    {0xff,0x7f,0xff,0xbf,0xef,0xff,0xf7,0xff},
+    {0xfb,0xbf,0xff,0xff,0xf7,0xff,0xef,0xff},
+    {0xff,0xf7,0xff,0x7f,0xff,0xff,0xfb,0xdf},
+    {0xbf,0xfb,0xff,0xfd,0xfd,0xff,0xfe,0xff},
+    {0xff,0xff,0xbf,0xff,0xff,0xfd,0xff,0xbf},
+    {0xff,0xdf,0xff,0xfb,0xfe,0xff,0x7f,0xfe},
+    {0x7f,0xff,0xfe,0xff,0xff,0xef,0xff,0xff},
+    {0xf7,0xff,0xef,0xff,0xfb,0xfe,0xff,0xff},
+    {0xff,0xff,0xfb,0xdf,0xff,0xf7,0xff,0x7f},
+};
+
+/* the mask i, inverted */
+static void
+SetFadeMask(GStateHandle gs, word i, Boolean text)
+{
+    DrawMask dm;
+    word j;
+
+    for (j = 0; j < 8; j++)
+	dm[j] = ~fadeMasks[i][j];
+    GrSetAreaMaskCustom(gs, &dm);
+    if (text)
+	GrSetTextMaskCustom(gs, &dm);
+}
+
+/* a GState of the board for the big word */
+static GStateHandle
+CreateGStateForCoolString(optr board)
+{
+    GStateHandle gs = @call board::MSG_VIS_VUP_CREATE_GSTATE();
+
+    GrSetTextMode(gs, TM_DRAW_ACCENT, 0);
+    GrSetAreaColor(gs, CF_INDEX, C_WHITE, 0, 0);
+    GrSetFont(gs, BOARD_TEXT_FONT, 0);
+    GrSetTextStyle(gs, TS_BOLD, 0);
+    GrSetFontWeight(gs, FW_MAXIMUM);
+    return gs;
+}
+
+/* where the string is and how far it has to be scaled to fill the window */
+typedef struct {
+    sword	x, y;		/* the shift of the text's corner */
+    sword	width, height;	/* of the text */
+    WWFixedAsDWord scaleX, scaleY;
+} CoolString;
+
+static void
+CalcCoolString(GStateHandle gs, const char *str, CoolString *c)
+{
+    Rectangle t, w;
+
+    GrGetTextBounds(gs, str, 0, 0, 0, &t);
+    c->x = t.R_left;
+    c->y = t.R_top;
+    c->width = t.R_right - t.R_left;
+    c->height = t.R_bottom - t.R_top;
+    GrGetWinBounds(gs, &w);
+    c->x = w.R_left - c->x;
+    c->y = w.R_top - c->y;
+    c->scaleX = c->width ?
+	GrSDivWWFixed((dword) (word) (w.R_right - w.R_left) << 16,
+		      (dword) (word) c->width << 16) : 0x10000UL;
+    c->scaleY = c->height ?
+	GrSDivWWFixed((dword) (word) (w.R_bottom - w.R_top) << 16,
+		      (dword) (word) c->height << 16) : 0x10000UL;
+}
+
+static void
+TranslateScaleCoolString(GStateHandle gs, const CoolString *c)
+{
+    GrApplyTranslation(gs, (dword) (sdword) c->x << 16,
+		       (dword) (sdword) c->y << 16);
+    GrApplyScale(gs, c->scaleX, c->scaleY);
+}
+
+/* the word fades in over the window, every step with a denser mask */
+static void
+FadeInCoolString(optr board, const char *str)
+{
+    GStateHandle gs = CreateGStateForCoolString(board);
+    CoolString c;
+    word i;
+
+    if (BP(board)->CBI_drawOptions != DO_COLOR)
+	GrSetTextColor(gs, CF_INDEX, C_BLUE, 0, 0);
+    CalcCoolString(gs, str, &c);
+    TranslateScaleCoolString(gs, &c);
+    for (i = 0; i < 16; i++) {
+	SetFadeMask(gs, i, TRUE);
+	GrFillRect(gs, -1, -1, c.width + 1, c.height + 1);
+	GrDrawText(gs, 0, 0, str, 0);
+    }
+    GrDestroyState(gs);
+}
+
+/* "OK" flashes over the window (nothing wrong) */
+static void
+FlashOK(optr board)
+{
+    static const char okText[] = "OK";
+    GStateHandle gs = CreateGStateForCoolString(board);
+    CoolString c;
+    Rectangle w;
+
+    GrSetMixMode(gs, MM_INVERT);
+    CalcCoolString(gs, okText, &c);
+    TranslateScaleCoolString(gs, &c);
+    GrGetWinBounds(gs, &w);
+    GrFillRect(gs, w.R_left, w.R_top, w.R_right, w.R_bottom);
+    GrDrawText(gs, 0, 0, okText, 0);
+    TimerSleep(15);
+    GrDrawText(gs, 0, 0, okText, 0);
+    GrGetWinBounds(gs, &w);
+    GrFillRect(gs, w.R_left, w.R_top, w.R_right, w.R_bottom);
+    GrDestroyState(gs);
+}
+
+/* the window fades out */
+static void
+FadeOutScreen(optr board)
+{
+    GStateHandle gs = CreateGStateForCoolString(board);
+    Rectangle w;
+    word i;
+
+    for (i = 0; i < 16; i++) {
+	SetFadeMask(gs, i, FALSE);
+	GrGetWinBounds(gs, &w);
+	GrFillRect(gs, w.R_left, w.R_top, w.R_right, w.R_bottom);
+    }
+    GrDestroyState(gs);
+}
+
+/***********************************************************************
+ *		the shooting stars and their sparks
+ ***********************************************************************/
+
+#define MAX_PARTICLE_FRAC	65534
+
+#define MAX_STAR_HORIZ_VELOCITY_INT	16
+#define MIN_STAR_HORIZ_VELOCITY_INT	13
+#define MAX_STAR_VERT_VELOCITY_INT	3
+#define MIN_STAR_VERT_VELOCITY_INT	1
+#define MAX_STAR_VERT_GRAVITY_FRAC	12288
+#define MIN_STAR_VERT_GRAVITY_FRAC	2048
+#define MAX_SPARK_HORIZ_VELOCITY_INT	1
+#define MIN_SPARK_HORIZ_VELOCITY_INT	0
+#define MIN_SPARK_HORIZ_VELOCITY_FRAC	((MAX_PARTICLE_FRAC * 3) / 4)
+#define MAX_SPARK_HORIZ_DRAG_FRAC	2048
+#define MIN_SPARK_HORIZ_DRAG_FRAC	256
+#define MAX_STAR_TO_SPARK_GRAVITY_INCREASE_FRAC	32676
+#define MIN_STAR_TO_SPARK_GRAVITY_INCREASE_FRAC	16384
+#define MAX_STAR_TO_SPARK_VERT_VELOCITY_INCREASE_INT	5
+#define MAX_STAR_TO_SPARK_VERT_VELOCITY_INCREASE_HALF	3
+#define PERCENT_CHANCE_OF_NEW_STAR	8
+#define STAR_WIDTH		5
+#define STAR_HEIGHT		3
+#define SPARK_WIDTH		3
+#define SPARK_HEIGHT		3
+#define MAX_STARS_CREATED	20
+#define MIN_STARS_CREATED	12
+#define MAX_SPARK_PROB		37
+#define MIN_SPARK_PROB		16
+#define MAX_PARTICLES		1024
+
+/* a particle: positions and velocities are 16.16 */
+typedef struct {
+    sword	lastX, lastY;	/* where it was drawn last */
+    sdword	x, y;
+    sdword	vx, vy;
+    sdword	gx, gy;		/* the drag in x and gravity in y */
+    byte	drawn;		/* it was drawn */
+    byte	lastValid;	/* lastX/lastY are valid */
+    byte	sparkProb;
+    byte	width, height;
+} Particle;
+
+typedef struct {
+    Particle	*p;
+    word	count;
+} Particles;
+
+static sdword
+WW(sword integer, word frac)
+{
+    return ((sdword) integer << 16) | frac;
+}
+
+/* a velocity or gravity between the values */
+static sdword
+ChooseVelocity(sword maxInt, sword minInt, word maxFrac, word minFrac)
+{
+    word frac = ChooseRandom(maxFrac, minFrac);
+
+    return WW(ChooseRandom(maxInt, minInt), frac);
+}
+
+static sword
+Round(sdword v)
+{
+    return (sword) ((v + 0x8000L) >> 16);
+}
+
+static Particle *
+ParticleCreate(Particles *a)
+{
+    Particle *p;
+
+    if (a->count >= MAX_PARTICLES)
+	return NULL;
+    p = &a->p[a->count++];
+    memset(p, 0, sizeof(*p));
+    return p;
+}
+
+static void
+ShootingStarCreate(GStateHandle gs, Particles *a)
+{
+    Rectangle w;
+    Particle *p = ParticleCreate(a);
+    word h;
+
+    if (!p)
+	return;
+    p->sparkProb = ChooseRandom(MAX_SPARK_PROB, MIN_SPARK_PROB);
+    p->gy = ChooseVelocity(0, 0, MAX_STAR_VERT_GRAVITY_FRAC,
+			   MIN_STAR_VERT_GRAVITY_FRAC);
+    p->gx = 0;
+    p->vy = -ChooseVelocity(MAX_STAR_VERT_VELOCITY_INT,
+			    MIN_STAR_VERT_VELOCITY_INT, MAX_PARTICLE_FRAC, 0);
+    p->vx = ChooseVelocity(MAX_STAR_HORIZ_VELOCITY_INT,
+			   MIN_STAR_HORIZ_VELOCITY_INT, MAX_PARTICLE_FRAC, 0);
+    GrGetWinBounds(gs, &w);
+    if (GameRandom(2) == 0) {
+	p->x = WW(w.R_left, 0);
+    } else {
+	p->x = WW(w.R_right, 0);
+	p->vx = -p->vx;
+	p->gx = -p->gx;
+    }
+    h = w.R_bottom - w.R_top;
+    p->y = WW(w.R_top + GameRandom(h - (h >> 2)), 0);
+    p->width = STAR_WIDTH;
+    p->height = STAR_HEIGHT;
+}
+
+static void
+SparkCreate(Particles *a, word from)
+{
+    Particle *p = ParticleCreate(a);
+    const Particle *s = &a->p[from];
+
+    if (!p)
+	return;
+    p->x = WW(Round(s->x), 0);
+    p->y = WW(Round(s->y), 0);
+    p->sparkProb = 0;
+    p->gy = ChooseVelocity(0, 0, MAX_STAR_TO_SPARK_GRAVITY_INCREASE_FRAC,
+			   MIN_STAR_TO_SPARK_GRAVITY_INCREASE_FRAC) + s->gy;
+    p->gx = ChooseVelocity(0, 0, MAX_SPARK_HORIZ_DRAG_FRAC,
+			   MIN_SPARK_HORIZ_DRAG_FRAC);
+    p->vy = ChooseVelocity(MAX_STAR_TO_SPARK_VERT_VELOCITY_INCREASE_INT, 0,
+			   MAX_PARTICLE_FRAC, 0) -
+	    WW(MAX_STAR_TO_SPARK_VERT_VELOCITY_INCREASE_HALF, 0) + s->vy;
+    p->vx = ChooseVelocity(MAX_SPARK_HORIZ_VELOCITY_INT,
+			   MIN_SPARK_HORIZ_VELOCITY_INT, MAX_PARTICLE_FRAC,
+			   MIN_SPARK_HORIZ_VELOCITY_FRAC);
+    if (s->vx < 0)
+	p->vx = -p->vx;
+    p->width = SPARK_WIDTH;
+    p->height = SPARK_HEIGHT;
+}
+
+static void
+DrawAParticle(GStateHandle gs, sword x, sword y, byte width, byte height)
+{
+    GrFillRect(gs, x, y, x + width, y + height);
+}
+
+/* drawn (inverted) at the new place and erased at the old one */
+static void
+ParticleDraw(GStateHandle gs, Particles *a)
+{
+    word i;
+
+    for (i = 0; i < a->count; i++) {
+	Particle *p = &a->p[i];
+	sword x = Round(p->x), y = Round(p->y);
+
+	p->drawn = TRUE;
+	if (x != p->lastX || y != p->lastY) {
+	    sword ox = p->lastX, oy = p->lastY;
+
+	    DrawAParticle(gs, x, y, p->width, p->height);
+	    p->lastX = x;
+	    p->lastY = y;
+	    if (p->lastValid)
+		DrawAParticle(gs, ox, oy, p->width, p->height);
+	    p->lastValid = TRUE;
+	}
+    }
+}
+
+static void
+ParticleAdvance(Particles *a)
+{
+    word i, n = a->count;
+
+    for (i = 0; i < n; i++) {
+	Particle *p = &a->p[i];
+
+	p->x += p->vx;
+	p->vx += p->vx < 0 ? p->gx : -p->gx;
+	p->y += p->vy;
+	p->vy += p->gy;
+	if (PercentageChance(p->sparkProb))
+	    SparkCreate(a, i);
+    }
+}
+
+/* the ones outside the window (left, right or below) are erased and go */
+static void
+ParticleCleanup(GStateHandle gs, Particles *a)
+{
+    Rectangle w;
+    word i = 0;
+
+    GrGetWinBounds(gs, &w);
+    while (i < a->count) {
+	Particle *p = &a->p[i];
+	sword x = (sword) (p->x >> 16), y = (sword) (p->y >> 16);
+
+	if (w.R_left > x || w.R_right < x || w.R_bottom < y) {
+	    if (p->drawn && p->lastValid)
+		DrawAParticle(gs, p->lastX, p->lastY, p->width, p->height);
+	    a->p[i] = a->p[--a->count];
+	} else {
+	    i++;
+	}
+    }
+}
+
+static void
+DoShootingStars(optr board)
+{
+    GStateHandle gs = @call board::MSG_VIS_VUP_CREATE_GSTATE();
+    Particles a;
+    word left;
+
+    GrSetMixMode(gs, MM_INVERT);
+    a.count = 0;
+    a.p = (Particle *) malloc(MAX_PARTICLES * sizeof(Particle));
+    if (a.p) {
+	ShootingStarCreate(gs, &a);
+	left = ChooseRandom(MAX_STARS_CREATED, MIN_STARS_CREATED) - 1;
+	for (;;) {
+	    ParticleDraw(gs, &a);
+	    TimerSleep(3);
+	    ParticleAdvance(&a);
+	    ParticleCleanup(gs, &a);
+	    if (left) {
+		if (PercentageChance(PERCENT_CHANCE_OF_NEW_STAR)) {
+		    ShootingStarCreate(gs, &a);
+		    left--;
+		}
+	    } else if (!a.count) {
+		break;
+	    }
+	}
+	free(a.p);
+    }
+    GrDestroyState(gs);
+}
+
+/***********************************************************************
+ *		the end of the game
+ ***********************************************************************/
+
+/* a word fades in, stars shoot, the screen fades out */
+static void
+FoolinAround(optr board)
+{
+    char buf[24];
+
+    GameSeedRandom(TimerGetCount());
+    switch (GameRandom(5)) {
+    case 0:	CwordStringOf(@CoolText, buf, sizeof(buf)); break;
+    case 1:	CwordStringOf(@FinisText, buf, sizeof(buf)); break;
+    case 2:	CwordStringOf(@RadText, buf, sizeof(buf)); break;
+    case 3:	CwordStringOf(@DoneText, buf, sizeof(buf)); break;
+    default:	CwordStringOf(@YesText, buf, sizeof(buf)); break;
+    }
+    FadeInCoolString(board, buf);
+    DoShootingStars(board);
+    FadeOutScreen(board);
+    (void) @call board::MSG_VIS_INVALIDATE();
+}
+
+/***********************************************************************
+ *		the messages
+ ***********************************************************************/
+
+/* all squares: right is the end of the game, else the wrong ones flash */
+@extern method CwordBoardClass, MSG_CWORD_BOARD_VERIFY
+{
+    EngineToken e;
+    GStateHandle gs;
+    Rectangle vis;
+    CellToken wrong;
+
+    PlaySound();
+    e = pself->CBI_engine;
+    if (!e)
+	return;
+    if (!EngineCheckForAllCellsCorrect(e)) {
+	FoolinAround(oself);
+	@send CompletedInteraction::MSG_GEN_INTERACTION_INITIATE();
+	return;
+    }
+    EngineVerifyAllCells(e);
+    gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    BoardEraseHiLiteSelectedWord(oself, gs);
+    BoardEraseHiLiteSelectedSquare(oself, gs);
+    if (EngineFindFirstWrongCell(e, &wrong)) {
+	GrGetWinBounds(gs, &vis);
+	FlashRect(gs, &vis);
+    } else {
+	FlashOK(oself);
+    }
+    EnumerateCells(oself, RedrawWrongCell, gs, NULL);
+    BoardDrawHiLiteSelectedWord(oself, gs);
+    BoardDrawHiLiteSelectedSquare(oself, gs);
+    GrDestroyState(gs);
+    /* all filled in: a wrong square out of sight is brought into it */
+    if (!EngineCheckForAllCellsFilled(e) && !DetermineIfWrongCellOnScreen(oself))
+	GetWrongCellOnScreen(oself);
+    CwordEnableDisableClearXSquares(oself);
+}
+
+/* the selection to the first empty square */
+@extern method CwordBoardClass, MSG_CWORD_BOARD_FIND_EMPTY_CELL
+{
+    CellToken cell;
+
+    if (pself->CBI_engine && EngineFindFirstEmptyCell(pself->CBI_engine, &cell))
+	BoardMoveSelectedSquare(oself, cell);
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_CLEAR_PUZZLE
+{
+    if (!pself->CBI_engine)
+	return;
+    EngineClearAllCells(pself->CBI_engine);
+    (void) @call oself::MSG_VIS_INVALIDATE();
+    CwordEnableDisableClearXSquares(oself);
+}
+
+@extern method CwordBoardClass, MSG_CWORD_BOARD_CLEAR_X_CELLS
+{
+    if (!pself->CBI_engine)
+	return;
+    EngineClearWrongCells(pself->CBI_engine);
+    (void) @call oself::MSG_VIS_INVALIDATE();
+    CwordEnableDisableClearXSquares(oself);
+}
+
+/* the squares of the selected word are checked, the wrong ones redrawn */
+@extern method CwordBoardClass, MSG_CWORD_BOARD_VERIFY_WORD
+{
+    EngineToken e = pself->CBI_engine;
+    CellToken first, last, cell = pself->CBI_cell;
+    word dir = pself->CBI_direction;
+    GStateHandle gs;
+    Rectangle f, l, r;
+
+    PlaySound();
+    if (!e)
+	return;
+    gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    BoardEraseHiLiteSelectedWord(oself, gs);
+    BoardEraseHiLiteSelectedSquare(oself, gs);
+    EngineGetFirstAndLastCellsInWord(e, cell, dir, &first, &last);
+    BoardGetCellBounds(oself, first, &f);
+    BoardGetCellBounds(oself, last, &l);
+    r.R_left = f.R_left;
+    r.R_top = f.R_top;
+    r.R_right = l.R_right;
+    r.R_bottom = l.R_bottom;
+    FlashRect(gs, &r);
+    EnumerateCellsInWord(oself, cell, dir, RedrawWrongCell, gs);
+    BoardDrawHiLiteSelectedWord(oself, gs);
+    BoardDrawHiLiteSelectedSquare(oself, gs);
+    GrDestroyState(gs);
+    CwordEnableDisableClearXSquares(oself);
+}

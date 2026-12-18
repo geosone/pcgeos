@@ -1,0 +1,209 @@
+/*
+ * idialctest.goc -- the application of the app.idialc test: the Internet
+ * dialup shortcut controller (IDialControlClass of the library idialc,
+ * Library/IDialC) as an internet application's title bar has it.  The
+ * controller is made usable and its UI generated; its trigger must show
+ * the offline state (the action message CONNECT), follow the PPP status
+ * notifications of the controller (open: DISCONNECT, closed: CONNECT
+ * again), flash while the link goes down (the moniker alternates; sent the
+ * action message of the online trigger) and stop flashing when the status
+ * is closed (the moniker stays).  The sizes of the two monikers' texts
+ * decide the trigger's width.  A wrong answer is a fatal error (the test
+ * fails); every wait is for the settled state, up to five seconds.
+ */
+@include <stdapp.goh>
+@include <Objects/gCtrlC.goh>
+@include <Objects/gTrigC.goh>
+@include <Objects/iDialCC.goh>
+#include <Internal/ppp.h>
+#include <geoworks.h>
+#include <timer.h>
+
+@class IDTProcessClass, GenProcessClass;
+@endc
+@classdecl IDTProcessClass, neverSaved;
+
+@class IDTAppClass, GenApplicationClass;
+@endc
+@classdecl IDTAppClass;
+
+/* the checks run in a thread of their own: the trigger's timer events
+ * and its notifications are queued to the process thread, which has to
+ * be free to take them.  The quit waits for the thread's end. */
+static volatile Boolean idtDone;
+static optr idtCtl, idtTrig;
+
+@method IDTAppClass, MSG_META_QUIT
+{
+    static word waits;
+    word id;
+
+    if (!idtDone) {
+	if (++waits > 600)
+	    CFatalError(90);
+	(void) TimerStart(TIMER_EVENT_ONE_SHOT, oself, 6, MSG_META_QUIT, 0,
+			  &id);
+	return;
+    }
+    @callsuper();
+}
+
+@start AppResource;
+@object IDTAppClass IDTApp = {
+    GI_visMoniker = "IDialc Test";
+    GI_comp = @IDTPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @IDTPrimary;
+}
+@end AppResource;
+
+@start Interface;
+@object GenPrimaryClass IDTPrimary = {
+    GI_comp = @IDTGroup;
+    HINT_SIZE_WINDOW_AS_DESIRED;
+}
+@object GenInteractionClass IDTGroup = {
+}
+@end Interface;
+
+/* the trigger's action message, waited for until it is `want` (Message 0:
+ * any change from `not`) */
+static Message
+ActionMsg(optr trig)
+{
+    return (Message) @call trig::MSG_GEN_TRIGGER_GET_ACTION_MSG();
+}
+
+static Message
+WaitAction(optr trig, Message not, word err)
+{
+    word i;
+    Message m = 0;
+
+    for (i = 0; i < 400; i++) {
+	m = ActionMsg(trig);
+	if (m != not)
+	    return m;
+	TimerSleep(5);
+    }
+    CFatalError(err);
+    return m;
+}
+
+static ChunkHandle
+Moniker(optr trig)
+{
+    return (ChunkHandle) @call trig::MSG_GEN_GET_VIS_MONIKER();
+}
+
+/* the checks, in their own thread */
+static word
+Checks(word unused)
+{
+    optr ctl = idtCtl, trig = idtTrig;
+    Message offline, connect, disconnect;
+    ChunkHandle c;
+    word i, changes;
+    SizeAsDWord sz;
+
+    (void) unused;
+    /* offline to begin with: the action message of the CONNECT trigger */
+    offline = WaitAction(trig, 0, 20);
+    if (!offline)
+	CFatalError(21);
+
+    /* a PPP status notification: open */
+    @call ctl::MSG_META_NOTIFY(MANUFACTURER_ID_GEOWORKS,
+			       GWNT_PPP_STATUS_NOTIFICATION, PPP_STATUS_OPEN);
+    disconnect = WaitAction(trig, offline, 30);
+    /* (the state between is not a state to follow) */
+    @call ctl::MSG_META_NOTIFY(MANUFACTURER_ID_GEOWORKS,
+			       GWNT_PPP_STATUS_NOTIFICATION,
+			       PPP_STATUS_OPENING);
+    TimerSleep(10);
+    if (ActionMsg(trig) != disconnect)
+	CFatalError(31);
+    /* other notifications are not ours */
+    @call ctl::MSG_META_NOTIFY(MANUFACTURER_ID_GEOWORKS,
+			       GWNT_PPP_STATUS_NOTIFICATION + 1,
+			       PPP_STATUS_CLOSED);
+    TimerSleep(10);
+    if (ActionMsg(trig) != disconnect)
+	CFatalError(32);
+
+    /* the trigger's width: the monikers' texts and 6 */
+    sz = @call trig::MSG_VIS_RECALC_SIZE(0x8000, 0x8000);
+    if (DWORD_WIDTH(sz) < 20 || DWORD_WIDTH(sz) > 400)
+	CFatalError(40);
+
+    /* the online trigger's action: the link goes down, the trigger
+     * flashes (its moniker alternates) */
+    if (!@call trig::MSG_GEN_GET_USABLE())
+	CFatalError(49);
+    c = Moniker(trig);
+    changes = 0;
+    (void) CObjMessageP(MF_CALL, trig, disconnect, NULL, 0, NULL, 0);
+    for (i = 0; i < 200 && changes < 3; i++) {
+	TimerSleep(8);
+	if (Moniker(trig) != c) {
+	    c = Moniker(trig);
+	    changes++;
+	}
+    }
+    if (changes < 3)
+	CFatalError(50 + changes);
+
+    /* closed: the flashing stops, the moniker stays, the trigger is the
+     * CONNECT trigger again */
+    @call ctl::MSG_META_NOTIFY(MANUFACTURER_ID_GEOWORKS,
+			       GWNT_PPP_STATUS_NOTIFICATION,
+			       PPP_STATUS_CLOSED);
+    connect = WaitAction(trig, disconnect, 60);
+    if (connect != offline)
+	CFatalError(61);
+    TimerSleep(30);
+    c = Moniker(trig);
+    for (i = 0; i < 6; i++) {
+	TimerSleep(10);
+	if (Moniker(trig) != c)
+	    CFatalError(70);
+    }
+    idtDone = TRUE;
+    return 0;
+}
+
+@method IDTProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    optr grp = @IDTGroup;
+    optr ctl, trig;
+    TempGenControlInstance *t;
+    MemHandle cb;
+
+    @callsuper();
+
+    ctl = ObjInstantiate(OptrToHandle(grp), (ClassStruct *) &IDialControlClass);
+    @call grp::MSG_GEN_ADD_CHILD(ctl, CCO_LAST);
+    @call ctl::MSG_GEN_SET_USABLE(VUM_NOW);
+    ObjLockObjBlock(OptrToHandle(ctl));
+    t = ObjVarFindData(ctl, TEMP_GEN_CONTROL_INSTANCE);
+    cb = t ? t->TGCI_childBlock : 0;
+    MemUnlock(OptrToHandle(ctl));
+    if (!cb) {
+	@call ctl::MSG_GEN_CONTROL_GENERATE_UI();
+	ObjLockObjBlock(OptrToHandle(ctl));
+	t = ObjVarFindData(ctl, TEMP_GEN_CONTROL_INSTANCE);
+	cb = t ? t->TGCI_childBlock : 0;
+	MemUnlock(OptrToHandle(ctl));
+    }
+    if (!cb)
+	CFatalError(10);
+    if (@call ctl::MSG_GEN_COUNT_CHILDREN() < 1)
+	CFatalError(11);
+    trig = @call ctl::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+    if (OptrToHandle(trig) != cb)
+	CFatalError(12);
+
+    idtCtl = ctl;
+    idtTrig = trig;
+    if (!ThreadCreate(PRIORITY_UI, 0, Checks, 4096, GeodeGetProcessHandle()))
+	CFatalError(13);
+}

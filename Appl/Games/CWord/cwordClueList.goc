@@ -1,0 +1,457 @@
+/***********************************************************************
+ * cwordClueList.goc -- after cwordClueList.asm (Port32/ABI.md 13dj): the
+ * list of the clues of a direction.  A clue can take several lines of the
+ * list (it is split where it does not fit: at a space, or at a "~" the
+ * puzzle's file puts into a word); the map is a chunk array with one
+ * clue token for every line, in the order of the list.
+ ***********************************************************************/
+@include "cwordClasses.goh"
+@include "cwordObjs.goh"
+#include <chunkarr.h>
+#include <char.h>
+#include <string.h>
+
+/***********************************************************************
+ *		the map
+ ***********************************************************************/
+
+/* the clue token of the line of the list; FALSE after the last */
+static Boolean
+MapGetNth(optr map, word line, ClueToken *token)
+{
+    word *e;
+
+    if (line >= ChunkArrayGetCount(map))
+	return FALSE;
+    e = ChunkArrayElementToPtr(map, line, NULL);
+    *token = *e;
+    return TRUE;
+}
+
+static Boolean
+MapAppend(optr map, ClueToken token)
+{
+    word *e = ChunkArrayAppend(map, 0);
+
+    if (!e) {
+	CwordPopUpDialogBox(ERR_N_RESTART, @CCLAppendErr);
+	return FALSE;
+    }
+    *e = token;
+    return TRUE;
+}
+
+/* the first line of the clue's lines */
+static word
+MapSearch(optr map, ClueToken token)
+{
+    word n = ChunkArrayGetCount(map), i;
+
+    for (i = 0; i < n; i++)
+	if (*(word *) ChunkArrayElementToPtr(map, i, NULL) == token)
+	    return i;
+    return n;
+}
+
+/* the first line of the clue and the number of its lines */
+static word
+GetItemNumber(optr map, ClueToken token, word *count)
+{
+    word first = MapSearch(map, token), line = first;
+    ClueToken t;
+
+    *count = 0;
+    do {
+	(*count)++;
+	line++;
+    } while (MapGetNth(map, line, &t) && t == token);
+    return first;
+}
+
+/***********************************************************************
+ *		the text
+ ***********************************************************************/
+
+/* after the character that ends a line (spaces and tildes are no start of a
+ * line) */
+static word
+SkipOverHyphenation(const byte *s, word at)
+{
+    do
+	at++;
+    while (s[at] == C_SPACE || s[at] == C_ASCII_TILDE);
+    return at;
+}
+
+static word
+CharWidth(GStateHandle gs, byte c)
+{
+    return IntegerOf(GrCharWidth(gs, c));
+}
+
+static word
+GetIndentationWidth(GStateHandle gs)
+{
+    return (CLUE_TEXT_NUM_PAD_SPACES + 1) * CharWidth(gs, C_SPACE);
+}
+
+/* the line is the string from start, no wider than maxWidth: FALSE if all
+ * the rest of the string fits (*last is its last character), else *last the
+ * last character of the line: the one before the last space or tilde that
+ * fits, or the last that fits if there is none */
+static Boolean
+SplitTextString(GStateHandle gs, const byte *s, sword start, sword maxWidth,
+		sword *last)
+{
+    sword at = start, lastFit, found;
+    sword width = 0;
+    byte c;
+
+    if (maxWidth <= 0) {
+	*last = start;
+	return FALSE;
+    }
+    for (;;) {
+	c = s[at++];
+	if (!c) {
+	    *last = at - 2;
+	    return FALSE;
+	}
+	if (c != C_ASCII_TILDE)
+	    width += CharWidth(gs, c);
+	if (width > maxWidth)
+	    break;
+    }
+    lastFit = at - 2;
+    /* backwards to a space or tilde */
+    found = lastFit;
+    while (found >= 0 && s[found] != C_SPACE && s[found] != C_ASCII_TILDE)
+	found--;
+    *last = found - 1 <= start ? lastFit : found - 1;
+    return TRUE;
+}
+
+/* the line ends in a space (a hyphen follows a hyphenated word) and has no
+ * tilde; its first character is returned */
+static byte *
+StripTildeAndHyphenate(byte *s, sword start, sword last)
+{
+    byte *p, *src, *dst;
+    sword at = last + 1;
+
+    if (s[at]) {
+	if (s[at] == C_SPACE)
+	    at++;
+	s[at] = C_SPACE;
+	s[at + 1] = 0;
+    }
+    p = s + start;
+    while (*p == C_ASCII_TILDE)
+	p++;
+    src = dst = p;
+    for (;;) {
+	if (!*src) {
+	    *dst = 0;
+	    break;
+	}
+	if (*src == C_ASCII_TILDE) {
+	    src++;
+	    continue;
+	}
+	*dst++ = *src++;
+    }
+    return p;
+}
+
+/***********************************************************************
+ *		MSG_CWORD_CLUE_LIST_INITIALIZE_OBJECT
+ ***********************************************************************/
+
+/* the map has the clues of the engine's direction, split into lines that
+ * fit the list */
+static Boolean
+InitMap(optr o, const ClueListInitParams *p, ClueToken (*first)(EngineToken),
+	ClueToken (*next)(EngineToken, ClueToken), word *numItems)
+{
+    CwordClueListInstance *c = ObjDerefGen(o);
+    byte buf[ENGINE_MAX_LENGTH_FOR_CLUE_TEXT + 1];
+    optr map;
+    word lineWidth, indentWidth, hyphenWidth;
+    ClueToken clue;
+
+    *numItems = 0;
+    if (!c->CCLI_numWrapRows || !c->CCLI_lineWidth)
+	return TRUE;
+    map = ConstructOptr(OptrToHandle(o), c->CCLI_map);
+    indentWidth = GetIndentationWidth(p->CLIP_gState);
+    hyphenWidth = CharWidth(p->CLIP_gState, C_SPACE);
+    lineWidth = c->CCLI_lineWidth - hyphenWidth;
+    for (clue = first(p->CLIP_engine); clue != ENGINE_LAST_CLUE;
+	 clue = next(p->CLIP_engine, clue)) {
+	word rows = c->CCLI_numWrapRows, size, at = 0;
+	Boolean indent = FALSE;
+
+	if (!MapAppend(map, clue))
+	    return FALSE;
+	(*numItems)++;
+	if (--rows == 0)
+	    continue;
+	size = EngineGetClueText(p->CLIP_engine, c->CCLI_direction, clue, buf);
+	if (size > ENGINE_MAX_LENGTH_FOR_CLUE_TEXT)
+	    size = ENGINE_MAX_LENGTH_FOR_CLUE_TEXT;
+	buf[size] = 0;
+	do {
+	    sword last;
+	    sword width = (sword) lineWidth - (indent ? indentWidth : 0);
+
+	    if (!SplitTextString(p->CLIP_gState, buf, at, width, &last))
+		break;
+	    at = SkipOverHyphenation(buf, last);
+	    if (!MapAppend(map, clue))
+		return FALSE;
+	    (*numItems)++;
+	    indent = TRUE;
+	} while (--rows);
+    }
+    return TRUE;
+}
+
+/* the item numbers of the clue's lines are selected */
+static void
+HighlightClue(optr o, ClueToken clue, word direction)
+{
+    CwordClueListInstance *c = ObjDerefGen(o);
+    word items[CLUE_DEF_NUM_WRAP_ROWS + 4];
+    word count, first, n, i;
+    optr map;
+
+    if (direction && direction != c->CCLI_direction) {
+	@call o::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+	return;
+    }
+    map = ConstructOptr(OptrToHandle(o), c->CCLI_map);
+    first = GetItemNumber(map, clue, &count);
+    n = count > sizeof(items) / sizeof(items[0]) ? sizeof(items) / sizeof(items[0])
+						 : count;
+    for (i = 0; i < n; i++)
+	items[i] = first + i;
+    @call o::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+    @call o::MSG_GEN_ITEM_GROUP_SET_MULTIPLE_SELECTIONS(items, n);
+}
+
+@extern method CwordClueListClass, MSG_CWORD_CLUE_LIST_INITIALIZE_OBJECT
+{
+    ClueToken selected, (*first)(EngineToken);
+    ClueToken (*next)(EngineToken, ClueToken);
+    word numItems, map;
+    Boolean ok;
+
+    map = ChunkArrayCreate(OptrToHandle(oself), sizeof(ClueToken), 0, 0);
+    pself = ObjDerefGen(oself);
+    pself->CCLI_map = map;
+    pself->CCLI_numWrapRows = CLUE_DEF_NUM_WRAP_ROWS;
+    pself->CCLI_direction = params->CLIP_direction;
+    if (params->CLIP_direction == ACROSS) {
+	first = EngineGetFirstClueTokenAcross;
+	next = EngineGetNextClueTokenAcross;
+	selected = params->CLIP_acrossClue;
+    } else {
+	first = EngineGetFirstClueTokenDown;
+	next = EngineGetNextClueTokenDown;
+	selected = params->CLIP_downClue;
+    }
+    ok = InitMap(oself, params, first, next, &numItems);
+    if (!ok) {
+	@call oself::MSG_CWORD_CLUE_LIST_CLEAN_UP();
+	return IRV_FAILURE;
+    }
+    @call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(numItems);
+    @call oself::MSG_CWORD_CLUE_LIST_DISPLAY_ITEM(selected,
+						  params->CLIP_listToHighlight);
+    return IRV_SUCCESS;
+}
+
+@extern method CwordClueListClass, MSG_CWORD_CLUE_LIST_CLEAN_UP
+{
+    if (!pself->CCLI_map)
+	return;
+    LMemFree(ConstructOptr(OptrToHandle(oself), pself->CCLI_map));
+    pself->CCLI_map = 0;
+    @call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(0);
+}
+
+/***********************************************************************
+ *		the user's choice, the list's questions
+ ***********************************************************************/
+
+/* the most recently selected of at most 4 items; FALSE if none */
+static Boolean
+GetMostRecentSelection(optr o, word *item)
+{
+    word list[4], n;
+
+    n = @call o::MSG_GEN_ITEM_GROUP_GET_MULTIPLE_SELECTIONS(list, 4);
+    if (!n)
+	return FALSE;
+    *item = list[n - 1];
+    return TRUE;
+}
+
+@extern method CwordClueListClass, MSG_CWORD_CLUE_LIST_APPLY_MSG
+{
+    word item;
+    ClueToken clue;
+
+    if (selection == GIGS_NONE) {
+	/* nothing selected: the word of the Board's cell in this direction */
+	@send Board::MSG_CWORD_BOARD_SET_DIRECTION(pself->CCLI_direction);
+    } else {
+	item = selection;
+	if (numSelections > 4 || GetMostRecentSelection(oself, &item)) {
+	    pself = ObjDerefGen(oself);
+	    if (MapGetNth(ConstructOptr(OptrToHandle(oself), pself->CCLI_map),
+			  item, &clue)) {
+		@send Board::MSG_CWORD_BOARD_TRACK_CELL(clue,
+							pself->CCLI_direction);
+		HighlightClue(oself, clue, flags);
+	    }
+	}
+    }
+    @send,forceQueue CwordView::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/* the list wants the text of the line: the Board makes it */
+@extern method CwordClueListClass, MSG_CWORD_CLUE_LIST_QUERY_MSG
+{
+    optr map;
+    ClueToken clue, next;
+    word first, info, target;
+
+    (void) list;
+    if (!pself->CCLI_map)
+	return;
+    map = ConstructOptr(OptrToHandle(oself), pself->CCLI_map);
+    if (!MapGetNth(map, item, &clue))
+	return;
+    first = MapSearch(map, clue);
+    if (first == item) {
+	/* the first line: a split if the next line is of the same clue */
+	info = 1;
+	if (MapGetNth(map, item + 1, &next) && next == clue)
+	    info |= LII_SPLIT;
+    } else
+	info = (item - first + 1) | LII_SPLIT;
+    target = item;
+    @send Board::MSG_CWORD_BOARD_UPDATE_CLUE_LIST(clue,
+					(info << 8) | (target & 0xff),
+					pself->CCLI_direction);
+}
+
+/* the clue's lines (as many as are visible) are brought into view and
+ * the clue is selected */
+@extern method CwordClueListClass, MSG_CWORD_CLUE_LIST_DISPLAY_ITEM
+{
+    optr map = ConstructOptr(OptrToHandle(oself), pself->CCLI_map);
+    word count, first, visible;
+
+    if (!pself->CCLI_map)
+	return;
+    first = GetItemNumber(map, clue, &count);
+    pself = ObjDerefGen(oself);
+    visible = count <= pself->CCLI_numVisible ? count : pself->CCLI_numVisible;
+    if (visible > 1)
+	@call oself::MSG_GEN_ITEM_GROUP_MAKE_ITEM_VISIBLE(first);
+    @call oself::MSG_GEN_ITEM_GROUP_MAKE_ITEM_VISIBLE(first + (visible ? visible - 1 : 0));
+    HighlightClue(oself, clue, direction);
+}
+
+/* the text of a line of a clue that is split: in a block of its own */
+@extern method CwordClueListClass, MSG_CWORD_CLUE_LIST_GET_NTH_SPLIT
+{
+    byte *s = params->CLGSP_strPtr;
+    GStateHandle gs = params->CLGSP_gState;
+    sword lineWidth = pself->CCLI_lineWidth;
+    word line, hyphen;
+    sword start = 0, last;
+    Boolean indent = FALSE;
+    MemHandle block;
+    byte *text;
+
+    params->CLGSP_strHandle = 0;
+    params->CLGSP_status = CLSS_NO_SPLIT;
+    if (params->CLGSP_splitNumber & LII_SPLIT) {
+	block = MemAlloc(ENGINE_MAX_LENGTH_FOR_CLUE_TEXT + CLUE_TEXT_NUM_PAD_SPACES + 2,
+			 HF_DYNAMIC, 0);
+	if (!block) {
+	    CwordPopUpDialogBox(WARN_N_CONT, @CCLLowMemWarn);
+	    return;
+	}
+	params->CLGSP_strHandle = block;
+    }
+    line = params->CLGSP_splitNumber & LII_NUMBER;
+    hyphen = CharWidth(gs, C_SPACE);
+    lineWidth -= hyphen;
+    if (!(params->CLGSP_splitNumber & LII_SPLIT) ||
+	!SplitTextString(gs, s, 0, lineWidth, &last)) {
+	/* no split: the whole text */
+	if (params->CLGSP_strHandle) {
+	    MemFree(params->CLGSP_strHandle);
+	    params->CLGSP_strHandle = 0;
+	}
+	params->CLGSP_strPtr = StripTildeAndHyphenate(s, 0, (sword) strlen((char *) s) - 1);
+	return;
+    }
+    if (line > 1) {
+	/* the lines after the first are indented */
+	lineWidth -= GetIndentationWidth(gs);
+	for (; line > 1; line--) {
+	    start = SkipOverHyphenation(s, last);
+	    if (!SplitTextString(gs, s, start, lineWidth, &last))
+		break;
+	}
+	indent = TRUE;
+	/* (a last line: the text of its start to the end) */
+    }
+    s = StripTildeAndHyphenate(s, start, last);
+    text = MemLock(block);
+    if (indent) {
+	memset(text, C_SPACE, CLUE_TEXT_NUM_PAD_SPACES);
+	text += CLUE_TEXT_NUM_PAD_SPACES;
+    }
+    strcpy((char *) text, (char *) s);
+    MemUnlock(block);
+    params->CLGSP_status = CLSS_SPLIT;
+}
+
+@extern method CwordClueListClass, MSG_CWORD_CLUE_LIST_TOGGLE_VISIBILITY
+{
+    Boolean usable = @call oself::MSG_GEN_GET_USABLE();
+    EventHandle ev;
+    word selection;
+
+    if (usable) {
+	@call oself::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+	return;
+    }
+    @call oself::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+    selection = @call oself::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    ev = @record oself::MSG_GEN_ITEM_GROUP_MAKE_ITEM_VISIBLE(selection);
+    @send,forceQueue Board::MSG_META_DISPATCH_EVENT(ev, 0);
+}
+
+@extern method CwordClueListClass, MSG_GEN_DYNAMIC_LIST_NUM_VISIBLE_ITEMS_CHANGED
+{
+    pself->CCLI_numVisible = numVisibleItems;
+    @callsuper();
+}
+
+/* the width of the lines: that of the list less its borders (kept while
+ * there is a map) */
+@extern method CwordClueListClass, MSG_VIS_RECALC_SIZE
+{
+    if (!pself->CCLI_map)
+	pself->CCLI_lineWidth = width - CLUE_TEXT_DELTA;
+    else
+	width = pself->CCLI_lineWidth;
+    return @callsuper();
+}

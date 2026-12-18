@@ -68,11 +68,32 @@
 #else
 #define APP_EXTRA9(X)
 #endif
+#ifdef APP_E10
+#define APP_EXTRA10(X) X(APP_E10)
+#else
+#define APP_EXTRA10(X)
+#endif
+#ifdef APP_E11
+#define APP_EXTRA11(X) X(APP_E11)
+#else
+#define APP_EXTRA11(X)
+#endif
+#ifdef APP_E12
+#define APP_EXTRA12(X) APP_EXTRA13(X) X(APP_E12)
+#else
+#define APP_EXTRA12(X)
+#endif
+#ifdef APP_E13
+#define APP_EXTRA13(X) X(APP_E13)
+#else
+#define APP_EXTRA13(X)
+#endif
 #define APPS_EMBEDDED(X) \
     X(ui) X(motif) X(hostvid) X(vidmem) X(styles) X(text) X(ruler) \
     X(color) X(spool) X(math) X(ansic) X(compress) X(apptest) \
     X(APP_NAME) APP_EXTRA1(X) APP_EXTRA2(X) APP_EXTRA3(X) APP_EXTRA4(X) APP_EXTRA5(X) \
-    APP_EXTRA6(X) APP_EXTRA7(X) APP_EXTRA8(X) APP_EXTRA9(X)
+    APP_EXTRA6(X) APP_EXTRA7(X) APP_EXTRA8(X) APP_EXTRA9(X) \
+    APP_EXTRA10(X) APP_EXTRA11(X) APP_EXTRA12(X)
 #define APPS_DECL(n) APPS_DECL_(n)
 #define APPS_DECL_(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
@@ -223,6 +244,14 @@ static void Shot(void)
 #define APP_INI_EXTRA ""
 #endif
 
+/* the interface level (a title bar trigger of the idialc library is for the
+ * introductory one) */
+#ifdef APP_IDIALCUI
+#define APP_UILEVEL_INI "interfaceLevel = 0\r\n"
+#else
+#define APP_UILEVEL_INI ""
+#endif
+
 int main(int argc, char **argv)
 {
     static const char ini[] =
@@ -234,7 +263,7 @@ int main(int argc, char **argv)
 	"[uiFeatures]\r\nexpressOptions = 4041\r\n"
 	"docControlOptions = 0\r\nlaunchOptions = 32768\r\n"
 	"launchModel = 2\r\nlaunchLevel = 3\r\nwindowOptions = 2048\r\n"
-	"helpOptions = 0\r\n"
+	"helpOptions = 0\r\n" APP_UILEVEL_INI
 	"[motif options]\r\ntaskBarEnabled = true\r\n"
 	"taskBarPosition = 2\r\ntaskBarAutoHide = false\r\n"
 	"taskBarMovable = false\r\nbuttonInvertDelay = 6\r\n"

@@ -1,0 +1,172 @@
+/***********************************************************************
+ * cwordFileSel.goc -- after cwordFileSel.asm: the file selector of the
+ * puzzle box (CwordFilteredFileSelectorClass: the puzzles in progress,
+ * not yet started, or completed, by the user document) and the box that
+ * keeps the user document open while it is up.  Port32/ABI.md 13dj.
+ ***********************************************************************/
+@include "cwordClasses.goh"
+@include "cwordObjs.goh"
+#include <fileEnum.h>
+
+#define FSEL(o)	((CwordFilteredFileSelectorInstance *) ObjDerefGen(o))
+
+/* the filters answer TRUE for a file the selector does not list (the
+ * asm's carry); folders are always listed */
+static Boolean
+AcceptDirectories(FileEnumCallbackData *fecd)
+{
+    FileAttrs *a = (FileAttrs *) FileEnumLocateAttr(fecd, FEA_FILE_ATTR, NULL);
+
+    return (*a & FA_SUBDIR) != 0;
+}
+
+static VMFileHandle
+UserDocHandle(void)
+{
+    return @call SelectorInteraction::MSG_CFSLI_GET_USER_DOC_HANDLE();
+}
+
+static const char *
+NameOf(FileEnumCallbackData *fecd)
+{
+    return (const char *) FileEnumLocateAttr(fecd, FEA_NAME, NULL);
+}
+
+/* the puzzles in the user document: those that were started */
+static Boolean _pascal
+InProgressPuzzleFilter(optr oself, FileEnumCallbackData *fecd, word frame)
+{
+    VMFileHandle vm;
+
+    (void) frame;
+    if (AcceptDirectories(fecd))
+	return FALSE;
+    vm = UserDocHandle();
+    if (!vm || !FileFindPuzzleInMapBlockLow(vm, NameOf(fecd)))
+	return TRUE;
+    FSEL(oself)->CFFSI_numIns++;
+    return FALSE;
+}
+
+/* those that were not started and are not completed */
+static Boolean _pascal
+NeverStartedPuzzleFilter(optr oself, FileEnumCallbackData *fecd, word frame)
+{
+    VMFileHandle vm;
+    const char *name;
+
+    (void) oself;
+    (void) frame;
+    if (AcceptDirectories(fecd))
+	return FALSE;
+    vm = UserDocHandle();
+    if (!vm)
+	return FALSE;
+    name = NameOf(fecd);
+    return FileFindPuzzleInMapBlockLow(vm, name) ||
+	   FileFindCompletedPuzzleInMapBlockLow(vm, name);
+}
+
+/* those that are completed */
+static Boolean _pascal
+CompletedPuzzleFilter(optr oself, FileEnumCallbackData *fecd, word frame)
+{
+    VMFileHandle vm;
+
+    (void) oself;
+    (void) frame;
+    if (AcceptDirectories(fecd))
+	return FALSE;
+    vm = UserDocHandle();
+    return !vm || !FileFindCompletedPuzzleInMapBlockLow(vm, NameOf(fecd));
+}
+
+/* the attributes the filters look at: the name, the file attributes */
+static const FileExtAttrDesc filterAttrs[] = {
+    { FEA_NAME, NULL, sizeof(FileLongName), NULL },
+    { FEA_FILE_ATTR, NULL, sizeof(FileAttrs), NULL },
+    { FEA_END_OF_LIST, NULL, 0, NULL }
+};
+
+@extern method CwordFilteredFileSelectorClass,
+	MSG_GEN_FILE_SELECTOR_GET_FILTER_ROUTINE
+{
+    switch (pself->CFFSI_mode) {
+    case CFFST_IN_PROGRESS:
+	filter->filterRoutine = InProgressPuzzleFilter;
+	break;
+    case CFFST_NEVER_STARTED:
+	filter->filterRoutine = NeverStartedPuzzleFilter;
+	break;
+    default:
+	filter->filterRoutine = CompletedPuzzleFilter;
+    }
+    filter->filterAttrs = filterAttrs;
+}
+
+/* the mode (what the selector lists) is the choice list's too; a new one
+ * lists again */
+@extern method CwordFilteredFileSelectorClass, MSG_CFFS_SET_MODE
+{
+    if (mode == pself->CFFSI_mode)
+	return;
+    pself->CFFSI_mode = mode;
+    @send SelectorChoiceList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(mode, FALSE);
+    if (UserDocHandle())
+	@call oself::MSG_GEN_FILE_SELECTOR_RESCAN();
+}
+
+@extern method CwordFilteredFileSelectorClass, MSG_CFFS_GET_MODE
+{
+    return pself->CFFSI_mode;
+}
+
+/* the puzzle box starts with the puzzles in progress; it may switch to
+ * the new ones once, if there are none */
+@extern method CwordFilteredFileSelectorClass, MSG_CFFS_SET_DEFAULT_MODE
+{
+    if (pself->CFFSI_mode == CFFST_IN_PROGRESS)
+	pself->CFFSI_canAutoSwitchMode = TRUE;
+}
+
+@extern method CwordFilteredFileSelectorClass, MSG_GEN_FILE_SELECTOR_RESCAN
+{
+    pself->CFFSI_numIns = 0;
+    @callsuper();
+    pself = FSEL(oself);
+    if (pself->CFFSI_mode == CFFST_IN_PROGRESS && !pself->CFFSI_numIns &&
+	pself->CFFSI_canAutoSwitchMode) {
+	@call oself::MSG_CFFS_SET_MODE(CFFST_NEVER_STARTED);
+	pself = FSEL(oself);
+    }
+    pself->CFFSI_canAutoSwitchMode = FALSE;
+}
+
+/***********************************************************************
+ *		the box: the user document is open while it is up
+ ***********************************************************************/
+@extern method CwordFileSelectorInteractionClass, MSG_CFSLI_GET_USER_DOC_HANDLE
+{
+    return pself->CFSII_userDocFileHandle;
+}
+
+@extern method CwordFileSelectorInteractionClass, MSG_VIS_OPEN
+{
+    VMFileHandle vm;
+
+    if (FileOpenUserDocument(&vm))
+	vm = 0;
+    pself = ObjDerefGen(oself);
+    pself->CFSII_userDocFileHandle = vm;
+    @callsuper();
+}
+
+@extern method CwordFileSelectorInteractionClass, MSG_VIS_CLOSE
+{
+    VMFileHandle vm = pself->CFSII_userDocFileHandle;
+
+    pself->CFSII_userDocFileHandle = 0;
+    if (vm)
+	(void) VMClose(vm, FALSE);
+    @callsuper();
+}

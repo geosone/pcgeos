@@ -423,11 +423,33 @@ IsWord(int c)
     return isalnum(c) || c == '_';
 }
 
+/* the names @ifdef knows: the geode's -D, the @define lines seen */
+static GpList gocDefs = {NULL, 0, 0};
+static int followIfdef;		/* --follow-ifdef: @ifdef, @ifndef count */
+
+void
+GpGocFollowIfdef(void)
+{
+    followIfdef = 1;
+}
+
+void
+GpGocDefine(const char *name)
+{
+    char *copy = GpStrNDup(name, strcspn(name, "="));
+
+    if (GpListFind(&gocDefs, copy) < 0) {
+	GpListAdd(&gocDefs, copy);
+    }
+    free(copy);
+}
+
 static void
 GocStarts(const char *path, GpStarts *starts, GpList *seen)
 {
     char    *text, *p, *out;
-    int     skip;
+    int     skip, sp;
+    char    taken[64];
 
     if (GpListFind(seen, path) >= 0) {
 	return;
@@ -449,33 +471,97 @@ GocStarts(const char *path, GpStarts *starts, GpList *seen)
     *out = '\0';
     /* the lines that begin with @include "file" or @start name */
     skip = 0;
+    sp = 0;
     for (p = text; *p != '\0'; ) {
 	char *q = p;
 
 	while (isspace((unsigned char) *q)) {
 	    q++;
 	}
-	/* (@if 0 ... @endif: not compiled, its resources are none) */
+	/* (the parts of @if 0, of @ifdef of a name not defined and of
+	 * @ifndef of one that is, are not compiled: their resources are
+	 * none.  The names are the -D of the geode and the @define lines
+	 * before; any other @if is taken as true.) */
 	if (strncmp(q, "@if", 3) == 0) {
 	    if (skip) {
 		skip++;
-	    } else if (strncmp(q, "@if", 3) == 0 && q[3] != 'd' &&
-		       q[3] != 'n') {
-		char *z = q + 3;
+	    } else {
+		int cond = 1;
 
-		while (*z == ' ' || *z == '\t') {
-		    z++;
+		if (q[3] == 'd' || q[3] == 'n') {
+		    int neg = (q[3] == 'n');
+		    char *z = q + (neg ? 7 : 6);
+
+		    if (strncmp(q, neg ? "@ifndef" : "@ifdef", neg ? 7 : 6) == 0
+			&& isspace((unsigned char) *z)) {
+			char *nm, c;
+
+			while (*z == ' ' || *z == '\t') {
+			    z++;
+			}
+			nm = z;
+			while (IsWord((unsigned char) *z)) {
+			    z++;
+			}
+			c = *z;
+			*z = '\0';
+			if (followIfdef) {
+			    cond = (GpListFind(&gocDefs, nm) >= 0) != neg;
+			}
+			*z = c;
+		    }
+		} else {
+		    char *z = q + 3;
+
+		    while (*z == ' ' || *z == '\t') {
+			z++;
+		    }
+		    if (*z == '0' && !IsWord((unsigned char) z[1])) {
+			cond = 0;
+		    }
 		}
-		if (*z == '0' && !IsWord((unsigned char) z[1])) {
+		if (sp < 64) {
+		    taken[sp++] = cond;
+		}
+		if (!cond) {
 		    skip = 1;
 		}
 	    }
-	} else if (skip && strncmp(q, "@endif", 6) == 0) {
-	    skip--;
-	} else if (skip == 1 && strncmp(q, "@else", 5) == 0) {
-	    skip = 0;
+	} else if (strncmp(q, "@endif", 6) == 0) {
+	    if (skip > 1) {
+		skip--;
+	    } else {
+		skip = 0;
+		if (sp > 0) {
+		    sp--;
+		}
+	    }
+	} else if (strncmp(q, "@else", 5) == 0) {
+	    if (skip == 0) {
+		skip = 1;	/* the branch taken ends */
+	    } else if (skip == 1 && sp > 0 && !taken[sp - 1]) {
+		skip = 0;
+		taken[sp - 1] = 1;
+	    }
 	} else if (skip) {
 	    /* nothing */
+	} else if (strncmp(q, "@define", 7) == 0 &&
+		   isspace((unsigned char) q[7])) {
+	    char *nm = q + 7, c;
+
+	    while (*nm == ' ' || *nm == '\t') {
+		nm++;
+	    }
+	    q = nm;
+	    while (IsWord((unsigned char) *q)) {
+		q++;
+	    }
+	    c = *q;
+	    *q = '\0';
+	    if (q > nm && GpListFind(&gocDefs, nm) < 0) {
+		GpListAdd(&gocDefs, nm);
+	    }
+	    *q = c;
 	} else	if (strncmp(q, "@include", 8) == 0 &&
 	    isspace((unsigned char) q[8])) {
 	    q += 8;

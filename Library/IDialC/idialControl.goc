@@ -1,0 +1,404 @@
+/***********************************************************************
+ * idialControl.goc -- after idialControl.asm: IDialControlClass, the
+ * controller with the trigger for an application's title bar (CONNECT
+ * when offline: launch IDialup; DISCONNECT when online: close the PPP
+ * medium), and IDialTriggerClass, the trigger (its size, its state, the
+ * flashing while the link goes down).  Port32/ABI.md 13dz.
+ *
+ * The 16-bit moniker draws its text from a chunk (GSDrawTextOptr), which
+ * goc cannot write; idialControl.ui has the text inline under
+ * GEOS_PORT32.  The kerning and the text size are read from the monikers
+ * as the asm does: the gstring of a moniker is in the 16-bit layout (no
+ * padding), so its TextAttr is read byte by byte.
+ ***********************************************************************/
+@include "idialcInt.goh"
+@include "idialcObjs.goh"
+
+/* the gstring of a moniker with a gstring (VM_type, VM_width, the height
+ * and one byte more, as uic writes the chunk), the elements after it;
+ * GR_SET_TEXT_ATTR first, its TextAttr (the 16-bit layout) after the
+ * opcode byte */
+#define MONIKER_GSTRING		6
+#define TA_BYTES_TRACKKERN	19	/* in the TextAttr, packed */
+
+/* the 16-bit TextAttr of a moniker's gstring (at p) read into the C
+ * TextAttr */
+static void
+UnpackTextAttr(const byte *p, TextAttr *ta)
+{
+    memset(ta, 0, sizeof(*ta));
+    ta->TA_color.CQ_redOrIndex = p[0];
+    ta->TA_color.CQ_info = p[1];
+    ta->TA_color.CQ_green = p[2];
+    ta->TA_color.CQ_blue = p[3];
+    ta->TA_mask = p[4];
+    ta->TA_pattern.HP_type = p[5];
+    ta->TA_pattern.HP_data = p[6];
+    ta->TA_styleSet = p[7];
+    ta->TA_styleClear = p[8];
+    ta->TA_modeSet = p[9];
+    ta->TA_modeClear = p[10];
+    ta->TA_spacePad.WBF_frac = p[11];
+    ta->TA_spacePad.WBF_int = (sword) (p[12] | (p[13] << 8));
+    ta->TA_font = p[14] | (p[15] << 8);
+    ta->TA_size.WBF_frac = p[16];
+    ta->TA_size.WBF_int = (sword) (p[17] | (p[18] << 8));
+    ta->TA_trackKern = (sword) (p[19] | (p[20] << 8));
+    ta->TA_fontWeight = p[21];
+    ta->TA_fontWidth = p[22];
+}
+
+/* static tables of optrs are not relocated: set at run time */
+static GenControlChildInfo idcChildren[1];
+static GenControlFeaturesInfo idcFeatures[1];
+
+static void
+InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    idcChildren[0].GCCI_object = OptrToChunk(@IDTrigger);
+    idcChildren[0].GCCI_featureMask = IDCF_TRIGGER;
+    idcChildren[0].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE;
+    idcFeatures[0].GCFI_object = OptrToChunk(@IDTrigger);
+}
+
+/* IDialControlGetInfo: the default info; no trigger feature in the AUI */
+@extern method IDialControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_NOT_REQUIRED_TO_BE_ON_SELF_LOAD_OPTIONS_LIST;
+    info->GCBI_dupBlock = OptrToHandle(@IDTrigger);
+    info->GCBI_childList = idcChildren;
+    info->GCBI_childCount = 1;
+    info->GCBI_featuresList = idcFeatures;
+    info->GCBI_featuresCount = 1;
+    info->GCBI_features = IDIAL_DEFAULT_FEATURES;
+    if (UserGetDefaultUILevel() != UIIL_INTRODUCTORY)
+	info->GCBI_features = IDIAL_DEFAULT_FEATURES & ~IDCF_TRIGGER;
+}
+
+/* the trigger in the controller's UI block (childBlock 0: none yet) */
+#define TRIGGER(block)	ConstructOptr(block, OptrToChunk(@IDTrigger))
+
+/* IDialControlGenerateUI: the margin and the title bar hint, the trigger
+ * offline */
+@extern method IDialControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    TempGenControlInstance *t;
+
+    @callsuper();
+    t = ObjVarDerefData(oself, TEMP_GEN_CONTROL_INSTANCE);
+    if (!(t->TGCI_features & IDCF_TRIGGER))
+	return;
+    {
+	Rectangle *r = ObjVarAddData(oself, HINT_CUSTOM_EXTRA_MARGINS,
+				     sizeof(Rectangle));
+
+	r->R_left = 0;
+	r->R_top = 0;
+	r->R_right = CONTROLLER_CUSTOM_SPACING;
+	r->R_bottom = 0;
+    }
+    @call oself::MSG_GEN_ADD_GEOMETRY_HINT(HINT_SEEK_TITLE_BAR_RIGHT, 0,
+					   VUM_NOW);
+    t = ObjVarDerefData(oself, TEMP_GEN_CONTROL_INSTANCE);
+    @send TRIGGER(t->TGCI_childBlock)::MSG_IDIAL_TRIGGER_SET_STATE(0);
+}
+
+/* IDialControlNotify: a PPP status change goes to the trigger */
+@extern method IDialControlClass, MSG_META_NOTIFY
+{
+    TempGenControlInstance *t;
+
+    if (manufID != MANUFACTURER_ID_GEOWORKS ||
+	notificationType != GWNT_PPP_STATUS_NOTIFICATION)
+	return;
+    t = ObjVarFindData(oself, TEMP_GEN_CONTROL_INSTANCE);
+    if (!t || !(t->TGCI_features & IDCF_TRIGGER))
+	return;
+    @send TRIGGER(t->TGCI_childBlock)::MSG_IDIAL_TRIGGER_NOTIFY(data);
+}
+
+/* The PPP status notifications: added and removed.  (Not skipped when the
+ * trigger feature is off: REMOVE_FROM_GCN_LISTS can come after the
+ * feature list was cleared.) */
+@extern method IDialControlClass, MSG_GEN_CONTROL_ADD_TO_GCN_LISTS
+{
+    GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS,
+	       GCNSLT_PPP_STATUS_NOTIFICATIONS);
+}
+
+@extern method IDialControlClass, MSG_GEN_CONTROL_REMOVE_FROM_GCN_LISTS
+{
+    TempGenControlInstance *t;
+
+    GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS,
+		  GCNSLT_PPP_STATUS_NOTIFICATIONS);
+    t = ObjVarDerefData(oself, TEMP_GEN_CONTROL_INSTANCE);
+    if (t->TGCI_childBlock)
+	@send TRIGGER(t->TGCI_childBlock)::MSG_IDIAL_TRIGGER_STOP_FLASHING();
+}
+
+/* IDialControlDetach: the controller does not take its children down one
+ * by one; the trigger must stop flashing before its block goes (a timer
+ * message for it after that would kill the process) */
+@extern method IDialControlClass, MSG_META_DETACH
+{
+    TempGenControlInstance *t = ObjVarFindData(oself, TEMP_GEN_CONTROL_INSTANCE);
+
+    if (t && (t->TGCI_features & IDCF_TRIGGER) && t->TGCI_childBlock)
+	@call TRIGGER(t->TGCI_childBlock)::MSG_IDIAL_TRIGGER_STOP_FLASHING();
+    @callsuper();
+}
+
+/*
+ * SetMonikerCharacterKerning: the track kerning of the moniker's first
+ * element (GR_SET_TEXT_ATTR) to the value of the text chunk (an ASCII
+ * number)
+ */
+static void
+SetMonikerCharacterKerning(optr moniker, optr kerning)
+{
+    MemHandle mh = OptrToHandle(moniker);
+    byte *m;
+    const char *text;
+    WWFixedAsDWord k;
+
+    MemLock(mh);
+    text = LMemDeref(kerning);
+    k = LocalAsciiToFixed(text, NULL);
+    m = LMemDeref(moniker);
+    EC_ERROR_IF(m[MONIKER_GSTRING] != GR_SET_TEXT_ATTR,
+		-1);
+    m = m + MONIKER_GSTRING + 1 + TA_BYTES_TRACKKERN;
+    m[0] = (byte) (WWFixedToInt(k) & 0xff);
+    m[1] = (byte) ((WWFixedToInt(k) >> 8) & 0xff);
+    MemUnlock(mh);
+}
+
+@extern method IDialControlClass, MSG_META_ATTACH
+{
+    SetMonikerCharacterKerning(@CUIConnectC8Moniker, @connectTextKerning);
+    SetMonikerCharacterKerning(@CUIDisconnectC8Moniker,
+			       @disconnectTextKerning);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		IDialTriggerClass
+ ***********************************************************************/
+
+/*
+ * IDialTriggerRecalcSize: the widest of the CONNECT and DISCONNECT
+ * monikers' texts, the default height
+ */
+static word
+TextWidth(optr moniker, optr text, GStateHandle gs)
+{
+    byte *m = LMemDeref(moniker);
+    TextAttr ta;
+    Rectangle r;
+    const char *t;
+
+    EC_ERROR_IF(m[MONIKER_GSTRING] != GR_SET_TEXT_ATTR, -1);
+    UnpackTextAttr(m + MONIKER_GSTRING + 1, &ta);
+    GrSetTextAttr(gs, &ta);
+    t = LMemDeref(text);
+    GrGetTextBounds(gs, t, 0, 0, 0, &r);
+    return r.R_right - r.R_left + 1 + 1;	/* +1 for the shadow */
+}
+
+@extern method IDialTriggerClass, MSG_VIS_RECALC_SIZE
+{
+    SizeAsDWord sz = @callsuper();
+    word defaultHeight = DWORD_HEIGHT(sz);
+    GStateHandle gs;
+    word cw, dw, w;
+    MemHandle mh = OptrToHandle(@CUIConnectC8Moniker);
+
+    gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    if (!gs)
+	gs = GrCreateState(0);
+    MemLock(mh);
+    cw = TextWidth(@CUIConnectC8Moniker, @connectText, gs);
+    dw = TextWidth(@CUIDisconnectC8Moniker, @disconnectText, gs);
+    w = (dw > cw) ? dw : cw;
+    GrDestroyState(gs);
+    MemUnlock(mh);
+    return MAKE_SIZE_DWORD(w + 6, defaultHeight);
+}
+
+/* the thread of the disconnect: close the medium of the access point 1 */
+static const char tcpDomain[] = "TCPIP";
+
+static word
+CloseMedium(word value)
+{
+    /* the address follows the SocketAddress */
+    struct {
+	SocketAddress sa;
+	TcpAccPntResolvedAddress xa;
+    } buf;
+    MediumAndUnit mau;
+    SocketError e;
+
+    (void) value;
+    memset(&buf, 0, sizeof(buf));
+    buf.sa.SA_port.SP_port = 80;
+    buf.sa.SA_port.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+    buf.sa.SA_domainSize = sizeof(tcpDomain);
+    buf.sa.SA_domain = (TCHAR *) tcpDomain;
+    buf.sa.SA_addressSize = sizeof(buf.xa);
+    buf.xa.TAPRA_linkSize = 3;
+    buf.xa.TAPRA_linkType = LT_ID;
+    buf.xa.TAPRA_accPntID = 1;
+    e = SocketGetAddressMedium(&buf.sa, &mau);
+    if (e == SE_NORMAL)
+	SocketCloseDomainMedium((char *) tcpDomain, &mau, FALSE);
+    return 0;
+}
+
+@extern method IDialTriggerClass, MSG_IDIAL_TRIGGER_GO_OFFLINE
+{
+    if (ObjVarFindData(oself, TEMP_IDIAL_TRIGGER_FLASH))
+	return;				/* going down already */
+    if (@call oself::MSG_GEN_GET_USABLE() ) {
+	/* flash while the link goes down: the flash moniker is a copy
+	 * of the moniker of the list for the UI level and display */
+	optr list = (UserGetDefaultUILevel() == UIIL_INTRODUCTORY) ?
+	    @CUIFlashMonikers : @AUIFlashMonikers;
+	optr copy;
+	IDialTriggerFlashStruct *f;
+	MemHandle lh = OptrToHandle(list);
+
+	MemLock(lh);
+	copy = VisFindMoniker(list,
+			      (VMS_ICON << VMSF_STYLE_OFFSET) |
+			      VMSF_COPY_CHUNK | VMSF_GSTRING,
+			      OptrToHandle(oself),
+			      (DisplayType) (UserGetDisplayType() >> 8));
+	MemUnlock(lh);
+	pself = ObjDerefGen(oself);
+	f = ObjVarAddData(oself, TEMP_IDIAL_TRIGGER_FLASH,
+			  sizeof(IDialTriggerFlashStruct));
+	pself = ObjDerefGen(oself);
+	f->IDTFS_moniker = OptrToChunk(copy);
+	f->IDTFS_oldMoniker = pself->GI_visMoniker;
+	f->IDTFS_timer = TimerStart(TIMER_EVENT_CONTINUAL, oself, 0,
+				    MSG_IDIAL_TRIGGER_FLASH, FLASH_DELAY,
+				    &f->IDTFS_timerID);
+    }
+    ThreadCreate(PRIORITY_UI, 0, CloseMedium,
+		 DISCONNECT_THREAD_STACK_SIZE, GeodeGetProcessHandle());
+}
+
+/* LaunchIDial: IACP to the IDialup application (started if need be) */
+static void
+LaunchIDial(void)
+{
+    static GeodeToken idialToken = { "IDIA", MANUFACTURER_ID_GEOWORKS };
+    MemHandle alb;
+    IACPConnection c;
+
+    alb = IACPCreateDefaultLaunchBlock(MSG_GEN_PROCESS_OPEN_APPLICATION);
+    c = IACPConnect(&idialToken,
+		    IACPCF_FIRST_ONLY | IACPSM_USER_INTERACTIBLE, alb,
+		    NullOptr, NULL);
+    if (c)
+	IACPShutdown(c, NullOptr);
+}
+
+@extern method IDialTriggerClass, MSG_IDIAL_TRIGGER_GO_ONLINE
+{
+    optr app = GeodeGetAppObject(0);
+
+    @send app::MSG_GEN_APPLICATION_MARK_BUSY();
+    LaunchIDial();
+    @send app::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+}
+
+/* IDialTriggerNotify: closed or open (not the states between): the
+ * trigger's state follows */
+@extern method IDialTriggerClass, MSG_IDIAL_TRIGGER_NOTIFY
+{
+    word st = status & PPPStatusBits;
+    Boolean oldOnline, newOnline;
+
+    if (st != PPP_STATUS_CLOSED && st != PPP_STATUS_OPEN)
+	return;
+    oldOnline = (pself->GTI_actionMsg == MSG_IDIAL_TRIGGER_GO_OFFLINE);
+    newOnline = (st == PPP_STATUS_OPEN);
+    if (oldOnline == newOnline)
+	return;
+    @call oself::MSG_IDIAL_TRIGGER_STOP_FLASHING();
+    @call oself::MSG_IDIAL_TRIGGER_SET_STATE(newOnline);
+}
+
+/* IDialTriggerSetState: the moniker list, the action message and the
+ * focus help of the state and of the UI level */
+@extern method IDialTriggerClass, MSG_IDIAL_TRIGGER_SET_STATE
+{
+    optr list, help;
+    Message msg;
+    optr *h;
+
+    if (UserGetDefaultUILevel() == UIIL_INTRODUCTORY)
+	list = state ? @CUIOnlineMonikers : @CUIOfflineMonikers;
+    else
+	list = state ? @AUIOnlineMonikers : @AUIOfflineMonikers;
+    help = state ? @FocusHelpOnline : @FocusHelpOffline;
+    msg = state ? MSG_IDIAL_TRIGGER_GO_OFFLINE : MSG_IDIAL_TRIGGER_GO_ONLINE;
+    pself->GTI_actionMsg = msg;
+    (void) @call oself::MSG_GEN_REPLACE_VIS_MONIKER_OPTR(list,
+						  VUM_DELAYED_VIA_UI_QUEUE);
+    h = ObjVarAddData(oself, ATTR_GEN_FOCUS_HELP, sizeof(optr));
+    *h = help;
+}
+
+/* IDialTriggerFlash: swap the moniker with the flash moniker */
+@extern method IDialTriggerClass, MSG_IDIAL_TRIGGER_FLASH
+{
+    IDialTriggerFlashStruct *f = ObjVarFindData(oself,
+						TEMP_IDIAL_TRIGGER_FLASH);
+    ChunkHandle c;
+
+    if (!f)
+	return;
+    c = pself->GI_visMoniker;
+    pself->GI_visMoniker = f->IDTFS_moniker;
+    f->IDTFS_moniker = c;
+    @call oself::MSG_VIS_MARK_INVALID(VOF_IMAGE_INVALID,
+				      VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* IDialTriggerGenRemove: stop the flash timer first */
+@extern method IDialTriggerClass, MSG_GEN_REMOVE
+{
+    @call oself::MSG_IDIAL_TRIGGER_STOP_FLASHING();
+    @callsuper();
+}
+
+/* IDialTriggerStopFlashing: the timer stopped, the moniker restored, the
+ * flash moniker freed, the vardata deleted */
+@extern method IDialTriggerClass, MSG_IDIAL_TRIGGER_STOP_FLASHING
+{
+    IDialTriggerFlashStruct *f = ObjVarFindData(oself,
+						TEMP_IDIAL_TRIGGER_FLASH);
+    ChunkHandle toFree;
+
+    if (!f)
+	return;
+    TimerStop(f->IDTFS_timer, f->IDTFS_timerID);
+    toFree = f->IDTFS_moniker;
+    if (pself->GI_visMoniker != f->IDTFS_oldMoniker) {
+	toFree = pself->GI_visMoniker;	/* the flash moniker is the shown one */
+	pself->GI_visMoniker = f->IDTFS_oldMoniker;
+    }
+    ObjFreeChunk(ConstructOptr(OptrToHandle(oself), toFree));
+    ObjVarDeleteData(oself, TEMP_IDIAL_TRIGGER_FLASH);
+}

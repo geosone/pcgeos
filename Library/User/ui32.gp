@@ -203,6 +203,7 @@ export UserGetHWRLibraryHandle
 export UserCreateInkDestinationInfo
 export UserGetDefaultLaunchLevel
 export UserGetLaunchModel
+export UserGetSystemShutdownStatus
 export UserGetLaunchOptions
 export UserGetInterfaceOptions
 

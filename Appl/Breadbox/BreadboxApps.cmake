@@ -9,9 +9,13 @@
 # include path.
 #
 # geos_bb_app(<name> [GP <file.gp>] GOC <file...> [TREE <dir>] [FILE <geode>]
-#             [DEFINITIONS <d>...] [INCLUDES <dir>...] [C <file.c>...])
+#             [FOLLOW_IFDEF] [DEFINITIONS <d>...] [INCLUDES <dir>...] [C <file.c>...])
 function(geos_bb_app name)
-  cmake_parse_arguments(B "" "GP;TREE;FILE" "GOC;DEFINITIONS;INCLUDES;C" ${ARGN})
+  cmake_parse_arguments(B "FOLLOW_IFDEF" "GP;TREE;FILE" "GOC;DEFINITIONS;INCLUDES;C" ${ARGN})
+  set(_follow)
+  if(B_FOLLOW_IFDEF)
+    set(_follow FOLLOW_IFDEF)
+  endif()
   if(NOT B_GP)
     set(B_GP ${name}.gp)
   endif()
@@ -52,6 +56,7 @@ function(geos_bb_app name)
                      -Wno-unused-but-set-parameter -Wno-dangling-pointer -Wno-unused-variable -Wno-comment
                      -Wno-incompatible-pointer-types
              GOC ${B_GOC}
+             ${_follow}
              GOC_DEPENDS ${_goh}
              DEFINITIONS ${B_DEFINITIONS}
              GOC_DEFINES ${B_DEFINITIONS}

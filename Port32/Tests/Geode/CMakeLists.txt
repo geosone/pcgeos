@@ -348,6 +348,13 @@ if(TARGET geode_taipei)
                       ${CMAKE_BINARY_DIR}/Appl/Games/Taipei/goc/taipei32)
   add_dependencies(geode_taitest geode_taipei)
 endif()
+# the driver of app.cword.board: it works Crossword
+if(TARGET geode_cword)
+  geos_geode(cwordtest GP cwordtest.gp GOC cwordtest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/CWord
+                      ${CMAKE_BINARY_DIR}/Appl/Games/CWord/goc/cword32)
+  add_dependencies(geode_cwordtest geode_cword)
+endif()
 # the driver of app.sokoban: it plays Sokoban
 if(TARGET geode_sokoban)
   geos_geode(sokotest GP sokotest.gp GOC sokotest.goc
@@ -402,3 +409,8 @@ geos_geode(mctest GP mctest.gp GOC mctest.goc)
 # the application of app.arabsr: the Arabic search/replace controller
 # (Library/Breadbox/arabtool)
 geos_geode(arabsrtest GP arabsrtest.gp GOC arabsrtest.goc)
+# the application of app.idialc: the Internet dialup shortcut controller
+# (Library/IDialC)
+geos_geode(idialctest GP idialctest.gp GOC idialctest.goc)
+# the application of app.mhtest: the mail hub library (Library/Mail/MailHub)
+geos_geode(mhtest GP mhtest.gp GOC mhtest.goc)
