@@ -106,7 +106,7 @@ typedef struct {
     word		UBS_text2[8];
     word		UBS_text3[8];
     word		UBS_text4[6];
-    word		UBS_gtext[16];
+    word		UBS_gtext[20];
     char		UBS_name[12];
     short		UBS_scroll[4];
     word		UBS_gadget[4];
@@ -1895,7 +1895,17 @@ int main(int argc, char **argv)
 		     st->UBS_iacp[9] == 1);
 	if (i == 94)
 	    WAIT_FOR(st->UBS_iacp[10] == 3 && st->UBS_iacp[11] == 3);
-	step(i);
+	/* (50: the relayout after the append is an event of the UI thread,
+	 * on which the step runs: asked again until it is settled) */
+	if (i == 50) {
+	    int k;
+
+	    for (k = 0; k < 400 && !st->UBS_gtext[18]; k++) {
+		TimerSleep(5);
+		step(i);
+	    }
+	} else
+	    step(i);
 	Shot(i);
     }
     /* (101 to 113 are the reference mode's) */
@@ -2358,6 +2368,8 @@ int main(int argc, char **argv)
 	   st->UBS_gtext[3], st->UBS_gtext[4], st->UBS_gtext[5],
 	   st->UBS_gtext[6], st->UBS_gtext[7], st->UBS_gtext[14],
 	   st->UBS_gtext[15]);
+    printf("GenText: note opt flags %#x, parent %#x, asked %u times\n",
+	   st->UBS_gtext[16], st->UBS_gtext[17], st->UBS_gtext[19]);
     printf("GenText: focus %#x, typed \"%s\", status %u (%#x), applied %u "
 	   "(%#x), disabled %#x\n",
 	   st->UBS_gtext[12], st->UBS_name, st->UBS_gtext[10],
