@@ -398,6 +398,41 @@ int main(int argc, char **argv)
 	   st->BBS_text);
     CHECK(V(0));
 
+    /* the error is not kept: a page loads again */
+    IDLE();
+    step(27);
+    POLL(28, V(0), 600);
+    printf("after the error: title ok %u, GETs of /index.html %u\n", V(0),
+	   V(1));
+    CHECK(V(0));
+
+    /* a page with a meta refresh: the refresh is only carried out over a
+     * connected link (CHECK_ISP, CheckConnected in the 16-bit source); the
+     * test host has none, so the page stays and nothing more is requested */
+    IDLE();
+    step(29);
+    POLL(30, V(0), 600);
+    TimerSleep(300);
+    step(30);
+    printf("refresh: GETs of the page %u, page2 requested %u, title (%s)\n",
+	   V(0), V(1), st->BBS_title);
+    CHECK(V(0) == 1 && !V(1) && !V(2));
+
+    /* a frameset: its frames are fetched (the refresh in the right frame is
+     * held back the same way) and the set's title is the window title */
+    IDLE();
+    step(25);
+    POLL(26, V(0) && V(1) && V(2), 600);
+    TimerSleep(300);
+    step(26);
+    printf("frameset: GETs of the set %u, left %u, right %u, page2 %u, title "
+	   "ok %u (%s), window %u\n", V(0), V(1), V(2), V(3), V(4),
+	   st->BBS_title, V(5));
+    CHECK(V(0) == 1 && V(1) == 1 && V(2) == 1);
+    CHECK(!V(3));
+    CHECK(V(4));
+    CHECK(V(5));
+
     IDLE();
     /* quit */
     step(20);

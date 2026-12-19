@@ -14,6 +14,7 @@ if(NOT GEOS_BUILD_GEODES)
 endif()
 
 geos_uic(termObjs ${CMAKE_CURRENT_SOURCE_DIR}/termui.ui
+         DEFINITIONS _LOGIN_SERVER=1
          PROLOG ${CMAKE_CURRENT_SOURCE_DIR}/termUIClasses.goh
          INCLUDES ${CMAKE_CURRENT_SOURCE_DIR})
 

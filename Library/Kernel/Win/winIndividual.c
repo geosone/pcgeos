@@ -25,6 +25,7 @@
  * transparent (WashOutInval).
  */
 #include "winInt.h"
+#include "../Graphics/graphicsInt.h"
 
 #define CLIP_TOP_START	((sword) 0xc000)
 #define CLIP_PAST_END	0x3fff
@@ -106,6 +107,41 @@ void WinSetupMaskFlags(Window *w)
 }
 
 /*
+ * GrShiftDrawMask: the draw masks of the GState lined up with the
+ * window's origin on the screen (the device position of its 0,0), and
+ * the dither and pattern position of the window with it
+ * (graphicsUtils.asm).
+ */
+static void GrShiftDrawMask(GState *gs, Window *w)
+{
+    int64_t px = 0, py = 0;
+    sword ax, bx;
+    byte xs, ys;
+
+    if (!gs->GS_window)
+	return;
+    GrMatTransDWF(&w->W_TMatrix, &px, &py);
+    if (!GrRoundToWord(px, &ax) || !GrRoundToWord(py, &bx))
+	ax = bx = (sword) 0x8000;
+    else {
+	ax = (sword) (ax + w->W_winRect.R_left);
+	bx = (sword) (bx + w->W_winRect.R_top);
+    }
+    w->W_ditherX = (word) ax;
+    w->W_ditherY = (word) bx;
+    xs = (byte) (ax & 7);
+    ys = (byte) (bx & 7);
+    w->W_pattPos = (word) ((ys << 8) | xs);
+    if (xs == gs->GS_xShift && ys == gs->GS_yShift)
+	return;
+    GrShiftMask(gs, gs->GS_lineAttr.CA_mask, xs, ys);
+    GrShiftMask(gs, gs->GS_areaAttr.CA_mask, xs, ys);
+    GrShiftMask(gs, gs->GS_textAttr.CA_mask, xs, ys);
+    gs->GS_xShift = xs;
+    gs->GS_yShift = ys;
+}
+
+/*
  * WinValWinStruct: the window ready for drawing with GState gh (gs
  * locked): its matrix composed and its mask calculated, if they are
  * not valid for this GState.
@@ -138,6 +174,7 @@ void WinValWinStruct(GStateHandle gh, GState *gs, WindowHandle wh)
     }
     WinSetupMaskFlags(w);
     w->W_curState = gh;
+    GrShiftDrawMask(gs, w);
 }
 
 /* ---------------------------------------------------------------------

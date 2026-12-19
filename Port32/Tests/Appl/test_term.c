@@ -56,6 +56,7 @@ typedef struct {
     word	TMTS_failLines[32];
     word	TMTS_vals[16];
     char	TMTS_line[81];
+    char	TMTS_keys[32];
 } TMTState;
 static int fails;
 

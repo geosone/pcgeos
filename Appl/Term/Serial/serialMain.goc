@@ -1,9 +1,10 @@
 /*
  * serialMain.goc -- after serialMain.asm: the port opened, set up and
  * closed; the serial thread's methods: what is read from the port given
- * to the input routine (the screen, a file transfer, a script).  Not in
- * the PC build: the login server and the modem status (_LOGIN_SERVER,
- * _MODEM_STATUS: the modem commands and responses), the ECI (_VSER).
+ * to the input routine (the screen, a file transfer, a script).  The
+ * login server (_LOGIN_SERVER, off in the 16-bit build: Port32
+ * ports it) is in the open and the read routines; not in the PC build:
+ * the modem status (_MODEM_STATUS), the ECI (_VSER).
  */
 @include "termInt.goh"
 @include "Serial/serialInt.goh"
@@ -38,6 +39,9 @@ InitComUse(void)
 	(SL_8BITS << SF_LENGTH_OFFSET);
     serialFlowCtrl = SFC_SOFTWARE;
     serialDriver = 0;
+    if (!loginSem) {
+	loginSem = ThreadAllocSem(1);
+    }
     if (!serialHandle) {
 	return TRUE;
     }
@@ -61,16 +65,22 @@ OpenComPort(void)
 {
     DriverRegs r;
 
-    memset(&r, 0, sizeof(r));
-    r.DR_ax = STREAM_OPEN_NO_BLOCK;
-    r.DR_bx = serialPort;
-    r.DR_cx = SERIAL_IN_SIZE;
-    r.DR_dx = SERIAL_OUT_SIZE;
-    if (CallSer(DR_STREAM_OPEN, &r)) {
-	serialPort = NO_PORT;
-	return (word) r.DR_ax ? (word) r.DR_ax : STREAM_NO_DEVICE;
+    /* (the login server: the port is the protocol's, already open and
+     * set up; the login variables are held while it is looked at) */
+    ThreadPSem(loginSem);
+    if (loginPhase != LP_ACTIVE) {
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = STREAM_OPEN_NO_BLOCK;
+	r.DR_bx = serialPort;
+	r.DR_cx = SERIAL_IN_SIZE;
+	r.DR_dx = SERIAL_OUT_SIZE;
+	if (CallSer(DR_STREAM_OPEN, &r)) {
+	    serialPort = NO_PORT;
+	    ThreadVSem(loginSem);
+	    return (word) r.DR_ax ? (word) r.DR_ax : STREAM_NO_DEVICE;
+	}
+	SetSerialFormat();
     }
-    SetSerialFormat();
     memset(&r, 0, sizeof(r));
     r.DR_ax = SNT_READER | (SNE_ERROR << SNT_EVENT_OFFSET) | SNM_ROUTINE;
     r.DR_bx = serialPort;
@@ -78,6 +88,7 @@ OpenComPort(void)
     (void) CallSer(DR_STREAM_SET_NOTIFY, &r);
     serialState = SERIAL_ACTIVE;
     ConnectPortToThread();
+    ThreadVSem(loginSem);
     return 0;
 }
 
@@ -222,7 +233,14 @@ SerialReadData(void)
     InputRoutine *routine;
     word cx;
 
-    if (serialThreadMode == STM_SCRIPT_SUSPEND || serialPort == NO_PORT) {
+    if (serialThreadMode == STM_SCRIPT_SUSPEND) {
+	return;
+    }
+    /* (the login server: serialPort is protected by loginSem, as the
+     * port may not be read once the login server is shut down) */
+    ThreadPSem(loginSem);
+    if (serialPort == NO_PORT) {
+	ThreadVSem(loginSem);
 	return;
     }
     memset(&r, 0, sizeof(r));
@@ -238,6 +256,24 @@ SerialReadData(void)
     }
     ThreadVSem(serialMutex);
     cx = (word) r.DR_cx;
+    if (loginPhase == LP_ACTIVE && cx) {
+	/*
+	 * In login server mode the data is first passed to the
+	 * protocol's callback, which filters its own data (PPP's frames)
+	 * out.  If it found them it has the port again: no more reads, and
+	 * the login ended with LS_CONTINUE.
+	 */
+	word count = cx;
+
+	if (loginAttachVars.LAI_callback(loginAttachVars.LAI_connection,
+					 (byte *) auxBuf, &count)) {
+	    serialPort = NO_PORT;
+	    cx = count;
+	    @send, forceQueue ConstructOptr(GeodeGetProcessHandle(), 0)::
+		MSG_TERM_DETACH_FROM_PORT(LS_CONTINUE);
+	}
+    }
+    ThreadVSem(loginSem);
     if (cx >= AUX_BUF_SIZE) {
 	@send, forceQueue SERIAL_THREAD::MSG_READ_DATA();
     }

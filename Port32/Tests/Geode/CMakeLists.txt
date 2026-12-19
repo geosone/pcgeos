@@ -263,7 +263,6 @@ geos_geode(uahost GP uahost.gp GOC uahost.goc)
 geos_geode(uiapp GP uiapp.gp GOC uiapp.goc)
 # the servers of the IACP launches of Crossword (a real file of the token
 # each: the Word Matcher's, a Web Browser's)
-geos_geode(wmatsrv GP wmatsrv.gp GOC iacpsrv.goc)
 geos_geode(glbisrv GP glbisrv.gp GOC iacpsrv.goc)
 geos_geode(uaspace GP uaspace.gp GOC uaspace.goc)
 # the token database

@@ -47,6 +47,10 @@ void FSDSendNotify(FileChangeNotificationType type, MemHandle block)
     } p;
     EventHandle ev;
 
+    /* the block goes to the kernel: the geode that made it (a file system
+     * operation of an application) may be gone before the recipients have
+     * had the message (its handles go with it) */
+    HandleModifyOwner(block, 0);
     MemInitRefCount(block, 1);
     p.type = type;
     p.data = block;

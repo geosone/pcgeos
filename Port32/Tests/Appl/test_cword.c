@@ -30,7 +30,7 @@
 #define TP_EMBEDDED(X) \
     X(ui) X(motif) X(hostvid) X(vidmem) X(styles) X(text) X(ruler) \
     X(color) X(spool) X(math) X(ansic) X(wav) X(sound) X(stream) \
-    X(cword) X(cwordtest) X(compress) X(wmatsrv) X(glbisrv)
+    X(cword) X(cwordtest) X(compress) X(wordmat) X(wmlib) X(glbisrv)
 #define TP_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 TP_EMBEDDED(TP_DECL)
@@ -123,6 +123,32 @@ static void ClearDir(const char *dirName)
 	(void) ghal_fs_delete(file);
     }
     ghal_fs_closedir(dir);
+}
+
+/* a file in a directory of USERDATA: the Word Matcher made its list there */
+static int MadeWordList(void)
+{
+    char path[300], name[260], sub[600], name2[260];
+    ghal_dir *dir, *dir2;
+    ghal_fs_info info, info2;
+    int found = 0;
+
+    snprintf(path, sizeof(path), "%s%cUSERDATA", top, sep);
+    if (ghal_fs_opendir(path, &dir) != GHAL_OK)
+	return 0;
+    while (!found && ghal_fs_readdir(dir, name, sizeof(name), &info) == GHAL_OK) {
+	if (name[0] == '.' || !(info.attrs & GHAL_FS_ATTR_DIR))
+	    continue;
+	snprintf(sub, sizeof(sub), "%s%c%s", path, sep, name);
+	if (ghal_fs_opendir(sub, &dir2) != GHAL_OK)
+	    continue;
+	while (ghal_fs_readdir(dir2, name2, sizeof(name2), &info2) == GHAL_OK)
+	    if (name2[0] != '.' && !(info2.attrs & GHAL_FS_ATTR_DIR))
+		found = 1;
+	ghal_fs_closedir(dir2);
+    }
+    ghal_fs_closedir(dir);
+    return found;
 }
 
 static GeodeHandle Find(const char *name)
@@ -246,9 +272,11 @@ int main(int argc, char **argv)
     Put("USERDATA", NULL, 0);
     Put("USERDATA/FONT", NULL, 0);
     Put("USERDATA/FONT/Berkeley.fnt", berkeley_fnt, berkeley_fnt_size);
+    Put("USERDATA/Word Matcher", NULL, 0);	/* the word list of the Word Matcher */
     Put("WORLD", NULL, 0);
+    ClearDir("WORLD");		/* (no server of an earlier run of the test) */
     /* (the servers of the IACP launches: real files of their tokens) */
-    Put("WORLD/wmatsrv.geo", wmatsrv_geode, wmatsrv_geode_size);
+    Put("WORLD/wordmat.geo", wordmat_geode, wordmat_geode_size);
     Put("WORLD/glbisrv.geo", glbisrv_geode, glbisrv_geode_size);
     Put("DOCUMENT", NULL, 0);
     Put("DOCUMENT/Crossword Puzzles", NULL, 0);
@@ -403,24 +431,37 @@ int main(int argc, char **argv)
 	   "saved %u\n", V(0), V(1), V(3), V(4));
     CHECK(V(0) && !V(1) && V(2));
 
-    /* the IACP launches: the Word Matcher (a server of its token is a file
-     * in WORLD): launched with the name of Crossword; the Web Browser with
-     * no URL in the INI file is not launched at all, with one it gets it */
+    /* the IACP launches: the Word Matcher (a file of its token in WORLD, the
+     * real application) is started by the launch; the Web Browser with no
+     * URL in the INI file is not launched at all, with one it gets it */
     {
 	word v = 0, got = 0;
 	char s[80];
+	GeodeHandle wm = 0, wm2;
 
+	/* the real Word Matcher (a file of the token in WORLD, started by the
+	 * launch as it is: it opens its application and its word list) */
+	CHECK(!Find("wordmat "));
 	step(110);
-	for (i = 0; i < 400 && !got; i++) {
+	for (i = 0; i < 3000 && !wm; i++) {
 	    TimerSleep(5);
-	    got = InitFileReadInteger("cwiacpmat", "launched", &v) == 0 && v;
+	    wm = Find("wordmat ");
 	}
-	s[0] = 0;
-	ReadStr("cwiacpmat", "from", s, sizeof(s));
-	printf("word matcher: launched %u, asker \"%s\"\n", got, s);
-	CHECK(got && !strncmp(s, "cword", 5));
-	CHECK(InitFileReadInteger("cwiacpmat", "flags", &v) == 0 &&
-	      v == 0x08);	/* ALF_OVERRIDE_MULTIPLE_INSTANCE */
+	for (i = 0; i < 600 && wm && !GeodeGetAppObject(wm); i++)
+	    TimerSleep(5);
+	printf("word matcher: launched %u, application object %u\n", !!wm,
+	       wm ? !!GeodeGetAppObject(wm) : 0);
+	CHECK(wm && GeodeGetAppObject(wm));
+	/* the word list the application made: a file in its data directory
+	 * (\"Word Matcher\", whatever the host calls it: a DOS name on dos32) */
+	for (i = 0; i < 200 && !MadeWordList(); i++)
+	    TimerSleep(5);
+	CHECK(i < 200);
+	/* asked once more it is the same application (a single geode) */
+	step(110);
+	TimerSleep(60);
+	wm2 = Find("wordmat ");
+	CHECK(wm2 == wm);
 	step(111);
 	TimerSleep(120);
 	CHECK(InitFileReadInteger("cwiacpweb", "launched", &v) != 0);
@@ -443,8 +484,8 @@ int main(int argc, char **argv)
     }
 
     step(112);
-    WAIT_FOR(!Find("wmatsrv ") && !Find("glbisrv "));
-    CHECK(!Find("wmatsrv ") && !Find("glbisrv "));
+    WAIT_FOR(!Find("wordmat ") && !Find("glbisrv "));
+    CHECK(!Find("wordmat ") && !Find("glbisrv "));
     /* quit: the game goes and the UI with it */
     step(90);
     WAIT_FOR(!Find("cword   "));

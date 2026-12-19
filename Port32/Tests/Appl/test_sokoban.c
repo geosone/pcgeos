@@ -264,6 +264,7 @@ int main(int argc, char **argv)
 
     /* 0. the New/Open dialog is up: a new game; the name box asks for the
      * name of the player (the high score list), then the document is made */
+    Shot(0);
     step(10);
     POLL(40, V(0));
     printf("new game: name box %u\n", V(0));

@@ -181,6 +181,18 @@ if(TARGET geode_term AND GEOS_HOST STREQUAL "linux")
                           serial berkeley vt100tc
                     LIBS geos_kernel util)
   geos_add_test(app.term test_term DISPLAY)
+  # the manual login of PPP: the PPP driver hands its line to GeoComm as
+  # the login terminal; the far end of the pseudo terminal is the provider
+  if(TARGET geode_ppp AND TARGET geode_tcpip AND TARGET geode_modem)
+    geos_test_program(test_termlogin
+                      EMBED ui motif hostvid vidmem styles text ruler color
+                            spool math ansic term termtest compress stream
+                            serial berkeley vt100tc socket netutils tcpip ppp
+                            modem resolver accpnt config
+                      LIBS geos_kernel util
+                      INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+    geos_add_test(app.term.login test_termlogin DISPLAY)
+  endif()
 endif()
 # The Calculator (Appl/BigCalc) the same way, driven by bctest: up,
 # sums typed and clicked, percent, the memory, the paper tape, RPN,
@@ -346,12 +358,12 @@ endif()
 # bitmap (whole and clipped) that is compared with what the engine says of
 # each cell, a letter written (Port32/ABI.md 13dj)
 if(TARGET geode_cword AND TARGET geode_cwordtest AND TARGET embed_sample_c
-   AND TARGET geode_wmatsrv AND TARGET geode_glbisrv)
+   AND TARGET geode_wordmat AND TARGET geode_wmlib AND TARGET geode_glbisrv)
   geos_test_program(test_cword
                     EMBED ui motif hostvid vidmem styles text ruler color
                           spool math ansic wav sound stream cword cwordtest
                           compress berkeley sample_c crossw_r housewor
-                          minced_w wmatsrv glbisrv)
+                          minced_w wordmat wmlib glbisrv)
   geos_add_test(app.cword.board test_cword DISPLAY)
   # the pen of it: a handwriting library (thwr) and strokes on the cells
   geos_test_program(test_cword_pen

@@ -15660,3 +15660,166 @@ PCX (8 bit), GIF and JPEG, each pixel-exact.  Port32 fixes found on the way:
 - The test needs `PRIVDATA/WASTE` (the viewer imports through a temporary
   file in the waste basket; without it every import ended in a system error
   dialog that blocked the application thread).
+
+## 13ed. PPP manual login (the login server of GeoComm)
+
+The 16-bit PPP driver can hand its line to a login application (an access
+point with `useLoginApp` and `loginApp`, the name looked up in the ini
+category `login applications` for the token) before it starts PPP: the user
+logs in to the provider's terminal, and the callback of the driver finds the
+first PPP frame (7E FF 03, each byte possibly escaped) in what the terminal
+reads.  Ported:
+
+- `Driver/Socket/PPP/pppDriver.goc`: `GetLoginMode` (called by
+  `SetAccessInfo`, flag `CS_MANUAL_LOGIN`), `InitManualLogin` (an event
+  thread of `PPPLoginClass` takes the answers, `IACPCreateDefaultLaunchBlock`
+  with `ALF_OPEN_IN_BACK | ALF_DO_NOT_OPEN_ON_TOP`, `IACPConnect`, the
+  notification block with a reference count, recorded
+  `MSG_META_NOTIFY_WITH_DATA_BLOCK(GWNT_LOGIN_INITIALIZE)` by
+  `IACPSendMessage`), `DoLoginInitComplete` (state `PLS_LOGIN_INIT` ->
+  `PLS_OPENING`: the line is opened or dialled as for an open without login
+  -> `PLS_LOGIN`, `StartManualLogin` hands over the strategy, the port, the
+  callback), `LoginCallback` + `ScanForPPPData` (the asm's FSM of six
+  states), `DoLoginComplete` (the notifier of the serial port taken from the
+  application, `PPPSetAccessInfoAfterLogin` = the automatic address, then
+  LCP and the bytes the callback took are fed to the core), `StopManualLogin`
+  (`GWNT_LOGIN_DETACH`, from `DrStopLinkConnect` in the states
+  `PLS_LOGIN_INIT`..`PLS_LOGIN`; the application's answer ends the login) and
+  the error word of a failed login (`SSDE_LOGIN_FAILED`, or the quiet
+  `_NO_NOTIFY` of `LR_NO_NOTIFY`).  The poll of the serial port skips the
+  link while it is in `PLS_LOGIN`.  The answers of the application are
+  messages (`MSG_PPP_LOGIN_INIT_COMPLETE`, `MSG_PPP_LOGIN_COMPLETE`) of the
+  event thread, which queues them for the driver's thread.
+- `CInclude/Internal/login.goh` (CRLF): under `GEOS_PORT32` `LAI_strategy`
+  is a pointer (the serial driver as `DriverCall` takes it) and
+  `LAI_callback` a C function `Boolean cb(word token, byte *data, word
+  *count)` (TRUE: the PPP data is found; `*count` the bytes that are not PPP's).
+- GeoComm (`Appl/Term`) as the login server (`_LOGIN_SERVER`, off in the
+  16-bit build, `DEFINITIONS _LOGIN_SERVER=1` for the port's `termui.ui`
+  only): `TermApplicationClass` takes the three notifications and queues
+  `MSG_TERM_LOGIN_INIT`, `MSG_TERM_ATTACH_TO_PORT`,
+  `MSG_TERM_DETACH_FROM_PORT` for the process; the login phases and variables
+  (`loginPhase`, `loginSem`, the saved port and driver) as in the asm; the
+  serial open skips opening the port in `LP_ACTIVE`; the reader passes what
+  it reads to the callback and, when it finds PPP, gives the port up
+  (`serialPort = NO_PORT`) and queues the detach with `LS_CONTINUE`; the
+  Hang Up trigger is replaced by the login's Close (`ContinueLoginTrigger`,
+  `LS_CONTINUE`).  Deviation: the 16-bit login-server build never calls
+  `RestoreState`, so GeoComm there has no port of its own; this one does, and
+  closes it at `MSG_TERM_LOGIN_INIT` (the driver wants the line).
+- Not ported: PAD and ECI (`_PENELOPE` / `_RESPONDER` only; their libraries
+  are not in the tree).
+
+`app.term.login` (Port32/Tests/Appl/test_termlogin.c): GeoComm started by the
+UI, COM1 a pseudo terminal, the far end a provider thread with the PPP peer.
+The socket open of a link whose access point asks for the login application
+brings GeoComm to the login UI; the provider's prompt appears on its screen,
+the user name typed into it goes to the line, the provider starts PPP, the
+callback finds the frame and the open completes (LCP, PAP, IPCP) with GeoComm's
+UI back; a UDP datagram goes through and back; the link closes.  A second
+open is ended by the client (force disconnect) while the user logs in: GeoComm
+told to stop, the open fails, its UI is back.  amd64, repeated 15 times.
+
+## 13ee. The games beside the 16-bit original (`gameref-cmp.sh`), and GrShiftDrawMask
+
+`Port32/tools/gameref-cmp.sh APP [BUILD]` (APP: msweep, pyramid, sokoban,
+solitaire, hearts) does what `sbref-cmp.sh` does for the Scrapbook: the
+original 16-bit game from the ensemble target (`world/games/<geode>.geo`) is
+started by `geosrun.sh` in QEMU (TCG, 640x480, 64K colours) and its screen
+dumped; the port draws the same state (the application's test, step
+`GAMEREF_STEP`, default 1, through `<X>_SHOT`).  Results in
+`Local/shots/gameref-APP-{ref,port,cmp}.png`.  The reference runs without
+the test's boot ini, so its desktop (wallpaper, icons, mouse pointer) is
+there and the application has no focus when the screen is dumped: the
+background, the title bar's colour and the task bar's highlight differ on
+purpose.  The games with a random deal (Pyramid, Solitaire, Hearts) differ in
+the cards dealt; everything else is compared in regions.
+
+- **Mine Sweeper** (`msweep.geo`): the same window, field, counters and
+  buttons (the region of the application is pixel-identical).  The
+  Breadbox "Mine Field" (`Appl/Breadbox/FunPak/Mine`, `app.breadbox.mine`)
+  is not part of the 16-bit ensemble: no original to compare.
+- **Sokoban**: step 0 (the New/Open dialog, `Shot(0)` is new in
+  `test_sokoban.c`) is identical to the original's.  Step 1 (level 1) cannot
+  be compared: the original needs the dialog answered (a mouse click through
+  `GEOSRUN_MONITOR` was not tried).
+- **Pyramid**: the pyramid, the hand, the talon, the markers of the empty
+  decks and the window are identical in layout; the cards differ by the
+  deal.  The markers of the empty decks (the light blue 50% mask on the
+  green) were one pixel off in the dither phase: a port bug, see below.
+- **Solitaire**: window, deck positions, the score line, the markers of the
+  empty foundations and the Quick Tips box identical; cards differ.
+- **Hearts**: window, the four hands, the score table and the pass dialog
+  identical; the markers (under the dialog) identical after the fix below;
+  cards differ.
+- **CD Player** (`Appl/Calendar/CDPlayer`): not compared.  The 16-bit original
+  is not part of the ensemble and its build needs `cdrom.ldf`, which the
+  16-bit `Library/CDRom` does not produce here (`pmake` of the library gave
+  the geode but no .ldf); and there is no CD drive to show: the port's
+  window says "no MSCDEX" without one.  No real CD drive is touched in
+  either case.
+
+**The port bug the comparison found: `GrShiftDrawMask`.**  The 16-bit kernel
+lines the draw masks of a GState up with the screen position of the
+window's origin whenever a window is made ready for drawing with a GState
+(`WinValWinStruct`, `GrShiftDrawMask` in `graphicsUtils.asm`: the device
+position of the window's (0,0), `W_ditherX/Y`, `W_pattPos`, and the three
+masks of the GState rotated to it).  The C port had `GrShiftMask` but never
+called it for this: `W_pattPos` was the window rectangle's corner, so a
+pattern (the 50% mask of a marker, a dithered area) started one pixel off
+in a window whose document origin is at an odd device position (the content
+of the Pyramid and Hearts windows).  `WinValWinStruct`
+(`Library/Kernel/Win/winIndividual.c`) now ends with `GrShiftDrawMask(gs,
+w)` as the asm does: the origin through `W_TMatrix` and the window's rectangle
+(as `WinTransCoord`), the dither and pattern position from it, the three
+masks shifted when the shift changed.  After it the markers of Pyramid and
+Hearts are pixel-identical to the original's.  This touches every
+dithered or masked drawing: the display tests of the amd64 build all
+passed with it except `app.cword.board`, which failed in the same run
+with `HANDLE_FREE` after the Word Matcher launch (IACP check), while
+other uncommitted work on that test and the Word Matcher was in the tree;
+it needs a rerun on the integrated tree.
+
+## 13ef. CWord uses the real Word Matcher; BbxBrow frames, errors, meta refresh
+
+**CWord IACP check.**  `app.cword.board` launches the real Word Matcher
+(`Appl/WordMat`, `app.wordmat`, token "WMat") through `IACPConnect`
+instead of the stand-in `wmatsrv` (removed; `iacpsrv.goc` is now only the
+Web Browser "GlbI" stand-in `glbisrv`).  `LaunchWordMatcher` of CWord passes
+no word (the launch block carries only CWord's name, flag
+`ALF_OVERRIDE_MULTIPLE_INSTANCE`), so there is no word to see arrive; the
+test checks that the real application starts, opens its list
+(`USERDATA/Word Matcher/WM Words` is created) and that a second launch
+reuses the single instance.  Pitfall found on the way: test directories
+are reused, and an old `WORLD/wmatsrv.geo` of an earlier run was found
+first by `LocateServerApp` and loaded as the server; the test now clears
+`WORLD` before it puts the geodes there.
+
+**Kernel: block ownership of file change notifications.**  The
+`FCNT_BATCH` data block of `FSDSendNotify` was made by the thread of the
+file system operation and so owned by its geode.  When that geode exited
+(the Word Matcher closing its list) while the notification was still queued
+for a file selector (CWord), the geode's handles were freed with it and the
+recipient's `MemLock` hit `HANDLE_FREE`.  `FSDSendNotify`
+(`Library/Kernel/File/fileNotify.c`) now gives the block to the kernel
+(`HandleModifyOwner(block, 0)`) before the reference count is set, as the
+other kernel-sent blocks (`sysNotification.c`).
+
+**BbxBrow (`app.bbxbrow.http`)** reads the 16-bit source:
+* Connection errors are not dialogs: the driver returns
+  `URL_RET_MESSAGE` with an HTML message ("Error contacting host", resolve
+  and receive errors, 404) shown as the page; the browser flags
+  `SE_LINK_FAILED` so it does not retry for the page.  The test loads an
+  unreachable address (127.0.0.1:9), checks the window stays up with that
+  address in the address line, and that a following load of a normal page
+  works (the error is not kept).
+* A frameset (`/frames.html`, two frames) fetches the set and each frame
+  once and the window title is the set's title.
+* A `<meta http-equiv="refresh">` is parsed (`EvaluateMetaData` sets the
+  refresh and the timer fires), but `MSG_URL_FRAME_REFRESH_TIMER_EXPIRED`
+  only fetches when `CheckConnected()` (option `CHECK_ISP`) finds a
+  connected link medium (`SocketCheckMediumConnection` ->
+  `TcpipGetMediumConnection` -> `LinkGetMediumAndUnitConnection`).  The test
+  host has no link connection, so the refresh is not carried out, in the
+  original as in the port; the test asserts exactly that (page stays,
+  `/page2.html` not requested), for a page and for a frame.

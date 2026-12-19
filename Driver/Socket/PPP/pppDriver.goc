@@ -23,6 +23,7 @@
 @include <accpnt.goh>
 @include "pppInt.goh"
 @include "pppUI.goh"
+@include <Internal/login.goh>
 @include <gcnlist.goh>
 #include <stdarg.h>
 #include <sem.h>
@@ -97,6 +98,7 @@ enum { PLS_CLOSED, PLS_CLOSING, PLS_LOGIN_INIT, PLS_OPENING, PLS_LOGIN,
 #define CS_BLOCKED		0x02
 #define CS_PASSIVE		0x04
 #define CS_DEVICE_OPENED	0x08
+#define CS_MANUAL_LOGIN		0x20
 
 typedef struct {
     byte status;
@@ -120,7 +122,10 @@ static byte idRegistered;
 
 /* ---- the messages of the driver's thread ---- */
 
-enum { MSG_OPEN, MSG_CLOSE, MSG_SEND, MSG_QUIT };
+/* (MSG_LOGIN_INIT_DONE and MSG_LOGIN_DONE: the answers of the login
+ * server: addr[0..1] the connection token, size the LoginResponse) */
+enum { MSG_OPEN, MSG_CLOSE, MSG_SEND, MSG_QUIT, MSG_LOGIN_INIT_DONE,
+       MSG_LOGIN_DONE };
 typedef struct {
     word kind;
     word size;			/* address size, data size */
@@ -222,7 +227,9 @@ SerialPoll(void)
     byte buf[PPP_INPUT_BUFFER_SIZE];
     DriverRegs r;
 
-    while (clientInfo.status & CS_DEVICE_OPENED) {
+    /* (not while the login server has the port) */
+    while ((clientInfo.status & CS_DEVICE_OPENED) &&
+	   clientInfo.linkState != PLS_LOGIN) {
 	word n;
 
 	memset(&r, 0, sizeof(r));
@@ -736,21 +743,13 @@ AccString(word id, word prop, int *len)
     return mh;
 }
 
-static word
-SetAccessInfo(const byte *addr, word size)
+/* PPPSetAccessIPAddr: the local address, which the peer may override */
+static void
+SetAccessIPAddr(word id)
 {
-    word id;
-    Handle h;
     int len;
     MemHandle mh;
 
-    if (size < 3 || addr[0] != LT_ID)
-	return 0;
-    id = addr[1] | (addr[2] << 8);
-    AccessPointLock(id);
-    clientInfo.accpnt = id;
-    SendNotice(PPP_STATUS_ACCPNT);
-    /* the local address, which the peer may override */
     if (!AccessPointGetStringPropertyBlock(id, (char *) (unsigned long) APSP_ADDRESS,
 					   &mh, &len) && mh) {
 	char *s = MemLock(mh);
@@ -761,6 +760,27 @@ SetAccessInfo(const byte *addr, word size)
 	if (a)
 	    SetIPAddrs(0, a, 0L, TRUE, TRUE);
     }
+}
+
+static word GetLoginMode(word id);
+
+static word
+SetAccessInfo(const byte *addr, word size)
+{
+    word id, e;
+    Handle h;
+    int len;
+
+    if (size < 3 || addr[0] != LT_ID)
+	return 0;
+    id = addr[1] | (addr[2] << 8);
+    AccessPointLock(id);
+    clientInfo.accpnt = id;
+    SendNotice(PPP_STATUS_ACCPNT);
+    e = GetLoginMode(id);
+    if (e)
+	return e;
+    SetAccessIPAddr(id);
     h = AccString(id, APSP_USER, &len);
     if (h)
 	PPPSetUsername(0, h, len);
@@ -956,6 +976,493 @@ DeviceOpen(const byte *addr, word size)
     return PppSerialOpen();
 }
 
+/* ---- the manual login (pppUtils.asm: PPPGetLoginMode, PPPInitManualLogin,
+ * PPPStartManualLogin, PPPLoginCallback, PPPScanForPPPData,
+ * PPPStopManualLogin, PPPManualLoginInitComplete, PPPManualLoginComplete) ----
+ *
+ * The user logs in to the provider's terminal by a login application (the
+ * terminal program): the driver opens the line, hands it over, and the
+ * application tells the driver when the provider has started PPP (the
+ * callback finds its first frame in what is read) or when the user gave up.
+ * The application's answers come to an event thread of PPPLoginClass (the
+ * asm's process object), which queues them for the driver's thread. */
+
+@classdecl PPPLoginClass, neverSaved;
+
+static word loginConnection;		/* the IACP connection to the app */
+static GeodeToken loginToken;		/* ... the app */
+static ThreadHandle loginThread;	/* takes its answers */
+static byte loginAddr[PPP_MAX_ADDR];	/* the address of the open */
+static word loginAddrSize;
+
+static void
+PostLogin(word kind, word connection, word response)
+{
+    PppMsg m;
+
+    memset(&m, 0, sizeof(m));
+    m.kind = kind;
+    m.size = response;
+    m.addr[0] = (byte) connection;
+    m.addr[1] = (byte) (connection >> 8);
+    Post(&m);
+}
+
+@method PPPLoginClass, MSG_PPP_LOGIN_INIT_COMPLETE
+{
+    PostLogin(MSG_LOGIN_INIT_DONE, connection, response);
+}
+
+@method PPPLoginClass, MSG_PPP_LOGIN_COMPLETE
+{
+    PostLogin(MSG_LOGIN_DONE, connection, response);
+}
+
+/* PPPGetLoginMode: the access point asks for a login application and the
+ * application is installed (its token is in the "login applications" of the
+ * ini file); SSDE_INVALID_ACCPNT if it asks for one that is not */
+static word
+GetLoginMode(word id)
+{
+    int use = 0, len = 0;
+    MemHandle mh = 0;
+    word size = 0, got;
+    char *name, key[256];
+    Boolean bad;
+
+    clientInfo.status &= ~CS_MANUAL_LOGIN;
+    if (AccessPointGetIntegerProperty(id, USE_LOGIN_APP_KEY_STRING, &use) ||
+	!use)
+	return 0;
+    if (AccessPointGetStringPropertyBlock(id, LOGIN_APP_KEY_STRING, &mh,
+					  &len) || !mh) {
+	/* not in the access point: the default of the [ppp] category */
+	mh = 0;
+	if (InitFileReadStringBlock("ppp", LOGIN_APP_KEY_STRING, &mh, 0,
+				    &size) || !mh)
+	    return SSDE_INVALID_ACCPNT;
+	len = size;
+    }
+    name = MemLock(mh);
+    bad = TRUE;
+    if (len < 60) {
+	InitFileMakeCanonicKeyCategory(key, name);
+	bad = InitFileReadDataBuffer(LOGIN_APP_CAT_STRING, key, &loginToken,
+				     sizeof(loginToken), &got) ||
+	      got < sizeof(loginToken);
+    }
+    MemUnlock(mh);
+    MemFree(mh);
+    if (bad)
+	return SSDE_INVALID_ACCPNT;
+    clientInfo.status |= CS_MANUAL_LOGIN;
+    return 0;
+}
+
+/* ---- PPPScanForPPPData: the PPP frame in the stream of the login ----
+ *
+ * The signature is flag, all stations, UI (7E FF 03) where each byte may
+ * be sent as an escape and the byte xor 0x20.  The states are the asm's
+ * (an FSM of 6 states with transitions in lists). */
+
+/* (PPP_FLAG, PPP_ESCAPE, PPP_ALLSTATIONS and PPP_UI are ppp.h's) */
+#define PPP_FE		0x5e	/* flag escaped */
+#define PPP_AE		0xdf	/* all stations escaped */
+#define PPP_UE		0x23	/* UI escaped */
+
+enum { PRS_I, PRS_FE, PRS_F, PRS_AE, PRS_A, PRS_UE, PRS_END };
+enum { ACT_OUTPUT, ACT_NEXT, ACT_RESET_OUTPUT, ACT_ESC_OUTPUT, ACT_RESET };
+
+typedef struct {
+    byte input, newState, action;
+} LoginTrans;
+
+static const LoginTrans prsI[] = {
+    { PPP_FLAG, PRS_F, ACT_OUTPUT }, { PPP_ESCAPE, PRS_FE, ACT_OUTPUT }, {0}
+};
+static const LoginTrans prsFE[] = {
+    { PPP_FE, PRS_F, ACT_OUTPUT }, { PPP_ESCAPE, PRS_FE, ACT_NEXT },
+    { PPP_FLAG, PRS_F, ACT_RESET_OUTPUT }, {0}
+};
+static const LoginTrans prsF[] = {
+    { PPP_ALLSTATIONS, PRS_A, ACT_OUTPUT }, { PPP_ESCAPE, PRS_AE, ACT_OUTPUT },
+    { PPP_FLAG, PRS_F, ACT_NEXT }, {0}
+};
+static const LoginTrans prsAE[] = {
+    { PPP_AE, PRS_A, ACT_OUTPUT }, { PPP_ESCAPE, PRS_FE, ACT_RESET_OUTPUT },
+    { PPP_FLAG, PRS_F, ACT_RESET_OUTPUT }, { PPP_FE, PRS_F, ACT_ESC_OUTPUT },
+    {0}
+};
+static const LoginTrans prsA[] = {
+    { PPP_UI, PRS_END, ACT_OUTPUT }, { PPP_ESCAPE, PRS_UE, ACT_OUTPUT },
+    { PPP_FLAG, PRS_F, ACT_RESET_OUTPUT }, {0}
+};
+static const LoginTrans prsUE[] = {
+    { PPP_UE, PRS_END, ACT_OUTPUT }, { PPP_ESCAPE, PRS_FE, ACT_RESET_OUTPUT },
+    { PPP_FLAG, PRS_F, ACT_RESET_OUTPUT }, { PPP_FE, PRS_F, ACT_ESC_OUTPUT },
+    {0}
+};
+static const LoginTrans *const prsStates[] = {
+    prsI, prsFE, prsF, prsAE, prsA, prsUE
+};
+
+#define LOGIN_DATA_SIZE	16
+static byte loginState;			/* the state of the scan */
+static byte loginData[LOGIN_DATA_SIZE];	/* what of the signature is seen */
+static word loginDataPos;
+static byte pppData[PPP_INPUT_BUFFER_SIZE * 2];	/* the frame, and what
+						 * came after it */
+static word pppDataSize;
+
+/* the scan of one buffer: TRUE if the signature is in it (or was
+ * completed by it): the signature and the rest are in pppData, and *count is
+ * what of the buffer is not PPP's */
+static Boolean
+ScanForPPPData(const byte *data, word *count)
+{
+    word left = *count, total;
+    byte st = loginState;
+    word pos = loginDataPos;
+
+    while (st != PRS_END) {
+	const LoginTrans *t;
+	byte in;
+
+	if (!left) {
+	    loginState = st;
+	    loginDataPos = pos;
+	    return FALSE;
+	}
+	in = *data++;
+	left--;
+	for (t = prsStates[st]; t->input && t->input != in; t++)
+	    ;
+	if (!t->input) {
+	    /* nothing matches: the initial state */
+	    st = PRS_I;
+	    pos = 0;
+	    continue;
+	}
+	st = t->newState;
+	switch (t->action) {
+	case ACT_ESC_OUTPUT:
+	    loginData[0] = PPP_ESCAPE;
+	    pos = 1;
+	    loginData[pos++] = in;
+	    break;
+	case ACT_RESET_OUTPUT:
+	    pos = 0;
+	    loginData[pos++] = in;
+	    break;
+	case ACT_OUTPUT:
+	    loginData[pos++] = in;
+	    break;
+	default:
+	    break;
+	}
+    }
+    /* the signature, then what follows it in this buffer */
+    total = pos + left;
+    if (total > sizeof(pppData)) {
+	left -= total - sizeof(pppData);	/* (truncated) */
+	total = sizeof(pppData);
+    }
+    memcpy(pppData, loginData, pos);
+    memcpy(pppData + pos, data, left);
+    pppDataSize = total;
+    *count = *count > total ? *count - total : 0;
+    return TRUE;
+}
+
+/* PPPLoginCallback, in the thread of the login application: TRUE ends the
+ * login (the application must not touch the port again) */
+static Boolean
+LoginCallback(word token, byte *data, word *count)
+{
+    Boolean done;
+
+    ThreadPSem(taskSem);
+    if (token != clientInfo.accpnt || !*count)
+	done = FALSE;
+    else if (clientInfo.linkState != PLS_LOGIN)
+	done = TRUE;		/* anything else: the application stops */
+    else
+	done = ScanForPPPData(data, count);
+    ThreadVSem(taskSem);
+    return done;
+}
+
+/* the notification of the login server, by the IACP connection */
+static word
+SendLoginNotice(word type, MemHandle block)
+{
+    optr none = NullOptr;
+    EventHandle ev;
+
+    if (block)
+	ev = @record none::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+		MANUFACTURER_ID_GEOWORKS, type, block);
+    else
+	ev = @record none::MSG_META_NOTIFY(MANUFACTURER_ID_GEOWORKS, type, 0);
+    return IACPSendMessage(loginConnection, ev, TO_SELF, NullHandle,
+			   IACPS_CLIENT);
+}
+
+/* the connection is broken (no answer will come) */
+static void
+LoginConnectionLost(void)
+{
+    IACPShutdown(loginConnection, NullOptr);
+    loginConnection = 0;
+}
+
+/* PPPStopManualLogin: the application is to stop; its answer
+ * (LoginComplete) is what ends the login */
+static void
+StopManualLogin(void)
+{
+    if (!loginConnection)
+	return;
+    (void) SendLoginNotice(GWNT_LOGIN_DETACH, 0);
+    IACPShutdown(loginConnection, NullOptr);
+    loginConnection = 0;
+}
+
+/* PPPStartManualLogin: hand the line over (the answer comes as
+ * MSG_PPP_LOGIN_COMPLETE); the access, taskSem, is held */
+static word
+StartManualLogin(void)
+{
+    MemHandle blk;
+    LoginAttachInfo *info;
+
+    if (!loginConnection)
+	return SSDE_LOGIN_FAILED;
+    loginState = PRS_I;
+    loginDataPos = 0;
+    pppDataSize = 0;
+    blk = MemAllocSetOwner(GeodeGetCodeProcessHandle(), sizeof(*info),
+			   HF_SHARABLE | HF_DYNAMIC, HAF_STANDARD_NO_ERR_LOCK);
+    info = (LoginAttachInfo *) MemDeref(blk);
+    info->LAI_strategy = GeodeInfoDriver(serialDr);
+    info->LAI_port = port;
+    info->LAI_connection = clientInfo.accpnt;
+    info->LAI_callback = LoginCallback;
+    info->LAI_responseOptr = ConstructOptr(loginThread, 0);
+    info->LAI_responseMsg = MSG_PPP_LOGIN_COMPLETE;
+    MemUnlock(blk);
+    MemInitRefCount(blk, 1);
+    if (!SendLoginNotice(GWNT_LOGIN_ATTACH, blk)) {
+	LoginConnectionLost();
+	return SSDE_LOGIN_FAILED;
+    }
+    return 0;
+}
+
+/* PPPInitManualLogin: the thread for the answers, the connection to the
+ * login application (started if it is not running), and its first message;
+ * the answer, MSG_PPP_LOGIN_INIT_COMPLETE, has the open go on */
+static word
+InitManualLogin(const byte *addr, word size)
+{
+    MemHandle alb, blk;
+    AppLaunchBlock *albP;
+    LoginInitInfo *info;
+    word numServers;
+
+    if (loginConnection)
+	return SSDE_LOGIN_FAILED;
+    loginAddrSize = size > PPP_MAX_ADDR ? PPP_MAX_ADDR : size;
+    memcpy(loginAddr, addr, loginAddrSize);
+    loginThread = 0;
+    @call ConstructOptr(SysGetInfo(SGIT_UI_PROCESS), 0)::
+	MSG_PROCESS_CREATE_EVENT_THREAD(&loginThread, &PPPLoginClass,
+					PPP_STACK_SIZE);
+    if (!loginThread)
+	return SSDE_LOGIN_FAILED;
+    alb = IACPCreateDefaultLaunchBlock(MSG_GEN_PROCESS_OPEN_APPLICATION);
+    if (!alb)
+	return SSDE_LOGIN_FAILED;
+    /* the application is not to come to the top before it can present
+     * itself */
+    albP = (AppLaunchBlock *) MemLock(alb);
+    albP->ALB_launchFlags |= ALF_OPEN_IN_BACK | ALF_DO_NOT_OPEN_ON_TOP;
+    MemUnlock(alb);
+    loginConnection = IACPConnect(&loginToken,
+				  IACPCF_FIRST_ONLY |
+				  (IACPSM_USER_INTERACTIBLE <<
+				   IACPCF_SERVER_MODE_OFFSET),
+				  alb, NullOptr, &numServers);
+    if (!loginConnection)
+	return SSDE_LOGIN_FAILED;
+    blk = MemAllocSetOwner(GeodeGetCodeProcessHandle(), sizeof(*info),
+			   HF_SHARABLE | HF_DYNAMIC, HAF_STANDARD_NO_ERR_LOCK);
+    info = (LoginInitInfo *) MemDeref(blk);
+    info->LII_protocol = LOGIN_PROTOCOL;
+    info->LII_accessPoint = clientInfo.accpnt;
+    info->LII_connection = clientInfo.accpnt;
+    info->LII_responseOptr = ConstructOptr(loginThread, 0);
+    info->LII_responseMsg = MSG_PPP_LOGIN_INIT_COMPLETE;
+    MemUnlock(blk);
+    MemInitRefCount(blk, 1);
+    if (!SendLoginNotice(GWNT_LOGIN_INITIALIZE, blk)) {
+	LoginConnectionLost();
+	return SSDE_LOGIN_FAILED;
+    }
+    return 0;
+}
+
+/* the thread for the answers ends (its last message is on the queue) */
+static void
+EndLoginThread(void)
+{
+    ThreadHandle t = loginThread;
+
+    if (!t)
+	return;
+    loginThread = 0;
+    @send,forceQueue ConstructOptr(t, 0)::MSG_META_DETACH(0, NullOptr);
+}
+
+/* the error the open ends with (see the asm: the client's interrupt, else
+ * what failed, else the login error, or its quiet variant) */
+static word
+LoginError(word ax, word response)
+{
+    word dx = clientInfo.error;
+
+    if ((byte) dx == SDE_INTERRUPTED)
+	return dx;
+    dx &= 0xff00;
+    dx |= (byte) ax ? (byte) ax : SDE_LINK_OPEN_FAILED;
+    if (!(dx >> 8)) {
+	if (ax >> 8)
+	    dx |= ax & 0xff00;
+	else {
+	    dx |= SSDE_LOGIN_FAILED;
+	    if (response & LR_NO_NOTIFY)
+		dx += 0x100;
+	}
+    }
+    return dx;
+}
+
+/* the open of a login is over: the line closed (hung up) if it was
+ * opened, the application stopped (a no-op if it answered), the open
+ * failed for the client */
+static void
+LoginFailed(word ax, word response, Boolean closeLine)
+{
+    word e;
+    byte opened;
+
+    StopManualLogin();
+    EndLoginThread();
+    ThreadPSem(taskSem);
+    e = LoginError(ax, response);
+    opened = clientInfo.status & CS_DEVICE_OPENED;
+    ThreadVSem(taskSem);
+    if (closeLine && opened)
+	OpCloseDevice(NULL);
+    FailOpen(e);
+}
+
+/* the notifier of the serial port that the application set is taken away:
+ * the driver reads the port itself */
+static void
+RegrabPort(void)
+{
+    DriverRegs r;
+    static const word events[] = { SNE_DATA, SNE_ERROR };
+    int i;
+
+    for (i = 0; i < 2; i++) {
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = SNT_READER | (events[i] << SNT_EVENT_OFFSET) | SNM_NONE;
+	r.DR_bx = port;
+	(void) SerialCall(DR_STREAM_SET_NOTIFY, &r);
+    }
+}
+
+/* PPPManualLoginInitComplete: the application is there: the line is opened
+ * (dialled) and handed to it */
+static void
+DoLoginInitComplete(word token, word response)
+{
+    word e = 0;
+
+    ThreadPSem(taskSem);
+    if (token != clientInfo.accpnt) {
+	ThreadVSem(taskSem);
+	return;
+    }
+    if (clientInfo.linkState != PLS_LOGIN_INIT || (byte) response != LS_CONTINUE) {
+	ThreadVSem(taskSem);
+	LoginFailed(0, response, FALSE);
+	return;
+    }
+    clientInfo.linkState = PLS_OPENING;
+    e = DeviceOpen(loginAddr, loginAddrSize);	/* (the access is released and
+						 * held again, as in DoOpen) */
+    if (e) {
+	ThreadVSem(taskSem);
+	LoginFailed(e, response, FALSE);
+	return;
+    }
+    clientInfo.status |= CS_DEVICE_OPENED;
+    PppGlueDeviceOpened();
+    if (clientInfo.linkState <= PLS_CLOSING) {
+	ThreadVSem(taskSem);
+	LoginFailed(SDE_INTERRUPTED, response, TRUE);
+	return;
+    }
+    clientInfo.linkState = PLS_LOGIN;
+    e = StartManualLogin();
+    ThreadVSem(taskSem);
+    if (e)
+	LoginFailed(e, response, TRUE);
+}
+
+/* PPPManualLoginComplete: the application is done with the line: PPP goes
+ * on (the callback found its frame) or the open fails */
+static void
+DoLoginComplete(word token, word response)
+{
+    Boolean go;
+    word n;
+
+    ThreadPSem(taskSem);
+    if (token != clientInfo.accpnt) {
+	ThreadVSem(taskSem);
+	return;
+    }
+    if (loginConnection) {
+	IACPShutdown(loginConnection, NullOptr);
+	loginConnection = 0;
+    }
+    RegrabPort();
+    go = (byte) response == LS_CONTINUE && clientInfo.linkState == PLS_LOGIN;
+    if (!go) {
+	ThreadVSem(taskSem);
+	LoginFailed(0, response, TRUE);
+	return;
+    }
+    /* the address the login may have set */
+    if (clientInfo.accpnt)
+	SetAccessIPAddr(clientInfo.accpnt);
+    clientInfo.linkState = PLS_NEGOTIATING;
+    ThreadVSem(taskSem);
+    EndLoginThread();
+    PPPSetIdleTimeout();
+    lcp_open(0);
+    lcp_lowerup(0);
+    /* what the callback took of the frame */
+    n = pppDataSize;
+    pppDataSize = 0;
+    if (n)
+	PPPProcessInput(pppData, n);
+}
+
 /* PPPOpenLink */
 static void
 DoOpen(const PppMsg *m)
@@ -978,6 +1485,19 @@ DoOpen(const PppMsg *m)
 	ThreadPSem(taskSem);
 	if (!e && clientInfo.linkState <= PLS_CLOSING)
 	    e = SDE_INTERRUPTED;
+    }
+    if (!e && (clientInfo.status & CS_MANUAL_LOGIN)) {
+	/* the login application first: the open goes on when it answers */
+	clientInfo.linkState = PLS_LOGIN_INIT;
+	e = InitManualLogin(m->addr, m->size);
+	if (!e) {
+	    ThreadVSem(taskSem);
+	    return;
+	}
+	ThreadVSem(taskSem);
+	EndLoginThread();
+	FailOpen(e);
+	return;
     }
     if (!e)
 	e = DeviceOpen(m->addr, m->size);
@@ -1040,6 +1560,12 @@ PppThread(word arg)
 		break;
 	    case MSG_SEND:
 		DoSend(m.buffer);
+		break;
+	    case MSG_LOGIN_INIT_DONE:
+		DoLoginInitComplete(m.addr[0] | (m.addr[1] << 8), m.size);
+		break;
+	    case MSG_LOGIN_DONE:
+		DoLoginComplete(m.addr[0] | (m.addr[1] << 8), m.size);
 		break;
 	    case MSG_QUIT:
 		goto out;
@@ -1234,6 +1760,11 @@ DrStopLinkConnect(DriverRegs *r)
 	clientInfo.error = SDE_INTERRUPTED;
 	SendNotice(PPP_STATUS_CLOSING);
 	close = was >= PLS_NEGOTIATING;
+	/* a login in progress: the application is told to stop (its
+	 * answer ends the login: it may still be using the port) */
+	if (was >= PLS_LOGIN_INIT && was <= PLS_LOGIN &&
+	    (clientInfo.status & CS_MANUAL_LOGIN))
+	    StopManualLogin();
     }
     ThreadVSem(taskSem);
     if (close) {

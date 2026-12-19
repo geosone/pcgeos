@@ -4,13 +4,15 @@
  * of the dialogs (port, format, flow control, terminal, modem) applied,
  * the termcap files loaded, the file transfers and scripts started.  Not
  * in the PC build: the front end processor (USE_FEP), Telnet (_TELNET),
- * the login server (_LOGIN_SERVER), Responder (_VSER, RSP), the special
+ * Responder (_VSER, RSP), the special
  * keys (_SPECIAL_KEY), the modem status (_MODEM_STATUS), DBCS.
  */
 @include "termInt.goh"
 @include <Objects/clipbrd.goh>
 
 @extern object FontList;
+@extern object HangUpTrig;
+@extern object ContinueLoginTrigger;
 @extern object CodePageList;
 @extern object CodePageBox;
 @extern object ProtocolBox;
@@ -1220,4 +1222,189 @@ TermDisplayProtocolWarningBoxIfNeeded(void)
 	(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET),
 	LMemDeref(@ProtocolWarningString), 0, 0);
     MemUnlock(strings);
+}
+
+/***********************************************************************
+ *		The login server (_LOGIN_SERVER; the asm's LOGIN SERVER
+ *		SHME: off in the 16-bit PC build, on here)
+ *
+ * GeoComm as the manual login of a protocol driver (PPP): the driver
+ * tells it to initialize (GWNT_LOGIN_INITIALIZE), then to attach to the
+ * port it has open (GWNT_LOGIN_ATTACH); the user logs in by the
+ * terminal; the driver's callback (in the data read from the port) finds
+ * its own data (PPP's frames) and the login ends (or GWNT_LOGIN_DETACH,
+ * or the user's Close).  The responses go to the optrs of the blocks.
+ ***********************************************************************/
+
+/* the Dial menu's Hang Up is the Close of the login while it runs */
+static void
+SwitchToLoginUI(void)
+{
+    @send HangUpTrig::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+    @send ContinueLoginTrigger::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+static void
+SwitchFromLoginUI(void)
+{
+    @send ContinueLoginTrigger::
+	MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+    @send HangUpTrig::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+}
+
+/* the response of a login message to its optr (the message of the
+ * driver: the connection token and the LoginResponse, a queued send, as
+ * the asm's ObjMessage) */
+static void
+LoginRespond(optr to, Message msg, word token, word response)
+{
+    struct {
+	word	token;
+	word	response;
+    } params;
+
+    params.token = token;
+    params.response = response;
+    (void) CObjMessageP(MF_FORCE_QUEUE, to, msg, &params, sizeof(params),
+			NULL, 0);
+}
+
+/*
+ * HandleLoginNotifications: GWNT_LOGIN_DETACH, _ATTACH, _INITIALIZE to
+ * the process, the block's count raised for the one who frees it; TRUE
+ * if it was one
+ */
+static Boolean
+HandleLoginNotifications(word manufID, word type, MemHandle block)
+{
+    if (manufID != MANUFACTURER_ID_GEOWORKS) {
+	return FALSE;
+    }
+    switch (type) {
+    case GWNT_LOGIN_DETACH:
+	@send, forceQueue PROC_OPTR::MSG_TERM_DETACH_FROM_PORT(LS_ABORT);
+	return TRUE;
+    case GWNT_LOGIN_ATTACH:
+	MemIncRefCount(block);
+	@send, forceQueue PROC_OPTR::MSG_TERM_ATTACH_TO_PORT(block);
+	return TRUE;
+    case GWNT_LOGIN_INITIALIZE:
+	MemIncRefCount(block);
+	@send, forceQueue PROC_OPTR::MSG_TERM_LOGIN_INIT(block);
+	return TRUE;
+    }
+    return FALSE;
+}
+
+@extern method TermApplicationClass, MSG_META_NOTIFY
+{
+    (void) HandleLoginNotifications(manufID, notificationType, 0);
+    @callsuper();
+}
+
+@extern method TermApplicationClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    (void) HandleLoginNotifications(manufID, notificationType, data);
+    @callsuper();
+}
+
+/*
+ * MSG_TERM_LOGIN_INIT: the driver is there and speaks the protocol we do:
+ * the response (LS_CONTINUE) to it at once (it does not wait for our UI),
+ * then the UI for the login; else LS_ERROR
+ */
+@extern method TermClass, MSG_TERM_LOGIN_INIT
+{
+    LoginInitInfo *info;
+    word response = LS_ERROR;
+
+    ThreadPSem(loginSem);
+    info = (LoginInitInfo *) MemLock(block);
+    if (loginPhase != LP_NONE) {
+	/* already in login mode (EC: TERM_ALREADY_IN_LOGIN_MODE) */
+    } else {
+	loginInitVars = *info;
+	if (info->LII_protocol == LOGIN_PROTOCOL) {
+	    /*
+	     * (Port32: the 16-bit login server build never opens a port of
+	     * its own, as RestoreState is not called then; this one does, and
+	     * the driver wants the line: closed here, to be opened by the
+	     * user's dialing or settings after the login)
+	     */
+	    if (serialPort != NO_PORT) {
+		CloseComPort();
+	    }
+	    loginPhase = LP_WAITING;
+	    response = LS_CONTINUE;
+	}
+    }
+    LoginRespond(info->LII_responseOptr, info->LII_responseMsg,
+		 info->LII_connection, response);
+    if (response == LS_CONTINUE) {
+	SwitchToLoginUI();
+    }
+    ThreadVSem(loginSem);
+    MemUnlock(block);
+    MemDecRefCount(block);
+}
+
+/*
+ * MSG_TERM_ATTACH_TO_PORT: the port the driver has open is ours now: its
+ * strategy and number replace the serial driver's and the port's (kept),
+ * and the port is opened as for GeoComm (the open does not open it again:
+ * loginPhase)
+ */
+@extern method TermClass, MSG_TERM_ATTACH_TO_PORT
+{
+    LoginAttachInfo *info;
+    Boolean ok;
+
+    ThreadPSem(loginSem);
+    info = (LoginAttachInfo *) MemLock(block);
+    /* ready, and for the connection that was initialized */
+    ok = loginPhase == LP_WAITING &&
+	info->LAI_connection == loginInitVars.LII_connection;
+    if (!ok) {
+	/* (EC: TERM_LOGIN_PHASE_NOT_CORRECT) the driver told of the error */
+	LoginRespond(info->LAI_responseOptr, info->LAI_responseMsg,
+		     info->LAI_connection, LS_ERROR);
+	loginPhase = LP_NONE;
+	ThreadVSem(loginSem);
+	SwitchFromLoginUI();
+    } else {
+	loginAttachVars = *info;
+	serialDriverSaved = serialDriver;
+	serialPortSaved = serialPort;
+	serialDriver = (DriverInfoStruct *) info->LAI_strategy;
+	serialPort = info->LAI_port;
+	loginPhase = LP_ACTIVE;
+	ThreadVSem(loginSem);
+	(void) OpenComPort();
+    }
+    MemUnlock(block);
+    MemDecRefCount(block);
+}
+
+/*
+ * MSG_TERM_DETACH_FROM_PORT: the login ends at any point (the user's
+ * Close with LS_CONTINUE, the driver's detach with LS_ABORT, the callback
+ * with LS_CONTINUE): while waiting only the UI is put back; while active
+ * the driver is told (early: it waits for it) and the port is given back
+ * (serialPort is then no longer valid for the reader)
+ */
+@extern method TermClass, MSG_TERM_DETACH_FROM_PORT
+{
+    ThreadPSem(loginSem);
+    if (loginPhase == LP_WAITING) {
+	SwitchFromLoginUI();
+    } else if (loginPhase == LP_ACTIVE) {
+	LoginRespond(loginAttachVars.LAI_responseOptr,
+		     loginAttachVars.LAI_responseMsg,
+		     loginAttachVars.LAI_connection, response);
+	serialDriver = serialDriverSaved;
+	serialPort = serialPortSaved;
+	SwitchFromLoginUI();
+    }
+    loginPhase = LP_NONE;
+    ThreadVSem(loginSem);
 }
