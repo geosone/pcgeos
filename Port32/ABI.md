@@ -15560,5 +15560,18 @@ Port32 fixes found on the way:
   (callers preset it, as with the 16-bit kernel).
 - URL drivers wmg3ext/wmg3ftp/wmg3http are built with PROTOCOL 7.0 (the
   browser's URL_DRV_PROTOMAJOR).
-- Not done: navigation/history/cache, download dialog, frames, Graphvwr,
-  ftpc server test.
+- Steps added later: a second page typed, Back and Forward (the browser
+  revalidates: the server sees conditional GETs with If-Modified-Since and
+  answers 304, the page comes from the source cache), Reload, a 404 page,
+  a non-page file (the download dialog offers the name, Save puts the 3000
+  bytes into the documents), an address nobody listens on.  The test waits
+  for the browser to be idle (NavigateStop not enabled, twice in a row)
+  between steps.
+- Port bug found: NAVCACHE.goc and URLTEXT.goc counted down with
+  `word i` and `(int)i>=0`; the 16-bit int was signed, here the cast stays
+  non-negative, the loop ran on to ChunkArrayElementToPtr(65535)
+  (NULL_ELEMENT_PASSED_TO_CHUNK_ARRAY_ROUTINE on Back).  Now `(sword)i>=0`.
+- Not done: frames, Graphvwr (needs webplib, see below), ftpc server test.
+- webplib (Library/WebpLib: webpapi/bit/dsp/riff/vp8.c, webpcore.inc and
+  webpfilter.asm) is not ported yet; webpfilter.asm needs its C twin
+  first (one C per asm).

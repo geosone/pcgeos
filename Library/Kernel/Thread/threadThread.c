@@ -528,9 +528,11 @@ void ThreadDestroy(word errorCode, optr ackObject, word ackData)
 	    struct { ThreadHandle thread; word exitCode; } n;
 	    n.thread = cur;
 	    n.exitCode = errorCode;
-	    CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(owner, 0),
-			 KMSG_PROCESS_NOTIFY_THREAD_EXIT, &n, sizeof(n),
-			 NULL, 0);
+	    /* no preemption point between the check above and the routing:
+	     * the first thread may end there, its handle freed */
+	    CObjMessageLow(MF_FORCE_QUEUE, ConstructOptr(owner, 0),
+			   KMSG_PROCESS_NOTIFY_THREAD_EXIT, &n, sizeof(n),
+			   NULL, 0);
 	}
     }
     /* the last thread of a process frees the geode */

@@ -513,12 +513,22 @@ void *CObjMessageP(word flags, optr dest, Message message,
 		   const void *params, dword paramSize,
 		   void *reply, dword replySize)
 {
+    KernelPreemptPoint();
+    return CObjMessageLow(flags, dest, message, params, paramSize, reply,
+			  replySize);
+}
+
+/* CObjMessageP without the preemption point: nothing else runs between
+ * the caller's checks of the destination and the routing */
+void *CObjMessageLow(word flags, optr dest, Message message,
+		     const void *params, dword paramSize,
+		     void *reply, dword replySize)
+{
     ThreadHandle th;
     QueueHandle qh;
     KQueue *q;
     EventHandle ev;
 
-    KernelPreemptPoint();
     if (flags & MF_RECORD) {
 	ev = EventNew(dest, message, params, paramSize, flags);
 	if (!ev)

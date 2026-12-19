@@ -35,6 +35,7 @@ typedef struct {
     word	BBS_requests;		/* the GETs */
     char	BBS_req[MAX_REQ][60];	/* their paths, in order */
     word	BBS_serverDone;
+    word	BBS_cond[MAX_REQ];	/* the request had If-Modified-Since */
 } BBState;
 
 BBState bbxState;
@@ -90,19 +91,31 @@ static void SendStr(Socket s, const char *str, int len)
     SocketSend(s, (void *) str, len, 0, NULL);
 }
 
-static void Respond(Socket c, const char *status, const char *type,
-		    const char *body)
+static void RespondN(Socket c, const char *status, const char *type,
+		     const char *body, int n)
 {
-    char head[200];
-    int n = (int) strlen(body);
+    char head[260];
 
     sprintf(head, "HTTP/1.0 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n"
+	    "Last-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\n"
 	    "Connection: close\r\n\r\n", status, type, n);
     SendStr(c, head, (int) strlen(head));
     SendStr(c, body, n);
 }
 
+static void Respond(Socket c, const char *status, const char *type,
+		    const char *body)
+{
+    RespondN(c, status, type, body, (int) strlen(body));
+}
+
+#define FILE_SIZE	3000
+static char fileData[FILE_SIZE];
+
 /* a request read up to the end of its header; its path in path */
+static word requestCond;
+
+
 static Boolean ReadRequest(Socket c, char *path, int size)
 {
     char buf[1024];
@@ -121,6 +134,7 @@ static Boolean ReadRequest(Socket c, char *path, int size)
 	    return FALSE;
 	have += n;
     }
+    requestCond = strstr(buf, "If-Modified-Since:") != NULL;
     if (strncmp(buf, "GET ", 4))
 	return FALSE;
     p = buf + 4;
@@ -155,11 +169,18 @@ static word ServerThread(word arg)
 	    if (bbxState.BBS_requests < MAX_REQ) {
 		strncpy(bbxState.BBS_req[bbxState.BBS_requests], path, 59);
 		bbxState.BBS_req[bbxState.BBS_requests][59] = 0;
+		bbxState.BBS_cond[bbxState.BBS_requests] = requestCond;
 	    }
-	    if (!strcmp(path, "/index.html"))
+	    if (requestCond &&
+		(!strcmp(path, "/index.html") || !strcmp(path, "/page2.html")))
+		Respond(c, "304 Not Modified", "text/html", "");
+	    else if (!strcmp(path, "/index.html"))
 		Respond(c, "200 OK", "text/html", indexPage);
 	    else if (!strcmp(path, "/page2.html"))
 		Respond(c, "200 OK", "text/html", page2);
+	    else if (!strcmp(path, "/file.bin"))
+		RespondN(c, "200 OK", "application/octet-stream", fileData,
+			 FILE_SIZE);
 	    else
 		Respond(c, "404 Not Found", "text/html",
 			"<html><body>missing</body></html>\r\n");
@@ -177,6 +198,8 @@ static word ServerThread(word arg)
  * ------------------------------------------------------------------- */
 
 /* o built by the specific UI and on the screen */
+static word reqBefore;
+
 static Boolean Realized(optr o)
 {
     Boolean r;
@@ -249,6 +272,12 @@ static word Count(const char *path)
     switch (step) {
     case 1:
 	/* the server up */
+	if (!fileData[0]) {
+	    word k;
+
+	    for (k = 0; k < FILE_SIZE; k++)
+		fileData[k] = (char) (k * 7 + 3);
+	}
 	if (!bbxState.BBS_serverDone && !stopServer) {
 	    static Boolean started;
 
@@ -277,6 +306,107 @@ static word Count(const char *path)
 	VAL(1, !strcmp(bbxState.BBS_title, "Index Page"));
 	VAL(2, SameNoCase(bbxState.BBS_text,
 		       "http://127.0.0.1:8080/index.html"));
+	break;
+    case 5:
+	/* the second page, its address typed */
+	Go("http://127.0.0.1:8080/page2.html");
+	break;
+    case 6:
+	Title(BBX(HTMLVPrimary));
+	Text(BBX(CurrentURLText));
+	VAL(0, Count("/page2.html"));
+	VAL(1, !strcmp(bbxState.BBS_title, "Second Page"));
+	VAL(2, SameNoCase(bbxState.BBS_text,
+		       "http://127.0.0.1:8080/page2.html"));
+	VAL(3, bbxState.BBS_requests);
+	break;
+    case 7:
+	/* back: the first page again */
+	@send BBX(NavigateBack)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 8:
+	Title(BBX(HTMLVPrimary));
+	Text(BBX(CurrentURLText));
+	VAL(0, !strcmp(bbxState.BBS_title, "Index Page"));
+	VAL(1, SameNoCase(bbxState.BBS_text,
+		       "http://127.0.0.1:8080/index.html"));
+	VAL(2, bbxState.BBS_requests);
+	VAL(3, Count("/index.html"));
+	break;
+    case 9:
+	/* forward: the second page */
+	@send BBX(NavigateForward)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 10:
+	Title(BBX(HTMLVPrimary));
+	Text(BBX(CurrentURLText));
+	VAL(0, !strcmp(bbxState.BBS_title, "Second Page"));
+	VAL(1, SameNoCase(bbxState.BBS_text,
+		       "http://127.0.0.1:8080/page2.html"));
+	VAL(2, bbxState.BBS_requests);
+	VAL(3, Count("/page2.html"));
+	break;
+    case 11:
+	/* reload: the page asked for again */
+	reqBefore = bbxState.BBS_requests;
+	@send BBX(NavigateReload)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 12:
+	/* reload: one more request, the same page */
+	Title(BBX(HTMLVPrimary));
+	VAL(0, bbxState.BBS_requests > reqBefore);
+	VAL(1, !strcmp(bbxState.BBS_title, "Second Page"));
+	VAL(2, bbxState.BBS_requests);
+	break;
+    case 13:
+	/* a page that is not there */
+	reqBefore = bbxState.BBS_requests;
+	Go("http://127.0.0.1:8080/missing.html");
+	break;
+    case 14:
+	Title(BBX(HTMLVPrimary));
+	Text(BBX(CurrentURLText));
+	VAL(0, Count("/missing.html"));
+	VAL(1, Realized(BBX(HTMLVPrimary)));
+	VAL(2, SameNoCase(bbxState.BBS_title,
+		       "http://127.0.0.1:8080/missing.html"));
+	break;
+    case 15:
+	/* a file that is no page: the download */
+	reqBefore = bbxState.BBS_requests;
+	Go("http://127.0.0.1:8080/file.bin");
+	break;
+    case 16:
+	VAL(0, Count("/file.bin"));
+	VAL(1, Realized(BBX(DownloadDlg)));
+	VAL(2, Realized(BBX(DownloadProgressDialog)));
+	VAL(3, Realized(BBX(HTMLVPrimary)));
+	break;
+    case 17:
+	/* the file name the dialog offers; save it */
+	Text(BBX(DownloadNameText));
+	VAL(0, bbxState.BBS_text[0] != 0);
+	@send BBX(DownloadBtn)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 18:
+	VAL(0, !Realized(BBX(DownloadDlg)));
+	break;
+    case 24:
+	/* nothing loading: the stop item is not enabled */
+	{
+	    Boolean en = @call BBX(NavigateStop)::MSG_GEN_GET_ENABLED();
+
+	    VAL(0, !en);
+	}
+	break;
+    case 22:
+	/* an address nobody listens on */
+	Go("http://127.0.0.1:9/none.html");
+	break;
+    case 23:
+	Title(BBX(HTMLVPrimary));
+	Text(BBX(CurrentURLText));
+	VAL(0, Realized(BBX(HTMLVPrimary)));
 	break;
     case 20:
 	/* quit */

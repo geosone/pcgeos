@@ -53,6 +53,7 @@ typedef struct {
     word	BBS_requests;
     char	BBS_req[MAX_REQ][60];
     word	BBS_serverDone;
+    word	BBS_cond[MAX_REQ];
 } BBState;
 static int fails;
 
@@ -132,6 +133,12 @@ static void RemoveTree(const char *path)
     }
     (void) ghal_fs_rmdir(path);
 }
+
+/* the browser with nothing to load (its stop item not enabled), twice
+ * in a row */
+#define IDLE() \
+    do { int k_; for (k_ = 0; k_ < 400; k_++) { TimerSleep(5); step(24); \
+	if (V(0)) { TimerSleep(10); step(24); if (V(0)) break; } } } while (0)
 
 static GeodeHandle Find(const char *name)
 {
@@ -286,6 +293,112 @@ int main(int argc, char **argv)
     CHECK(V(0) == 1 && V(1) && V(2));
     Shot();
 
+    /* the second page, typed */
+    IDLE();
+    step(5);
+    POLL(6, V(0) && V(1), 600);
+    printf("page 2: GETs %u, title ok %u, address ok %u, requests %u\n",
+	   V(0), V(1), V(2), V(3));
+    CHECK(V(0) == 1 && V(1) && V(2));
+
+    /* back */
+    IDLE();
+    step(7);
+    POLL(8, V(0) && V(1), 600);
+    printf("back: title ok %u, address ok %u, requests %u, GETs of "
+	   "index %u\n", V(0), V(1), V(2), V(3));
+    CHECK(V(0) && V(1));
+
+    /* forward */
+    IDLE();
+    step(9);
+    POLL(10, V(0) && V(1), 600);
+    printf("forward: title ok %u, address ok %u, requests %u, GETs of "
+	   "page2 %u\n", V(0), V(1), V(2), V(3));
+    CHECK(V(0) && V(1));
+
+    /* reload */
+    IDLE();
+    step(11);
+    POLL(12, V(0) && V(1), 600);
+    printf("reload: one more request %u, title ok %u, requests %u\n",
+	   V(0), V(1), V(2));
+    CHECK(V(0) && V(1));
+    IDLE();
+    step(12);
+    printf("reload settled: requests %u\n", V(2));
+
+    /* a page that is not there */
+    IDLE();
+    step(13);
+    POLL(14, V(0), 600);
+    IDLE();
+    step(14);
+    printf("missing page: GETs %u, window up %u (%s / %s)\n", V(0), V(1),
+	   st->BBS_title, st->BBS_text);
+    CHECK(V(0) == 1 && V(1) && V(2));
+    CHECK(!st->BBS_cond[0] && !st->BBS_cond[1]);	/* first loads: unconditional */
+    CHECK(st->BBS_cond[2] && st->BBS_cond[3]);	/* back, forward: revalidated, 304 */
+    CHECK(!st->BBS_cond[5]);
+    {
+	word k;
+
+	for (k = 0; k < st->BBS_requests && k < MAX_REQ; k++)
+	    printf("  request %u: %s%s\n", k, st->BBS_req[k],
+		   st->BBS_cond[k] ? " (conditional)" : "");
+    }
+
+    /* a file that is no page */
+    IDLE();
+    step(15);
+    POLL(16, V(0), 600);
+    IDLE();
+    step(16);
+    printf("file: GETs %u, download dialog %u, progress dialog %u, window %u\n",
+	   V(0), V(1), V(2), V(3));
+    CHECK(V(0) == 1 && V(1));
+
+    /* save it: the file lands in the documents, the bytes the server sent */
+    step(17);
+    printf("name offered: \"%s\"\n", st->BBS_text);
+    POLL(18, V(0), 600);
+    printf("dialog gone: %u\n", V(0));
+    CHECK(V(0));
+    {
+	char path[300], name[260];
+	ghal_dir *dir;
+	ghal_fs_info info;
+	int found = 0;
+
+	for (i = 0; i < 400 && !found; i++) {
+	    snprintf(path, sizeof(path), "%s%cDOCUMENT", top, sep);
+	    if (ghal_fs_opendir(path, &dir) == GHAL_OK) {
+		while (ghal_fs_readdir(dir, name, sizeof(name), &info) == GHAL_OK)
+		    if (name[0] != '.' && !(info.attrs & GHAL_FS_ATTR_DIR)) {
+			printf("saved: %s, %lu bytes\n", name,
+			       (unsigned long) info.size);
+			if (info.size == 3000)
+			    found = 1;
+		    }
+		ghal_fs_closedir(dir);
+	    }
+	    if (!found)
+		TimerSleep(5);
+	}
+	CHECK(found);
+    }
+
+    /* nobody listens there */
+    IDLE();
+    step(22);
+    TimerSleep(40);
+    IDLE();
+    step(23);
+    printf("unreachable: window up %u (%s / %s)\n", V(0), st->BBS_title,
+	   st->BBS_text);
+    CHECK(V(0));
+
+    IDLE();
     /* quit */
     step(20);
     WAIT_FOR(!Find(name));

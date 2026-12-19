@@ -353,6 +353,9 @@ void  KernelYield(void);
  * entry points, switches then.  Port32/GHAL-Concept.md 4.1. */
 extern volatile int kernelReschedulePending;
 void  KernelPreemptPoint(void);
+void *CObjMessageLow(word flags, optr dest, Message message,
+		     const void *params, dword paramSize,
+		     void *reply, dword replySize);
 /* from the timer interrupt (Timer/timerInt.c), inside ghal_crit: CPU
  * usage and time slice of the running thread, timeouts; every second:
  * halve the CPU usage of all threads */

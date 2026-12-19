@@ -231,13 +231,13 @@ static void Serve(int ls, int report)
             Add8(&a, 0x44); Add16(&a, 0); Add16(&a, 19);
             Add(&a, "two-sided-long-edge", 19);
             AttrS(&a, 0x44, "media-default", "iso_a4_210x297mm");
-            Respond(fd, 0, &a);
             (void)!write(report, "L", 1);
+            Respond(fd, 0, &a);
         } else if (op == 0x4001) {
             Add8(&a, 0x04);
             AttrS(&a, 0x42, "printer-name", "fake2");
-            Respond(fd, 0, &a);
             (void)!write(report, "D", 1);
+            Respond(fd, 0, &a);
         } else if (op == 0x0002) {
             const volatile FakeCupsJob *e = sharedJob ? sharedJob
                                                       : &fakeCupsJob;
@@ -260,6 +260,9 @@ static void Serve(int ls, int report)
             else if (body.n - doc != e->docLen ||
                      memcmp(body.b + doc, e->doc, e->docLen))
                 ok = 'd';
+            /* the report first: the client may stop the stand-in the moment it
+             * has the answer */
+            (void)!write(report, &ok, 1);
             if (ok == 'J') {
                 Add8(&a, 0x02);
                 AttrI(&a, 0x21, "job-id", 42);
@@ -267,10 +270,9 @@ static void Serve(int ls, int report)
             } else {
                 Respond(fd, 0x0400, NULL);
             }
-            (void)!write(report, &ok, 1);
         } else {
-            Respond(fd, 0x0501, NULL);
             (void)!write(report, "?", 1);
+            Respond(fd, 0x0501, NULL);
         }
         close(fd);
     }

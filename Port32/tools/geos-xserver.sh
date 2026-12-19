@@ -48,8 +48,20 @@ else
          3>"$fifo" >/dev/null 2>&1 &
 fi
 pid=$!
-read -r disp <"$fifo"
+# opened for reading and writing: the open does not wait for the server, and
+# a server that dies or hangs before it names its display ends this with a
+# message after a minute instead of waiting for ever
+exec 4<>"$fifo"
+disp=
+disp=$(timeout 60 head -n 1 <&4 2>/dev/null) || true
+exec 4<&-
 rm -f "$fifo"
+if [ -z "$disp" ]; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+    echo "geos-xserver.sh: $server gave no display" >&2
+    exit 2
+fi
 viewer=
 cleanup() {
     [ -n "$viewer" ] && kill "$viewer" 2>/dev/null || true
