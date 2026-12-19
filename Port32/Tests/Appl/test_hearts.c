@@ -305,7 +305,7 @@ int main(int argc, char **argv)
      * accept whenever it is his turn; the computers' cards and the
      * tricks take their time.  The hand has 16 points in all. */
     {
-	word plays = 1, tries, before, dis, skipped = 0, noacc = 0;
+	word plays = 1, tries, before, dis, skipped = 0, noacc = 0, gameOver = 0;
 
 	for (tries = 0; tries < 2500 && plays < 13; tries++) {
 	    TimerSleep(5);
@@ -361,20 +361,35 @@ int main(int argc, char **argv)
 	}
 	printf("hand: the human played %u cards\n", plays);
 	CHECK(plays == 13 || skipped);
-	/* the last trick is taken, the next hand dealt */
+	/* the last trick is taken, the next hand dealt; if a score reaches
+	 * the maximum with it, the game is over instead: a box says who
+	 * won and waits for the player, then a new game is dealt */
 	for (i = 0; i < 1000; i++) {
 	    TimerSleep(20);
 	    step(4);
 	    if (V(1) == 13 && V(0) == 0 && V(6) + V(7) + V(8) + V(9))
 		break;
+	    step(9);
+	    if (!gameOver && (V(2) || V(3) || V(4))) {
+		printf("game over with the hand: loser %u, winner %u, tied %u\n",
+		       V(2), V(3), V(4));
+		gameOver = 1;
+		step(13);
+	    }
+	    if (gameOver) {
+		step(4);
+		if (V(1) == 13 && V(2) == 13 && V(3) == 13 && V(4) == 13)
+		    break;
+	    }
 	}
+	step(4);
 	printf("scored: mine %d, computers %d %d %d, new hand %u %u %u %u\n",
 	       (short) V(6), (short) V(7), (short) V(8), (short) V(9),
 	       V(1), V(2), V(3), V(4));
 	/* 26 points less the 10 of the jack of diamonds, or the moon (the
 	 * others get 26 each, the shooter keeps what he had) */
 	CHECK(V(1) == 13 && V(2) == 13 && V(3) == 13 && V(4) == 13);
-	CHECK((short) V(6) + (short) V(7) + (short) V(8) + (short) V(9) == 16 ||
+	CHECK(gameOver || (short) V(6) + (short) V(7) + (short) V(8) + (short) V(9) == 16 ||
 	      (short) V(6) + (short) V(7) + (short) V(8) + (short) V(9) == 78);
     }
 
