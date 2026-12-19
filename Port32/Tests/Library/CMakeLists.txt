@@ -710,3 +710,20 @@ geos_test_program(test_conview
                   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
                            ${GEOS_TESTS_SRC}/Geode)
 geos_add_test(library.conview test_conview DISPLAY)
+
+# the WebP library (Library/WebpLib, Port32/ABI.md 13ec): the lossy images
+# of Library/WebpLib/tests/images (embedded) decoded row by row, against the
+# CRC-32 of the reference pixels libwebp made
+if(TARGET geode_webplib)
+  set(_webpimg ${PROJECT_SOURCE_DIR}/Library/WebpLib/tests/images)
+  set(_webpembed)
+  file(GLOB _webpfiles ${_webpimg}/*.webp)
+  foreach(_f ${_webpfiles})
+    get_filename_component(_n ${_f} NAME_WE)
+    string(REPLACE "-" "_" _s ${_n})
+    geos_test_embed(webpimg_${_s} ${_f} img_${_s})
+    list(APPEND _webpembed webpimg_${_s})
+  endforeach()
+  geos_test_program(test_webplib EMBED webplib ui impex dib ansic math vidmem ${_webpembed})
+  geos_add_test(library.webplib test_webplib)
+endif()

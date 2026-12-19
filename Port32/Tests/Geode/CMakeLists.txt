@@ -124,6 +124,25 @@ if(TARGET geode_bbxbrow)
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/Breadbox/BbxBrow/goc/bbxbrow)
   add_dependencies(geode_bbxtest geode_bbxbrow)
 endif()
+# the driver of app.graphvwr (opens picture files through the document group)
+if(TARGET geode_graphvwr)
+  geos_geode(gvtest GP gvtest.gp GOC gvtest.goc
+             INCLUDES ${CMAKE_BINARY_DIR}/Appl/Breadbox/Graphvwr/goc/graphvwr)
+  add_dependencies(geode_gvtest geode_graphvwr)
+endif()
+# the driver of app.wordmat (the Word Matcher)
+if(TARGET geode_wordmat)
+  geos_geode(wmtest GP wmtest.gp GOC wmtest.goc
+             INCLUDES ${CMAKE_BINARY_DIR}/Appl/WordMat/goc/wordmat)
+  add_dependencies(geode_wmtest geode_wordmat)
+endif()
+# the driver of app.ftpc.server (with the FTP server it talks to)
+if(TARGET geode_ftpc AND TARGET geode_sitelist)
+  geos_geode(ftpctest GP ftpctest.gp GOC ftpctest.goc
+             INCLUDES ${CMAKE_BINARY_DIR}/Appl/Breadbox/ftpc/goc/ftpc
+                      ${CMAKE_BINARY_DIR}/Library/Breadbox/sitelist/goc/sitelist)
+  add_dependencies(geode_ftpctest geode_ftpc geode_sitelist)
+endif()
 # the driver of app.scrapbook, as gwtest GeoWrite's
 if(TARGET geode_scrapbk)
   geos_geode(sbtest GP sbtest.gp GOC sbtest.goc

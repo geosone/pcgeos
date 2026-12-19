@@ -447,3 +447,25 @@ const char *ghal_display_backend(void)
 {
     return "x11";
 }
+
+void ghal_display_read_back_rect(int x, int y, int w, int h, uint32_t *out)
+{
+    XImage *img = NULL;
+    int i, j;
+
+    for (i = 0; i < w * h; i++)
+        out[i] = 0;
+    if (!dpy || w <= 0 || h <= 0 || x < 0 || y < 0 ||
+        x + w > surf.width || y + h > surf.height)
+        return;
+    XLockDisplay(dpy);
+    XSync(dpy, False);
+    img = XGetImage(dpy, win, x, y, w, h, AllPlanes, ZPixmap);
+    if (img) {
+        for (j = 0; j < h; j++)
+            for (i = 0; i < w; i++)
+                out[j * w + i] = (uint32_t) XGetPixel(img, i, j) & 0xffffff;
+        XDestroyImage(img);
+    }
+    XUnlockDisplay(dpy);
+}

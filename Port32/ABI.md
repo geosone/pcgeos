@@ -15571,7 +15571,92 @@ Port32 fixes found on the way:
   `word i` and `(int)i>=0`; the 16-bit int was signed, here the cast stays
   non-negative, the loop ran on to ChunkArrayElementToPtr(65535)
   (NULL_ELEMENT_PASSED_TO_CHUNK_ARRAY_ROUTINE on Back).  Now `(sword)i>=0`.
-- Not done: frames, Graphvwr (needs webplib, see below), ftpc server test.
-- webplib (Library/WebpLib: webpapi/bit/dsp/riff/vp8.c, webpcore.inc and
-  webpfilter.asm) is not ported yet; webpfilter.asm needs its C twin
-  first (one C per asm).
+- Not done: frames (ftpc server test: 13eb; webplib and Graphvwr: 13ec).
+
+## 13eb. ftpc against an FTP server, and the Word Matcher
+
+`app.ftpc.server` (`Port32/Tests/Appl/test_ftpc.c`, driver geode
+`Port32/Tests/Geode/ftpctest.goc`) and `app.wordmat`
+(`Port32/Tests/Appl/test_wordmat.c`, driver `Port32/Tests/Geode/wmtest.goc`,
+application `Appl/WordMat`).  Both run on amd64, i686, arm64, armhf, djgpp.
+
+ftpc.server:
+- The driver geode runs an FTP server thread on 127.0.0.1:2121 (PASV data
+  connections on 2200; USER/PASS, TYPE, PWD, CWD, PASV, LIST/NLST, RETR,
+  STOR, QUIT).  The test drives the real UI: the connection dialog, a new
+  site entry ("127.0.0.1:2121" as host:port in the site field), Connect,
+  the remote list (data.bin, sub), a download (the 300 bytes land in
+  DOCUMENT), an upload (400 bytes, the server compares them), Close.
+- Tree: the test creates PRIVDATA/WASTE (SP_WASTE_BASKET; the directory
+  list makes a temporary file there).  The upload waits until the
+  download's progress dialog is gone.
+- flllib `MSG_GEN_FILE_LIST_GET_INFO` documents NULL out-parameters but
+  dereferenced them; with `GEOS_PORT32` they are checked (ftpc passes NULL).
+- DOS lists its names in capitals: the driver compares names ignoring case.
+
+wordmat:
+- `Appl/WordMat/CMakeLists.txt` (`WORDMAT_PORT32`: two
+  `ATTR_GEN_TRIGGER_INTERACTION_COMMAND` lines without braces, as the
+  16-bit goc output stays unchanged under `@else`).
+- The driver enters words in the search line: for a word that is not in the
+  list the application asks, the driver answers yes (a dialog child of the
+  application object); `?` patterns find words; a list item is picked,
+  deleted (question answered), another renamed through its dialog.  The
+  list items are read from the monikers.  The word list file "WM Words" in
+  USERDATA/Word Matcher is checked at the end.
+- Port bug: `WMI_ResizeBlockInMem` (wmlib) called VMDirty on a plain
+  memory block (the uncompressed copy of a VM block); the 16-bit kernel
+  ignored it, here it is VM_NOT_A_VM_BLOCK.  Skipped under `GEOS_PORT32`
+  (`WMI_DirtyCompressed` marks the block).
+- Not done: the real WordMat launched from CWord's IACP check (cwordtest
+  still uses a stand-in server for the launch).
+
+## 13ec. webplib and the Graphics Viewer
+
+`library.webplib` (`Port32/Tests/Library/test_webplib.c`) and
+`app.graphvwr.pictures` (`Port32/Tests/Appl/test_graphvwr.c`, driver geode
+`Port32/Tests/Geode/gvtest.goc`).
+
+webplib (Library/WebpLib, the lossy VP8 WebP decoder of the Graphics Viewer;
+`webplib.lib`, exports WebPImportBegin/Next/Destroy):
+
+- `webpfilter.c` is the C twin of `webpfilter.asm` (WebPFilterSimple, 24, 26:
+  one shared edge filter, the arithmetic of the C reference in webpcore.inc).
+- `webpint.h`: the decoder state `core[]` is `void *` words under
+  `GEOS_PORT32` (1536 of them) so the pointers in it are aligned; the code
+  segment pragmas of webpcore.inc are 16-bit only.
+- The test decodes every image of `Library/WebpLib/tests/images` through the
+  geode (VM bitmap, PackBits rows) and compares the CRC-32 of the unpacked
+  rows with libwebp's; all 16 images are bit-identical on amd64, i686, arm64,
+  armhf and djgpp.  Refusals (not WebP, VP8L, ALPH, ANIM, truncated, over
+  2048, width 0, bad start code), API misuse and damaged data end in an error
+  status, never in a crash.
+
+Graphics Viewer (Appl/Breadbox/Graphvwr, `graphvwr.geo`, built with
+`geos_bb_app`): started as the UI starts an application; the test driver
+opens picture files through `MSG_GEN_DOCUMENT_GROUP_OPEN_DOC` (what the
+viewer's file box sends) and the test finds the picture's pixels in the
+screen (`ghal_display_read_back_rect`, new: the whole screen in one round
+trip to the X server) against reference pixels: WebP (3 images), PNG, BMP,
+PCX (8 bit), GIF and JPEG, each pixel-exact.  Port32 fixes found on the way:
+
+- The file-format structures (`ImpBMPFileHeader` and the others of
+  impbmp.h, imppcx.h) are `GEOS_PACKED`: the BMP header is 14 bytes in the
+  file, not 16 (every BMP was "wrong format"); `BVFileAttr` (the records
+  FileEnum returns) is packed too (a padded record overran the buffer and
+  corrupted the heap).
+- `ImpGIFInBuffer.val` is `sdword` (a 64-bit `long` broke the two-word
+  overlay of the GIF bit reader).
+- The bitmap header of a VM block is no longer read at fixed offsets
+  (`ptr[0x1a]`, `[0x28]`): `IB_WIDTH/HEIGHT/TYPE/PALOFFSET` in ibcommon.h
+  use the EditableBitmap (`EB_BM`) here and the old offsets in the 16-bit
+  build; palettes of BMP, GIF and PCX imports went to the wrong place
+  (the PCX came out blank).
+- Pointer/NULL comparisons (`IBP_status != NullOptr`, `== NullHandle`).
+- goc (port branch of Tools/goc/output.c): a vardata whose value is one
+  parenthesised expression (`ATTR_GEN_CONTROL_PROHIBIT_UI = { (..) }`) is
+  written without the braces (gcc: "braces around scalar initializer");
+  the 16-bit goc output is unchanged.
+- The test needs `PRIVDATA/WASTE` (the viewer imports through a temporary
+  file in the waste basket; without it every import ended in a system error
+  dialog that blocked the application thread).

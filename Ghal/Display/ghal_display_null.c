@@ -53,3 +53,12 @@ const char *ghal_display_backend(void)
 {
     return "null";
 }
+
+void ghal_display_read_back_rect(int x, int y, int w, int h, uint32_t *out)
+{
+    int i, j;
+
+    for (j = 0; j < h; j++)
+        for (i = 0; i < w; i++)
+            out[j * w + i] = ghal_display_read_back(x + i, y + j);
+}

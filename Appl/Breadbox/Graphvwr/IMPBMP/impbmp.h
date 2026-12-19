@@ -8,7 +8,7 @@
 #define IB_OS2_12_HEADER_SIZE 12
 #define IB_OS2_20_HEADER_SIZE 64
 
-typedef struct
+typedef struct GEOS_PACKED
 {
   char  IBFH_type[2];
   dword IBFH_size;
@@ -17,7 +17,7 @@ typedef struct
   dword IBFH_offset;
 } ImpBMPFileHeader;
 
-typedef struct
+typedef struct GEOS_PACKED
 {
   dword IBBI_width;
   dword IBBI_height;
@@ -31,17 +31,17 @@ typedef struct
   dword IBBI_colorImportant;
 } ImpBMPBitmapInfo1;
 
-typedef struct
+typedef struct GEOS_PACKED
 {
   byte IBRQ_blue, IBRQ_green, IBRQ_red, IBRQ_reserved;
 } ImpBMP_RGBquad;
 
-typedef struct
+typedef struct GEOS_PACKED
 {
   byte IBR_blue, IBR_green, IBR_red;
 } ImpBMP_RGB;
 
-typedef struct
+typedef struct GEOS_PACKED
 {
   word  IBBI_width;
   word  IBBI_height;
@@ -49,7 +49,7 @@ typedef struct
   word  IBBI_bitCount;
 } ImpBMPBitmapInfo2;
 
-typedef struct
+typedef struct GEOS_PACKED
 {
   dword IBBI_width;
   dword IBBI_height;
@@ -64,7 +64,7 @@ typedef struct
   byte  IBBI_reserved[24];
 } ImpBMPBitmapInfo3;
 
-typedef struct
+typedef struct GEOS_PACKED
 {
   dword    IBPD_width;
   dword    IBPD_height;
@@ -74,7 +74,7 @@ typedef struct
   byte     IBPD_srcType;
 } ImpBMPPicDesc;
 
-typedef struct
+typedef struct GEOS_PACKED
 {
   byte     IBS_byte;
   byte     IBS_count;

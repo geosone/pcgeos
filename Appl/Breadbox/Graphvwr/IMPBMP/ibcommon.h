@@ -3,6 +3,29 @@
 
 #include <geos.h>
 
+/*
+ * The header of a bitmap in the directory block of its huge array (a VM
+ * block that VMLock returns): the width, the height, the type and where its
+ * palette entries are (the count word is before them).  16-bit: at fixed
+ * offsets of that block.  Port32: the block is an EditableBitmap, its CBitmap
+ * after a HugeArrayDirectory that is not DOS16 size (Internal/videoDr.h).
+ */
+#ifdef GEOS_PORT32
+#include <hugearr.h>
+#include <graphics.h>
+#include <Internal/videoDr.h>
+#define IB_WIDTH(p)	(EB_BM(p)->CB_simple.B_width)
+#define IB_HEIGHT(p)	(EB_BM(p)->CB_simple.B_height)
+#define IB_TYPE(p)	(EB_BM(p)->CB_simple.B_type)
+#define IB_PALOFFSET(p)	(offsetof(EditableBitmap, EB_bm) + \
+			 EB_BM(p)->CB_palette + 2)
+#else
+#define IB_WIDTH(p)	((p)[0x1a]+256*((p)[0x1b]))
+#define IB_HEIGHT(p)	((p)[0x1c]+256*((p)[0x1d]))
+#define IB_TYPE(p)	((p)[0x1f])
+#define IB_PALOFFSET(p)	((p)[0x28]+256*((p)[0x29])+0x1c)
+#endif
+
 typedef enum
 {
   IBF_AUTO,

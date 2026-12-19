@@ -29,7 +29,12 @@ typedef enum {
 #define WEBP_INPUT_WINDOW        2048
 #define WEBP_INPUT_BUFFER_SIZE   (WEBP_INPUT_WINDOW * 2)
 #define WEBP_MAX_PARTITIONS      8
+#ifdef GEOS_PORT32
+/* the core holds pointers: an array of them (aligned), sized on the host */
+#define WEBP_CORE_WORDS          1536
+#else
 #define WEBP_CORE_WORDS          1364
+#endif
 
 #define WEBP_FOURCC(a, b, c, d) \
     ((dword)(byte)(a) | ((dword)(byte)(b) << 8) | \
@@ -82,7 +87,11 @@ typedef struct {
      * to words. WebPCoreSizeCheck fails if the core grows; remeasure and
      * increase WEBP_CORE_WORDS in that case.
      */
+#ifdef GEOS_PORT32
+    void *core[WEBP_CORE_WORDS];
+#else
     word core[WEBP_CORE_WORDS];
+#endif
 } WebPDecoder;
 
 WebPResult _pascal WebPParseContainer(FileHandle source, WebPDecoder *decoderP);

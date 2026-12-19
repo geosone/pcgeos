@@ -476,6 +476,10 @@ int         ghal_display_close_requested(void);
 /* For tests: the pixel at (x, y) as the host shows it (0x00RRGGBB), or
  * the surface's for "null". */
 uint32_t    ghal_display_read_back(int x, int y);
+/* The same for a rectangle in one go (a pixel at a time costs a round trip
+ * to the X server each): out gets w*h pixels row by row, 0 outside. */
+void        ghal_display_read_back_rect(int x, int y, int w, int h,
+                                        uint32_t *out);
 /* "x11", "null" */
 const char *ghal_display_backend(void);
 

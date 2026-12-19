@@ -473,6 +473,82 @@ OutputChunkExtern(char *name)
     }
 }
 
+/*
+ * Port32: the value of a vardata entry of a scalar type, which the 16-bit
+ * sources write as { (A|B) } (Watcom takes braces around a scalar), without
+ * the outer braces: gcc warns about them.  Only a value that is one pair of
+ * braces with no comma at its top level is stripped (a struct of more than
+ * one member keeps them); strings and characters are left as they are.
+ */
+static void
+OutputVardataScalar(char *str)
+{
+    char *start = str, *end, *cp, *inner;
+    int depth = 0;
+
+    while (*start == ' ' || *start == '\t' || *start == '\n')
+	start++;
+    end = start + strlen(start);
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t' ||
+			   end[-1] == '\n'))
+	end--;
+    if (*start == '{' && end > start + 1 && end[-1] == '}') {
+	int outer = TRUE;
+
+	for (cp = start + 1; cp < end - 1; cp++) {
+	    if (*cp == '{' || *cp == '(' || *cp == '[') {
+		depth++;
+	    } else if (*cp == '}' || *cp == ')' || *cp == ']') {
+		if (--depth < 0) {
+		    outer = FALSE;	/* the first brace closes early */
+		    break;
+		}
+	    } else if (*cp == ',' && depth == 0) {
+		outer = FALSE;
+		break;
+	    } else if (*cp == '"' || *cp == '\'') {
+		outer = FALSE;
+		break;
+	    }
+	}
+	/*
+	 * Only { ( ... ) }: one parenthesized expression (a flag set, a
+	 * number).  A struct with a single member { x } needs its braces.
+	 */
+	if (outer && depth == 0) {
+	    char *ip = start + 1, *ie = end - 1;
+	    int d = 0;
+
+	    while (ip < ie && (*ip == ' ' || *ip == '\t' || *ip == '\n'))
+		ip++;
+	    while (ie > ip && (ie[-1] == ' ' || ie[-1] == '\t' ||
+			       ie[-1] == '\n'))
+		ie--;
+	    outer = FALSE;
+	    if (ip < ie && *ip == '(' && ie[-1] == ')') {
+		outer = TRUE;
+		for (cp = ip; cp < ie; cp++) {
+		    if (*cp == '(')
+			d++;
+		    else if (*cp == ')' && --d == 0 && cp != ie - 1) {
+			outer = FALSE;	/* (a) | (b) */
+			break;
+		    }
+		}
+	    }
+	}
+	if (outer && depth == 0) {
+	    inner = (char *) malloc(end - start);
+	    memcpy(inner, start + 1, end - start - 2);
+	    inner[end - start - 2] = '\0';
+	    OutputSubstOptr(inner);
+	    free(inner);
+	    return;
+	}
+    }
+    OutputSubstOptr(str);
+}
+
 void
 OutputSubstOptr(char *str)
 {
@@ -2131,7 +2207,7 @@ OutputVariableData(Symbol *class, Symbol *object, Boolean setup)
 		} else if (vd->arraySize == NULL) {
 		    Output("sizeof(VarDataEntry)+sizeof(%s), ",
 			   vd->type->data.symVardata.ctype);
-		    OutputSubstOptr(vd->value);
+		    OutputVardataScalar(vd->value);
 		} else {
 		    Output("sizeof(VarDataEntry)+sizeof(%s)*%s, ",
 			   vd->type->data.symVardata.ctype, vd->arraySize);

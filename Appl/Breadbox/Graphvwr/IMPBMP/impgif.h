@@ -43,7 +43,7 @@ typedef struct
 
 typedef union
 {
-  long int val;
+  sdword val;
   word single[2];
 } ImpGIFInBuffer;
 

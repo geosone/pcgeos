@@ -1,0 +1,506 @@
+/*
+ * ftpctest.goc -- the driver of the app.ftpc.server test
+ * (Port32/Tests/Appl/test_ftpc.c): a process of its own with a small FTP
+ * server (threads of it, the control connection on port 2121 of the
+ * loopback, passive data connections on port 2200) and the steps of a user
+ * of the FTP client (Appl/Breadbox/ftpc, the application of "[ui]
+ * execOnStartup"): the connection dialog opened, a site added in the site
+ * list's own dialog (name, address "127.0.0.1:2121", user and password),
+ * the connection made, the remote directory listed, a file downloaded to
+ * the local directory, a file uploaded from it, the connection closed.  The
+ * client's objects are found by their resource and chunk (the constants of
+ * its goc output, ftpc_res.h and ftpc_objs.h of its build directory, the
+ * site list's own in sitelist_res.h).  The checks made here count in
+ * ftcState, the test prints them.
+ */
+@include <stdapp.goh>
+@include <socket.goh>
+@include <Objects/filelist.goh>
+@include <sitelist.goh>
+#include "ftpc_res.h"
+#include "ftpc_objs.h"
+#include "sitelist_res.h"
+#include "sitelist_objs.h"
+#include <thread.h>
+#include <string.h>
+#include <stdio.h>
+
+#define FTP_PORT	2121
+#define PASV_PORT	2200	/* 8*256 + 152 */
+
+#define DATA_SIZE	300
+#define UP_SIZE		400
+#define MAX_NAMES	12
+
+typedef struct {
+    GeodeHandle	FTS_process;
+    word	FTS_attached;
+    word	FTS_checks, FTS_fails, FTS_failLine;
+    word	FTS_failLines[32];
+    word	FTS_vals[16];		/* of the last step, to print */
+    char	FTS_text[200];		/* of the last step, to print */
+    /* the server: what it saw */
+    word	FTS_connections;
+    word	FTS_serverDone;
+    char	FTS_user[40], FTS_pass[40];
+    char	FTS_verbs[300];
+    word	FTS_retr, FTS_stor;
+    word	FTS_upSize;
+    byte	FTS_upFile[UP_SIZE + 4];
+    word	FTS_quit;
+    /* the names the remote list shows */
+    word	FTS_nNames;
+    char	FTS_names[MAX_NAMES][24];
+} FTCState;
+
+FTCState ftcState;
+
+#define CHECK(c) \
+    do { ftcState.FTS_checks++; if (!(c)) { \
+	if (ftcState.FTS_fails < 32) \
+	    ftcState.FTS_failLines[ftcState.FTS_fails] = __LINE__; \
+	ftcState.FTS_fails++; \
+	if (!ftcState.FTS_failLine) ftcState.FTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(ftcState.FTS_vals[i] = (word) (v))
+
+@class FTCTProcessClass, GenProcessClass;
+    @message void MSG_FTCT_STEP(word step);
+@endc
+@classdecl FTCTProcessClass, neverSaved;
+
+/* the client's geode */
+static GeodeHandle ftc;
+
+/* an object of the client's by its name in its source */
+#define FTC(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(ftc, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method FTCTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    ftcState.FTS_process = GeodeGetProcessHandle();
+    ftcState.FTS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * The FTP server
+ * ------------------------------------------------------------------- */
+
+static volatile word stopServer;
+static byte dataFile[DATA_SIZE];
+
+static void SendStr(Socket s, const char *str)
+{
+    SocketSend(s, (void *) str, (word) strlen(str), 0, NULL);
+}
+
+/* a line of the control connection (without the end of line); -1: closed */
+static int GetLine(Socket sock, char *line, int size)
+{
+    static char buf[512];
+    static int have;
+    int i;
+
+    for (;;) {
+	for (i = 0; i < have; i++)
+	    if (buf[i] == '\n') {
+		int n = i;
+
+		if (n && buf[n - 1] == '\r')
+		    n--;
+		if (n >= size)
+		    n = size - 1;
+		memcpy(line, buf, n);
+		line[n] = 0;
+		memmove(buf, buf + i + 1, have - i - 1);
+		have -= i + 1;
+		return n;
+	    }
+	i = SocketRecv(sock, buf + have, sizeof(buf) - have, 1800, 0, NULL);
+	if (i <= 0)
+	    return -1;
+	have += i;
+    }
+}
+
+/* the passive listener: the client connects to it; the client's connect
+ * waits for the accept, so the server accepts at once, on a thread of its
+ * own, and the transfer takes the socket */
+static Socket pasvListen;
+static volatile Socket pasvSock;
+static volatile word pasvWaiting;
+
+static word PasvAcceptThread(word arg)
+{
+    (void) arg;
+    pasvSock = SocketAccept(pasvListen, 1200);
+    pasvWaiting = 0;
+    return 0;
+}
+
+static Socket DataConnect(void)
+{
+    Socket s;
+    word k;
+
+    if (!pasvListen)
+	return 0;
+    for (k = 0; k < 1200 && pasvWaiting; k++)
+	TimerSleep(1);
+    s = pasvSock;
+    SocketClose(pasvListen);
+    pasvListen = 0;
+    pasvSock = 0;
+    return s;
+}
+
+static word ServerThread(word arg)
+{
+    Socket l, c, d;
+    SocketPort port;
+    char line[200], *sp, *cmd;
+    int n, i, up;
+
+    (void) arg;
+    port.SP_port = FTP_PORT;
+    port.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+    l = SocketCreate(SDT_STREAM);
+    SocketBind(l, port, 0);
+    SocketListen(l, 4);
+    for (;;) {
+	c = SocketAccept(l, 200);
+	if (c)
+	    break;
+	if (stopServer) {
+	    SocketClose(l);
+	    ftcState.FTS_serverDone = 1;
+	    return 0;
+	}
+    }
+    ftcState.FTS_connections++;
+    SendStr(c, "220 test ftp server ready\r\n");
+    while ((n = GetLine(c, line, sizeof(line))) >= 0) {
+	cmd = line;
+	sp = strchr(line, ' ');
+	if (sp)
+	    *sp++ = 0;
+	else
+	    sp = line + n;
+	if ((int) (strlen(ftcState.FTS_verbs) + strlen(cmd)) + 2 <
+	    (int) sizeof(ftcState.FTS_verbs)) {
+	    strcat(ftcState.FTS_verbs, cmd);
+	    strcat(ftcState.FTS_verbs, " ");
+	}
+	if (!strcmp(cmd, "USER")) {
+	    strncpy(ftcState.FTS_user, sp, sizeof(ftcState.FTS_user) - 1);
+	    SendStr(c, "331 password please\r\n");
+	} else if (!strcmp(cmd, "PASS")) {
+	    strncpy(ftcState.FTS_pass, sp, sizeof(ftcState.FTS_pass) - 1);
+	    SendStr(c, "230 logged in\r\n");
+	} else if (!strcmp(cmd, "TYPE"))
+	    SendStr(c, "200 type set\r\n");
+	else if (!strcmp(cmd, "PWD") || !strcmp(cmd, "XPWD"))
+	    SendStr(c, "257 \"/\" is the current directory\r\n");
+	else if (!strcmp(cmd, "CWD"))
+	    SendStr(c, "250 directory changed\r\n");
+	else if (!strcmp(cmd, "PASV")) {
+	    SocketPort pp;
+
+	    pp.SP_port = PASV_PORT;
+	    pp.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+	    pasvListen = SocketCreate(SDT_STREAM);
+	    SocketBind(pasvListen, pp, 0);
+	    SocketListen(pasvListen, 1);
+	    pasvWaiting = 1;
+	    pasvSock = 0;
+	    ThreadCreate(PRIORITY_STANDARD, 0, PasvAcceptThread, 8192,
+			 GeodeGetProcessHandle());
+	    SendStr(c, "227 Entering Passive Mode (127,0,0,1,8,152)\r\n");
+	} else if (!strcmp(cmd, "RETR") || !strcmp(cmd, "LIST") ||
+		   !strcmp(cmd, "NLST")) {
+	    d = DataConnect();
+	    if (!d) {
+		SendStr(c, "425 cannot open data connection\r\n");
+		continue;
+	    }
+	    SendStr(c, "150 opening data connection\r\n");
+	    if (!strcmp(cmd, "RETR")) {
+		ftcState.FTS_retr++;
+		SocketSend(d, dataFile, DATA_SIZE, 0, NULL);
+	    } else
+		SendStr(d, "-rw-r--r-- 1 u g 300 Jan  1 00:00 data.bin\r\n"
+			   "drwxr-xr-x 2 u g 0 Jan  1 00:00 sub\r\n");
+	    SocketClose(d);
+	    SendStr(c, "226 transfer complete\r\n");
+	} else if (!strcmp(cmd, "STOR")) {
+	    d = DataConnect();
+	    if (!d) {
+		SendStr(c, "425 cannot open data connection\r\n");
+		continue;
+	    }
+	    SendStr(c, "150 ok to send data\r\n");
+	    up = 0;
+	    for (;;) {
+		i = SocketRecv(d, ftcState.FTS_upFile + up, UP_SIZE - up, 600,
+			       0, NULL);
+		if (i <= 0)
+		    break;
+		up += i;
+	    }
+	    ftcState.FTS_upSize = up;
+	    ftcState.FTS_stor++;
+	    SocketClose(d);
+	    SendStr(c, "226 transfer complete\r\n");
+	} else if (!strcmp(cmd, "QUIT")) {
+	    ftcState.FTS_quit++;
+	    SendStr(c, "221 goodbye\r\n");
+	    break;
+	} else
+	    SendStr(c, "502 not implemented\r\n");
+    }
+    SocketClose(c);
+    SocketClose(l);
+    ftcState.FTS_serverDone = 1;
+    return 0;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the site list's own UI: a chunk of its duplicated main block (the first
+ * child of the site selection object) */
+static optr SiteObj(ChunkHandle chunk)
+{
+    optr main = @call FTC(FTPSiteList)::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+
+    if (!OptrToHandle(main))
+	return 0;
+    return ConstructOptr(OptrToHandle(main), chunk);
+}
+
+#define SITE(name)	SiteObj(__goc_xch_##name)
+
+/* the name and kind of every entry of the list o in FTS_names */
+static void ReadNames(optr list)
+{
+    word i;
+
+    ftcState.FTS_nNames = 0;
+    for (i = 0; i < MAX_NAMES; i++) {
+	T_fileListID f = @call list::MSG_GEN_FILE_LIST_FIND_NTH(i);
+
+	if (f == FILE_LIST_ID_BAD)
+	    break;
+	ftcState.FTS_names[i][0] = 0;
+	@call list::MSG_GEN_FILE_LIST_GET_INFO(f, ftcState.FTS_names[i],
+					       sizeof(ftcState.FTS_names[i]),
+					       NULL, NULL);
+	ftcState.FTS_nNames++;
+    }
+}
+
+/* the same names, ignoring case (DOS lists its names in capitals) */
+static Boolean SameName(const char *a, const char *b)
+{
+    for (; *a && *b; a++, b++)
+	if ((*a | 0x20) != (*b | 0x20))
+	    return FALSE;
+    return *a == *b;
+}
+
+/* the file called name of the list o (FILE_LIST_ID_BAD: none) */
+static T_fileListID FindName(optr list, const char *name)
+{
+    word i;
+    char buf[40];
+
+    for (i = 0; i < 64; i++) {
+	T_fileListID f = @call list::MSG_GEN_FILE_LIST_FIND_NTH(i);
+
+	if (f == FILE_LIST_ID_BAD)
+	    break;
+	buf[0] = 0;
+	@call list::MSG_GEN_FILE_LIST_GET_INFO(f, buf, sizeof(buf), NULL,
+					       NULL);
+	if (SameName(buf, name))
+	    return f;
+    }
+    return FILE_LIST_ID_BAD;
+}
+
+@method FTCTProcessClass, MSG_FTCT_STEP
+{
+    memset(ftcState.FTS_vals, 0, sizeof(ftcState.FTS_vals));
+    if (!ftc)
+	ftc = GeodeFind("ftpc    ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* the server up */
+	if (!dataFile[0]) {
+	    word k;
+
+	    for (k = 0; k < DATA_SIZE; k++)
+		dataFile[k] = (byte) (k * 3 + 7);
+	}
+	{
+	    static Boolean started;
+
+	    if (!started) {
+		started = TRUE;
+		CHECK(ThreadCreate(PRIORITY_STANDARD, 0, ServerThread, 8192,
+				   GeodeGetProcessHandle()) != 0);
+	    }
+	}
+	VAL(0, ftc != 0);
+	break;
+    case 2:
+	/* the window up, the remote list not usable yet (not connected) */
+	VAL(0, ftc != 0 && Realized(FTC(FtpPrimary)));
+	break;
+    case 3:
+	/* "Open Connection": its dialog */
+	@send FTC(FtpOpenConnectionTrigger)::MSG_GEN_INTERACTION_INITIATE();
+	break;
+    case 4:
+	/* the dialog and the site list up */
+	VAL(0, Realized(FTC(FtpOpenConnectionConnectTrigger)));
+	VAL(1, OptrToHandle(SITE(SiteEditTitle)) != 0);
+	break;
+    case 5:
+	/* "Add" in the site list: the site's own dialog */
+	@send FTC(FTPSiteList)::MSG_SITE_SELECTION_START_ADD_SITE();
+	break;
+    case 6:
+	VAL(0, Realized(SITE(SiteEditTitle)) && Realized(SITE(SiteEditSite)));
+	break;
+    case 7:
+	/* the site typed: a name, the address with the port, a user and
+	 * a password (the toggle "password required" on) */
+	@call SITE(SiteEditTitle)::MSG_VIS_TEXT_REPLACE_ALL_PTR("Test site", 0);
+	@call SITE(SiteEditSite)::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+	    "127.0.0.1:2121", 0);
+	@call SITE(SiteEditPasswordPassword)::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+	    "secret", 0);
+	@call SITE(SiteEditPasswordName)::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+	    "mario", 0);
+	@call SITE(SiteEditPasswordOnOff)::
+	    MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(1, 0);
+	@send SITE(SiteEditAddTrigger)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 8:
+	/* the site in the list and the current one */
+	{
+	    word idx = @call FTC(FTPSiteList)::
+		MSG_SITE_SELECTION_GET_CURRENT_SITE_INDEX();
+
+	    VAL(0, idx != 0xffff);
+	    ftcState.FTS_text[0] = 0;
+	    @call FTC(FTPSiteList)::MSG_SITE_SELECTION_GET_SITE(
+		ftcState.FTS_text, sizeof(ftcState.FTS_text));
+	    VAL(1, !strcmp(ftcState.FTS_text, "127.0.0.1:2121"));
+	}
+	break;
+    case 9:
+	/* "Connect" */
+	@send FTC(FtpOpenConnectionConnectTrigger)::
+	    MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 10:
+	/* logged in (the server saw USER and PASS) and the remote directory
+	 * listed */
+	VAL(0, ftcState.FTS_connections == 1);
+	VAL(1, !strcmp(ftcState.FTS_user, "mario") &&
+	    !strcmp(ftcState.FTS_pass, "secret"));
+	ReadNames(FTC(FtpRemoteFileSelector));
+	VAL(2, ftcState.FTS_nNames);
+	VAL(3, FindName(FTC(FtpRemoteFileSelector), "data.bin") !=
+	    FILE_LIST_ID_BAD &&
+	    FindName(FTC(FtpRemoteFileSelector), "sub") != FILE_LIST_ID_BAD);
+	break;
+    case 11:
+	/* the local list: its entries (to print) */
+	ReadNames(FTC(LocalFileSelector));
+	VAL(0, ftcState.FTS_nNames);
+	break;
+    case 12:
+	/* a file chosen in the remote list, "Download" */
+	{
+	    T_fileListID f = FindName(FTC(FtpRemoteFileSelector), "data.bin");
+
+	    VAL(0, f != FILE_LIST_ID_BAD);
+	    if (f != FILE_LIST_ID_BAD)
+		@call FTC(FtpRemoteFileSelector)::
+		    MSG_GEN_FILE_LIST_SELECT_FILE(f);
+	}
+	@send FTC(FtpCommandDownloadTrigger)::
+	    MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 13:
+	VAL(0, ftcState.FTS_retr);
+	break;
+    case 14:
+	/* a file chosen in the local list, "Upload" */
+	{
+	    T_fileListID f = FindName(FTC(LocalFileSelector), "up.bin");
+
+	    VAL(0, f != FILE_LIST_ID_BAD);
+	    if (f != FILE_LIST_ID_BAD)
+		@call FTC(LocalFileSelector)::
+		    MSG_GEN_FILE_LIST_SELECT_FILE(f);
+	}
+	@send FTC(FtpCommandUploadTrigger)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 15:
+	VAL(0, ftcState.FTS_stor);
+	VAL(1, ftcState.FTS_upSize);
+	break;
+    case 16:
+	/* "Close Connection" */
+	@send FTC(FtpCloseConnectionTrigger)::
+	    MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 17:
+	VAL(0, ftcState.FTS_quit);
+	break;
+    case 18:
+	/* no transfer running: its progress dialog gone, the status line idle */
+	VAL(0, !Realized(FTC(FtpTransferProgressDialog)));
+	ftcState.FTS_text[0] = 0;
+	(void) @call FTC(FtpStatusText)::MSG_VIS_TEXT_GET_ALL_PTR(ftcState.FTS_text);
+	break;
+    case 20:
+	/* quit */
+	if (ftc)
+	    @send FTC(FtpApp)::MSG_META_QUIT();
+	break;
+    case 21:
+	stopServer = 1;
+	VAL(0, ftcState.FTS_serverDone);
+	break;
+    }
+}
+
+/* a step on the process thread, from the test (MF_CALL) */
+void FTCTStep(word step)
+{
+    @call ConstructOptr(ftcState.FTS_process, 0)::MSG_FTCT_STEP(step);
+}

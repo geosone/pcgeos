@@ -1,0 +1,221 @@
+/*
+ * wmtest.goc -- the driver of the app.wordmat test
+ * (Port32/Tests/Appl/test_wordmat.c): a process of its own with the steps of
+ * a user of the Word Matcher (Appl/WordMat, the application of "[ui]
+ * execOnStartup"): a word typed and entered (the search finds none, the
+ * application asks whether to add it, the user says yes), the words found
+ * with question marks for letters not known, a word renamed, a word
+ * deleted (the application asks, the user says yes).  The application's
+ * objects are found by their resource and chunk (the constants of its goc
+ * output, wordmat_res.h and wordmat_objs.h of its build directory).  The
+ * checks made here count in wmtState, the test prints them.
+ */
+@include <stdapp.goh>
+#include "wordmat_res.h"
+#include "wordmat_objs.h"
+#include <string.h>
+#include <stdio.h>
+
+#define MAX_ITEMS	8
+
+typedef struct {
+    GeodeHandle	WMS_process;
+    word	WMS_attached;
+    word	WMS_checks, WMS_fails, WMS_failLine;
+    word	WMS_failLines[32];
+    word	WMS_vals[16];		/* of the last step, to print */
+    word	WMS_nItems;		/* the words the list shows */
+    char	WMS_items[MAX_ITEMS][24];
+    word	WMS_answered;		/* the dialogs answered with yes */
+    word	WMS_sel;		/* the item the test picks */
+    char	WMS_arg[24];		/* the word the test enters / renames to */
+    char	WMS_text[24];		/* of the last step, to print */
+} WMState;
+
+WMState wmtState;
+
+#define CHECK(c) \
+    do { wmtState.WMS_checks++; if (!(c)) { \
+	if (wmtState.WMS_fails < 32) \
+	    wmtState.WMS_failLines[wmtState.WMS_fails] = __LINE__; \
+	wmtState.WMS_fails++; \
+	if (!wmtState.WMS_failLine) wmtState.WMS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(wmtState.WMS_vals[i] = (word) (v))
+
+@class WMTProcessClass, GenProcessClass;
+    @message void MSG_WMT_STEP(word step);
+@endc
+@classdecl WMTProcessClass, neverSaved;
+
+/* the application's geode */
+static GeodeHandle wm;
+
+/* an object of the application's by its name in its source */
+#define WM(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(wm, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method WMTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    wmtState.WMS_process = GeodeGetProcessHandle();
+    wmtState.WMS_attached++;
+}
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* a dialog of the application (a UserStandardDialog, its child): the
+ * user says yes (or OK) */
+static Boolean AnswerDialog(void)
+{
+    optr app = GeodeGetAppObject(wm), child;
+    word n, i;
+    Boolean found = FALSE;
+
+    n = @call app::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++) {
+	child = @call app::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	if (OptrToHandle(child) &&
+	    ObjIsObjectInClass(child, &GenInteractionClass) &&
+	    Realized(child)) {
+	    word type = @call child::MSG_GEN_INTERACTION_GET_TYPE();
+
+	    if (type == GIT_AFFIRMATION) {
+		@send child::MSG_GEN_GUP_INTERACTION_COMMAND(IC_YES);
+		found = TRUE;
+	    } else if (type == GIT_NOTIFICATION) {
+		@send child::MSG_GEN_GUP_INTERACTION_COMMAND(IC_OK);
+		found = TRUE;
+	    }
+	}
+    }
+    if (found)
+	wmtState.WMS_answered++;
+    return found;
+}
+
+/* the text of the moniker of o (a list item) in buf */
+static void ItemText(optr o, char *buf, word size)
+{
+    ChunkHandle ch = @call o::MSG_GEN_GET_VIS_MONIKER();
+    VisMoniker *m;
+
+    buf[0] = 0;
+    if (!ch)
+	return;
+    ObjLockObjBlock(OptrToHandle(o));
+    m = LMemDeref(ConstructOptr(OptrToHandle(o), ch));
+    if ((m->VM_type & VMT_GSTRING) == 0)
+	strncpy(buf, (char *) m + VMWT_text, size - 1);
+    buf[size - 1] = 0;
+    MemUnlock(OptrToHandle(o));
+}
+
+/* the words of the list: their count and texts */
+static void ReadList(void)
+{
+    word n = @call WM(WMList)::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS(), i;
+
+    wmtState.WMS_nItems = n;
+    for (i = 0; i < n && i < MAX_ITEMS; i++) {
+	optr it = @call WM(WMList)::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+
+	wmtState.WMS_items[i][0] = 0;
+	if (OptrToHandle(it))
+	    ItemText(it, wmtState.WMS_items[i], sizeof(wmtState.WMS_items[i]));
+    }
+}
+
+/* the word typed in the search line and entered, the way the user does */
+static void Enter(const char *w)
+{
+    @call WM(WMSearchText)::MSG_VIS_TEXT_REPLACE_ALL_PTR(w, 0);
+    @call WM(WMSearchText)::MSG_GEN_TEXT_SET_MODIFIED_STATE(TRUE);
+    @call WM(WMSearchText)::MSG_GEN_APPLY();
+}
+
+@method WMTProcessClass, MSG_WMT_STEP
+{
+    memset(wmtState.WMS_vals, 0, sizeof(wmtState.WMS_vals));
+    if (!wm)
+	wm = GeodeFind("wordmat ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* the window and the search line up */
+	VAL(0, wm != 0 && Realized(WM(WorldMatcherPrimary)) &&
+	    Realized(WM(WMSearchText)));
+	break;
+    case 2:
+	/* the word of the test entered (for one that is not there the
+	 * application asks whether to add it) */
+	Enter(wmtState.WMS_arg);
+	break;
+    case 3:
+	/* the question of the application answered (yes) */
+	VAL(0, AnswerDialog());
+	break;
+    case 4:
+	/* the words the list shows */
+	ReadList();
+	VAL(0, wmtState.WMS_nItems);
+	break;
+    case 5:
+	/* the item of the test picked in the list */
+	@call WM(WMList)::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+	    wmtState.WMS_sel, 0);
+	@call WM(WMList)::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	@send WM(WMList)::MSG_GEN_APPLY();
+	break;
+    case 6:
+	/* what can be done with it: delete, rename */
+	VAL(0, @call WM(DeleteTrigger)::MSG_GEN_GET_ENABLED());
+	VAL(1, @call WM(RenameTrigger)::MSG_GEN_GET_ENABLED());
+	break;
+    case 7:
+	/* "Delete": the application asks */
+	@send WM(DeleteTrigger)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 8:
+	/* "Rename": its dialog */
+	@send WM(RenameTrigger)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 9:
+	/* the dialog up, the word of the item in it */
+	wmtState.WMS_text[0] = 0;
+	VAL(0, Realized(WM(WMRenameNewWord)));
+	(void) @call WM(WMRenameNewWord)::MSG_VIS_TEXT_GET_ALL_PTR(wmtState.WMS_text);
+	break;
+    case 10:
+	/* the new word typed (as long as the old one), "Rename" */
+	@call WM(WMRenameNewWord)::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+	    wmtState.WMS_arg, 0);
+	@send WM(WMRenameRenameTrigger)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 30:
+	/* quit */
+	if (wm)
+	    @send WM(WordMatcherApp)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* a step on the process thread, from the test (MF_CALL) */
+void WMTStep(word step)
+{
+    @call ConstructOptr(wmtState.WMS_process, 0)::MSG_WMT_STEP(step);
+}

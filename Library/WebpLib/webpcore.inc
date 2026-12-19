@@ -493,7 +493,7 @@ static const simplewebp_u8 swebp__coeff_proba0[4][8][3][11] = {
 
 static const simplewebp_u8 swebp__fextrarows[3] = {2, 2, 8};
 
-#ifndef WEBP_HOST_TEST
+#if !defined(WEBP_HOST_TEST) && !defined(GEOS_PORT32)
 #pragma code_seg("WebPDspCode")
 #endif
 
@@ -933,7 +933,7 @@ static void swebp__hfilter8_i(simplewebp_u8 *u, simplewebp_u8 *v, simplewebp_i32
 	swebp__filterloop24(v + 4, 1, stride, 8, thresh, ithresh, hev_thresh);
 }
 
-#ifndef WEBP_HOST_TEST
+#if !defined(WEBP_HOST_TEST) && !defined(GEOS_PORT32)
 #pragma code_seg("WebPPredCode")
 #endif
 
@@ -1412,7 +1412,7 @@ static void swebp__predchroma8(simplewebp_u8 num, simplewebp_u8 *out)
 	}
 }
 
-#ifndef WEBP_HOST_TEST
+#if !defined(WEBP_HOST_TEST) && !defined(GEOS_PORT32)
 #pragma code_seg()
 #endif
 
@@ -1524,7 +1524,7 @@ static const simplewebp_u8 swebp__bands[17] = {
 	0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0
 };
 
-#ifndef WEBP_HOST_TEST
+#if !defined(WEBP_HOST_TEST) && !defined(GEOS_PORT32)
 #pragma code_seg("WebPHeaderCode")
 #endif
 
@@ -1831,7 +1831,7 @@ static void swebp__vp8_enter_critical(struct swebp__vp8 *vp8d)
 	}
 }
 
-#ifndef WEBP_HOST_TEST
+#if !defined(WEBP_HOST_TEST) && !defined(GEOS_PORT32)
 #pragma code_seg()
 #endif
 
@@ -2181,7 +2181,7 @@ static simplewebp_i32 swebp__vp8_decode_macroblock(struct swebp__vp8 *vp8d, stru
 	return !token_br->reader.eof;
 }
 
-#ifndef WEBP_HOST_TEST
+#if !defined(WEBP_HOST_TEST) && !defined(GEOS_PORT32)
 #pragma code_seg("WebPRowCode")
 #endif
 
@@ -2658,6 +2658,6 @@ static simplewebp_error swebp__vp8_process_row(struct swebp__vp8 *vp8d, struct s
 	return SIMPLEWEBP_NO_ERROR;
 }
 
-#ifndef WEBP_HOST_TEST
+#if !defined(WEBP_HOST_TEST) && !defined(GEOS_PORT32)
 #pragma code_seg()
 #endif

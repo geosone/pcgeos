@@ -4,7 +4,7 @@
 #include <geos.h>
 #include "IMPBMP/ibcommon.h"
 
-typedef struct
+typedef struct GEOS_PACKED
 {
   byte     IPFH_sign;
   byte     IPFH_version;
@@ -24,7 +24,7 @@ typedef struct
   byte     IPFH_free[58];
 } ImpPCXFileHeader;
 
-typedef struct
+typedef struct GEOS_PACKED
 {
   byte     IPS_byte;
   byte     IPS_count;

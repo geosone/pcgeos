@@ -100,7 +100,7 @@ are obsolete for Port32 by design (marked *obsolete*).
 | swap | Library/Swap | 2064 | *obsolete* (no swapping, GHAL-Concept §5) |
 | cdaudio, cdados | Library/Breadbox/CD* | 708 / 960 C | dos32 (NOT built yet; CDPlayer needs only Library/CDRom) |
 | zlib, minizip | Library/Breadbox/* | 0 / 9299 C | |
-| svglib, pnglib, webplib, thumbdb, fjpeg | Library/* | 402 / 24051 C | Graphvwr |
+| svglib, pnglib, webplib, thumbdb, fjpeg | Library/* | 402 / 24051 C | built; webplib (webpfilter.c twin) and Graphvwr tested (ABI.md 13ec) |
 | bmptools, rsftool, icmtool | Library/RabeSoft, IcmTool | 0 / 19611 C | |
 | basicdb, treplib, extui, gsol, sstor, n2txt, wmlib, ps2pdf | Library/Breadbox/* | 176 / 13728 C | dependencies of the apps below |
 
@@ -148,7 +148,7 @@ are obsolete for Port32 by design (marked *obsolete*).
 | pdfvu | Appl/PDFViewer | 91 / 33956 C | zlib, ijgjpeg |
 | grafcalc | Appl/GrafCalc | 0 / 7811 C | parse |
 | geopoint | Appl/GeoPoint | 0 / 6433 C | |
-| wordmat | Appl/WordMat | 0 / 4536 C | wmlib |
+| wordmat | Appl/WordMat | 4536 C (ported) | wmlib; `app.wordmat` (13eb) |
 | instc, instf | Appl/Install/* | 0 / 16282 C | |
 | isdesk | Appl/FileMgrs2/ISDesk | (CommonDesktop) | isui |
 | Breadbox internet: bbxbrow, newsread, bbxchat, ftpc, webbox, bbxmail | Appl/Breadbox/*, Appl/dil | ≈ 2000 / 122000 C | the networking libraries above |
@@ -600,4 +600,4 @@ on Unix; "@start x, data" makes a plain LMem resource even if the .gp says
   not found in the tree or git history (only Include/options.def/.uih);
   skipped.
 - PPP password dialog, IDialup, UserConfirmFieldChange, MessageComposerClass and ArabicSearchReplaceControl tests, snake, DirList (dirls11), FFind: done (ABI.md 13dy). PAD/ECI (Penelope only, libraries not in tree) and NViewLib (foam, viewer, rtflib missing) not portable.
-- Breadbox apps built with smoke tests (ABI.md 13dy addendum): snake, DirList (dirls11), FFind, GeoZip, HomeBase (hmbase), Home Inventory (hinv10), Startbar (sbarp). GeoCon3 passes everywhere (the arm failure was a test-side race, fixed in apptest.goc). Also built with smoke tests (13dy addendum 2): flllib, sitelist, ftpc, BbxChat, Webbox. idialc ported with `app.idialctest`; NewsRead, mailhub (`app.mhtest`) and BbxBrow/WebMagick have smoke tests (13dz). Blocked: GPCBnkr/Bnkr30 (bnkrdraw), Graphvwr (webplib), radio (radiolib), MacroR (asm only), VConvert (meta), bbxcd (cdaudio). Open: functional tests for NewsRead (NNTP) and BbxBrow (HTTP/FTP servers).
+- Breadbox apps built with smoke tests (ABI.md 13dy addendum): snake, DirList (dirls11), FFind, GeoZip, HomeBase (hmbase), Home Inventory (hinv10), Startbar (sbarp). GeoCon3 passes everywhere (the arm failure was a test-side race, fixed in apptest.goc). Also built with smoke tests (13dy addendum 2): flllib, sitelist, ftpc, BbxChat, Webbox. idialc ported with `app.idialctest`; NewsRead, mailhub (`app.mhtest`) and BbxBrow/WebMagick have smoke tests (13dz). Blocked: GPCBnkr/Bnkr30 (bnkrdraw), radio (radiolib), MacroR (asm only), VConvert (meta), bbxcd (cdaudio). ftpc has a server-driven test (`app.ftpc.server`) and the Word Matcher is ported with `app.wordmat` (13eb). Open: functional tests for NewsRead (NNTP) and BbxBrow frames. Graphvwr and webplib ported with `app.graphvwr.pictures` and `library.webplib` (13ec).
