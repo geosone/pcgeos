@@ -1,3 +1,7 @@
+if(NOT GEOS_BUILD_GEODES)
+  return()
+endif()
+
 # Word Matcher (wordmat.app, Breadbox) on the library wmlib: its .goc files as
 # they are (BreadboxApps.cmake).
 geos_bb_app(wordmat
