@@ -412,12 +412,15 @@ ghal_ctx *ghal_ctx_self(void)
     return ctx_cur;
 }
 
+static void crash_thread_init(void);
+
 static void *ctx_main(void *p)
 {
     ghal_ctx *c = p;
     int cancel;
 
     ctx_cur = c;
+    crash_thread_init();
     pthread_mutex_lock(&ctx_lock);
     while (!c->run)
         pthread_cond_wait(&c->cv, &ctx_lock);
@@ -811,6 +814,95 @@ ghal_status ghal_fault_set_handler(ghal_fault_handler fn)
         if (sigaction(fault_signals[i], &sa, NULL) != 0)
             return GHAL_ERR_HOST;
     return GHAL_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Crash report (GEOS_FATAL_ABORT)                                    */
+/*                                                                    */
+/* With GEOS_FATAL_ABORT set, a fault in any thread (every GEOS       */
+/* thread has an alternate stack, so a stack overflow is reported     */
+/* too) prints pc, fault address, stack pointer, the geodes' load     */
+/* addresses and the frame record chain, then dies with the signal.   */
+/* Without a debugger this is the only way to see a fault under       */
+/* qemu-user, which just says "uncaught target signal".               */
+/* ------------------------------------------------------------------ */
+
+static int crash_report_on;
+
+static void crash_entry(int sig, siginfo_t *si, void *uc_void)
+{
+    ucontext_t *uc = uc_void;
+    void **fp = NULL;
+    void *sp = NULL;
+    int k;
+
+#if defined(__linux__) && defined(__aarch64__)
+    fp = (void **)uc->uc_mcontext.regs[29];
+    sp = (void *)uc->uc_mcontext.sp;
+#elif defined(__linux__) && defined(__x86_64__)
+    fp = (void **)uc->uc_mcontext.gregs[REG_RBP];
+    sp = (void *)uc->uc_mcontext.gregs[REG_RSP];
+#elif defined(__linux__) && defined(__i386__)
+    fp = (void **)uc->uc_mcontext.gregs[REG_EBP];
+    sp = (void *)uc->uc_mcontext.gregs[REG_ESP];
+#elif defined(__linux__) && defined(__arm__)
+    fp = (void **)uc->uc_mcontext.arm_fp;
+    sp = (void *)uc->uc_mcontext.arm_sp;
+#endif
+    fprintf(stderr, "geos[fatal]: signal %d at pc %p, address %p, sp %p\n",
+            sig, fault_pc(uc), si->si_addr, sp);
+    ghal_module_debug_print();
+    {
+        /* the host mappings of programs and libraries (to resolve pc) */
+        char line[512];
+        FILE *m = fopen("/proc/self/maps", "r");
+
+        while (m && fgets(line, sizeof line, m))
+            if (strstr(line, "r-xp") && strchr(line, '/'))
+                fputs(line, stderr);
+        if (m)
+            fclose(m);
+    }
+    for (k = 0; fp && k < 48; k++) {
+        void **next = (void **)fp[0];
+
+        fprintf(stderr, "frame %p\n", fp[1]);
+        if (next <= fp || (char *)next - (char *)fp > 1 << 20)
+            break;
+        fp = next;
+    }
+    fflush(stderr);
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void crash_thread_init(void)
+{
+    stack_t ss;
+
+    if (!crash_report_on)
+        return;
+    ss.ss_size = 64 * 1024;
+    ss.ss_sp = malloc(ss.ss_size);
+    ss.ss_flags = 0;
+    if (ss.ss_sp)
+        (void)sigaltstack(&ss, NULL);
+}
+
+__attribute__((constructor)) static void crash_report_init(void)
+{
+    struct sigaction sa;
+
+    if (!getenv("GEOS_FATAL_ABORT"))
+        return;
+    crash_report_on = 1;
+    crash_thread_init();
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = crash_entry;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
 }
 
 /* ------------------------------------------------------------------ */

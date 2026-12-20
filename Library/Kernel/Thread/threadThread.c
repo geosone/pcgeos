@@ -108,7 +108,8 @@ static int WakeTimedOut(Handle th, HandleEntry *he, void *ctx)
     KThread *t = he->HE_addr;
     dword now = *(dword *) ctx;
 
-    if (he->HE_type == SIG_THREAD && t->T_state == TS_BLOCKED &&
+    /* HE_addr is NULL while the thread is created or freed */
+    if (he->HE_type == SIG_THREAD && t && t->T_state == TS_BLOCKED &&
 	t->T_deadline && (sdword) (now - t->T_deadline) >= 0) {
 	KSem *s = t->T_waitSem;
 	QueueRemove(&s->S_queue, th);
@@ -127,6 +128,18 @@ static void CheckTimeouts(void)
     }
 }
 
+/* free a thread's KThread and handle.  The tick runs on a host thread of
+ * its own (inside ghal_crit) and walks all thread handles (WakeTimedOut):
+ * the handle must not point to the structure while it is freed. */
+static void FreeThreadStruct(Handle th, KThread *t)
+{
+    ghal_crit_enter();
+    HandleEntryOf(th)->HE_addr = NULL;
+    ghal_crit_leave();
+    ghal_mem_free(t);
+    HandleFree(th);
+}
+
 /* release ended threads (not the running one) */
 static void Reap(void)
 {
@@ -135,8 +148,7 @@ static void Reap(void)
 	KThread *t = ThreadOf(th);
 	ghal_ctx_destroy(t->T_ctx);
 	FileThreadExit(t);
-	ghal_mem_free(t);
-	HandleFree(th);
+	FreeThreadStruct(th, t);
     }
 }
 
@@ -420,8 +432,7 @@ ThreadHandle ThreadCreate(word priority, word valueToPass,
      * gives every context at least its minimum */
     if (ghal_ctx_create(ThreadStart, (void *) (uintptr_t) th, stackSize,
 			&t->T_ctx) != GHAL_OK) {
-	ghal_mem_free(t);
-	HandleFree(th);
+	FreeThreadStruct(th, t);
 	return 0;
     }
     GeodeAddThread(owner);
@@ -462,8 +473,7 @@ ThreadHandle KernelEventThreadCreate(QueueHandle qh, ClassStruct *cls,
 	return 0;
     if (ghal_ctx_create(EventThreadStart, (void *) (uintptr_t) th, stackSize,
 			&t->T_ctx) != GHAL_OK) {
-	ghal_mem_free(t);
-	HandleFree(th);
+	FreeThreadStruct(th, t);
 	return 0;
     }
     t->T_class = cls;
