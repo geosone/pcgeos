@@ -61,7 +61,7 @@ static void Check(int ok, int line, const char *what)
 
 /* until cond, up to 20 s */
 #define UNTIL(cond) \
-    do { int n_; for (n_ = 0; n_ < 400 && !(cond); n_++) TimerSleep(3); \
+    do { int n_; for (n_ = 0; n_ < 400 && !(cond); n_++) { Dlg(); TimerSleep(3); } \
     } while (0)
 
 static char top[260], mockPath[300], sep = '/';
@@ -133,6 +133,16 @@ static GeodeHandle Find(const char *name)
 
 static BCDState *st;
 static void (*step)(word);
+
+/* a box of the player (the player makes its database on the first start and
+ * tells so in a box the process waits at) can come at any time, also late on
+ * a slow host: answered whenever the test waits */
+static void Dlg(void)
+{
+    if (step) {
+	step(2);
+    }
+}
 #define V(i)	(st->BCTS_vals[i])
 
 /*
@@ -220,6 +230,7 @@ static void Press(word s)
 	step(s);
 	if (V(0))
 	    return;
+	Dlg();
 	TimerSleep(3);
     }
     CHECK(0);
@@ -261,8 +272,10 @@ static void PlayIt(void)
 
     for (n = 0; n < 10 && Status() == -1; n++) {
 	Press(4);
-	for (k = 0; k < 30 && Status() == -1; k++)
+	for (k = 0; k < 30 && Status() == -1; k++) {
+	    Dlg();
 	    TimerSleep(3);
+	}
     }
 }
 
