@@ -147,6 +147,8 @@ static uint16_t IoctlIn(uint8_t *c)
 	memset(c + 1, 0, 10);
 	break;
     case 15:				/* the audio status */
+	if (fakeCd.state == 1)
+	    st |= ST_BUSY;			/* playing, as MSCDEX reports it */
 	Wr16(c + 1, fakeCd.state == 2 ? 1 : 0);
 	Wr32(c + 3, RedBook(fakeCd.playStart));
 	Wr32(c + 7, RedBook(fakeCd.playEnd));

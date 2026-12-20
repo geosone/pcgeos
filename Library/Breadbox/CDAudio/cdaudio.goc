@@ -16,7 +16,14 @@
  ************************************************************************/
 
 
+#ifdef GEOS_PORT32
+/* Port32: no segments (the data of a library is its own), the driver
+ * routines are called through its strategy routine (cdaudio_asm.c) */
+#define PUSHDS
+#define POPDS
+#else
 #include <i86.h>
+#endif
 
 
 /*#define MK_FP( seg,ofs )( (void _seg * )( seg ) +( void near * )( ofs ))
@@ -29,6 +36,12 @@
 #include <geode.h>
 
 @include "cdaudio.goh"
+
+#ifdef GEOS_PORT32
+#include <geosdriver.h>
+#include <cdados.h>
+#define GeodeLoadDGroup(x)
+#endif
 
 
 #ifdef __WATCOMC__
@@ -51,68 +64,72 @@ void _POPDS();
 #define MaxTracks 99
 
 byte MSCDEX_CD_Drives = 0;
-byte MSCDEX_Drive_Letters[26] ;
+byte MSCDEX_Drive_Letters[27] ;
 word MSCDEX_Version = 0;
 byte CD_Drive_No = 0;
 byte cdDemoMode = 1;
 
-long CD_Play_End   = 0;
-long CD_Play_Start = 0;
+sdword CD_Play_End   = 0;
+sdword CD_Play_Start = 0;
 
 byte CD_Drive_Volume_Valid = 0;
 
 byte trackdatvalid[MaxTracks+1];
-long trackdata[MaxTracks+1];
+sdword trackdata[MaxTracks+1];
 byte tracktype[MaxTracks+1];
 
-struct {
+struct GEOS_PACKED {
          byte subfunction ; /* 00 */
-         struct {
+         struct GEOS_PACKED {
            byte inchannel ;
            byte volume ;
          } outchannel[4];
        } CD_Drive_Volume ;
 
 
-struct { byte   size;        /* 00 */
+#ifdef GEOS_PORT32
+CDARequest CD_Driver_Table;		/* the packed device request (cdados.h) */
+#else
+struct GEOS_PACKED { byte   size;        /* 00 */
          byte   subunit;     /* 01 */
          byte   function;    /* 02 */
 	 word   status;      /* 03 */
          byte   reserved[8]; /* 05 */
          char   mode;        /* 0d */
          union {
-           struct {
+           struct GEOS_PACKED {
              void far *pointer; /* 0e */
              word  length;      /* 12 */
              word  reserved1;   /* 14 */
-             long  reserved2;   /* 16 */
+             sdword  reserved2;   /* 16 */
            } table ;
-           struct {
-             long reserved1; /* 0e */
+           struct GEOS_PACKED {
+             sdword reserved1; /* 0e */
              int  reserved2; /* 12 */
-             long position;  /* 14 */
+             sdword position;  /* 14 */
            } seek ;
-           struct {
-             long start;     /* 0e */
-             long number;    /* 12 */
+           struct GEOS_PACKED {
+             sdword start;     /* 0e */
+             sdword number;    /* 12 */
              int  reserved1; /* 16 */
            } play ;
          } values;
        } CD_Driver_Table;
+#endif
 
 
 
 byte old_last = 0;
-long old_length = 0;
+sdword old_length = 0;
 
-struct { byte   function;   /* subfunction 0xa */
+struct GEOS_PACKED { byte   function;   /* subfunction 0xa */
          byte   first;      /* number of first valid track */
          byte   last;       /* number of last valid track */
-         long   length;     /* Position of lead-out == length */
+         sdword   length;     /* Position of lead-out == length */
        } CD_Info ;
 
 
-struct { byte   subfunction;
+struct GEOS_PACKED { byte   subfunction;
          byte   control;
          byte   UPC[7];
          word   reserved;
@@ -142,10 +159,19 @@ void _pascal  CDLib_Reset_Valid_Flags (void)
 
 GeodeHandle      cdDriverHandle  = 0;
 
+#ifdef GEOS_PORT32
+/* cdaudio_asm.c: the calls of the driver's strategy routine */
+extern byte CDAGetNumberOfDrives(DriverInfoStruct *driver);
+extern word CDAGetVersion(DriverInfoStruct *driver);
+extern void CDAGetDriveLetters(DriverInfoStruct *driver, byte *buf);
+extern void CDACallDevice(DriverInfoStruct *driver, byte driveLetter,
+			  CDARequest *rq, void *data, word size);
+#else
 extern byte _pascal CDAGetNumberOfDrives(word segm, word offs);
 extern word _pascal CDAGetVersion(word segm, word offs);
 extern word _pascal CDAGetDriveLetters(word segm, word offs, word segmBuf, word offsBuf);
 extern word _pascal CDACallDevice(word segm, word offs, byte driveLetter, word segmTable, word offsTable);
+#endif
 
 word _pascal  MSCDEX_Get_Version (void)
 /* returns MSCDEX_Version, major in high, minor in low byte; 0= not installed */
@@ -153,6 +179,18 @@ word _pascal  MSCDEX_Get_Version (void)
   word back;
   PUSHDS;
   GeodeLoadDGroup( GeodeGetCodeProcessHandle() );
+#ifdef GEOS_PORT32
+  if (MSCDEX_Version==0) {
+    DriverInfoStruct * driverInfo = GeodeInfoDriver(cdDriverHandle);
+
+    MSCDEX_CD_Drives = CDAGetNumberOfDrives(driverInfo);
+    if (MSCDEX_CD_Drives !=0) {
+      MSCDEX_Version = CDAGetVersion(driverInfo);
+      CDAGetDriveLetters(driverInfo, MSCDEX_Drive_Letters);
+      MSCDEX_Drive_Letters[MSCDEX_CD_Drives]=0;
+    }
+  }
+#else
   if (MSCDEX_Version==0) {
 
     DriverInfoStruct * driverInfo;
@@ -179,6 +217,7 @@ word _pascal  MSCDEX_Get_Version (void)
       MSCDEX_Drive_Letters[MSCDEX_CD_Drives]=0;
     }
   }
+#endif
   if (MSCDEX_Version < 0x0201)
     cdDemoMode = 1;
   else
@@ -230,16 +269,34 @@ byte _pascal  MSCDEX_Get_Drive_Letter (byte drive)
    *********************************************************************** */
 
 int try = 0;
+#ifdef GEOS_PORT32
+/* the request with the control block of an IOCTL (data, size) or none */
+static int Call_CD_Driver_Data ( byte function, void * data, word size);
+
 int Call_CD_Driver_X ( byte function)
+{
+  return Call_CD_Driver_Data(function, NULL, 0);
+}
+
+static int Call_CD_Driver_Data ( byte function, void * data, word size)
+#else
+int Call_CD_Driver_X ( byte function)
+#endif
 /* calls CD driver using MSCDEX function 0x10 , returns <>-1:error, -1:ok */
 {
+#ifdef GEOS_PORT32
+  int back;
+#else
   int back, segmTable, offsTable;
+#endif
   byte driveLetter;
 
   PUSHDS;
   GeodeLoadDGroup( GeodeGetCodeProcessHandle() );
+#ifndef GEOS_PORT32
   segmTable = FP_SEG(&CD_Driver_Table);
   offsTable = FP_OFF(&CD_Driver_Table);
+#endif
   driveLetter = MSCDEX_Drive_Letters[CD_Drive_No];
   if (cdDemoMode){
     POPDS;
@@ -248,6 +305,10 @@ int Call_CD_Driver_X ( byte function)
   CD_Driver_Table.size = 0x1a;
   CD_Driver_Table.function =function;
 
+#ifdef GEOS_PORT32
+  CDACallDevice(GeodeInfoDriver(cdDriverHandle), driveLetter,
+		&CD_Driver_Table, data, size);
+#else
   {
     DriverInfoStruct * driverInfo;
     word segm;
@@ -258,12 +319,17 @@ int Call_CD_Driver_X ( byte function)
 
     CDACallDevice(segm, offs, driveLetter, segmTable, offsTable);
   }
+#endif
   if (CD_Driver_Table.status & 0x8000) {
     if (try <=3) {
       try++;   /* Fehler */
       TimerSleep(6);
       POPDS;
+#ifdef GEOS_PORT32
+      return Call_CD_Driver_Data (function, data, size);
+#else
       return Call_CD_Driver_X (function);
+#endif
     } else {
       back =  CD_Driver_Table.status & 0xff;
       POPDS;
@@ -282,10 +348,16 @@ int Call_CD_Driver ( byte function, byte subfunction, void * structure, word siz
   PUSHDS;
   GeodeLoadDGroup( GeodeGetCodeProcessHandle() );
   ((byte *)(structure))[0] = subfunction;
+#ifdef GEOS_PORT32
+  CD_Driver_Table.values.table.length = size;
+  POPDS;
+  return Call_CD_Driver_Data(function, structure, size);
+#else
   CD_Driver_Table.values.table.pointer = structure ;
   CD_Driver_Table.values.table.length = size;
   POPDS;
   return Call_CD_Driver_X(function) ;
+#endif
 }
 
 /* ***********************************************************************
@@ -295,7 +367,7 @@ int Call_CD_Driver ( byte function, byte subfunction, void * structure, word siz
    *********************************************************************** */
 
 
-char _pascal  CD_Drive_Set (byte drive)
+sbyte _pascal  CD_Drive_Set (byte drive)
 /* sets the current CD drive number */
 {
   int i ;
@@ -330,9 +402,9 @@ word _pascal  CD_Drive_Get_Status (void)
 /* returns status byte containing drive status informations */
 /* returns dummy value if in demo mode or drive error */
 {
-  struct {
+  struct GEOS_PACKED {
     byte subfunction;
-    long status;
+    sdword status;
   } buffer;
   PUSHDS;
   GeodeLoadDGroup( GeodeGetCodeProcessHandle() );
@@ -349,14 +421,14 @@ word _pascal  CD_Drive_Get_Status (void)
 }
 
 
-char _pascal  CD_Drive_Get_Change (void)
+sbyte _pascal  CD_Drive_Get_Change (void)
 /* returns 1:changed since last call, 0:not changed
    this function uses the CD-length and trackinfo rather than
    the drivers media change function to check changes even if the
    UPC of old an new CD is the same (0).
 */
 {
-  char status = 0;
+  sbyte status = 0;
   PUSHDS;
   GeodeLoadDGroup( GeodeGetCodeProcessHandle() );
   if (cdDemoMode) {
@@ -410,7 +482,7 @@ void _pascal  CD_Drive_Set_Volume ( byte channel, byte volume)
 
 void _pascal  CD_Drive_Lock (byte mode)
 {
-  struct {
+  struct GEOS_PACKED {
     byte subfunction;
     byte mode;
   } lock ;
@@ -429,14 +501,14 @@ void _pascal  CD_Drive_Door (byte mode)
 }
 
 
-char _pascal  CD_Drive_Dos_Open (void)
+sbyte _pascal  CD_Drive_Dos_Open (void)
 /* tells the driver that another application is using it */
 {
   CDLib_Reset_Valid_Flags();
   return Call_CD_Driver_X(0x0d);
 }
 
-char _pascal  CD_Drive_Dos_Close (void)
+sbyte _pascal  CD_Drive_Dos_Close (void)
 /* tell the driver that the application is no longer using it */
 {
   CDLib_Reset_Valid_Flags();
@@ -455,7 +527,7 @@ byte _pascal  CD_Get_UPC (byte digit, byte ignore)
 /* returns one of the 14 UPC digits */
 {
   byte value,i;
-  long data;
+  sdword data;
   PUSHDS;
   GeodeLoadDGroup( GeodeGetCodeProcessHandle() );
   if (cdDemoMode||!CD_Info.length) {
@@ -504,10 +576,10 @@ byte _pascal  CD_Get_UPC (byte digit, byte ignore)
 }
 
 
-long _pascal  CD_Get_Length (void)
+sdword _pascal  CD_Get_Length (void)
 /* returns the CDs whole play time or 0 if not valid */
 {
-  long back;
+  sdword back;
   PUSHDS;
   back = 0;
   GeodeLoadDGroup( GeodeGetCodeProcessHandle() );
@@ -543,10 +615,10 @@ byte _pascal  CD_Get_Tracks (void )
 byte _pascal  CD_Get_Track_Type (byte track)
 /* returns type of track (0:none, 1:audio, 2:data) */
 {
-  struct {
+  struct GEOS_PACKED {
     byte   subfuction;
     byte   track;
-    long   start;
+    sdword   start;
     byte   status;
   } T_Info;
   byte back;
@@ -578,16 +650,16 @@ byte _pascal  CD_Get_Track_Type (byte track)
 }
 
 
-long _pascal  CD_Get_Track_Start (byte track)
+sdword _pascal  CD_Get_Track_Start (byte track)
 /* returns start position of a track; end is the start of the next track */
 {
-  struct {
+  struct GEOS_PACKED {
     byte   subfuction;
     byte   track;
-    long   start;
+    sdword   start;
     byte   status;
   } T_Info;
-  long back;
+  sdword back;
   PUSHDS;
   GeodeLoadDGroup( GeodeGetCodeProcessHandle() );
   if (cdDemoMode) {
@@ -614,12 +686,12 @@ long _pascal  CD_Get_Track_Start (byte track)
 }
 
 
-long _pascal  CD_Get_Play_Position (byte mode)
+sdword _pascal  CD_Get_Play_Position (byte mode)
 /* returns
    mode = 0: track (highest nibble), index (lowest nibble) and track time
    mode = 1: disc time  */
 {
-  struct {
+  struct GEOS_PACKED {
     byte subfunction;
     byte control;
     byte track;
@@ -632,7 +704,7 @@ long _pascal  CD_Get_Play_Position (byte mode)
     byte cd_sec;
     byte cd_frm;
   } playpos;
-  long time;
+  sdword time;
   PUSHDS;
   GeodeLoadDGroup( GeodeGetCodeProcessHandle() );
   if (cdDemoMode) {
@@ -648,7 +720,7 @@ long _pascal  CD_Get_Play_Position (byte mode)
       time = 0;
     } else {
       time = RedbookPos(playpos.tr_min,playpos.tr_sec,0);
-      time = time | ((long)(((playpos.track&0xf0)/16)*10+(playpos.track&0x0f))<<24) ;
+      time = time | ((sdword)(((playpos.track&0xf0)/16)*10+(playpos.track&0x0f))<<24) ;
       time = time | ((playpos.index&0xf0)/16*10+playpos.index&0x0f) ;
     }
   }
@@ -662,16 +734,16 @@ long _pascal  CD_Get_Play_Position (byte mode)
 }
 
 
-char _pascal  CD_Get_Play_Status(void)
+sbyte _pascal  CD_Get_Play_Status(void)
 /* returns play status (0=play,1=pause,-1=stop)*/
 {
-  struct {
+  struct GEOS_PACKED {
     byte subfunction;
     word status;
-    long start;
-    long stop;
+    sdword start;
+    sdword stop;
   } playstat;
-  char back;
+  sbyte back;
   PUSHDS;
   GeodeLoadDGroup( GeodeGetCodeProcessHandle() );
   if (cdDemoMode) {
@@ -688,11 +760,11 @@ char _pascal  CD_Get_Play_Status(void)
 }
 
 
-char _pascal  CD_Play_Position (long start, long stop )
+sbyte _pascal  CD_Play_Position (sdword start, sdword stop )
 /* plays a CD from start to stop; returns 0 on success or *error*
    a stop value less than start plays until end                    */
 {
-  long len;
+  sdword len;
   PUSHDS;
   GeodeLoadDGroup( GeodeGetCodeProcessHandle() );
   if (cdDemoMode) {
@@ -715,7 +787,7 @@ char _pascal  CD_Play_Position (long start, long stop )
 }
 
 
-char _pascal  CD_Play_Stop (byte pause)
+sbyte _pascal  CD_Play_Stop (byte pause)
 /* pause=1:pause; pause=0:stop */
 {
   if (pause==0)
@@ -724,7 +796,7 @@ char _pascal  CD_Play_Stop (byte pause)
 }
 
 
-char _pascal  CD_Play_Resume (void)
+sbyte _pascal  CD_Play_Resume (void)
 /* resume play after pause */
 {
   return Call_CD_Driver_X(0x88);

@@ -18,7 +18,7 @@ include_guard(GLOBAL)
 include(${CMAKE_CURRENT_LIST_DIR}/GeosHostTools.cmake)
 
 function(geos_goc out_var gp_file)
-  cmake_parse_arguments(PARSE_ARGV 2 ARG "" "" "INCLUDES;DEPENDS;DEFINES")
+  cmake_parse_arguments(PARSE_ARGV 2 ARG "FOLLOW_IFDEF" "" "INCLUDES;DEPENDS;DEFINES")
   get_filename_component(gp_file ${gp_file} ABSOLUTE)
   get_filename_component(geode ${gp_file} NAME_WE)
   set(dir ${CMAKE_CURRENT_BINARY_DIR}/goc/${geode})
@@ -31,9 +31,19 @@ function(geos_goc out_var gp_file)
     list(APPEND gocs ${goc_file})
   endforeach()
 
+  # (numbered as gpgeode does: with FOLLOW_IFDEF the resources of the
+  # @ifdef parts that are not compiled are none, for both)
+  set(gpres_opts)
+  if(ARG_FOLLOW_IFDEF)
+    list(APPEND gpres_opts --follow-ifdef)
+  endif()
+  foreach(def IN LISTS ARG_DEFINES)
+    list(APPEND gpres_opts -D${def})
+  endforeach()
+
   add_custom_command(OUTPUT ${res_h}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${dir}
-    COMMAND ${GEOS_GPRES} -o ${res_h} ${gp_file} ${gocs}
+    COMMAND ${GEOS_GPRES} -o ${res_h} ${gpres_opts} ${gp_file} ${gocs}
     DEPENDS ${gp_file} ${gocs} ${GEOS_GPRES} geos_host_tools
     COMMENT "gpres ${geode}"
     VERBATIM)

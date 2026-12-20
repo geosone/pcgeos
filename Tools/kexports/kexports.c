@@ -102,6 +102,8 @@ static const char *const ghalExports[] = {
     "ghal_dos_callback_alloc", "ghal_dos_callback_free",
     /* the power drivers of dos32 (Driver/Power): HLT in real mode */
     "ghal_dos_call",
+    /* the CD audio driver's mock drive reads its disk file (host path) */
+    "ghal_fs_open", "ghal_fs_read", "ghal_fs_close",
     NULL
 };
 /* gcc and clang require these of a freestanding environment */

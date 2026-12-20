@@ -88,7 +88,11 @@ function(geos_geode name)
       get_filename_component(g ${g} ABSOLUTE)
       list(APPEND gocs ${g})
     endforeach()
-    geos_goc(wrappers ${gp} ${gocs} INCLUDES ${ARG_INCLUDES}
+    set(goc_follow)
+    if(ARG_FOLLOW_IFDEF)
+      set(goc_follow FOLLOW_IFDEF)
+    endif()
+    geos_goc(wrappers ${gp} ${gocs} ${goc_follow} INCLUDES ${ARG_INCLUDES}
              DEFINES ${ARG_GOC_DEFINES}
              DEPENDS ${ARG_GOC_DEPENDS})
     set(dir ${CMAKE_CURRENT_BINARY_DIR}/goc/${geode})

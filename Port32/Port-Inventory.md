@@ -98,7 +98,7 @@ are obsolete for Port32 by design (marked *obsolete*).
 | borlandc, watcomc | Library/Math/Compiler/* | 3972 | compiler runtime helpers; maybe obsolete |
 | int8087, intx87 | Library/CoProcessor/* | 416 | *obsolete* (math is GEOS-80 software float) |
 | swap | Library/Swap | 2064 | *obsolete* (no swapping, GHAL-Concept §5) |
-| cdaudio, cdados | Library/Breadbox/CD* | 708 / 960 C | dos32 (NOT built yet; CDPlayer needs only Library/CDRom) |
+| cdaudio, cdados | Library/Breadbox/CD* | 708 / 960 C | ported (ABI.md 13eh): CDADOS driver in C with a file-backed mock drive and MSCDEX on dos32/djgpp; `library.cdaudio` |
 | zlib, minizip | Library/Breadbox/* | 0 / 9299 C | |
 | svglib, pnglib, webplib, thumbdb, fjpeg | Library/* | 402 / 24051 C | built; webplib (webpfilter.c twin) and Graphvwr tested (ABI.md 13ec) |
 | bmptools, rsftool, icmtool | Library/RabeSoft, IcmTool | 0 / 19611 C | |
@@ -152,7 +152,7 @@ are obsolete for Port32 by design (marked *obsolete*).
 | instc, instf | Appl/Install/* | 0 / 16282 C | |
 | isdesk | Appl/FileMgrs2/ISDesk | (CommonDesktop) | isui |
 | Breadbox internet: bbxbrow, newsread, bbxchat, ftpc, webbox, bbxmail | Appl/Breadbox/*, Appl/dil | ≈ 2000 / 122000 C | the networking libraries above |
-| Breadbox other: bnkr30, bbxcd, hmbase, geozip, hinv10, graphvwr, bbgrmt, row4, vacman, munch, snake, battle, column, frcell, ffind, dirlist, macror | Appl/Breadbox/* | ≈ 500 / 125000 C | game, sound, cards, extui, minizip, svglib … |
+| Breadbox other: bnkr30, bbxcd (ported, 13eh), hmbase, geozip, hinv10, graphvwr, bbgrmt, row4, vacman, munch, snake, battle, column, frcell, ffind, dirlist, macror | Appl/Breadbox/* | ≈ 500 / 125000 C | game, sound, cards, extui, minizip, svglib … |
 | EduApps: fontmgck, laserl, oliner, xwm | Appl/EduApps/* | 31 / 24418 C | gsol, basicdb, treplib, compress |
 
 ## Partial ports ("Port32: no …" markers)
@@ -600,4 +600,7 @@ on Unix; "@start x, data" makes a plain LMem resource even if the .gp says
   not found in the tree or git history (only Include/options.def/.uih);
   skipped.
 - PPP password dialog, IDialup, UserConfirmFieldChange, MessageComposerClass and ArabicSearchReplaceControl tests, snake, DirList (dirls11), FFind: done (ABI.md 13dy). PAD/ECI (Penelope only, libraries not in tree) and NViewLib (foam, viewer, rtflib missing) not portable.
-- Breadbox apps built with smoke tests (ABI.md 13dy addendum): snake, DirList (dirls11), FFind, GeoZip, HomeBase (hmbase), Home Inventory (hinv10), Startbar (sbarp). GeoCon3 passes everywhere (the arm failure was a test-side race, fixed in apptest.goc). Also built with smoke tests (13dy addendum 2): flllib, sitelist, ftpc, BbxChat, Webbox. idialc ported with `app.idialctest`; NewsRead, mailhub (`app.mhtest`) and BbxBrow/WebMagick have smoke tests (13dz). Blocked: GPCBnkr/Bnkr30 (bnkrdraw), radio (radiolib), MacroR (asm only), VConvert (meta), bbxcd (cdaudio). ftpc has a server-driven test (`app.ftpc.server`) and the Word Matcher is ported with `app.wordmat` (13eb). Open: functional tests for NewsRead (NNTP) and BbxBrow frames. Graphvwr and webplib ported with `app.graphvwr.pictures` and `library.webplib` (13ec). PPP manual login with GeoComm as the login server: `app.term.login` (13ed); PAD/ECI (Penelope only) stay open.
+- NViewLib analysed 2026-12-20 (not portable, nothing built). `nview.goh` is in the tree (the old note "missing" was wrong), but the library imports `foam`, `viewer` and `rtflib` (nviewlib.gp) and its sources include `<foam.goh>`, `<rtflib.h>`, `<Foam/faxOpts.h>` (via `viewer.goh`). Only the headers `CInclude/foam.goh`, `foamdb.h`, `viewer.goh` and `Include/foam.def, viewer.def` exist. The library sources (`Library/Foam`, `Library/Viewer`, Breadbox `rtflib`) and the headers `rtflib.h` and `Foam/faxOpts.h` are in no branch or commit of origin, dbp or geosone (git log --all finds nothing). They are Geoworks Zoomer/Responder and Nokia 9000 libraries (platform n9000c), never released as source. Dependencies cannot be ported without sources; no stand-ins. `Appl/Breadbox/NView` and `Appl/Breadbox/palmview` depend on the same chain. Retry if the sources appear.
+- Breadbox apps built with smoke tests (ABI.md 13dy addendum): snake, DirList (dirls11), FFind, GeoZip, HomeBase (hmbase), Home Inventory (hinv10), Startbar (sbarp). GeoCon3 passes everywhere (the arm failure was a test-side race, fixed in apptest.goc). Also built with smoke tests (13dy addendum 2): flllib, sitelist, ftpc, BbxChat, Webbox. idialc ported with `app.idialctest`; NewsRead, mailhub (`app.mhtest`) and BbxBrow/WebMagick have smoke tests (13dz). Blocked: GPCBnkr/Bnkr30 (bnkrdraw), radio (radiolib), MacroR (asm only), VConvert (meta), bbxcd (cdaudio). ftpc has a server-driven test (`app.ftpc.server`) and the Word Matcher is ported with `app.wordmat` (13eb). NewsRead has an NNTP test (`app.newsread.nntp`, 13eg). Graphvwr and webplib ported with `app.graphvwr.pictures` and `library.webplib` (13ec). PPP manual login with GeoComm as the login server: `app.term.login` (13ed); PAD/ECI (Penelope only) stay open.
+
+Breadbox CD Player (bbxcd) with the CD audio library and the CDADOS driver ported on a file-backed mock drive: `library.cdaudio`, `app.bbxcd` (13eh). The CDPlayer (Appl/Calendar) is still compared with nothing: no 16-bit original of it runs in the ensemble build.

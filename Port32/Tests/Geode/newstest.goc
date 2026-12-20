@@ -1,0 +1,540 @@
+/*
+ * newstest.goc -- the driver of the app.newsread.nntp test
+ * (Port32/Tests/Appl/test_newsread.c): a process of its own with a small
+ * NNTP server (a thread of it, port 1119 of the loopback; the News Reader
+ * connects once per action and closes the connection afterwards, so the
+ * server takes one connection after the other) and the steps of a user of
+ * the News Reader (Appl/Breadbox/NewsRead, the application of "[ui]
+ * execOnStartup", its server and address settings from geos.ini): the
+ * group list fetched (LIST), groups subscribed, the headers of a group
+ * fetched (XOVER, and HEAD for the group of a server without XOVER), an
+ * article read (BODY), an article posted (POST).  The reader's objects are
+ * found by their resource and chunk (the constants of its goc output,
+ * newsread_res.h and newsread_objs.h of its build directory).  The checks
+ * made here count in nwtState, the test prints them.
+ */
+@include <stdapp.goh>
+@include <socket.goh>
+@include "newsread.goh"
+#include "newsread_res.h"
+#include "newsread_objs.h"
+#include <thread.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#define NNTP_PORT	1119
+
+#define POST_MAX	700
+
+typedef struct {
+    GeodeHandle	NTS_process;
+    word	NTS_attached;
+    word	NTS_checks, NTS_fails, NTS_failLine;
+    word	NTS_failLines[32];
+    word	NTS_vals[16];		/* of the last step, to print */
+    char	NTS_text[600];		/* of the last step, to print */
+    char	NTS_arg[80];		/* the argument of a step (set by the test) */
+    /* the server: what it saw */
+    word	NTS_connections;
+    word	NTS_serverDone;
+    char	NTS_verbs[500];		/* the verbs in order, with arguments */
+    word	NTS_nList, NTS_nGroup, NTS_nXover, NTS_nHead, NTS_nBody;
+    word	NTS_nPost, NTS_nQuit;
+    char	NTS_post[POST_MAX];	/* what the client posted */
+    word	NTS_postSize;
+    /* what the server is to do */
+    word	NTS_mode;
+} NWTState;
+
+NWTState nwtState;
+
+#define CHECK(c) \
+    do { nwtState.NTS_checks++; if (!(c)) { \
+	if (nwtState.NTS_fails < 32) \
+	    nwtState.NTS_failLines[nwtState.NTS_fails] = __LINE__; \
+	nwtState.NTS_fails++; \
+	if (!nwtState.NTS_failLine) nwtState.NTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(nwtState.NTS_vals[i] = (word) (v))
+
+@class NWTProcessClass, GenProcessClass;
+    @message void MSG_NWT_STEP(word step);
+@endc
+@classdecl NWTProcessClass, neverSaved;
+
+/* the reader's geode */
+static GeodeHandle nws;
+
+/* an object of the reader's by its name in its source */
+#define NWS(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(nws, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method NWTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    nwtState.NTS_process = GeodeGetProcessHandle();
+    nwtState.NTS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * The NNTP server
+ * ------------------------------------------------------------------- */
+
+static volatile word stopServer;
+
+static void SendStr(Socket s, const char *str)
+{
+    SocketSend(s, (void *) str, (word) strlen(str), 0, NULL);
+}
+
+/* a line of the connection (without the end of line); -1: closed */
+static int GetLine(Socket sock, char *line, int size)
+{
+    static char buf[600];
+    static int have;
+    int i;
+
+    for (;;) {
+	for (i = 0; i < have; i++)
+	    if (buf[i] == '\n') {
+		int n = i;
+
+		if (n && buf[n - 1] == '\r')
+		    n--;
+		if (n >= size)
+		    n = size - 1;
+		memcpy(line, buf, n);
+		line[n] = 0;
+		memmove(buf, buf + i + 1, have - i - 1);
+		have -= i + 1;
+		return n;
+	    }
+	i = SocketRecv(sock, buf + have, sizeof(buf) - have, 600, 0, NULL);
+	if (i <= 0) {
+	    have = 0;
+	    return -1;
+	}
+	have += i;
+    }
+}
+
+static void Note(const char *text)
+{
+    if ((int) (strlen(nwtState.NTS_verbs) + strlen(text)) + 2 <
+	(int) sizeof(nwtState.NTS_verbs)) {
+	strcat(nwtState.NTS_verbs, text);
+	strcat(nwtState.NTS_verbs, "|");
+    }
+}
+
+/* the articles: group, number, subject, from, body */
+typedef struct {
+    const char *group;
+    word num;
+    const char *subject, *from, *body;
+} Article;
+
+static const Article articles[] = {
+    { "test.alpha", 1, "First article", "Alice <alice@example.org>",
+      "Hello from article one.\r\nSecond line of one.\r\n" },
+    { "test.alpha", 2, "Second article", "Bob <bob@example.org>",
+      "Body of article two.\r\n" },
+    { "test.alpha", 3, "Third article", "Carol <carol@example.org>",
+      "Body of article three.\r\n" },
+    { "test.beta", 1, "Beta one", "Dave <dave@example.org>",
+      "Beta body one.\r\n" },
+    { "test.beta", 2, "Beta two", "Erin <erin@example.org>",
+      "Beta body two.\r\n" },
+};
+#define N_ARTICLES (sizeof(articles) / sizeof(articles[0]))
+
+static const Article *FindArticle(const char *group, word num)
+{
+    word i;
+
+    for (i = 0; i < N_ARTICLES; i++)
+	if (!strcmp(articles[i].group, group) && articles[i].num == num)
+	    return &articles[i];
+    return NULL;
+}
+
+static word CountIn(const char *group)
+{
+    word i, n = 0;
+
+    for (i = 0; i < N_ARTICLES; i++)
+	if (!strcmp(articles[i].group, group))
+	    n++;
+    return n;
+}
+
+static void ServeConnection(Socket c)
+{
+    char line[300], out[400], group[40];
+    char *sp, *cmd;
+    int n;
+
+    group[0] = 0;
+    nwtState.NTS_connections++;
+    SendStr(c, "200 test NNTP server ready (posting allowed)\r\n");
+    while ((n = GetLine(c, line, sizeof(line))) >= 0) {
+	cmd = line;
+	sp = strchr(line, ' ');
+	if (sp)
+	    *sp++ = 0;
+	else
+	    sp = line + n;
+	if (!strcmp(cmd, "LIST")) {
+	    nwtState.NTS_nList++;
+	    Note("LIST");
+	    SendStr(c, "215 list of newsgroups follows\r\n"
+		       "test.alpha 3 1 y\r\n"
+		       "test.beta 2 1 y\r\n"
+		       "test.gamma 0 1 y\r\n"
+		       "test.delta 0 1 n\r\n"
+		       ".\r\n");
+	} else if (!strcmp(cmd, "GROUP")) {
+	    word cnt = CountIn(sp);
+
+	    nwtState.NTS_nGroup++;
+	    sprintf(out, "GROUP %s", sp);
+	    Note(out);
+	    if (cnt || !strcmp(sp, "test.gamma")) {
+		strncpy(group, sp, sizeof(group) - 1);
+		sprintf(out, "211 %u 1 %u %s\r\n", cnt, cnt, sp);
+	    } else
+		sprintf(out, "411 no such newsgroup\r\n");
+	    SendStr(c, out);
+	} else if (!strcmp(cmd, "XOVER")) {
+	    word a, b, k;
+	    char *dash = strchr(sp, '-');
+
+	    nwtState.NTS_nXover++;
+	    sprintf(out, "XOVER %s", sp);
+	    Note(out);
+	    if (!strcmp(group, "test.beta")) {
+		/* a server without the extension */
+		SendStr(c, "500 command not recognized\r\n");
+		continue;
+	    }
+	    a = (word) atoi(sp);
+	    b = dash ? (word) atoi(dash + 1) : a;
+	    SendStr(c, "224 overview information follows\r\n");
+	    for (k = a; k <= b; k++) {
+		const Article *ar = FindArticle(group, k);
+
+		if (!ar)
+		    continue;
+		sprintf(out, "%u\t%s\t%s\tMon, 0%u Jan 2024 10:00:00 +0000\t"
+			     "<%s.%u@example.org>\t\t100\t3\r\n", k,
+			ar->subject, ar->from, k, group, k);
+		SendStr(c, out);
+	    }
+	    SendStr(c, ".\r\n");
+	} else if (!strcmp(cmd, "HEAD")) {
+	    word k = (word) atoi(sp);
+	    const Article *ar = FindArticle(group, k);
+
+	    nwtState.NTS_nHead++;
+	    sprintf(out, "HEAD %s", sp);
+	    Note(out);
+	    if (!ar) {
+		SendStr(c, "423 no such article number in this group\r\n");
+		continue;
+	    }
+	    sprintf(out, "221 %u <%s.%u@example.org> head follows\r\n", k,
+		    group, k);
+	    SendStr(c, out);
+	    sprintf(out, "Subject: %s\r\nFrom: %s\r\n"
+			 "Date: Mon, 0%u Jan 2024 10:00:00 +0000\r\n"
+			 "Message-ID: <%s.%u@example.org>\r\n"
+			 "Newsgroups: %s\r\n.\r\n", ar->subject, ar->from, k,
+		    group, k, group);
+	    SendStr(c, out);
+	} else if (!strcmp(cmd, "BODY") || !strcmp(cmd, "ARTICLE")) {
+	    word k = (word) atoi(sp);
+	    const Article *ar = FindArticle(group, k);
+
+	    nwtState.NTS_nBody++;
+	    sprintf(out, "%s %s", cmd, sp);
+	    Note(out);
+	    if (!ar) {
+		SendStr(c, "423 no such article number in this group\r\n");
+		continue;
+	    }
+	    sprintf(out, "222 %u <%s.%u@example.org> body follows\r\n", k,
+		    group, k);
+	    SendStr(c, out);
+	    SendStr(c, ar->body);
+	    SendStr(c, ".\r\n");
+	} else if (!strcmp(cmd, "POST")) {
+	    int len = 0;
+
+	    nwtState.NTS_nPost++;
+	    Note("POST");
+	    SendStr(c, "340 send article to be posted\r\n");
+	    nwtState.NTS_post[0] = 0;
+	    while ((n = GetLine(c, line, sizeof(line))) >= 0) {
+		if (!strcmp(line, "."))
+		    break;
+		if (len + n + 2 < POST_MAX) {
+		    memcpy(nwtState.NTS_post + len, line, n);
+		    len += n;
+		    nwtState.NTS_post[len++] = '\n';
+		    nwtState.NTS_post[len] = 0;
+		}
+	    }
+	    nwtState.NTS_postSize = (word) len;
+	    SendStr(c, "240 article posted ok\r\n");
+	} else if (!strcmp(cmd, "QUIT")) {
+	    nwtState.NTS_nQuit++;
+	    Note("QUIT");
+	    SendStr(c, "205 goodbye\r\n");
+	    break;
+	} else {
+	    Note(cmd);
+	    SendStr(c, "500 command not recognized\r\n");
+	}
+    }
+    SocketClose(c);
+}
+
+static word ServerThread(word arg)
+{
+    Socket l, c;
+    SocketPort port;
+
+    (void) arg;
+    port.SP_port = NNTP_PORT;
+    port.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+    l = SocketCreate(SDT_STREAM);
+    SocketBind(l, port, 0);
+    SocketListen(l, 4);
+    for (;;) {
+	c = SocketAccept(l, 100);
+	if (c) {
+	    ServeConnection(c);
+	    continue;
+	}
+	if (stopServer)
+	    break;
+    }
+    SocketClose(l);
+    nwtState.NTS_serverDone = 1;
+    return 0;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the notification dialogs among the children of the reader's application
+ * object (what UserStandardDialog builds), answered with OK; the text of
+ * the first one in NTS_text */
+/* the text of the first text or glyph below o (the message of a box) */
+static void DialogText(optr o, word depth)
+{
+    word n, k;
+
+    if (nwtState.NTS_text[0] || depth > 4)
+	return;
+    n = @call o::MSG_GEN_COUNT_CHILDREN();
+    for (k = 0; k < n && !nwtState.NTS_text[0]; k++) {
+	optr g = @call o::MSG_GEN_FIND_CHILD_AT_POSITION(k);
+
+	if (!OptrToHandle(g))
+	    continue;
+	if (ObjIsObjectInClass(g, &GenTextClass)) {
+	    (void) @call g::MSG_VIS_TEXT_GET_ALL_PTR(nwtState.NTS_text);
+	} else if (ObjIsObjectInClass(g, &GenGlyphClass)) {
+	    ChunkHandle mk = @call g::MSG_GEN_GET_VIS_MONIKER();
+
+	    if (mk) {
+		byte *m;
+
+		MemLock(OptrToHandle(g));
+		m = (byte *) LMemDeref(ConstructOptr(OptrToHandle(g), mk));
+		/* (the icon is a gstring, a list is not read) */
+		if (!(m[0] & (VMT_GSTRING | VMT_MONIKER_LIST)))
+		    strncpy(nwtState.NTS_text, (char *) m + VMWT_text,
+			    sizeof(nwtState.NTS_text) - 1);
+		MemUnlock(OptrToHandle(g));
+	    }
+	} else if (ObjIsObjectInClass(g, &GenInteractionClass))
+	    DialogText(g, depth + 1);
+    }
+}
+
+static word Dialogs(GenInteractionType type, word command)
+{
+    optr app = NWS(NewsApp);
+    word n, i, found = 0;
+    optr child;
+
+    n = @call app::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++) {
+	child = @call app::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	if (OptrToHandle(child) &&
+	    ObjIsObjectInClass(child, &GenInteractionClass) &&
+	    Realized(child) &&
+	    @call child::MSG_GEN_INTERACTION_GET_TYPE() == type) {
+	    if (!found) {
+		nwtState.NTS_text[0] = 0;
+		DialogText(child, 0);
+	    }
+	    found++;
+	    @send child::MSG_GEN_GUP_INTERACTION_COMMAND(command);
+	}
+    }
+    return found;
+}
+
+@method NWTProcessClass, MSG_NWT_STEP
+{
+    memset(nwtState.NTS_vals, 0, sizeof(nwtState.NTS_vals));
+    if (!nws)
+	nws = GeodeFind("newsread", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* the server up */
+	{
+	    static Boolean started;
+
+	    if (!started) {
+		started = TRUE;
+		CHECK(ThreadCreate(PRIORITY_STANDARD, 0, ServerThread, 8192,
+				   GeodeGetProcessHandle()) != 0);
+	    }
+	}
+	VAL(0, nws != 0);
+	break;
+    case 2:
+	/* the window up */
+	VAL(0, nws != 0 && Realized(NWS(NewsApp)));
+	break;
+    case 3:
+	/* "Add a Newsgroup": its dialog */
+	@send NWS(AddNewsgroupDialog)::MSG_GEN_INTERACTION_INITIATE();
+	break;
+    case 4:
+	VAL(0, Realized(NWS(ANDUpdateButton)) && Realized(NWS(ANDAddButton)));
+	break;
+    case 5:
+	/* "Update List": the list of the server's groups */
+	@send NWS(ANDUpdateButton)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 6:
+	VAL(0, nwtState.NTS_nList);
+	VAL(1, @call NWS(ANDList)::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS());
+	VAL(2, !Realized(NWS(DownloadGroupsDialog)));
+	break;
+    case 7:
+	/* a group typed, "Add" */
+	@call NWS(ANDNewsgroupText)::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+	    nwtState.NTS_arg, 0);
+	@send NWS(ANDAddButton)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 8:
+	/* the groups subscribed, the article rows shown, what the server
+	 * was asked for the headers */
+	VAL(0, @call NWS(NewsgroupList)::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS());
+	VAL(1, @call NWS(NewsArticleList2)::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS());
+	VAL(2, nwtState.NTS_nXover);
+	VAL(3, nwtState.NTS_nHead);
+	break;
+    case 9:
+	/* the dialog closed */
+	@send NWS(AddNewsgroupDialog)::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	break;
+    case 10:
+	VAL(0, !Realized(NWS(ANDAddButton)));
+	break;
+    case 11:
+	/* the first article chosen, "Read" */
+	@call NWS(NewsArticleList2)::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+	/* (as a click: the list tells the reader, which enables "Read") */
+	@call NWS(NewsArticleList2)::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	@send NWS(NewsArticleList2)::MSG_GEN_APPLY();
+	break;
+    case 111:
+	VAL(0, @call NWS(ReadAction)::MSG_GEN_GET_ENABLED());
+	break;
+    case 112:
+	@send NWS(ReadAction)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 12:
+	/* the body fetched and shown */
+	VAL(0, nwtState.NTS_nBody);
+	nwtState.NTS_text[0] = 0;
+	(void) @call NWS(ArticleText)::MSG_VIS_TEXT_GET_ALL_PTR(nwtState.NTS_text);
+	VAL(1, strstr(nwtState.NTS_text, "Hello from article one.") != NULL);
+	break;
+    case 13:
+	/* the box the reader put up, answered */
+	VAL(0, Dialogs(GIT_NOTIFICATION, IC_OK));
+	break;
+    case 113:
+	/* the question "connect now to download the message?": yes */
+	VAL(0, Dialogs(GIT_AFFIRMATION, IC_YES));
+	break;
+    case 14:
+	/* "Create New": the window to write a message */
+	@send NWS(PostAction)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 15:
+	/* the window up, its groups line filled in from the group chosen */
+	VAL(0, Realized(NWS(PostSendButton)));
+	nwtState.NTS_text[0] = 0;
+	(void) @call NWS(PostGroupsText)::MSG_VIS_TEXT_GET_ALL_PTR(nwtState.NTS_text);
+	break;
+    case 16:
+	/* subject and text typed (a line with a dot at its start: the reader's
+	 * dot doubling never fires, as in the 16-bit code), "Send" */
+	@call NWS(PostSubjectText)::MSG_VIS_TEXT_REPLACE_ALL_PTR("A test post", 0);
+	@call NWS(NewsPostText)::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+	    "First line of the post.\r.dotted second line\rLast line.", 0);
+	@send NWS(PostSendButton)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 17:
+	VAL(0, nwtState.NTS_nPost);
+	VAL(1, nwtState.NTS_postSize);
+	/* the box saying the post went through, if it is up (answered) */
+	VAL(2, Realized(NWS(PostNotifyDialog)));
+	if (Realized(NWS(PostNotifyDialog)))
+	    @send NWS(PostNotifyDialog)::MSG_GEN_GUP_INTERACTION_COMMAND(IC_OK);
+	break;
+    case 20:
+	/* quit */
+	if (nws)
+	    @send NWS(NewsApp)::MSG_META_QUIT();
+	break;
+    case 21:
+	stopServer = 1;
+	VAL(0, nwtState.NTS_serverDone);
+	break;
+    }
+}
+
+/* a step on the process thread, from the test (MF_CALL) */
+void NWTStep(word step)
+{
+    @call ConstructOptr(nwtState.NTS_process, 0)::MSG_NWT_STEP(step);
+}

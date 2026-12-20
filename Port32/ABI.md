@@ -15495,9 +15495,9 @@ configuration.  `ECLMemExists` (exported, no body before) is in
 (NewsRead's `BUCKETHA.c`).  `UserGetSystemShutdownStatus` (ui, asm only
 before) is in `userUtils.goc` and exported by `ui32.gp`.
 
-**NewsRead.**  `app.newsread` (smoke).  No protocol test: NewsRead talks
-NNTP from its own threads on UI actions (account dialog, group list); a
-test would have to drive that UI, the in-test NNTP server is not written.
+**NewsRead.**  `app.newsread` (smoke); the NNTP test is `app.newsread.nntp`
+(13eg).  NewsRead talks NNTP from its own threads on UI actions (account
+dialog, group list).
 
 **mailhub (`Library/Mail/MailHub`, `mailhub.geo`).** The C of the hub (QP,
 Base64, UU, header parsing, address parsing, accounts, socket connect);
@@ -15823,3 +15823,115 @@ other kernel-sent blocks (`sysNotification.c`).
   host has no link connection, so the refresh is not carried out, in the
   original as in the port; the test asserts exactly that (page stays,
   `/page2.html` not requested), for a page and for a frame.
+
+## 13eh. CD audio: the CDADOS driver with a mock drive, CDAudio, bbxcd
+
+`Library/Breadbox/CDADOS` (the `cdados.drvr` of the 16-bit build, asm in
+`CDAMain.asm`, `CDAStrat.asm`) is ported to C, one C file per asm file
+(`CDAMain.c`, `CDAStrat.c`), with the request layout of the two sides in
+`cdados.h`.  The strategy keeps the functions of the original (8 number of
+drives, 10 MSCDEX version, 12 drive letters, 14 driver info, 16 call
+driver: CL = drive letter, request in `DR_farPtr`, data of IOCTL requests
+in `DR_dsSi`).  The request header is the packed `CDARequest`.
+
+Two backends:
+* **MSCDEX** (dos32/djgpp): the request is copied into a conventional
+  memory block (4096 bytes, data at offset 64) and passed with
+  `ghal_dos_int(0x2f, AX=0x1510)`; the address field of the header gets
+  the real-mode far pointer of the data.  Tested with `fakemscdex`.
+* **Mock drive** (`cdaMock.c`, every host): selected by the environment
+  variable `GEOS_CDAUDIO_MOCK=<host path of a text file>` (preferred over
+  MSCDEX).  Never touches a real CD drive or block device.  The file:
+  `drive <letter>`, `speed <n>` (the disk runs n times faster while
+  playing), `upc <14 digits>`, `audio <seconds>` / `data <seconds>` (one
+  line per track, up to 99).  Track 1 starts at absolute sector 0 = Red
+  Book 0:02:00.  The play position follows `ghal_time_monotonic_ns`; a stop
+  of a playing disk pauses it, of a paused disk stops it; the busy bit
+  (0x200) is set in the status while playing.  Eject empties the drive
+  (door open); closing the tray reads the file again (a new disk by
+  rewriting the file).  IOCTL input 0,1,4,6,7,8,9,10,11,12,14,15 and output
+  0,1,2,3,5 are answered.  Nothing is audible.
+* Geodes may import only kernel exports: the driver uses `memcpy` and its
+  own number/keyword helpers (no `strcpy`/`strncmp`/`atoi`), and
+  `ghal_fs_open/read/close` were added to `ghalExports`
+  (`Tools/kexports/kexports.c`) to read the disk file.
+
+`Library/Breadbox/CDAudio` (`cdaudio.lib`): `cdaudio_asm.c` is the
+four wrappers of `cdaudio_asm.asm` calling the strategy with `DriverCall`;
+`cdaudio32.gp` lists the 24 exports in `cdaudio.gp` order.  Fixes in
+`cdaudio.goc`: `long` -> `sdword`, packed structs, `sbyte` return values
+(arm `char` is unsigned, results are compared with -1), `GeodeLoadDGroup`,
+`PUSHDS`/`POPDS` empty, the data pointer of IOCTL requests passed
+separately (`Call_CD_Driver_Data`).  16-bit goc output is unchanged
+(`GEOS_PORT32` guards).
+
+`Appl/Breadbox/bbxcd` (the CD Player): the global hotkeys (F4..F8 with
+shift) of the original keyboard monitor asm are a `ImAddMonitor` monitor
+(`ML_DRIVER + 1`) under `GEOS_PORT32`; `FOLLOW_IFDEF` for goc; `long` ->
+`sdword`; `DatabaseEntry` packed (the `bbcdplay.dat` stays DOS16
+compatible); `pascal` -> `_pascal`; a string literal written by `sprintf`
+(`char *string = "25"` in `RedrawCalendar`, segfault) is a buffer.
+
+Tests: `library.cdaudio` (no drive = demo mode; mock disk: version, drives,
+status, length, track types and starts, UPC, play range with track change,
+play to the end, pause/resume/stop, volume, lock, eject, new disk through
+rewriting the file and closing the tray; on djgpp MSCDEX through
+`fakemscdex`) and `app.bbxcd` (`bcdtest` driver presses the triggers; the
+test reads the drive through its own driver requests: play, forward,
+rewind, stop, play again, eject, new disk, end of the disk).  The test
+presses Play again until the drive plays: right after Stop the player
+swaps the Play trigger's moniker (not usable, then usable again via the
+application queue) and a press in between is lost, as it is for a user.
+The CDPlayer of the Calendar (`Appl/Calendar/CDPlayer`) cannot be compared
+with the 16-bit original: there is none in the ensemble build (no
+`cdrom.ldf`).
+
+## 13eg. NewsRead over NNTP (`app.newsread.nntp`); gpres follows `@ifdef`; text huge array getters
+
+**Test.**  `Port32/Tests/Appl/test_newsread.c` with the driver geode
+`Port32/Tests/Geode/newstest.goc` (built when `geode_newsread` exists).  The
+driver runs a small NNTP server on `127.0.0.1:1119` (one connection after
+another, the way the reader connects per action and does not send QUIT) and
+presses the reader's UI (objects found with `GeodeGetGeodeResourceHandle` and
+the `__goc_xrs_`/`__goc_xch_` names of `newsread_res.h`).  `[newsreader]` of
+geos.ini holds the server (`127.0.0.1:1119`), real name, address and
+organization.  The test checks: "Update List" (LIST, four groups in the
+dialog), subscribing three groups by name (`test.gamma` empty: the box "No
+news in this group."; `test.beta` on a server whose XOVER answers 500: the
+reader falls back to HEAD per article; `test.alpha` with XOVER 1-3 and three
+threads in the tree), the exact verb sequence the server saw, Read (the
+question "connect now to download the message?" answered Yes, then BODY and
+the text shown in the message window) and "Create New" + Send (the server
+receives From/Newsgroups/Subject/Message-ID/Organization, blank line, body;
+240 and the reader's box).  Runs on amd64, i686, arm64, armhf and djgpp.
+Not covered: AUTHINFO (480), the 16-bit-only debug window.
+
+**Port bugs found.**
+- `ExtUI/TREE/tree.goc`: `itemIndex + 1` with `itemIndex == 0xFFFF` is 65536
+  in 32 bit and went to `HugeArrayLock`/`HugeArrayDelete`/`ADD_LINES` as an
+  element number (crash in `MSG_EXTUI_TREE_NODE_ATTACHED`); the sums are
+  `word` again as in the 16-bit code.
+- `ExtUI/Table/Table.goc`: after `MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_MONIKER`
+  (which may move the object's block) `DRAW_FIELD_TEXT`/`..._BITMAP_TEXT` used
+  the stale `pself` (garbage handle in `MemFree`); `pself` is dereferenced
+  again.
+- `Tools/gpres/gpres.c`, `cmake/GeosGoc.cmake`, `cmake/GeosGeode.cmake`:
+  `gpgeode --follow-ifdef` (module table `GM_resources`) skipped `@start`
+  resources inside a dropped `@ifdef`, `gpres` (the `GOCR_RES_*` numbers of
+  `<geode>_res.h`) did not, so after the first dropped resource every number
+  pointed at another resource (`GeodeGetGeodeResourceHandle`,
+  `__goc_resource_handles[n]`; NewsRead's article tree bitmap optr landed in a
+  one-chunk block).  `gpres` takes `--follow-ifdef` and `-D<name>` (always
+  `GEOS_PORT32`); `geos_goc` has `FOLLOW_IFDEF`, `geos_geode` passes its own.
+  The numbering of BbxBrow and bbxcd changes (now consistent).
+- `Library/Text/Text`: `MSG_VIS_TEXT_GET_ALL_HUGE_ARRAY` and
+  `MSG_VIS_TEXT_GET_SELECTION_HUGE_ARRAY` were not ported (the dispatcher
+  returned 0: NewsRead's post crashed in `HugeArrayGetCount(.., 0)`); added to
+  `textMethodGet.goc` and declared in `tVariable.goc` (a method that is not
+  `@extern`-declared there is compiled but never dispatched).
+
+**As in the 16-bit code (not port differences).**  `PostMessage` sends the
+closing NUL of the text with the last huge array block (`HAL_COUNT` of the
+block, the `count--` only ends the loop), and the dot doubling of
+`PrepareText` never fires (`lastCR` is cleared at the top of the loop).  The
+test records both.

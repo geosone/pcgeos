@@ -72,6 +72,7 @@ add_subdirectory(BBGrmt)
 add_subdirectory(frotz)
 
 add_subdirectory(snake)
+add_subdirectory(bbxcd)
 add_subdirectory(DirList)
 add_subdirectory(FFind)
 add_subdirectory(GEOZIP)

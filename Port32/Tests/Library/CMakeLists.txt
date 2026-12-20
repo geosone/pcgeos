@@ -286,6 +286,16 @@ geos_test_program(test_cdrom EMBED cdrom
   SOURCES ${GEOS_TESTS_SRC}/Common/fakemscdex.c)
 geos_add_test(library.cdrom test_cdrom)
 
+# the CD audio library (Library/Breadbox/CDAudio) and its driver (CDADOS) on a
+# file-backed mock drive (GEOS_CDAUDIO_MOCK, cdados.h); on dos32 also through
+# MSCDEX against the stand-in (../Common/fakemscdex.c)
+if(TARGET geode_cdaudio AND TARGET geode_cdados)
+  geos_test_program(test_cdaudio EMBED cdados cdaudio ansic math ui
+    INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Breadbox/bbxcd/Lib
+    SOURCES ${GEOS_TESTS_SRC}/Common/fakemscdex.c)
+  geos_add_test(library.cdaudio test_cdaudio)
+endif()
+
 # the game library (Library/Game): GameContent status and ticks, HighScore
 # files, the random numbers
 geos_test_program(test_game

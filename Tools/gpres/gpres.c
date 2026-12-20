@@ -1,7 +1,7 @@
 /***********************************************************************
  * gpres.c -- resource numbers of a geode for C code made by goc -cg.
  *
- * Usage:  gpres [-o OUT.h] GEODE.gp [FILE.goc...]
+ * Usage:  gpres [-o OUT.h] [--follow-ifdef] [-Dname...] GEODE.gp [FILE.goc...]
  *
  * goc -cg refers to the resources of a geode as GOCR_RES_<NAME> (the
  * name in upper case).  This program numbers them like glue does: first
@@ -11,7 +11,9 @@
  * the local files a .goc file includes, @include "...", where it
  * includes them).  Numbers start at 2 (0 is the core block, 1 the fixed
  * data, as in the 16-bit geode format).  The header goes to OUT.h or to
- * standard output.  See Port32/ABI.md.
+ * standard output.  --follow-ifdef and -D: as gpgeode (a resource of an
+ * @ifdef part that is not compiled is none; the numbers must be the ones
+ * gpgeode puts in the module's table).  See Port32/ABI.md.
  ***********************************************************************/
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,7 +25,8 @@
 static void
 Usage(void)
 {
-    fprintf(stderr, "Usage: gpres [-o OUT.h] GEODE.gp [FILE.goc...]\n");
+    fprintf(stderr, "Usage: gpres [-o OUT.h] [--follow-ifdef] [-Dname...] "
+		"GEODE.gp [FILE.goc...]\n");
     exit(1);
 }
 
@@ -47,9 +50,22 @@ main(int argc, char **argv)
     int		first = 1, i, j;
     size_t	n;
 
-    if (argc >= 3 && strcmp(argv[1], "-o") == 0) {
-	out = argv[2];
-	first = 3;
+    GpGocDefine("GEOS_PORT32");
+    while (first < argc && argv[first][0] == '-') {
+	const char *opt = argv[first];
+
+	if (strcmp(opt, "-o") == 0 && first + 1 < argc) {
+	    out = argv[first + 1];
+	    first += 2;
+	} else if (strcmp(opt, "--follow-ifdef") == 0) {
+	    GpGocFollowIfdef();
+	    first++;
+	} else if (strncmp(opt, "-D", 2) == 0 && opt[2] != '\0') {
+	    GpGocDefine(opt + 2);
+	    first++;
+	} else {
+	    Usage();
+	}
     }
     if (first >= argc) {
 	Usage();

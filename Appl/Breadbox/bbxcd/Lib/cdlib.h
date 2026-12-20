@@ -43,7 +43,7 @@
 #define RedbookMin(x)  ((x>>16)&0xff)
 #define RedbookSec(x)  ((x>>8)&0xff)
 #define RedbookFrm(x)  (x&0xff)
-#define RedbookPos(m,s,f) ((((long)m)<<16)|(((long)s)<<8)|((long)f))
+#define RedbookPos(m,s,f) ((((sdword)m)<<16)|(((sdword)s)<<8)|((sdword)f))
 
 /* ***********************************************************************
    *                                                                     *
@@ -69,7 +69,7 @@ extern byte _pascal MSCDEX_Get_Drive_Letter (byte drive);
    *                                                                     *
    *********************************************************************** */
 
-extern char _pascal CD_Drive_Set (byte drive);
+extern sbyte _pascal CD_Drive_Set (byte drive);
 /* sets the current CD drive number */
 
 extern void _pascal CD_Drive_Reset (void);
@@ -78,7 +78,7 @@ extern void _pascal CD_Drive_Reset (void);
 extern word _pascal CD_Drive_Get_Status (void);
 /* returns status byte containing above informations */
 
-extern char _pascal CD_Drive_Get_Change (void);
+extern sbyte _pascal CD_Drive_Get_Change (void);
 /* returns 1:changed since last call, 0:not changed
    this function uses the CD-length and trackinfo rather than
    the drivers media change function to check changes even if the
@@ -97,10 +97,10 @@ extern void _pascal CD_Drive_Lock (byte mode);
 extern void _pascal CD_Drive_Door (byte mode);
 /* 0:open door; 1:close door */
 
-extern char _pascal CD_Drive_Dos_Open (void);
+extern sbyte _pascal CD_Drive_Dos_Open (void);
 /* tells the driver that another application is using it */
 
-extern char _pascal CD_Drive_Dos_Close (void);
+extern sbyte _pascal CD_Drive_Dos_Close (void);
 /* tell the driver that the application is no longer using it */
 
 /* ***********************************************************************
@@ -112,7 +112,7 @@ extern char _pascal CD_Drive_Dos_Close (void);
 extern byte _pascal CD_Get_UPC ( byte value, byte ignore );
 /* returns one of the 14 digits of a CDs UPC code */
 
-extern long _pascal CD_Get_Length (void);
+extern sdword _pascal CD_Get_Length (void);
 /* returns the CDs whole play time or 0 if not valid */
 
 extern byte _pascal CD_Get_Tracks (void) ;
@@ -121,27 +121,27 @@ extern byte _pascal CD_Get_Tracks (void) ;
 extern byte _pascal CD_Get_Track_Type (byte track) ;
 /* returns type of track (0:none, 1:audio, 2:data) */
 
-extern long _pascal CD_Get_Track_Start (byte track) ;
+extern sdword _pascal CD_Get_Track_Start (byte track) ;
 /* returns start position of a track; end is the start of the next track */
 
-extern long _pascal CD_Get_Play_Position (byte mode) ;
+extern sdword _pascal CD_Get_Play_Position (byte mode) ;
 /* returns
    mode = 0: track (highest nibble), index (lowest nibble) and track time
    mode = 1: disc time
 */
 
-extern char _pascal CD_Get_Play_Status(void) ;
+extern sbyte _pascal CD_Get_Play_Status(void) ;
 /* returns play status (0=play,1=pause,-1=stop)*/
 
-extern char _pascal CD_Play_Position (long start, long stop) ;
+extern sbyte _pascal CD_Play_Position (sdword start, sdword stop) ;
 /* plays a CD from start to stop; returns 0 on success or *error*
    a stop value less than start plays until end
 */
 
-extern char _pascal CD_Play_Stop (byte pause) ;
+extern sbyte _pascal CD_Play_Stop (byte pause) ;
 /* pause=1:pause; pause=0:stop */
 
-extern char _pascal CD_Play_Resume (void);
+extern sbyte _pascal CD_Play_Resume (void);
 /* resume play after pause */
 
 

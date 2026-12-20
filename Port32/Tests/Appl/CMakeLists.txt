@@ -396,6 +396,18 @@ if(TARGET geode_solitaire AND TARGET geode_cards AND TARGET embed_deck)
                           soltest compress berkeley)
   geos_add_test(app.solitaire test_solitaire DISPLAY)
 endif()
+# the Breadbox CD Player (Appl/Breadbox/bbxcd) on the CD audio library and its
+# driver, on the file-backed mock drive (Library/Breadbox/CDADOS/cdados.h)
+if(TARGET geode_bbxcd AND TARGET geode_cdaudio AND TARGET geode_cdados AND
+   TARGET geode_bcdtest)
+  geos_test_program(test_bbxcd
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic compress sound stream cdados
+                          cdaudio bbxcd bcdtest berkeley
+                    INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Breadbox/bbxcd/Lib
+                             ${PROJECT_SOURCE_DIR}/Library/Breadbox/CDADOS)
+  geos_add_test(app.bbxcd test_bbxcd DISPLAY)
+endif()
 if(TARGET geode_cdplay AND TARGET geode_cdrom AND TARGET geode_cdptest)
   geos_test_program(test_cdplayer
                     EMBED ui motif hostvid vidmem styles text ruler color
@@ -696,4 +708,30 @@ if(_ftc_ok)
     target_link_libraries(test_ftpc PRIVATE embed_${_e})
   endforeach()
   geos_add_test(app.ftpc.server test_ftpc DISPLAY)
+endif()
+# the News Reader (Appl/Breadbox/NewsRead) started as the UI starts an
+# application, the TCP/IP domain over the test link driver; the driver
+# newstest has a small NNTP server it talks to over the loopback: group list,
+# subscribing, headers (XOVER and HEAD), reading, posting (Port32/ABI.md 13eg)
+set(_nws_geodes ui motif hostvid vidmem styles text ruler color spool math
+    ansic compress newstest newsread socket netutils tcpip lnkdrv resolver
+    accpnt config extui inetmsg parentc idialc spell berkeley)
+set(_nws_ok TRUE)
+foreach(_e ${_nws_geodes})
+  if(NOT _e STREQUAL "berkeley" AND NOT TARGET geode_${_e})
+    set(_nws_ok FALSE)
+  endif()
+endforeach()
+if(_nws_ok)
+  foreach(_e ${_nws_geodes})
+    geos_test_embed(${_e})
+  endforeach()
+  add_executable(test_newsread test_newsread.c)
+  set_target_properties(test_newsread PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${GEOS_TESTS_DIR})
+  target_link_libraries(test_newsread PRIVATE geos_kernel)
+  foreach(_e ${_nws_geodes})
+    target_link_libraries(test_newsread PRIVATE embed_${_e})
+  endforeach()
+  geos_add_test(app.newsread.nntp test_newsread DISPLAY)
 endif()

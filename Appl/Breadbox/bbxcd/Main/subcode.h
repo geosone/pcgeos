@@ -27,7 +27,7 @@ void _pascal SetABPositions( void ) ;
 // displays start and endposition in AB setup box
 void _pascal ResetABPosition( void ) ;
 // resets AB start and end to disc start and end
-void pascal DialogWindow (char * text);
+void _pascal DialogWindow (char * text);
 // displays a notofication window
 void _pascal ErrorSound(byte message);
 // give an error beep

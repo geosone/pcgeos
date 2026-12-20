@@ -95,7 +95,7 @@ typedef char flag;
 
 #define	MaxTracks 25	// maximum number of supported tracks (always 25)
 
-typedef struct{ char    cd_UPC[15];                // UPC-Code der CD
+typedef struct GEOS_PACKED{ char    cd_UPC[15];                // UPC-Code der CD
                 char    cd_NAME[32];               // Name der CD
                 byte    tracksToPlay[MaxTracks+1]; //TTP-Liste
                 byte    validTracks[MaxTracks+1];  //VT-Liste
@@ -109,10 +109,10 @@ typedef struct{ char    cd_UPC[15];                // UPC-Code der CD
                 word	dispTrack;                 // track ddisplay mode
                 word	dispTTime;                 // track time display mode
                 word	dispDTime;                 // disc time display mode
-                long    abStart;                   // AB value A (Track)
-                long    abTStart;                  // AB value A (Disc)
-                long    abEnd;                     // AB value B (Track)
-                long    abTEnd;                    // AB value B (Disc)
+                sdword    abStart;                   // AB value A (Track)
+                sdword    abTStart;                  // AB value A (Disc)
+                sdword    abEnd;                     // AB value B (Track)
+                sdword    abTEnd;                    // AB value B (Disc)
               } DatabaseEntry;
 
 
@@ -152,7 +152,7 @@ extern flag		isPlaying;
 			// Flag: 0= CD is not running, 1=CD is running
 extern byte		currentTrack;
 			// aktual playing track
-extern long		currentDiscTime;
+extern sdword		currentDiscTime;
 			// actual disc time, updated every second or
                         // 1/8 sec in the last 2 seconds of a track
 #define                 displayMode dbEntry.displayMode

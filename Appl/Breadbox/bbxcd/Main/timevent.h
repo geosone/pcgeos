@@ -10,7 +10,7 @@
 #define __MAIN_TIMEVENT_H
 
 
-long RedbookCal (long rbTime, byte addition);
+sdword RedbookCal (sdword rbTime, byte addition);
 // correct Redbook time after calculation)
 void _pascal BC_Timer_Event(unsigned char cdTurnPhase ) ;
 // all funtions and subfunctions for the timer event

@@ -143,6 +143,20 @@ if(TARGET geode_ftpc AND TARGET geode_sitelist)
                       ${CMAKE_BINARY_DIR}/Library/Breadbox/sitelist/goc/sitelist)
   add_dependencies(geode_ftpctest geode_ftpc geode_sitelist)
 endif()
+# the driver of app.newsread.nntp (with the NNTP server it talks to)
+if(TARGET geode_newsread)
+  geos_geode(newstest GP newstest.gp GOC newstest.goc
+             GOC_DEFINES PRODUCT_GPC GPC_ONLY
+             DEFINITIONS PRODUCT_GPC GPC_ONLY
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Breadbox/NewsRead
+                      ${PROJECT_SOURCE_DIR}/Appl/Breadbox/NewsRead/Main
+                      ${PROJECT_SOURCE_DIR}/Appl/Breadbox/NewsRead/UI
+                      ${PROJECT_SOURCE_DIR}/Appl/Breadbox/NewsRead/Process
+                      ${PROJECT_SOURCE_DIR}/Appl/Breadbox/NewsRead/Sockets
+                      ${PROJECT_SOURCE_DIR}/Appl/Breadbox/NewsRead/UIClass
+                      ${CMAKE_BINARY_DIR}/Appl/Breadbox/NewsRead/goc/newsread)
+  add_dependencies(geode_newstest geode_newsread)
+endif()
 # the driver of app.scrapbook, as gwtest GeoWrite's
 if(TARGET geode_scrapbk)
   geos_geode(sbtest GP sbtest.gp GOC sbtest.goc
@@ -416,6 +430,12 @@ if(TARGET geode_cdplay)
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Calendar/CDPlayer
                       ${CMAKE_BINARY_DIR}/Appl/Calendar/CDPlayer/goc/cdplayer32)
   add_dependencies(geode_cdptest geode_cdplay)
+endif()
+# the driver of app.bbxcd (the Breadbox CD Player on the mock drive)
+if(TARGET geode_bbxcd)
+  geos_geode(bcdtest GP bcdtest.gp GOC bcdtest.goc
+             INCLUDES ${CMAKE_BINARY_DIR}/Appl/Breadbox/bbxcd/goc/bbxcd)
+  add_dependencies(geode_bcdtest geode_bbxcd)
 endif()
 # the driver of app.hearts, the same way
 if(TARGET geode_hearts)
