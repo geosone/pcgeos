@@ -380,7 +380,7 @@ int main(int argc, char **argv)
     for (i = 0; i < 200; i++) {
 	TimerSleep(5);
 	step(1);
-	if (V(0) && V(3))
+	if (V(0) && V(1) && V(2) && V(3))
 	    break;
     }
     printf("up: application object %u, attached %u, children %u, "
