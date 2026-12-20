@@ -701,7 +701,7 @@ static word Create(FSDDisk *disk, const char *path, FileCreateFlags flags,
 	 * commit: before it, the file looks empty and its header is not
 	 * found by its GEOS name (HostFSLookup) */
 	if (s == GHAL_OK)
-	    s = ghal_fs_sync(f);
+	    s = ghal_fs_publish(f);
 	if (s != GHAL_OK) {
 	    ghal_fs_close(f);
 	    ghal_fs_delete(t->host);
@@ -1132,7 +1132,7 @@ static word Store(EATarget *t)
 	if (s == GHAL_OK)
 	    s = ghal_fs_write(f, t->hdr, GFH_SIZE, &done);
 	if (s == GHAL_OK)
-	    s = ghal_fs_sync(f);	/* for lookups (FileCreate) */
+	    s = ghal_fs_publish(f);	/* for lookups (FileCreate) */
 	ghal_fs_seek(f, (int64_t) pos, GHAL_FS_SEEK_SET, NULL);
 	return ErrorOf(s, NULL);
     }

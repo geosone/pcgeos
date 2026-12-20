@@ -329,6 +329,10 @@ ghal_status ghal_fs_seek(ghal_file *f, int64_t offset, int whence,
                          uint64_t *pos);
 ghal_status ghal_fs_truncate(ghal_file *f, uint64_t size);
 ghal_status ghal_fs_sync(ghal_file *f);
+/* What was written is seen by every other open of the file (a lookup by the
+ * GEOS name reads the header): DOS does that only on a commit, a POSIX host
+ * always (nothing to wait for, the disk is not involved) */
+ghal_status ghal_fs_publish(ghal_file *f);
 ghal_status ghal_fs_fstat(ghal_file *f, ghal_fs_info *info);
 /* the modification time of an open file; it stays when the file is
  * closed unless it is written again (DOS: function 5701h) */

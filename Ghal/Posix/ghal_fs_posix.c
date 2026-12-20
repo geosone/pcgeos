@@ -243,6 +243,12 @@ ghal_status ghal_fs_sync(ghal_file *f)
     return fsync(f->fd) == 0 ? GHAL_OK : Err(errno);
 }
 
+ghal_status ghal_fs_publish(ghal_file *f)
+{
+    (void) f;
+    return GHAL_OK;
+}
+
 ghal_status ghal_fs_fstat(ghal_file *f, ghal_fs_info *info)
 {
     struct stat st;
