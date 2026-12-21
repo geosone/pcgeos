@@ -437,6 +437,12 @@ if(TARGET geode_bbxcd)
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/Breadbox/bbxcd/goc/bbxcd)
   add_dependencies(geode_bcdtest geode_bbxcd)
 endif()
+# the driver of app.macror (the Breadbox Macro Recorder)
+if(TARGET geode_macror)
+  geos_geode(mcrtest GP mcrtest.gp GOC mcrtest.goc
+             INCLUDES ${CMAKE_BINARY_DIR}/Appl/Breadbox/MacroR/goc/macror32)
+  add_dependencies(geode_mcrtest geode_macror)
+endif()
 # the driver of app.hearts, the same way
 if(TARGET geode_hearts)
   geos_geode(heartest GP heartest.gp GOC heartest.goc

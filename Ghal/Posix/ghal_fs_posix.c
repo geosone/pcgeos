@@ -240,7 +240,19 @@ ghal_status ghal_fs_truncate(ghal_file *f, uint64_t size)
 
 ghal_status ghal_fs_sync(ghal_file *f)
 {
-    return fsync(f->fd) == 0 ? GHAL_OK : Err(errno);
+    /* Every GEOS thread stands still while this one waits for the disk
+     * (one baton), so a stalled host disk looks like a hang of the
+     * whole system; say so when it takes long. */
+    struct timespec a, b;
+    int r;
+
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    r = fsync(f->fd);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    if (b.tv_sec - a.tv_sec >= 2)
+        ghal_log(GHAL_LOG_WARN, "ghal_fs_sync: fsync took %ld s (host disk stalled)",
+                 (long)(b.tv_sec - a.tv_sec));
+    return r == 0 ? GHAL_OK : Err(errno);
 }
 
 ghal_status ghal_fs_publish(ghal_file *f)

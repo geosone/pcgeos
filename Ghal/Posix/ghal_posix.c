@@ -251,6 +251,25 @@ ghal_status ghal_time_get_local(ghal_datetime *dt)
 static pthread_mutex_t crit_lock, host_lock;
 static pthread_cond_t idle_cv;          /* signalled after each ghal_irq run */
 static pthread_once_t locks_once = PTHREAD_ONCE_INIT;
+
+/* Who holds ghal_crit since when, and a counter of baton passes: the
+ * hang watchdog (GEOS_HANG_DUMP, below) reports them. */
+static pthread_t crit_owner;
+static volatile int crit_owned;
+static volatile long long crit_since;       /* ms, CLOCK_MONOTONIC */
+static volatile unsigned long progress;     /* ghal_ctx_switch/exit count */
+
+static long long hang_now(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (long long)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+static void hang_register(const char *role, ghal_ctx *c);
+static void hang_unregister(void);
+
 static _Thread_local unsigned crit_depth;   /* nesting of the caller */
 static _Thread_local int irq_active;        /* caller runs a handler */
 
@@ -287,7 +306,11 @@ static void unlock(pthread_mutex_t *m)
 void ghal_crit_enter(void)
 {
     lock(&crit_lock);
-    crit_depth++;
+    if (crit_depth++ == 0) {
+        crit_owner = pthread_self();
+        crit_owned = 1;
+        crit_since = hang_now();
+    }
 }
 
 void ghal_crit_leave(void)
@@ -296,7 +319,8 @@ void ghal_crit_leave(void)
         ghal_log(GHAL_LOG_ERROR, "ghal: leave without enter");
         abort();
     }
-    crit_depth--;
+    if (--crit_depth == 0)
+        crit_owned = 0;
     unlock(&crit_lock);
 }
 
@@ -354,8 +378,12 @@ void ghal_idle(void)
         t.tv_sec++;
     }
     crit_depth = 0;
+    crit_owned = 0;
     pthread_cond_timedwait(&idle_cv, &crit_lock, &t);
     crit_depth = 1;
+    crit_owner = pthread_self();
+    crit_owned = 1;
+    crit_since = hang_now();
     crit_restore(d - 1);
 }
 
@@ -408,6 +436,7 @@ ghal_ctx *ghal_ctx_self(void)
             abort();
         ctx_cur->run = 1;
         ctx_cur->started = 1;
+        hang_register("program", ctx_cur);
     }
     return ctx_cur;
 }
@@ -421,14 +450,17 @@ static void *ctx_main(void *p)
 
     ctx_cur = c;
     crash_thread_init();
+    hang_register("ctx", c);
     pthread_mutex_lock(&ctx_lock);
     while (!c->run)
         pthread_cond_wait(&c->cv, &ctx_lock);
     cancel = c->cancel;
     c->started = !cancel;
     pthread_mutex_unlock(&ctx_lock);
-    if (cancel || setjmp(c->done))
+    if (cancel || setjmp(c->done)) {
+        hang_unregister();
         return NULL;
+    }
     c->fn(c->arg);
     ghal_log(GHAL_LOG_ERROR, "ghal_ctx: entry function returned");
     abort();
@@ -472,6 +504,7 @@ void ghal_ctx_switch(ghal_ctx *to)
 
     if (!to || to == self || to->ended)
         return;
+    progress++;
     d = crit_release();
     pthread_mutex_lock(&ctx_lock);
     self->run = 0;
@@ -487,6 +520,7 @@ void ghal_ctx_exit(ghal_ctx *to)
 {
     ghal_ctx *self = ghal_ctx_self();
 
+    progress++;
     crit_release();
     pthread_mutex_lock(&ctx_lock);
     self->run = 0;
@@ -574,6 +608,7 @@ static void *tick_main(void *arg)
 {
     struct timespec next;
     (void)arg;
+    hang_register("tick", NULL);
     clock_gettime(CLOCK_MONOTONIC, &next);
     for (;;) {
         struct ghal_irq_source *s;
@@ -591,6 +626,7 @@ static void *tick_main(void *arg)
         ghal_crit_enter();
         if (tick_stop) {
             ghal_crit_leave();
+            hang_unregister();
             return NULL;
         }
         irq_active = 1;
@@ -887,6 +923,178 @@ static void crash_thread_init(void)
     ss.ss_flags = 0;
     if (ss.ss_sp)
         (void)sigaltstack(&ss, NULL);
+}
+
+/* ------------------------------------------------------------------ */
+/* Hang report (GEOS_HANG_DUMP=<seconds>)                             */
+/*                                                                    */
+/* A watchdog thread watches the baton passes (ghal_ctx_switch/exit). */
+/* When there is none for <seconds> it reports once per period: who   */
+/* holds ghal_crit and since when, the state of every context, and    */
+/* for every host thread the pc and the frame record chain (SIGUSR2,  */
+/* so no ptrace and no debugger is needed; under qemu-user as well).  */
+/* It only reports; it never stops the process.                       */
+/* ------------------------------------------------------------------ */
+
+#define HANG_MAX 512
+
+static struct hang_thread {
+    pthread_t   th;
+    const char *role;
+    ghal_ctx   *c;
+    int         used;
+} hang_tab[HANG_MAX];
+static pthread_mutex_t hang_lock = PTHREAD_MUTEX_INITIALIZER;
+static int hang_secs;
+
+static void hang_register(const char *role, ghal_ctx *c)
+{
+    int i;
+
+    if (!hang_secs)
+        return;
+    pthread_mutex_lock(&hang_lock);
+    for (i = 0; i < HANG_MAX; i++)
+        if (!hang_tab[i].used) {
+            hang_tab[i].th = pthread_self();
+            hang_tab[i].role = role;
+            hang_tab[i].c = c;
+            hang_tab[i].used = 1;
+            break;
+        }
+    pthread_mutex_unlock(&hang_lock);
+}
+
+static void hang_unregister(void)
+{
+    int i;
+    pthread_t me = pthread_self();
+
+    if (!hang_secs)
+        return;
+    pthread_mutex_lock(&hang_lock);
+    for (i = 0; i < HANG_MAX; i++)
+        if (hang_tab[i].used && pthread_equal(hang_tab[i].th, me))
+            hang_tab[i].used = 0;
+    pthread_mutex_unlock(&hang_lock);
+}
+
+static void hang_signal(int sig, siginfo_t *si, void *uc_void)
+{
+    ucontext_t *uc = uc_void;
+    void **fp = NULL;
+    void *sp = NULL;
+    int k, i;
+    const char *role = "?";
+    ghal_ctx *c = NULL;
+    pthread_t me = pthread_self();
+
+    (void)sig;
+    (void)si;
+    for (i = 0; i < HANG_MAX; i++)
+        if (hang_tab[i].used && pthread_equal(hang_tab[i].th, me)) {
+            role = hang_tab[i].role;
+            c = hang_tab[i].c;
+        }
+#if defined(__linux__) && defined(__aarch64__)
+    fp = (void **)uc->uc_mcontext.regs[29];
+    sp = (void *)uc->uc_mcontext.sp;
+#elif defined(__linux__) && defined(__x86_64__)
+    fp = (void **)uc->uc_mcontext.gregs[REG_RBP];
+    sp = (void *)uc->uc_mcontext.gregs[REG_RSP];
+#elif defined(__linux__) && defined(__i386__)
+    fp = (void **)uc->uc_mcontext.gregs[REG_EBP];
+    sp = (void *)uc->uc_mcontext.gregs[REG_ESP];
+#elif defined(__linux__) && defined(__arm__)
+    fp = (void **)uc->uc_mcontext.arm_fp;
+    sp = (void *)uc->uc_mcontext.arm_sp;
+#endif
+    fprintf(stderr, "geos[hang]: thread %s%s pc %p sp %p%s\n", role,
+            c && c->run ? " (has the baton)" : "", fault_pc(uc), sp,
+            crit_owned && pthread_equal(crit_owner, me) ? " HOLDS ghal_crit" : "");
+    for (k = 0; fp && k < 24; k++) {
+        void **next = (void **)fp[0];
+
+        fprintf(stderr, "geos[hang]:   frame %p\n", fp[1]);
+        if (next <= fp || (char *)next - (char *)fp > 1 << 20)
+            break;
+        fp = next;
+    }
+    fflush(stderr);
+}
+
+static void hang_report(unsigned long stalled)
+{
+    int i;
+    char line[512];
+    FILE *m;
+
+    fprintf(stderr, "geos[hang]: no baton pass for %lu s; ghal_crit %s", stalled,
+            crit_owned ? "held" : "free");
+    if (crit_owned)
+        fprintf(stderr, " for %lld ms", hang_now() - crit_since);
+    fputc('\n', stderr);
+    ghal_module_debug_print();
+    m = fopen("/proc/self/maps", "r");
+    while (m && fgets(line, sizeof line, m))
+        if (strstr(line, "r-xp") && strchr(line, '/'))
+            fputs(line, stderr);
+    if (m)
+        fclose(m);
+    pthread_mutex_lock(&hang_lock);
+    for (i = 0; i < HANG_MAX; i++) {
+        struct hang_thread *t = &hang_tab[i];
+
+        if (!t->used)
+            continue;
+        if (t->c)
+            fprintf(stderr, "geos[hang]: ctx %p run %d started %d ended %d cancel %d\n",
+                    (void *)t->c, t->c->run, t->c->started, t->c->ended,
+                    t->c->cancel);
+        pthread_kill(t->th, SIGUSR2);
+        usleep(100000);
+    }
+    pthread_mutex_unlock(&hang_lock);
+}
+
+static void *hang_main(void *arg)
+{
+    unsigned long last = progress, quiet = 0;
+
+    (void)arg;
+    for (;;) {
+        sleep(1);
+        if (progress != last) {
+            last = progress;
+            quiet = 0;
+            continue;
+        }
+        if (++quiet % (unsigned long)hang_secs == 0)
+            hang_report(quiet);
+    }
+    return NULL;
+}
+
+__attribute__((constructor)) static void hang_report_init(void)
+{
+    const char *e = getenv("GEOS_HANG_DUMP");
+    struct sigaction sa;
+    pthread_t th;
+    pthread_attr_t a;
+
+    if (!e || atoi(e) <= 0)
+        return;
+    hang_secs = atoi(e);
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = hang_signal;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGUSR2, &sa, NULL);
+    pthread_attr_init(&a);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &a, hang_main, NULL) != 0)
+        hang_secs = 0;
+    pthread_attr_destroy(&a);
 }
 
 __attribute__((constructor)) static void crash_report_init(void)

@@ -95,7 +95,7 @@ function(geos_add_test test program)
              WORKING_DIRECTORY ${GEOS_TESTS_DIR})
   endif()
   # never sound from the speakers: ghal_audio plays nowhere
-  set_tests_properties(${test} PROPERTIES ENVIRONMENT GEOS_AUDIO=null)
+  set_tests_properties(${test} PROPERTIES ENVIRONMENT "GEOS_AUDIO=null;GEOS_HANG_DUMP=60")
 endfunction()
 
 if(GEOS_BUILD_GEODES)

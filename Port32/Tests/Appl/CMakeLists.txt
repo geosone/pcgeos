@@ -408,6 +408,14 @@ if(TARGET geode_bbxcd AND TARGET geode_cdaudio AND TARGET geode_cdados AND
                              ${PROJECT_SOURCE_DIR}/Library/Breadbox/CDADOS)
   geos_add_test(app.bbxcd test_bbxcd DISPLAY)
 endif()
+# the Breadbox Macro Recorder (Appl/Breadbox/MacroR): its hotkeys, a macro
+# recorded off the input manager and played back, aborted, overflowing
+if(TARGET geode_macror AND TARGET geode_mcrtest)
+  geos_test_program(test_macror
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic compress macror mcrtest berkeley)
+  geos_add_test(app.macror test_macror DISPLAY)
+endif()
 if(TARGET geode_cdplay AND TARGET geode_cdrom AND TARGET geode_cdptest)
   geos_test_program(test_cdplayer
                     EMBED ui motif hostvid vidmem styles text ruler color

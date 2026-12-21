@@ -1,0 +1,215 @@
+/*
+ * mcrtest.goc -- the driver of the app.macror test
+ * (Port32/Tests/Appl/test_macror.c): a process of its own that does to the
+ * Macro Recorder what the user does: keys, pointer moves and buttons given
+ * to the input manager as the drivers give them (the hotkeys Shift-F9 and
+ * F9 among them).  A monitor in front of the output of the input manager
+ * keeps what reaches the applications, to compare a playback with what
+ * was typed.  The test reads mcrState (exported) and the macro buffer of
+ * the recorder.
+ *
+ *   1  up: V0 the application object, V1 the primary realized
+ *   2  a new macro document
+ *   3  a key (MCS_arg[0] CX, [1] shift state, [2] 1: press only,
+ *      2: release only)
+ *   4  the pointer to (MCS_arg[0], MCS_arg[1])
+ *   5  a button (MCS_arg[0] 1: down, 0: up)
+ *   6  forget the output seen so far
+ *   20 quit
+ */
+@include <stdapp.goh>
+#include <Internal/im.h>
+#include <input.h>
+#include "macror32_res.h"
+#include "macror32_objs.h"
+#include <string.h>
+
+#define MCS_SEEN 512
+
+typedef struct {
+    word	MCSE_message, MCSE_cx, MCSE_dx, MCSE_bp;
+} MCRSeen;
+
+typedef struct {
+    GeodeHandle	MCS_process;
+    word	MCS_attached;
+    word	MCS_arg[4];
+    word	MCS_vals[16];
+    word	MCS_nSeen;
+    MCRSeen	MCS_seen[MCS_SEEN];
+} MCRState;
+
+MCRState mcrState;
+
+#define VAL(i, v)	(mcrState.MCS_vals[i] = (word) (v))
+
+@class MCRProcessClass, GenProcessClass;
+    @message void MSG_MCRT_STEP(word step);
+@endc
+@classdecl MCRProcessClass, neverSaved;
+
+@method MCRProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    mcrState.MCS_process = GeodeGetProcessHandle();
+    mcrState.MCS_attached++;
+}
+
+static GeodeHandle mr;
+
+/* an object of the recorder's by its name in its .goc files */
+#define MRO(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(mr, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the dialogs among the children of an application object, answered: a
+ * notification with OK, a question (the "save changes?" of a document
+ * that is closed with a macro in it) with No */
+static word Dialogs(optr app)
+{
+    word n, i, found = 0;
+    optr child;
+    GenInteractionType t;
+
+    if (!app)
+	return 0;
+    n = @call app::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++) {
+	child = @call app::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	if (!OptrToHandle(child) ||
+	    !ObjIsObjectInClass(child, &GenInteractionClass) ||
+	    !Realized(child))
+	    continue;
+	t = @call child::MSG_GEN_INTERACTION_GET_TYPE();
+	if (t == GIT_NOTIFICATION) {
+	    found++;
+	    @send child::MSG_GEN_GUP_INTERACTION_COMMAND(IC_OK);
+	} else if (t == GIT_MULTIPLE_RESPONSE || t == GIT_AFFIRMATION) {
+	    found++;
+	    @send child::MSG_GEN_GUP_INTERACTION_COMMAND(IC_NO);
+	}
+    }
+    return found;
+}
+
+/* the monitor on the way out: what comes to the applications */
+static Monitor outMonitor;
+static Boolean outOn;
+
+static byte OutRoutine(Monitor *mon, ImEvent *ev)
+{
+    (void) mon;
+    if (!ev->IE_message)
+	return 0;
+    if (mcrState.MCS_nSeen < MCS_SEEN) {
+	MCRSeen *s = &mcrState.MCS_seen[mcrState.MCS_nSeen];
+
+	s->MCSE_message = (word) ev->IE_message;
+	s->MCSE_cx = ev->IE_cx;
+	s->MCSE_dx = ev->IE_dx;
+	s->MCSE_bp = ev->IE_bp;
+	mcrState.MCS_nSeen++;
+    }
+    return MF_DATA;
+}
+
+static void ToIM(Message m, word cx, word dx, word bp)
+{
+    IMParams p;
+
+    p.IMP_cx = cx;
+    p.IMP_dx = dx;
+    p.IMP_bp = bp;
+    p.IMP_si = 0;
+    CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(ImInfoInputProcess(), 0), m,
+		 &p, sizeof(p), NULL, 0);
+}
+
+@method MCRProcessClass, MSG_MCRT_STEP
+{
+    optr app;
+
+    memset(mcrState.MCS_vals, 0, sizeof(mcrState.MCS_vals));
+    if (!mr)
+	mr = GeodeFind("macror  ", GEODE_NAME_SIZE, 0, 0);
+    if (!mr)
+	return;
+    if (!outOn) {
+	(void) ImAddMonitor(&outMonitor, ML_OUTPUT - 1, OutRoutine);
+	outOn = TRUE;
+    }
+    app = GeodeGetAppObject(mr);
+    switch (step) {
+    case 1:
+	VAL(0, app != 0);
+	VAL(1, app && Realized(MRO(MonitorPrimary)));
+	break;
+    case 2:
+	@send MRO(MacroDocumentControl)::MSG_GEN_DOCUMENT_CONTROL_INITIATE_NEW_DOC();
+	break;
+    case 3:
+	if (mcrState.MCS_arg[2] != 2)
+	    ToIM(MSG_META_KBD_CHAR, mcrState.MCS_arg[0],
+		 (word) (CF_FIRST_PRESS | (mcrState.MCS_arg[1] << 8)), 0);
+	if (mcrState.MCS_arg[2] != 1)
+	    ToIM(MSG_META_KBD_CHAR, mcrState.MCS_arg[0],
+		 (word) (CF_RELEASE | (mcrState.MCS_arg[1] << 8)), 0);
+	break;
+    case 4:
+	ToIM(MSG_IM_PTR_CHANGE, mcrState.MCS_arg[0], mcrState.MCS_arg[1],
+	     PI_absX | PI_absY);
+	break;
+    case 5: {
+	dword now = TimerGetCount();
+
+	ToIM(MSG_IM_BUTTON_CHANGE, (word) now, (word) (now >> 16),
+	     (word) (mcrState.MCS_arg[0] ? BI_PRESS : 0));
+	break;
+    }
+    case 7:
+	{
+	    optr d = @call MRO(MacroDocumentGroup)::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+
+	    VAL(0, d != 0);
+	    VAL(1, d && Realized(d));
+	}
+	break;
+    case 6:
+	mcrState.MCS_nSeen = 0;
+	break;
+    case 9: {
+	GeodeHandle ui = GeodeFind("ui      ", GEODE_NAME_SIZE, 0, 0);
+
+	VAL(0, Dialogs(app) + (ui ? Dialogs(GeodeGetAppObject(ui)) : 0));
+	break;
+    }
+    case 20:
+	if (outOn) {
+	    ImRemoveMonitor(&outMonitor, MF_REMOVE_IMMEDIATE);
+	    outOn = FALSE;
+	}
+	if (app)
+	    @send app::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* the test's entry: run a step on the driver's thread */
+void MCRStep(word step)
+{
+    @call ConstructOptr(mcrState.MCS_process, 0)::MSG_MCRT_STEP(step);
+}

@@ -6,7 +6,7 @@ typedef struct {
 } MacroHotkeyList;
 
 typedef struct {
-  Message               MCE_message;
+  word                  MCE_message;
   word                  MCE_CX;
   word                  MCE_DX;
   word                  MCE_BP;

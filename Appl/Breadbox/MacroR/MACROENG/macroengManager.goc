@@ -1,0 +1,267 @@
+/*
+ * macroengManager.goc -- the Macro Recorder's engine in C, beside
+ * macroengManager.asm (which the 16-bit build keeps): two input monitors
+ * (the hotkeys and the recording; the pointer position), the playback
+ * thread and the Macro* calls of macroeng.h.  Port32/ABI.md 13ej.
+ *
+ * What the asm got in registers, the C API's monitor gets in an ImEvent:
+ * the message, and CX/DX/BP.  The recorded events are those of the
+ * 16-bit build (MacroCannedEvent: five words, the message number, CX,
+ * DX, BP, the ticks since the event before), so a macro file of the
+ * 16-bit program plays here and the other way round.
+ */
+@include <stdapp.goh>
+#include <Internal/im.h>
+#include <input.h>
+#include <thread.h>
+#include <timer.h>
+#include <string.h>
+#include "macroeng.h"
+
+/* the internal bits of MacroStatus (macroeng.def) */
+#define MS_abort	0x02	/* play: abort request */
+#define MS_waitrelease	0x01	/* rec: skipping over the initial releases */
+
+static Monitor myMonitorData;		/* the keys and buttons */
+static Monitor myMonitor2Data;		/* the pointer position */
+static Boolean monitorsOn;
+
+static GeodeHandle myGeodeHandle;
+static volatile byte recState;
+static volatile word playbackSpeed;	/* ticks between steps, 0x7FFF: as recorded */
+static word soundState;			/* key clicks while recording */
+
+static MacroHotkeyList *hotkeyList;
+static MacroEventBuffer *macroBuf;
+static word bufSize;
+
+static word lastPtrCX, lastPtrDX, lastPtrBP;
+static word prevTick;
+
+/* the events of the buffer as bytes, as the asm addressed them
+ * (MEB_size is the size in bytes, the first event follows it) */
+static MacroCannedEvent *EventAt(word offset)
+{
+    return (MacroCannedEvent *) ((byte *) macroBuf + offset);
+}
+
+/*
+ * MyMonitor (ML_DRIVER + 1): a hotkey sends its message and is eaten;
+ * while recording, keys and buttons go into the buffer (and on).
+ */
+static byte MyMonitor(Monitor *mon, ImEvent *ev)
+{
+    word shortcut, bx, ticks;
+    MacroCannedEvent *e;
+    MacroHotkeyList *h;
+    byte flags, shift;
+    Message m;
+
+    (void) mon;
+    if (!ev->IE_message)
+	return 0;			/* nothing more to do */
+    m = ev->IE_message;
+    if (m != IM_META_KBD_CHAR && m != MSG_IM_BUTTON_CHANGE)
+	return MF_DATA;
+    flags = (byte) ev->IE_dx;
+    shift = (byte) (ev->IE_dx >> 8);
+
+    if (m == MSG_IM_BUTTON_CHANGE) {
+	if (!(recState & MS_recording))
+	    return MF_DATA;
+	goto record_mouse;
+    }
+
+    /* hotkeys: not looking for releases */
+    if (!(flags & CF_RELEASE) && hotkeyList) {
+	/* the key as a KeyboardShortcut, to compare with the table */
+	shortcut = ev->IE_cx & 0x0fff;	/* the character, not the set's 4 bits */
+	if (shift & (SS_LSHIFT | SS_RSHIFT))
+	    shortcut |= KS_SHIFT;
+	if (shift & (SS_LALT | SS_RALT))
+	    shortcut |= KS_ALT;
+	if (shift & (SS_LCTRL | SS_RCTRL))
+	    shortcut |= KS_CTRL;
+	for (h = hotkeyList; h->MHL_keyboardShortcut; h++) {
+	    if (h->MHL_keyboardShortcut == shortcut) {
+		struct { word _p0; } p;
+
+		p._p0 = h->MHL_data;
+		CObjMessageP(0, h->MHL_destination, (Message) h->MHL_message,
+			     &p, sizeof(p), NULL, 0);
+		return 0;		/* kill message */
+	    }
+	}
+    }
+
+    if (!(recState & MS_recording))
+	return MF_DATA;
+
+    if (flags & CF_RELEASE) {
+	/* the releases right after the start of the recording (of the
+	 * hotkey) are skipped; later ones are recorded without a click */
+	if (recState & MS_waitrelease)
+	    return MF_DATA;
+	goto nosound;
+    }
+
+record_mouse:
+    if (soundState)
+	UserStandardSound(SST_KEY_CLICK);
+nosound:
+    /* room left for this event and a pointer event before it? */
+    bx = macroBuf->MEB_size;
+    if ((dword) bx + 2 * sizeof(MacroCannedEvent) > bufSize) {
+	recState |= MS_overflow;
+	return MF_DATA;
+    }
+    ticks = (word) TimerGetCount() - prevTick;	/* ticks since the last event */
+    prevTick = (word) TimerGetCount();
+
+    if (m == MSG_IM_BUTTON_CHANGE) {
+	/* the button goes with the pointer where it was */
+	e = EventAt(bx);
+	e->MCE_message = MSG_IM_PTR_CHANGE;
+	e->MCE_CX = lastPtrCX;
+	e->MCE_DX = lastPtrDX;
+	e->MCE_BP = lastPtrBP;
+	e->MCE_ticks = ticks;
+	ticks = 0;			/* no wait before the click */
+	bx += sizeof(MacroCannedEvent);
+    }
+    e = EventAt(bx);
+    e->MCE_message = (word) m;
+    e->MCE_CX = ev->IE_cx;
+    e->MCE_DX = ev->IE_dx;
+    e->MCE_BP = ev->IE_bp;
+    e->MCE_ticks = ticks;
+    bx += sizeof(MacroCannedEvent);
+    macroBuf->MEB_size = bx;
+    recState &= ~MS_waitrelease;
+    return MF_DATA;
+}
+
+/*
+ * MyMonitor2 (ML_COMBINE + 1): where the pointer is.
+ */
+static byte MyMonitor2(Monitor *mon, ImEvent *ev)
+{
+    (void) mon;
+    if (!ev->IE_message)
+	return 0;
+    if (ev->IE_message == IM_META_MOUSE_PTR) {
+	lastPtrCX = ev->IE_cx;
+	lastPtrDX = ev->IE_dx;
+	lastPtrBP = PI_absX | PI_absY;
+    }
+    return MF_DATA;
+}
+
+/*
+ * PlaybackThread: the events of the macro to the input manager, each
+ * after the ticks recorded (or the speed set), until the end or the abort.
+ */
+static word PlaybackThread(word value)
+{
+    word offset = sizeof(word);		/* the first event */
+    ThreadHandle im = ImInfoInputProcess();
+    MacroCannedEvent *e;
+    IMParams p;
+    word ticks;
+
+    (void) value;
+    recState |= MS_playing;
+    while (offset < macroBuf->MEB_size) {
+	e = EventAt(offset);
+	ticks = (playbackSpeed == 0x7FFF) ? e->MCE_ticks : playbackSpeed;
+	if (ticks)
+	    TimerSleep(ticks);
+	if (recState & MS_abort)
+	    break;			/* someone set the abort flag */
+	p.IMP_cx = e->MCE_CX;
+	p.IMP_dx = e->MCE_DX;
+	p.IMP_bp = e->MCE_BP;
+	p.IMP_si = 0;
+	CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(im, 0),
+		     (Message) e->MCE_message, &p, sizeof(p), NULL, 0);
+	offset += sizeof(MacroCannedEvent);
+    }
+    recState &= ~(MS_playing | MS_abort);
+    ThreadDestroy(0, NullOptr, 0);
+    return 0;
+}
+
+/* void _pascal MacroInit(void) */
+void _pascal MacroInit(void)
+{
+    myGeodeHandle = GeodeGetProcessHandle();
+    if (!monitorsOn) {
+	(void) ImAddMonitor(&myMonitorData, ML_DRIVER + 1, MyMonitor);
+	(void) ImAddMonitor(&myMonitor2Data, ML_COMBINE + 1, MyMonitor2);
+	monitorsOn = TRUE;
+    }
+    recState = 0;			/* not doing anything right now */
+    playbackSpeed = (word) -1;		/* default speed setting */
+}
+
+/* void _pascal MacroDeinit(void) */
+void _pascal MacroDeinit(void)
+{
+    if (monitorsOn) {
+	ImRemoveMonitor(&myMonitorData, MF_REMOVE_IMMEDIATE);
+	ImRemoveMonitor(&myMonitor2Data, MF_REMOVE_IMMEDIATE);
+	monitorsOn = FALSE;
+    }
+}
+
+/* Boolean _pascal MacroStartRecording(MacroEventBuffer *buf, word bufsize,
+ *                                     Boolean sound) */
+Boolean _pascal MacroStartRecording(MacroEventBuffer *buf, word bufsize,
+				    Boolean sound)
+{
+    macroBuf = buf;
+    soundState = (word) sound;		/* the click sound while recording */
+    bufSize = bufsize;
+    macroBuf->MEB_size = sizeof(word);	/* no events yet */
+    prevTick = 0;			/* doesn't matter anyway */
+    recState |= MS_recording | MS_waitrelease;
+    return FALSE;			/* everything ok */
+}
+
+/* Boolean _pascal MacroEndRecording(void) */
+Boolean _pascal MacroEndRecording(void)
+{
+    recState &= ~MS_recording;
+    if (macroBuf)
+	macroBuf->MEB_data[0].MCE_ticks = 0;	/* never wait at the beginning */
+    return FALSE;
+}
+
+/* Boolean _pascal MacroStartPlayback(MacroEventBuffer *buf, word speed) */
+Boolean _pascal MacroStartPlayback(MacroEventBuffer *buf, word speed)
+{
+    macroBuf = buf;
+    playbackSpeed = speed;
+    (void) ThreadCreate(PRIORITY_HIGH, 0, PlaybackThread, 4096,
+			myGeodeHandle);
+    return FALSE;
+}
+
+/* Boolean _pascal MacroAbortPlayback(void) */
+Boolean _pascal MacroAbortPlayback(void)
+{
+    recState |= MS_abort;
+    return FALSE;
+}
+
+/* MacroStatus _pascal MacroGetStatus(void) */
+MacroStatus _pascal MacroGetStatus(void)
+{
+    return recState;
+}
+
+/* void _pascal MacroSetHotkeys(MacroHotkeyList *hot) */
+void _pascal MacroSetHotkeys(MacroHotkeyList *hot)
+{
+    hotkeyList = hot;
+}
