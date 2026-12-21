@@ -761,3 +761,11 @@ if(TARGET geode_ssl AND TARGET geode_loopback)
                     socket loopback ssl)
   geos_add_test(library.ssl.tls test_ssltls)
 endif()
+
+# the V-Convert translation library (Library/Breadbox/Impex/VCImpex): the
+# format table and TR_IMPORT of a plotter file and a metafile
+if(TARGET geode_vcimpex)
+  geos_test_program(test_vcimpex EMBED ui ruler styles color text spline bitmap
+                    grobj math ansic meta impex vcimpex berkeley vidmem)
+  geos_add_test(library.vcimpex test_vcimpex)
+endif()

@@ -793,6 +793,8 @@ enum {
 /* geodesLoad.c: an exported entry of `owner', its libraries or the
  * kernel as KUR_ENTRY_* (FALSE if it is none), and back (NULL) */
 Boolean GeodeEntryToReloc(GeodeHandle owner, const void *addr, dword *code);
+GeodeHandle GeodeEntryLibrary(GeodeHandle owner, word index);
+int GeodeEntryLibraryIndex(GeodeHandle owner, GeodeHandle lib);
 const void *GeodeRelocToEntry(GeodeHandle owner, dword code);
 
 /* ---------------------------------------------------------------------

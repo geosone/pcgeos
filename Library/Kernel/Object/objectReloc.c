@@ -453,16 +453,7 @@ static const char kernelName[GEODE_NAME_SIZE] = { 'g', 'e', 'o', 's',
 /* the index of `gh' in the library table of `proc', or -1 */
 static int LibraryIndex(GeodeHandle proc, GeodeHandle gh)
 {
-    GeodeCore *c;
-    int i, found = -1;
-
-    GeodeLock();
-    c = GeodeCoreOf(proc);
-    for (i = 0; c && i < c->GC_libraryCount && found < 0; i++)
-	if (c->GC_libraries[i] == gh)
-	    found = i;
-    GeodeUnlock();
-    return found;
+    return GeodeEntryLibraryIndex(proc, gh);
 }
 
 /* the entry point a document stored, or NULL if its geode is not the
@@ -498,7 +489,6 @@ void ObjUnRelocateEntryPoint(EntryPointRelocation *relocData,
 			     void *entryPoint)
 {
     GeodeHandle proc = GeodeGetProcessHandle(), gh = 0;
-    GeodeCore *c;
     dword code, idx;
 
     memset(relocData, 0, sizeof(*relocData));
@@ -515,11 +505,7 @@ void ObjUnRelocateEntryPoint(EntryPointRelocation *relocData,
 	relocData->EPR_entryNumber = (word) idx;
 	return;
     case KUR_ENTRY_LIBRARY:
-	GeodeLock();
-	c = GeodeCoreOf(proc);
-	gh = c && (idx >> 16) < c->GC_libraryCount ?
-	     c->GC_libraries[idx >> 16] : 0;
-	GeodeUnlock();
+	gh = GeodeEntryLibrary(proc, (word) (idx >> 16));
 	idx &= 0xffff;
 	break;
     default:					/* KUR_ENTRY_OWNER */

@@ -1233,11 +1233,71 @@ static Boolean InExports(const GeosModuleInfo *info, const void *addr,
     return FALSE;
 }
 
+/* the libraries of a geode as the entries number them (GeodeLock held):
+ * its own, in the order of its .gp file, then, breadth first, the
+ * libraries those use that are not in the list yet.  A class of a library
+ * the geode only uses through another library (the spline library's
+ * VisSplineClass, the ward class of the guardians in the object blocks of
+ * a GrObj application) is an entry like any other. */
+#define MAX_ENTRY_LIBS 128
+static word EntryLibraries(GeodeHandle self, const GeodeCore *c,
+			   GeodeHandle *out)
+{
+    word n = 0, i, j, k;
+
+    for (i = 0; i < c->GC_libraryCount && n < MAX_ENTRY_LIBS; i++)
+	out[n++] = c->GC_libraries[i];
+    for (i = 0; i < n; i++) {
+	const GeodeCore *l = GeodeCoreOf(out[i]);
+
+	for (j = 0; l && j < l->GC_libraryCount && n < MAX_ENTRY_LIBS; j++) {
+	    for (k = 0; k < n && out[k] != l->GC_libraries[j]; k++)
+		;
+	    if (k == n && l->GC_libraries[j] != self)
+		out[n++] = l->GC_libraries[j];
+	}
+    }
+    return n;
+}
+
+/* the library at `index' of the entries' numbering of `owner' (0: none) */
+GeodeHandle GeodeEntryLibrary(GeodeHandle owner, word index)
+{
+    GeodeCore *c;
+    GeodeHandle libs[MAX_ENTRY_LIBS], r = 0;
+
+    GeodeLock();
+    c = GeodeCoreOf(owner);
+    if (c && index < EntryLibraries(owner, c, libs))
+	r = libs[index];
+    GeodeUnlock();
+    return r;
+}
+
+/* the index of `lib' in that numbering, or -1 */
+int GeodeEntryLibraryIndex(GeodeHandle owner, GeodeHandle lib)
+{
+    GeodeCore *c;
+    GeodeHandle libs[MAX_ENTRY_LIBS];
+    word i, n;
+    int r = -1;
+
+    GeodeLock();
+    c = GeodeCoreOf(owner);
+    n = c ? EntryLibraries(owner, c, libs) : 0;
+    for (i = 0; i < n && r < 0; i++)
+	if (libs[i] == lib)
+	    r = i;
+    GeodeUnlock();
+    return r;
+}
+
 Boolean GeodeEntryToReloc(GeodeHandle owner, const void *addr, dword *code)
 {
     GeodeCore *c;
     dword e;
-    word i;
+    word i, n;
+    GeodeHandle libs[MAX_ENTRY_LIBS];
     Boolean found = FALSE;
 
     GeodeLock();
@@ -1246,8 +1306,9 @@ Boolean GeodeEntryToReloc(GeodeHandle owner, const void *addr, dword *code)
 	*code = KUR_MAKE(KUR_ENTRY_OWNER, e);
 	found = TRUE;
     }
-    for (i = 0; c && !found && i < c->GC_libraryCount; i++) {
-	GeodeCore *l = GeodeCoreOf(c->GC_libraries[i]);
+    n = (c && !found) ? EntryLibraries(owner, c, libs) : 0;
+    for (i = 0; !found && i < n; i++) {
+	GeodeCore *l = GeodeCoreOf(libs[i]);
 	if (l && InExports(INFO(l), addr, &e) && e <= 0xffff) {
 	    *code = KUR_MAKE(KUR_ENTRY_LIBRARY, ((dword) i << 16) | e);
 	    found = TRUE;
@@ -1283,8 +1344,10 @@ const void *GeodeRelocToEntry(GeodeHandle owner, dword code)
 	c = GeodeCoreOf(owner);
 	if (c && KUR_SOURCE(code) == KUR_ENTRY_LIBRARY) {
 	    word lib = (word) (idx >> 16);
-	    c = lib < c->GC_libraryCount ? GeodeCoreOf(c->GC_libraries[lib])
-					 : NULL;
+	    GeodeHandle libs[MAX_ENTRY_LIBS];
+	    word n = EntryLibraries(owner, c, libs);
+
+	    c = lib < n ? GeodeCoreOf(libs[lib]) : NULL;
 	    idx &= 0xffff;
 	}
 	if (c && INFO(c) && idx < INFO(c)->GM_exportCount)

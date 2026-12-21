@@ -743,3 +743,15 @@ if(_nws_ok)
   endforeach()
   geos_add_test(app.newsread.nntp test_newsread DISPLAY)
 endif()
+# V-Convert (Appl/Breadbox/VConvert) started as the UI starts an application;
+# the driver vctest picks a CGM and an HPGL file in its file selector, presses
+# Convert, copies the image to the clipboard and counts it against the same
+# file converted directly on the meta layer, as a graphics string and as GrObj
+# objects (Port32/ABI.md 13ek)
+if(TARGET geode_vconvert AND TARGET geode_vctest AND TARGET geode_meta)
+  geos_test_program(test_vconvert
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic compress spline bitmap grobj meta
+                          vctest vconvert berkeley)
+  geos_add_test(app.vconvert test_vconvert DISPLAY)
+endif()

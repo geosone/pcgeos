@@ -15969,5 +15969,42 @@ on every conversion) is off in the 32-bit build; `CGM_MAXARGNUM` is 4000 on
 a 64-bit host (a `MemAlloc` is 64 KB at most and `union U_args` is 16
 bytes there).  `library.meta` draws a line, polyline, rectangle and
 ellipse and converts an HPGL and a CGM file, reading the gstring back
-element by element.  `VCImpex` and VConvert (asm tools `asmtoolsManager.asm`
-for the grobj transfer formats) are still open.
+element by element.  VCImpex and VConvert follow in 13ek.
+
+## 13ek. VConvert, VCImpex and the entry numbering of unrelocated classes
+
+**VCImpex** (`Library/Breadbox/Impex/VCImpex`, `vcimpex.geo`, in
+`SYSTEM/IMPEX`): the translation library of CGM and HPGL (import only)
+over the Meta layer.  `vcimpexManager.asm` is replaced by
+`VCImpex/vcimpexMain.goc`: the format table (`FormatTable`: "CGM" `*.cgm`
+and "HPGL" `*.plt`, both with the import UI), `TransLibraryHeader`
+(graphics), `TransImport` (the float stack the asm allocated around
+`ImportProcedure`), `TransGetImportUI`/`TransGetImportOptions` (the boolean
+options of the dialog), `TransGetFormat` (don't know),
+`TransExport` (`TE_EXPORT_NOT_SUPPORTED`).  `imptproc` passes `(optr)0` to
+`Meta_Start`.  `library.vcimpex` (impex entries of the library): the
+header, an HPGL file and a CGM file imported into a gstring, with the
+element counts of `library.meta` (14 elements each), an unknown format
+number gives `TE_INVALID_FORMAT`.
+
+**VConvert** (`Appl/Breadbox/VConvert`, `vconvert.geo`): the 16-bit
+`asmtools/asmtools.asm` (two GrObj transfer format helpers) is the C file
+`asmtools/asmtoolsManager.goc` (`MSG_GB_CREATE_GSTRING_TRANSFER_FORMAT` /
+`MSG_GB_CREATE_GROBJ_TRANSFER_FORMAT` of the body).  The goc runs with
+`FOLLOW_IFDEF` (resource numbering).  `app.vconvert` (driver `vctest`):
+the window, the format (HPGL / CGM) and a file, Convert; the result is read
+from the clipboard.  Four runs: HPGL and CGM as gstring (the counts equal
+the direct conversion of `library.meta`), CGM and HPGL as GrObj objects
+(`CIF_GROBJ` is on the clipboard; the conversions run twice in a row on one
+content file).
+
+**Kernel**: the entry numbering of classes in an unrelocated object block
+(`GeodeEntryToReloc`/`GeodeRelocToEntry`, `ObjUnRelocateEntryPoint`) took
+only the libraries the geode itself names.  The GrObj body VConvert
+builds holds objects of `VisSplineClass` (spline library), which VConvert
+only gets through grobj, so closing the VM file failed with
+`CANNOT_UNRELOCATE`.  The numbering is now the geode's own libraries in the
+order of its .gp file, then breadth first the libraries those use
+(`EntryLibraries`, `GeodeEntryLibrary`, `GeodeEntryLibraryIndex` in
+geodesLoad.c); the numbers of the first ones are unchanged, so existing
+files stay readable.

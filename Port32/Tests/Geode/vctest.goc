@@ -1,0 +1,277 @@
+/*
+ * vctest.goc -- the driver of the app.vconvert test
+ * (Port32/Tests/Appl/test_vconvert.c): a process of its own with the steps
+ * of a user of V-Convert (Appl/Breadbox/VConvert): the format (HPGL or CGM)
+ * and the options chosen, a file of the DOCUMENT directory picked in the
+ * file selector, the Convert trigger pressed (the conversion runs in the
+ * application with its progress box), the image copied to the clipboard
+ * (the application's own Copy: a graphics string and, with the option
+ * "Create Editable Objects", the GrObj format too) and counted element by
+ * element, and the same file converted directly on the meta layer for the
+ * reference.  The application's objects are found by their resource and
+ * chunk (the constants of its goc output, vconvert_res.h and
+ * vconvert_objs.h of its build directory).
+ */
+@include <stdapp.goh>
+@include <Objects/clipbrd.goh>
+#include "vconvert_res.h"
+#include "vconvert_objs.h"
+#include <graphics.h>
+#include <gstring.h>
+#include <file.h>
+#include <thread.h>
+#include <string.h>
+#include <stdio.h>
+#include <meta.h>
+
+/* the formats of the application's list (vconv_ui.h) */
+#define FORMAT_HPGL 1
+#define FORMAT_CGM  2
+
+/* counts of a gstring, by kind */
+enum { C_TOTAL, C_POLYLINE, C_LINE, C_RECT, C_ELLIPSE, C_COLOR, C_ARC,
+       C_POLYGON, C_N };
+
+typedef struct {
+    GeodeHandle	VCS_process;
+    word	VCS_attached;
+    word	VCS_vals[16];		/* of the last step, to print */
+    char	VCS_name[40];		/* the file to convert (in DOCUMENT) */
+    word	VCS_format;		/* 1 HPGL, 2 CGM (vconv_ui.h) */
+    word	VCS_options;		/* the SETTINGS_ booleans */
+    word	VCS_result[C_N];	/* the image the application copied */
+    word	VCS_ref[C_N];		/* the file converted directly */
+    word	VCS_grobjFormat;	/* the clipboard item has CIF_GROBJ */
+    word	VCS_formats;		/* number of formats of the item */
+    sword	VCS_bounds[4];		/* left, top, right, bottom of the view */
+} VCState;
+
+VCState vcState;
+
+#define VAL(i, v)	(vcState.VCS_vals[i] = (word) (v))
+
+@class VCTProcessClass, GenProcessClass;
+    @message void MSG_VCT_STEP(word step);
+@endc
+@classdecl VCTProcessClass, neverSaved;
+
+/* the application's geode */
+static GeodeHandle vc;
+
+#define VCO(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(vc, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method VCTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    vcState.VCS_process = GeodeGetProcessHandle();
+    vcState.VCS_attached++;
+}
+
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the elements of a gstring, by kind */
+static void Count(GStateHandle gs, word *counts)
+{
+    byte buf[256];
+    word size, total = 0;
+    GStateHandle gstate = GrCreateState(0);
+    GStringElement el;
+
+    memset(counts, 0, C_N * sizeof(word));
+    for (;;) {
+	el = GrGetGStringElement(gstate, gs, sizeof(buf), buf, &size);
+	if (el == GR_END_GSTRING || total > 5000)
+	    break;
+	total++;
+	switch (el) {
+	case GR_DRAW_POLYLINE:
+	    counts[C_POLYLINE]++;
+	    break;
+	case GR_DRAW_LINE:
+	case GR_DRAW_LINE_TO:
+	    counts[C_LINE]++;
+	    break;
+	case GR_DRAW_RECT:
+	case GR_FILL_RECT:
+	case GR_DRAW_RECT_TO:
+	case GR_FILL_RECT_TO:
+	    counts[C_RECT]++;
+	    break;
+	case GR_DRAW_ELLIPSE:
+	case GR_FILL_ELLIPSE:
+	    counts[C_ELLIPSE]++;
+	    break;
+	case GR_DRAW_ARC:
+	case GR_FILL_ARC:
+	case GR_DRAW_ARC_3POINT:
+	case GR_FILL_ARC_3POINT:
+	    counts[C_ARC]++;
+	    break;
+	case GR_FILL_POLYGON:
+	case GR_DRAW_POLYGON:
+	    counts[C_POLYGON]++;
+	    break;
+	case GR_SET_LINE_COLOR:
+	case GR_SET_LINE_COLOR_MAP:
+	case GR_SET_AREA_COLOR:
+	case GR_SET_AREA_COLOR_MAP:
+	    counts[C_COLOR]++;
+	    break;
+	default:
+	    break;
+	}
+	GrSetGStringPos(gs, GSSPT_SKIP_1, 1);
+    }
+    GrDestroyState(gstate);
+    counts[C_TOTAL] = total;
+}
+
+/* the file converted directly on the meta layer (what the application
+ * does without its UI) */
+static Boolean NoAbort(word pct)
+{
+    (void) pct;
+    return FALSE;
+}
+
+static void Reference(void)
+{
+    MemHandle blk;
+    ChunkHandle ch;
+    GStateHandle gs;
+    FileHandle f;
+    int ret = -1;
+
+    FilePushDir();
+    FileSetCurrentPath(SP_DOCUMENT, ".");
+    f = FileOpen(vcState.VCS_name, FILE_ACCESS_R | FILE_DENY_NONE);
+    FilePopDir();
+    if (!f)
+	return;
+    blk = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+    gs = GrCreateGString(blk, GST_CHUNK, &ch);
+    Meta_Start(vcState.VCS_options & ~SETTINGS_CREATE_GROBJ, gs, (optr) 0, 0);
+    if (vcState.VCS_format == FORMAT_HPGL)
+	ret = ReadHPGL(f, vcState.VCS_options & ~SETTINGS_CREATE_GROBJ,
+		       NoAbort);
+    else
+	ret = ReadCGM(f, vcState.VCS_options & ~SETTINGS_CREATE_GROBJ,
+		      NoAbort);
+    Meta_End();
+    FileClose(f, FALSE);
+    GrEndGString(gs);
+    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    gs = GrLoadGString(blk, GST_CHUNK, ch);
+    Count(gs, vcState.VCS_ref);
+    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    MemFree(blk);
+    vcState.VCS_ref[C_N - 1] = 0;
+    VAL(0, ret == 0);
+}
+
+/* the image the application copied: its gstring counted, whether the
+ * GrObj format is there too */
+static void ReadClipboard(void)
+{
+    ClipboardQueryArgs q;
+    ClipboardRequestArgs request;
+    GStateHandle gs;
+    ClipboardItemFormat fmt = FormatIDFromManufacturerAndType(
+	MANUFACTURER_ID_GEOWORKS, CIF_GRAPHICS_STRING);
+
+    ClipboardQueryItem(TIF_NORMAL, &q);
+    vcState.VCS_formats = q.CQA_numFormats;
+    vcState.VCS_grobjFormat = q.CQA_numFormats &&
+	ClipboardTestItemFormat(q.CQA_header,
+	    FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+					    CIF_GROBJ));
+    if (q.CQA_numFormats && ClipboardTestItemFormat(q.CQA_header, fmt)) {
+	ClipboardRequestItemFormat(fmt, q.CQA_header, &request);
+	gs = GrLoadGString(request.CRA_file, GST_VMEM,
+			   VMCHAIN_GET_VM_BLOCK(request.CRA_data));
+	Count(gs, vcState.VCS_result);
+	GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+	VAL(0, 1);
+    }
+    ClipboardDoneWithItem(q.CQA_header);
+}
+
+@method VCTProcessClass, MSG_VCT_STEP
+{
+    memset(vcState.VCS_vals, 0, sizeof(vcState.VCS_vals));
+    if (!vc)
+	vc = GeodeFind("vconvert", GEODE_NAME_SIZE, 0, 0);
+    if (!vc)
+	return;
+    switch (step) {
+    case 1:
+	/* the window up */
+	VAL(0, Realized(VCO(VConvPrimary)));
+	break;
+    case 2:
+	/* the format and the options chosen, the file picked */
+	@call VCO(FormatList)::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+	    vcState.VCS_format, FALSE);
+	@call VCO(SettingsBoolGroup)::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(
+	    vcState.VCS_options, 0);
+	(void) (@call VCO(ConvFileS)::MSG_GEN_FILE_SELECTOR_SUSPEND());
+	(void) (@call VCO(ConvFileS)::MSG_GEN_PATH_SET(".", SP_DOCUMENT));
+	@call VCO(ConvFileS)::MSG_GEN_FILE_SELECTOR_SET_MASK("*");
+	(void) (@call VCO(ConvFileS)::MSG_GEN_FILE_SELECTOR_END_SUSPEND());
+	VAL(0, 1);
+	break;
+    case 3:
+	/* (polled) the file selected */
+	if (@call VCO(ConvFileS)::MSG_GEN_FILE_SELECTOR_SET_SELECTION(
+		vcState.VCS_name))
+	    break;
+	{
+	    GenFileSelectorEntryFlags f = GFS_GET_ENTRY_FLAGS(
+		@call VCO(ConvFileS)::MSG_GEN_FILE_SELECTOR_GET_SELECTION(NULL));
+
+	    VAL(0, GFS_GET_ENTRY_TYPE(f) == GFSET_FILE);
+	}
+	break;
+    case 4:
+	/* "Convert" pressed */
+	@call VCO(ConvTrigger)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	VAL(0, 1);
+	break;
+    case 5:
+	/* (polled) the image shown: the view group usable */
+	VAL(0, (@call VCO(ViewGroup)::MSG_GEN_CHECK_IF_FULLY_USABLE()) != 0);
+	break;
+    case 7:
+	/* the copy and the read */
+	@call ConstructOptr(vc, 0)::MSG_META_CLIPBOARD_COPY();
+	ReadClipboard();
+	break;
+    case 8:
+	Reference();
+	break;
+    case 20:
+	/* quit */
+	@send GeodeGetAppObject(vc)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* a step on the process thread, from the test (MF_CALL) */
+void VCTStep(word step)
+{
+    @call ConstructOptr(vcState.VCS_process, 0)::MSG_VCT_STEP(step);
+}
