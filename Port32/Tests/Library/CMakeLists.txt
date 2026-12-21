@@ -737,3 +737,11 @@ if(TARGET geode_webplib)
   geos_test_program(test_webplib EMBED webplib ui impex dib ansic math vidmem ${_webpembed})
   geos_add_test(library.webplib test_webplib)
 endif()
+
+# the meta drawing layer (Library/Breadbox/Meta): its commands, and the HPGL
+# and CGM converters, into a gstring read back element by element
+if(TARGET geode_meta)
+  geos_test_program(test_meta EMBED ui ruler styles color text spline bitmap
+                    grobj math ansic meta berkeley vidmem)
+  geos_add_test(library.meta test_meta)
+endif()

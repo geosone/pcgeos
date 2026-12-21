@@ -15935,3 +15935,39 @@ closing NUL of the text with the last huge array block (`HAL_COUNT` of the
 block, the `count--` only ends the loop), and the dot doubling of
 `PrepareText` never fires (`lastCR` is cleared at the top of the loop).  The
 test records both.
+
+## 13ej. MacroR (`app.macror`) and the Meta library (`library.meta`)
+
+**MacroR** (`Appl/Breadbox/MacroR`): the macro recorder's engine
+`MACROENG/macroengManager.asm` is a C port (`macroengManager.goc`) over the
+input manager C API (`CInclude/Internal/im.h`): two monitors (`ML_DRIVER+1`
+for the hotkeys, recording and the click sound, `ML_COMBINE+1` for the
+mouse position) and a playback thread that sends the recorded events with
+`MF_FORCE_QUEUE` to `ImInfoInputProcess()`.  A recorded event is five words
+(message, cx, dx, bp, ticks) as in 16-bit, so macro files stay compatible
+(message numbers are the 16-bit ones; `MCE_message` is a `word`).  The
+hotkey table of `macrodem.goc` holds optrs to static objects: the 32-bit
+build makes a runtime copy with `GOCR_RESOLVE` for `MacroSetHotkeys`.
+`macror32.gp` keeps the resources as `object` (the process thread): with
+`ui-object` the UI thread calls into the process while the process thread
+sends the kernel-queued auto-save to the UI thread, and the kernel has no
+`MF_CALL` deadlock avoidance.  `app.macror` (driver `mcrtest`): Shift-F9
+starts and ends recording, two keys, a pointer move and a button are
+recorded (82 bytes, 8 events, the pointer event synthesized before the
+button), playback delivers the keys in order, F9 aborts a slow macro, the
+buffer overflow sets the status flag.
+
+**Meta** (`Library/Breadbox/Meta`, `meta.geo`): the drawing layer under
+VConvert: `Meta_*` commands draw into a gstring, `ReadHPGL`/`ReadCGM` turn
+plotter and metafile files into the same calls.  `meta32.gp` exports the
+C names (`Meta_Line`, ...; the 16-bit build exports the Pascal upper case
+ones).  Changes: `ReadCGM`/`ReadHPGL` return `TransError`; the progress
+callback and the CGM element handlers are called directly (no
+`ProcCallFixedOrMovable_pascal`); `cgmraw.goc` reads words/bytes through
+helpers (no cast lvalues); `DUMP` (a debug aid that wrote the file `dump`
+on every conversion) is off in the 32-bit build; `CGM_MAXARGNUM` is 4000 on
+a 64-bit host (a `MemAlloc` is 64 KB at most and `union U_args` is 16
+bytes there).  `library.meta` draws a line, polyline, rectangle and
+ellipse and converts an HPGL and a CGM file, reading the gstring back
+element by element.  `VCImpex` and VConvert (asm tools `asmtoolsManager.asm`
+for the grobj transfer formats) are still open.

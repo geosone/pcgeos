@@ -1,6 +1,10 @@
 
 
+#ifndef GEOS_PORT32
+/* (a debugging aid left on: every conversion writes the file "dump" into
+ * the current directory; the 32-bit build does not) */
 #define DUMP
+#endif
 
 #ifdef DUMP
 extern FILE *fDump;
@@ -10,7 +14,13 @@ extern FILE *fDump;
 extern FileHandle fCGM;
 
 #define CGM_MAXARGSIZE  16384
+#ifdef GEOS_PORT32
+/* (a union U_args is 16 bytes on a 64-bit host: 4096 of them are more than
+ * the 64K a MemAlloc takes) */
+#define CGM_MAXARGNUM   4000
+#else
 #define CGM_MAXARGNUM   4096
+#endif
 #define CGM_MAXCOLORTBL 256
 
 #define OPCODE(cl,id) (((cl)<<7)+(id))
