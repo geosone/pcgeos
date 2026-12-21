@@ -301,7 +301,10 @@ int main(int argc, char **argv)
 	TimerSleep(5); step(s); } } while (0)
 #define V(i)	(st->SVDS_vals[i])
     st->SVDS_saver = app;
-    step(0);
+    /* the saver may not have its parent window yet: repeat until the test
+     * pattern is painted (without it, savers working on the screen change
+     * nothing and the test waits out its timeouts) */
+    POLL(0, V(0));
     printf("screen painted: %u\n", V(0));
     TimerSleep(30);
     Snap(0);
