@@ -93,10 +93,10 @@ char *SHA1_version="SHA1 part of SSLeay 0.9.0b 29-Jun-1998";
 
 #ifndef NOPROTO
 #  ifdef SHA1_ASM
-     void sha1_block_x86(SHA_CTX *c, register unsigned long *p, int num);
+     void sha1_block_x86(SHA_CTX *c, register ULONG *p, int num);
 #    define sha1_block sha1_block_x86
 #  else
-     void sha1_block(SHA_CTX *c, register unsigned long *p, int num);
+     void sha1_block(SHA_CTX *c, register ULONG *p, int num);
 #  endif
 #else
 #  ifdef SHA1_ASM
@@ -228,7 +228,7 @@ unsigned long len;
 	while (len >= SHA_CBLOCK)
 		{
 #if defined(B_ENDIAN) || defined(L_ENDIAN)
-		if (p != (unsigned long *)data)
+		if (p != (ULONG *)data)
 			memcpy(p,data,SHA_CBLOCK);
 		data+=SHA_CBLOCK;
 #  ifdef L_ENDIAN
@@ -313,7 +313,7 @@ unsigned char *b;
 
 void sha1_block(c, W, num)
 SHA_CTX *c;
-register unsigned long *W;
+register ULONG *W;
 int num;
 	{
 	register ULONG A,B,C,D,E,T;

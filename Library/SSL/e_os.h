@@ -205,6 +205,16 @@ extern "C" {
  * (also need to change local.mk C compiler flags)
  */
 #define CALLCONV _pascal
+#ifdef GEOS_PORT32
+/* callbacks are plain C function pointers */
+#define CALLCB0(f) ((f)())
+#define CALLCB1(f,p1) ((f)(p1))
+#define CALLCB2(f,p1,p2) ((f)(p1,p2))
+#define CALLCB3(f,p1,p2,p3) ((f)(p1,p2,p3))
+#define CALLCB4(f,p1,p2,p3,p4) ((f)(p1,p2,p3,p4))
+#define CALLCB5(f,p1,p2,p3,p4,p5) ((f)(p1,p2,p3,p4,p5))
+#define CALLCB6(f,p1,p2,p3,p4,p5,p6) ((f)(p1,p2,p3,p4,p5,p6))
+#else
 #define CALLCB0(f) ProcCallFixedOrMovable_pascal(f)
 #define CALLCB1(f,p1) ProcCallFixedOrMovable_pascal(p1,f)
 #define CALLCB2(f,p1,p2) ProcCallFixedOrMovable_pascal(p1,p2,f)
@@ -212,6 +222,7 @@ extern "C" {
 #define CALLCB4(f,p1,p2,p3,p4) ProcCallFixedOrMovable_pascal(p1,p2,p3,p4,f)
 #define CALLCB5(f,p1,p2,p3,p4,p5) ProcCallFixedOrMovable_pascal(p1,p2,p3,p4,p5,f)
 #define CALLCB6(f,p1,p2,p3,p4,p5,p6) ProcCallFixedOrMovable_pascal(p1,p2,p3,p4,p5,p6,f)
+#endif
 
 #  define SSLEAY_CONF	"ssleay.cnf"
 #  define RFILE		".rnd"
@@ -384,7 +395,13 @@ extern HINSTANCE _hInstance;
 #endif
 
 /* some more GEOS stuff */
-#ifdef __GEOS__
+#if defined(__GEOS__) && defined(GEOS_PORT32)
+/* flat address space: no segment registers to save */
+#define PUSHDS
+#define POPDS
+#define PUSHES
+#define POPES
+#elif defined(__GEOS__)
 #ifdef __WATCOMC__
 
 #ifndef PUSHDS

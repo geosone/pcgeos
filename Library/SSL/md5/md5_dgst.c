@@ -79,10 +79,10 @@ char *MD5_version="MD5 part of SSLeay 0.9.0b 29-Jun-1998";
 
 #ifndef NOPROTO
 #  ifdef MD5_ASM
-     void md5_block_x86(MD5_CTX *c, unsigned long *p,int num);
+     void md5_block_x86(MD5_CTX *c, ULONG *p,int num);
 #    define md5_block md5_block_x86
 #  else
-     static void md5_block(MD5_CTX *c, unsigned long *p,int num);
+     static void md5_block(MD5_CTX *c, ULONG *p,int num);
 #  endif
 #else
 #  ifdef MD5_ASM
@@ -194,7 +194,7 @@ unsigned long len;
 	while (len >= MD5_CBLOCK)
 		{
 #if defined(L_ENDIAN) || defined(B_ENDIAN)
-		if (p != (unsigned long *)data)
+		if (p != (ULONG *)data)
 			memcpy(p,data,MD5_CBLOCK);
 		data+=MD5_CBLOCK;
 #ifdef B_ENDIAN

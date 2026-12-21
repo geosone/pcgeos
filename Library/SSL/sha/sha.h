@@ -74,11 +74,17 @@ extern "C" {
 #define SHA_LENGTH_BLOCK 8
 #define SHA_DIGEST_LENGTH 20
 
+/* the words of the digest state have 32 bits (long has 64 on LP64 hosts) */
+#ifdef GEOS_PORT32
+#define SSL_WORD32 unsigned int
+#else
+#define SSL_WORD32 unsigned long
+#endif
 typedef struct SHAstate_st
 	{
-	unsigned long h0,h1,h2,h3,h4;
-	unsigned long Nl,Nh;
-	unsigned long data[SHA_LBLOCK];
+	SSL_WORD32 h0,h1,h2,h3,h4;
+	SSL_WORD32 Nl,Nh;
+	SSL_WORD32 data[SHA_LBLOCK];
 	int num;
 	} SHA_CTX;
 

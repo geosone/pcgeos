@@ -745,3 +745,10 @@ if(TARGET geode_meta)
                     grobj math ansic meta berkeley vidmem)
   geos_add_test(library.meta test_meta)
 endif()
+
+# the SSL library (Library/SSL, SSLeay 0.9.0b): known answer tests of its
+# crypto code (MD5, SHA-1, RC4, RSA, the X.509 parser)
+if(TARGET geode_ssl)
+  geos_test_program(test_ssl EMBED ansic math color ui config netutils socket ssl)
+  geos_add_test(library.ssl test_ssl)
+endif()

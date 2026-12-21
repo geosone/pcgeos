@@ -76,7 +76,7 @@
 
 #include "md5.h"
 
-#define ULONG	unsigned long
+#define ULONG	SSL_WORD32
 #define UCHAR	unsigned char
 #define UINT	unsigned int
 

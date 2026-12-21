@@ -70,11 +70,17 @@ extern "C" {
 #define MD5_LENGTH_BLOCK 8
 #define MD5_DIGEST_LENGTH 16
 
+/* the words of the digest state have 32 bits (long has 64 on LP64 hosts) */
+#ifdef GEOS_PORT32
+#define SSL_WORD32 unsigned int
+#else
+#define SSL_WORD32 unsigned long
+#endif
 typedef struct MD5state_st
 	{
-	unsigned long A,B,C,D;
-	unsigned long Nl,Nh;
-	unsigned long data[MD5_LBLOCK];
+	SSL_WORD32 A,B,C,D;
+	SSL_WORD32 Nl,Nh;
+	SSL_WORD32 data[MD5_LBLOCK];
 	int num;
 	} MD5_CTX;
 

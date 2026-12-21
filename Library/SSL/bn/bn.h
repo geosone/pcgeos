@@ -106,9 +106,14 @@ extern "C" {
 #undef SIXTY_FOUR_BIT_LONG
 #undef SIXTY_FOUR_BIT
 #define THIRTY_TWO_BIT
+#if defined(GEOS_PORT32) && defined(__LP64__)
+/* long has 64 bits: the DEC Alpha setting */
+#undef THIRTY_TWO_BIT
+#define SIXTY_FOUR_BIT_LONG
+#endif
 #undef SIXTEEN_BIT
 #undef EIGHT_BIT
-#ifdef __GEOS__
+#if defined(__GEOS__) && !defined(GEOS_PORT32)
 #undef THIRTY_TWO_BIT
 #define SIXTEEN_BIT
 #endif
