@@ -605,8 +605,8 @@ typedef struct DispatchRec {
     struct DispatchRec	*DR_prev;
 } DispatchRec;
 
-void *CMessageDispatchP(EventHandle event, word flags, void *reply,
-			dword replySize)
+void *CMessageDispatchLow(EventHandle event, word flags, void *reply,
+			 dword replySize)
 {
     KEvent *e = EventOf(event);
     void *to = e->E_done ? e->E_reply : reply;
@@ -619,15 +619,22 @@ void *CMessageDispatchP(EventHandle event, word flags, void *reply,
     rec.DR_prev = t->T_dispatching;
     t->T_dispatching = &rec;
     e->E_done = NULL;
-    CObjMessageP((word) (flags & (MF_CALL | MF_FORCE_QUEUE |
-				  MF_INSERT_AT_FRONT)),
-		 e->E_dest, e->E_msg, e->E_params, e->E_size, to, toSize);
+    CObjMessageLow((word) (flags & (MF_CALL | MF_FORCE_QUEUE |
+				   MF_INSERT_AT_FRONT)),
+		   e->E_dest, e->E_msg, e->E_params, e->E_size, to, toSize);
     t->T_dispatching = rec.DR_prev;
     if (rec.DR_done)
 	KSemV(rec.DR_done);
     if (rec.DR_event)
 	ObjFreeMessage(event);
     return reply;
+}
+
+void *CMessageDispatchP(EventHandle event, word flags, void *reply,
+			dword replySize)
+{
+    KernelPreemptPoint();
+    return CMessageDispatchLow(event, flags, reply, replySize);
 }
 
 void KernelDispatchAbandon(KThread *t)

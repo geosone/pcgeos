@@ -87,6 +87,7 @@ write_batch() {
         printf '@echo off\r\n'
         # DOS/32A: no warning 9004 when no mouse driver is loaded
         printf 'set DOS32A=/NOWARN:9004\r\n'
+        printf 'set GEOS_STDERR_STDOUT=1\r\n'
         if [ -n "${GEOS_AUDIO:-}" ]; then
             printf 'set GEOS_AUDIO=%s\r\n' "$GEOS_AUDIO"
         fi
@@ -268,4 +269,6 @@ if [ ! -f "$rc" ]; then
     tail -20 "$work/engine.log" >&2
     exit 125
 fi
-exit "$(tr -dc '0-9' < "$rc")"
+code=$(tr -dc '0-9' < "$rc")
+[ "$code" = 0 ] || echo "dosrun: program exited with code $code" >&2
+exit "$code"

@@ -268,6 +268,9 @@ void   HandleFree(Handle h);
 /* The entry of a handle in use; fatal ILLEGAL_HANDLE / HANDLE_FREE. */
 HandleEntry *HandleEntryOf(Handle h);
 HandleEntry *HandleEntryPeek(Handle h);	/* NULL if not a live handle */
+/* CMessageDispatchP without the preemption point in front */
+void *CMessageDispatchLow(EventHandle event, word flags, void *reply,
+			 dword replySize);
 /* The entry of a memory handle; fatal also with NOT_MEM_HANDLE. */
 HandleEntry *MemEntryOf(Handle h);
 /* Call fn for every handle in use (in handle order); stops when fn

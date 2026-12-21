@@ -688,6 +688,9 @@ static void ensure_cleanup(void)
     static int done;
     if (!done) {
         atexit(dos32_cleanup);
+        /* dosrun.sh: stderr (geos[error], fault reports) into the program output */
+        if (getenv("GEOS_STDERR_STDOUT"))
+            dup2(1, 2);
         done = 1;
     }
 }
@@ -1433,6 +1436,12 @@ void ghal_log(int level, const char *fmt, ...)
 
 void ghal_debug_break(void)
 {
+#ifdef __DJGPP__
+    /* dosrun.sh sets GEOS_STDERR_STDOUT: after a fatal error print the call
+     * frame traceback (EIPs; addr2line them against the .exe) */
+    if (getenv("GEOS_STDERR_STDOUT"))
+        __djgpp_traceback_exit(SIGABRT);
+#endif
     /* no way to tell whether a debugger is attached; do nothing */
 }
 

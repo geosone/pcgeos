@@ -116,8 +116,11 @@ HandleEntry *HandleEntryOf(Handle h)
 
     if (!he)
 	KernelFatal(ILLEGAL_HANDLE);
-    if (he->HE_type == HT_FREE)
+    if (he->HE_type == HT_FREE) {
+	ghal_log(GHAL_LOG_ERROR, "HandleEntryOf: handle %lx is free",
+		 (unsigned long) h);
 	KernelFatal(HANDLE_FREE);
+    }
     return he;
 }
 

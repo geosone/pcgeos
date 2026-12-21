@@ -219,10 +219,17 @@ static word Deliver(Send *s)
     if (s->flags & GCNLSF_FORCE_QUEUE)
 	flags |= MF_FORCE_QUEUE;
     for (i = 0; s->items && i < s->count; i++) {
+	/* the list was copied under its lock; a destination can be freed
+	 * before its turn (its geode quit meanwhile: HANDLE_FREE in Route).
+	 * Preempt here, look, and send without another preemption point:
+	 * only one thread runs, so the handle stays as it was seen. */
+	KernelPreemptPoint();
+	if (!HandleEntryPeek(OptrToHandle(s->items[i])))
+	    continue;
 	if (s->data)
 	    MemIncRefCount(s->data);
 	MessageSetDestination(s->event, s->items[i]);
-	CMessageDispatchP(s->event, flags, NULL, 0);
+	CMessageDispatchLow(s->event, flags, NULL, 0);
     }
     if (s->items)
 	ghal_mem_free(s->items);
