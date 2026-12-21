@@ -53,7 +53,7 @@ typedef enum ghal_status {
  * Code needs GHAL_MEM_PAGED: such blocks are page aligned and are the only
  * ones ghal_mem_protect accepts.  Plain blocks are cheaper (no page
  * rounding) and always readable and writable; they are aligned like malloc
- * (alignof(max_align_t): 16 on 64-bit hosts, 8 on armhf).
+ * (16 on 64-bit hosts, 8 on armhf; at least double aligned).
  * ------------------------------------------------------------------- */
 
 enum {

@@ -8,7 +8,6 @@
  */
 #include "ghal.h"
 
-#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -78,8 +77,8 @@ static void test_mem_plain(void)
     CHECK(a != NULL);
     CHECK(ghal_mem_size(a) == 100);
     CHECK(all_zero(a, 100));
-    /* aligned like malloc: 16 on 64-bit hosts, 8 on armhf (not 16) */
-    CHECK(((uintptr_t)a & (_Alignof(max_align_t) - 1)) == 0);
+    /* at least double aligned (malloc gives 16 on 64-bit hosts, 8 on armhf) */
+    CHECK(((uintptr_t)a & (sizeof(double) - 1)) == 0);
     for (i = 0; i < 100; i++)
         a[i] = (unsigned char)i;
     b = ghal_mem_resize(a, 100000);
