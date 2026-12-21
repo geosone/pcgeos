@@ -752,3 +752,12 @@ if(TARGET geode_ssl)
   geos_test_program(test_ssl EMBED ansic math color ui config netutils socket ssl)
   geos_add_test(library.ssl test_ssl)
 endif()
+
+# the TLS client of the SSL library against a TLS 1.0 server of the test over
+# the loopback domain of the socket library (the handshake, the keys, the
+# Finished messages, an HTTP request over the encrypted connection)
+if(TARGET geode_ssl AND TARGET geode_loopback)
+  geos_test_program(test_ssltls EMBED ansic math color ui config netutils
+                    socket loopback ssl)
+  geos_add_test(library.ssl.tls test_ssltls)
+endif()
