@@ -32,13 +32,14 @@
 extern const unsigned char socket_geode[], netutils_geode[], tcpip_geode[],
     resolver_geode[], accpnt_geode[], ansic_geode[], math_geode[],
     ui_geode[], config_geode[], color_geode[], styles_geode[], ruler_geode[],
-    text_geode[], cookies_geode[], wmg3http_geode[],
+    text_geode[], cookies_geode[], wmg3http_geode[], ssl_geode[],
     lnkdrv_geode[];
 extern const unsigned long socket_geode_size, netutils_geode_size,
     tcpip_geode_size, resolver_geode_size, accpnt_geode_size,
     ansic_geode_size, math_geode_size, ui_geode_size, config_geode_size,
     color_geode_size, styles_geode_size, ruler_geode_size, text_geode_size,
-    cookies_geode_size, wmg3http_geode_size, lnkdrv_geode_size;
+    cookies_geode_size, wmg3http_geode_size, lnkdrv_geode_size,
+    ssl_geode_size;
 
 static int fails;
 #define CHECK(c) \
@@ -127,6 +128,35 @@ static SPort Port(word n)
     return p;
 }
 
+
+/* ----- the https server: the TLS 1.0 server of Common/ssl_tls_server.h ----- */
+typedef unsigned char u8;
+static GeodeHandle sslLib;
+static void *TlsEntry(int n)
+{
+    return ProcGetLibraryEntry(sslLib, n);
+}
+
+static int TlsRecv(word s, u8 *p, int n)
+{
+    int got = 0, r;
+
+    while (got < n) {
+	r = F(RecvFn, E_RECV)(s, p + got, n - got, 1800, 0, NULL);
+	if (r <= 0)
+	    return -1;
+	got += r;
+    }
+    return got;
+}
+
+static int TlsSend(word s, const u8 *p, int n)
+{
+    return F(SendFn, E_SEND)(s, p, n, 0, NULL) == 0 ? n : -1;
+}
+
+#include "../Data/Ssl/ssltest_key.h"
+#include "../Common/ssl_tls_server.h"
 
 /* the file the server sends, and what it saw */
 #define DATA_SIZE	300
@@ -244,6 +274,61 @@ static word ServerThread(word arg)
 }
 
 
+static volatile int sslServerDone, sslConnections;
+static char sslRequest[200];		/* the request line the server decrypted */
+static int sslError = -1;		/* the handshake's result of the last connection */
+
+static word SslServerThread(word arg)
+{
+    word l, c;
+    u8 rec[1024];
+    int type, n;
+    void *rsa;
+    u8 *kp = (u8 *) sslTestKey;
+    static TlsConn t;
+
+    (void) arg;
+    TlsHashInit();
+    rsa = ((TlsD2iFn) TlsEntry(TE_D2I_RSAPRIVATEKEY))(NULL, &kp,
+						      sizeof(sslTestKey));
+    l = F(CreateFn, E_CREATE)(SDT_STREAM);
+    F(BindFn, E_BIND)(l, Port(8443), 0);
+    F(ListenFn, E_LISTEN)(l, 1);
+    for (;;) {
+	c = F(AcceptFn, E_ACCEPT)(l, 200);
+	if (!c) {
+	    if (stopServer)
+		break;
+	    continue;
+	}
+	sslConnections++;
+	memset(&t, 0, sizeof(t));
+	sslError = TlsServerHandshake(&t, c, rsa);
+	if (!sslError) {
+	    n = TlsReadRecord(&t, c, &type, rec, sizeof(rec) - 1);
+	    if (n > 0 && type == 23) {
+		static const char ans[] =
+		    "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n"
+		    "Content-Length: 11\r\nConnection: close\r\n\r\n"
+		    "secure page";
+		char *e;
+
+		rec[n] = 0;
+		e = strchr((char *) rec, '\r');
+		if (e)
+		    *e = 0;
+		strncpy(sslRequest, (char *) rec, sizeof(sslRequest) - 1);
+		TlsSendRecord(&t, c, 23, (const u8 *) ans, sizeof(ans) - 1);
+	    }
+	}
+	F(CloseFn, E_CLOSE)(c);
+    }
+    F(CloseFn, E_CLOSE)(l);
+    ((TlsFreeFn) TlsEntry(TE_RSA_FREE))(rsa);
+    sslServerDone = 1;
+    return 0;
+}
+
 /* ----- the client: the driver's entries (htmldrv.h) ----- */
 
 typedef word MainFn(unsigned, unsigned);
@@ -320,9 +405,10 @@ static word ClientThread(word arg)
     (void) arg;
     FileSetStandardPath(SP_DOCUMENT);
 
-    /* the schemes the driver handles (no https without the ssl library) */
+    /* the schemes the driver handles: HTTP and HTTPS (the ssl library) */
     info = ((InfoFn *) drv[URL_ENTRY_INFO])(infoBuf);
-    CHECK(info == infoBuf && strcmp(info, "HTTP") == 0 && info[5] == 0);
+    CHECK(info == infoBuf && strcmp(info, "HTTP") == 0 &&
+	  strcmp(info + 5, "HTTPS") == 0 && info[11] == 0);
 
     /* a page: the body, the cookie of the server kept */
     NewReq(&r, "http://127.0.0.1:8080/hello", "h1.txt");
@@ -376,6 +462,24 @@ static word ClientThread(word arg)
     ReadFile("h5.txt", got, sizeof(got) - 1, &n);
     got[n] = 0;
     CHECK(strstr((char *) got, "no such page") != NULL);
+    MemFree(r.mem);
+
+    /* https: the TLS handshake of the ssl library with the server of the
+     * test (RC4_128_MD5), the request and the page over the encrypted
+     * connection */
+    NewReq(&r, "https://127.0.0.1:8443/secure", "s1.txt");
+    ret = Run(&r);
+    b = MemLock(r.mem);
+    printf("https: ret %x message '%s'\n", ret, MsgText(b));
+    CHECK(URLRequestGetRet(ret) == URL_RET_FILE);
+    MemUnlock(r.mem);
+    ReadFile("s1.txt", got, sizeof(got) - 1, &n);
+    got[n] = 0;
+    printf("https: '%s', the server saw '%s' (handshake %d)\n", got,
+	   sslRequest, sslError);
+    CHECK(strcmp((char *) got, "secure page") == 0);
+    CHECK(sslError == 0 && sslConnections == 1);
+    CHECK(strncmp(sslRequest, "GET /secure HTTP/1.", 19) == 0);
     MemFree(r.mem);
 
     /* no server: a message */
@@ -434,6 +538,7 @@ int main(int argc, char **argv)
     Put("SYSTEM/text.geo", text_geode, text_geode_size);
     Put("SYSTEM/cookies.geo", cookies_geode, cookies_geode_size);
     Put("SYSTEM/wmg3http.geo", wmg3http_geode, wmg3http_geode_size);
+    Put("SYSTEM/ssl.geo", ssl_geode, ssl_geode_size);
     Put("SYSTEM/SOCKET/lnkdrv.geo", lnkdrv_geode, lnkdrv_geode_size);
     {
 	char ini[300];
@@ -468,6 +573,14 @@ int main(int argc, char **argv)
 		       GeodeGetProcessHandle()) != 0);
     TimerSleep(60);
 
+    sslLib = GeodeUseLibrary("ssl.geo", 0, 0, &e);
+    CHECK(sslLib != 0);
+    if (!sslLib) {
+	printf("ssl.geo: GeodeLoadError %d\n", (int) e);
+	return 1;
+    }
+    CHECK(ThreadCreate(PRIORITY_STANDARD, 0, SslServerThread, 16384,
+		       GeodeGetProcessHandle()) != 0);
     drvh = GeodeUseLibrary("wmg3http.geo", 0, 0, &e);
     CHECK(drvh != 0);
     if (!drvh) {
@@ -488,6 +601,9 @@ int main(int argc, char **argv)
     for (i = 0; i < 100 && !serverDone; i++)
 	TimerSleep(10);
     CHECK(serverDone);
+    for (i = 0; i < 100 && !sslServerDone; i++)
+	TimerSleep(10);
+    CHECK(sslServerDone);
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }

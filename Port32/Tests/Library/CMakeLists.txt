@@ -701,14 +701,16 @@ if(TARGET geode_wmg3ftp AND TARGET geode_tcpip AND TARGET geode_html4par)
                           config color styles ruler text extgraph html4par wmg3ftp lnkdrv)
   geos_add_test(library.urldrv.ftp test_urldrv_ftp)
 endif()
-# the HTTP URL driver (wmg3http, Port32/ABI.md 13du; no https: the ssl library
-# is not ported) against an in-test HTTP server: a page, the cookie the server
+# the HTTP URL driver (wmg3http, Port32/ABI.md 13du, https with the ssl library: 13el)
+# against an in-test HTTP server: a page, the cookie the server
 # sets sent with the next request (the cookies library), a chunked body, a
-# redirect, a page that is not there, a refused connection
-if(TARGET geode_wmg3http AND TARGET geode_cookies AND TARGET geode_tcpip)
+# redirect, a page that is not there, an https page (TLS 1.0 server of the
+# test), a refused connection
+if(TARGET geode_wmg3http AND TARGET geode_cookies AND TARGET geode_tcpip AND
+   TARGET geode_ssl)
   geos_test_program(test_urldrv_http
                     EMBED socket netutils tcpip resolver accpnt ansic math ui
-                          config color styles ruler text cookies wmg3http lnkdrv)
+                          config color styles ruler text cookies wmg3http ssl lnkdrv)
   geos_add_test(library.urldrv.http test_urldrv_http)
 endif()
 

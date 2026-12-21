@@ -600,7 +600,7 @@ endif()
 set(_bbx_geodes ui motif hostvid vidmem styles text ruler color spool math
     ansic compress bbxtest bbxbrow socket netutils tcpip lnkdrv resolver
     accpnt config extgraph html4par ibms cookies parentc idialc sound stream
-    wav mailhub wmg3http berkeley)
+    wav mailhub ssl wmg3http berkeley)
 set(_bbx_ok TRUE)
 foreach(_e ${_bbx_geodes})
   if(NOT _e STREQUAL "berkeley" AND NOT TARGET geode_${_e})

@@ -16008,3 +16008,58 @@ order of its .gp file, then breadth first the libraries those use
 (`EntryLibraries`, `GeodeEntryLibrary`, `GeodeEntryLibraryIndex` in
 geodesLoad.c); the numbers of the first ones are unchanged, so existing
 files stay readable.
+
+## 13el. The SSL library, https through wmg3http (`library.ssl`, `library.ssl.tls`, `library.urldrv.http`)
+
+`Library/SSL` (`ssl.geo`, 128 C files, 54 000 lines) is SSLeay 0.9.0b of
+1998 (SSL 2/3 and TLS 1.0 client, RC4 and MD5/SHA-1, RSA, the X.509 and ASN.1
+code).  The port builds the software form of the 16-bit sources (without
+`COMPILE_OPTION_HOST_SERVICE`, which hands the work to a host service) and
+adds `ssl32.gp` with the C names of the exports (the 16-bit `ssl.gp` has the
+upper case Pascal names); the 16-bit build is unchanged.  `GEOS_MEM` (the
+SSL 2 packet buffers in the GEOS heap, with pointer to offset conversions) is
+off: the buffers come from `malloc`.  What the 64-bit hosts needed:
+
+* **Big numbers**: `bn.h` used `THIRTY_TWO_BIT` with `unsigned long` words
+  (and `SIXTEEN_BIT` under `__GEOS__`).  On LP64 hosts (amd64, arm64) the
+  words are 64 bit (`SIXTY_FOUR_BIT_LONG`, the DEC Alpha setting), else 32
+  bit (i686, armhf, DJGPP).
+* **Digest state words**: MD5 and SHA-1 kept their state in `unsigned long`
+  and cast the input to that type (`L_ENDIAN` shortcut): the words are
+  `unsigned int` (`SSL_WORD32`), MD5 of an 80 byte message was wrong before.
+* `CALLCB0..6` (callbacks through `ProcCallFixedOrMovable_pascal`) are plain
+  calls; `PUSHDS/POPDS` (segment registers) are empty; `-UMSDOS` (DJGPP
+  defines it, the sources take it for the Microsoft world with winsock).
+* `CInclude/ssl.h` had `__pascal` once (`SSL_new`).
+
+`ssl32.gp` exports beyond the 16-bit ones the crypto routines the tests
+call: `MD5*`, `SHA1_Init/Update/Final` (`SHA1()` is in `sha_one.c`, not
+built), `RC4_set_key`, `RC4`, `d2i_RSAPrivateKey`, `RSA_*`, `d2i_X509`,
+`X509_free`, `ERR_get_error_line`.
+
+Tests: **`library.ssl`** (`Port32/Tests/Library/test_ssl.c`, the library's
+entry numbers): known answers of MD5 (RFC 1321), SHA-1 (FIPS 180), RC4, RSA
+with the throw-away key of `Port32/Tests/Data/Ssl/ssltest_key.h` (the
+deterministic PKCS#1 signature of openssl, the same key encrypt/decrypt
+round trip) and the parse of the self-signed certificate.  The certificate
+is valid until 2046 on purpose: a later date is a GeneralizedTime, which
+the 1998 parser does not read.  **`library.ssl.tls`**: the client
+(`SSLv23_client_method`, `SSL_connect`, `SSL_write`, `SSL_read`) against a TLS
+1.0 server of the test (`Port32/Tests/Common/ssl_tls_server.h`, written after
+RFC 2246 with its own record layer, PRF, key block and Finished messages;
+only the digests, RC4 and the RSA private key operation come from the
+library) over the loopback domain.  The client offers `RC4_128_MD5`,
+`RC4_128_EXPORT40_MD5` and SSL 2 ciphers: the 1998 library has no SHA-1
+cipher suite enabled, no DES/AES, so no server of today (TLS 1.2 and up,
+AES) can talk to it.
+
+**wmg3http**: built with `SSL_ENABLE` (as `local.mk`), `library ssl` in
+`wmg3http32.gp`, schemes `HTTP` and `HTTPS`.  `library.urldrv.http` has a
+second server thread (port 8443, the same TLS server) and the request
+`https://127.0.0.1:8443/secure`: the page arrives as a file, the server saw
+`GET /secure` after a handshake without error.  `app.bbxbrow.http` embeds
+`ssl` (the driver imports it); an https request through the BbxBrow window
+is not tested (the HTTP server of `bbxtest.goc` has no TLS).  Not done: the
+certificate is not verified (the library's default, `SSL_VERIFY_NONE`), and
+a host TLS service (GAPI: the host's TLS stack, modern protocols) would be
+the way to reach today's servers.

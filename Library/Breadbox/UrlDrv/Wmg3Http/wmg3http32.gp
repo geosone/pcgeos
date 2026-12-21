@@ -2,7 +2,8 @@
 #
 # wmg3http32.gp -- the Port32 form of wmg3http.gp: the C names of the
 # exports.  Without SSL_ENABLE (the ssl library is not ported): no
-# "library ssl", and an https URL is refused.  With COOKIE_ENABLE:
+# "library ssl", and an https URL is refused (SSL_ENABLE: the ssl library,
+# Library/SSL).  With COOKIE_ENABLE:
 # netutils and cookies.
 #
 ##############################################################################
@@ -18,6 +19,9 @@ library         socket
 library         ui
 library         netutils
 library         cookies
+ifdef SSL_ENABLE
+library         ssl
+endif
 export          URLDrvMain
 export          URLDrvAbort
 export          URLDrvInfo

@@ -53,7 +53,7 @@ void _pascal _export SSL_CTX_free(SSL_CTX *);
 /*
  * SSL connection.  There needs to be one per connection.
  */
-SSL* __pascal _export SSL_new(SSL_CTX *ctx);
+SSL* _pascal _export SSL_new(SSL_CTX *ctx);
 void _pascal _export SSL_free(SSL *ssl);
 
 /*

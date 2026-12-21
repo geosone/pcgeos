@@ -28,7 +28,7 @@
     X(color) X(spool) X(math) X(ansic) X(compress) X(bbxtest) X(bbxbrow) \
     X(socket) X(netutils) X(tcpip) X(lnkdrv) X(resolver) X(accpnt) \
     X(config) X(extgraph) X(html4par) X(ibms) X(cookies) X(parentc) \
-    X(idialc) X(sound) X(stream) X(wav) X(mailhub) X(wmg3http)
+    X(idialc) X(sound) X(stream) X(wav) X(mailhub) X(ssl) X(wmg3http)
 #define APPS_DECL(n) APPS_DECL_(n)
 #define APPS_DECL_(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;

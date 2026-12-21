@@ -25,15 +25,15 @@ geos_geode(wmg3ftp TREE SYSTEM GP Wmg3Ftp/wmg3ftp32.gp
            PROTOCOL 7.0
            OPTIONS ${_urlopts})
 
-# The HTTP driver: COOKIE_ENABLE and RECV_SPEED as in local.mk; SSL_ENABLE is
-# off until the ssl library is ported (https URLs are refused)
+# The HTTP driver: COOKIE_ENABLE, RECV_SPEED and SSL_ENABLE as in local.mk
 geos_geode(wmg3http TREE SYSTEM GP Wmg3Http/wmg3http32.gp
            GOC Wmg3Http/WMG3HTTP.goc Wmg3Http/cookies.goc
                Wmg3Http/userpass.goc Wmg3Http/WMG3CON.goc
            GOC_DEPENDS ${_d}/Wmg3Http/wmg3http.goh ${_d}/Wmg3Http/wmg3con.goh
            INCLUDES ${_d}/Wmg3Http
-           DEFINITIONS COOKIE_ENABLE RECV_SPEED
-           GOC_DEFINES COOKIE_ENABLE RECV_SPEED
+           DEFINITIONS COOKIE_ENABLE RECV_SPEED SSL_ENABLE
+           GOC_DEFINES COOKIE_ENABLE RECV_SPEED SSL_ENABLE
            PROTOCOL 7.0
            OPTIONS ${_urlopts})
-add_dependencies(geode_wmg3http geode_socket geode_netutils geode_cookies)
+add_dependencies(geode_wmg3http geode_socket geode_netutils geode_cookies
+                 geode_ssl)

@@ -53,11 +53,11 @@ are obsolete for Port32 by design (marked *obsolete*).
 | comm | Driver/Net/Comm | 4591 | dos32 |
 | idialc | Library/IDialC | 1443 | both (ported, 13dz) |
 | streamc | Library/StreamC | 4386 | both |
-| ssl | Library/SSL | 0 / 54299 C | both |
+| ssl | Library/SSL | 54299 C (SSLeay 0.9.0b, client; 13el) | both (amd64, arm64, djgpp tested) |
 | cookies | Library/Cookies | 1834 C | 13du, amd64 + djgpp |
 | mailhub, mailpop3, mailsmtp | Library/Mail/* | mailhub ported (13dz) / 9377 C | both |
 | inetmsg | Library/Breadbox/INetMsg | 3900 C | 13dq, amd64 + djgpp |
-| urldrv (wmg3ext, wmg3ftp, wmg3http) | Library/Breadbox/UrlDrv | ~7500 C | 13dr (ftp: amd64, djgpp download open), 13du (http without ssl: amd64 + djgpp) |
+| urldrv (wmg3ext, wmg3ftp, wmg3http) | Library/Breadbox/UrlDrv | ~7500 C | 13dr (ftp: amd64, djgpp download open), 13du (http: amd64 + djgpp), 13el (https over ssl.lib) |
 | tlounge | Appl/EduApps/TLounge | 2900 C | 13dt, amd64 + djgpp |
 | ftplib | Library/Breadbox/ftplib | 2024 C | 13de, all five |
 | sitelist, flllib | Library/Breadbox/* | 0 / 7600 C | both |

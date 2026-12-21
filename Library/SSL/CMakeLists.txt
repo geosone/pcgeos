@@ -1,7 +1,7 @@
 # The SSL library (ssl.lib, Breadbox): SSLeay 0.9.0b (SSL 2/3, TLS 1.0 client,
 # RC4/MD5/SHA-1, RSA) in C, the software build of the 16-bit sources (without
 # COMPILE_OPTION_HOST_SERVICE: no host service).  ssl32.gp has the exports (C
-# names; GEOS_MEM off: the s2 packet buffers come from malloc); the 16-bit build keeps ssl.gp.
+# names; -UMSDOS: DJGPP defines it, the sources take it for the Microsoft world; GEOS_MEM off: the s2 packet buffers come from malloc); the 16-bit build keeps ssl.gp.
 if(NOT GEOS_BUILD_GEODES)
   return()
 endif()
@@ -38,7 +38,7 @@ foreach(f
   list(APPEND _ssl_src ${_s}/${f}.c)
 endforeach()
 set_source_files_properties(${_ssl_src}
-  PROPERTIES COMPILE_OPTIONS "-w;-std=gnu89")
+  PROPERTIES COMPILE_OPTIONS "-w;-std=gnu89;-UMSDOS")
 geos_geode(ssl TREE SYSTEM ${_ssl_src}
            GP ssl32.gp REV ${_s}/ssl.rev
            INCLUDES ${_s} ${_s}/asn1 ${_s}/bio ${_s}/bn ${_s}/buffer
