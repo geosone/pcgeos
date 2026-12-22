@@ -474,3 +474,11 @@ if(TARGET geode_vconvert AND TARGET geode_meta)
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/Breadbox/VConvert/goc/vconvert)
   add_dependencies(geode_vctest geode_vconvert geode_meta)
 endif()
+# the driver of app.prntscrn (Print to Screen), as caltest Calendar's
+if(TARGET geode_prntscrn)
+  geos_geode(prsctest GP prsctest.gp GOC prsctest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Tools/PrntScrn
+                      ${CMAKE_BINARY_DIR}/Appl/Tools/PrntScrn/goc/prntscrn32
+                      ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  add_dependencies(geode_prsctest geode_prntscrn)
+endif()

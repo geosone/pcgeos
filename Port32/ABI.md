@@ -16081,3 +16081,34 @@ Not ported: `KernelErrorTest` (asm; it exists to provoke kernel errors for
 Swat) and `WebServ` (asm sample).  The games `Amateur`, `BJack`, `GWPoker`
 and `Uki` (25k lines of asm with .ui) are still open: each needs a full
 C rewrite of the game logic and its UI, as Hearts and Solitaire got.
+
+## 13en. The tools of Appl/Tools (`sngen`, `wlgen`, `prntscrn`)
+
+`Appl/Tools` has five directories. Three are ported:
+
+- **sngen** (`sngen.app`, the serial number generator): plain goc. The
+  `long double` that held the random number is a float on the FP stack
+  (`FloatWordToFloat`, `FloatRandomN`, `FloatFloatToDword`), `UtilAsciiToHex32`
+  takes an `sdword *`. `app.sngen` starts it.
+- **WListGen** (`wlgen.app`, the word list creator for the Word Matcher):
+  plain goc, with `wmlib`. `app.wlgen` starts it.
+- **PrntScrn** ("Print to Screen", `prntscrn.app`): `prntscrn.asm` and
+  `prntscrn.ui` are `prntscrn.goc` and the uic -g output of the `.ui`
+  (prolog `prntscrnUIClasses.goh`, which names the "mask
+  PageSizeControlFeatures" the `.ui` uses). The viewer of the spool files
+  (graphics strings): pages counted by `GSC_NEW_PAGE`, the position of every
+  page kept, the job's parameters found through `SpoolInfo` over the serial,
+  parallel and file queues (`SIT_JOB_PARAMETERS`), the page and margin
+  rectangles. The 16-bit build keeps `prntscrn.gp`; the port has
+  `prntscrn32.gp`. `app.prntscrn` starts it; `app.prntscrn.view` (driver
+  `prsctest`, `test_prntscrn.c`) writes a spool file of three pages (red,
+  blue, red rectangle), chooses it in the Open Spool File box, opens it
+  (three pages, current 1, close trigger enabled), checks the red on the
+  screen, goes to page 2 through the page value (blue, no red), closes it
+  (the screen is empty, the trigger disabled).
+
+Not ported: **Localize** (49k lines of asm, the translation tool of the
+16-bit build; its own project, see Port-Inventory.md) and **ProtoBiffer**
+(it rewrites the imported-library protocol numbers in the
+`ExecutableFileHeader` of 16-bit geodes; the geodes of the port have no such
+table, the kernel reads the ELF or DXE3 module).

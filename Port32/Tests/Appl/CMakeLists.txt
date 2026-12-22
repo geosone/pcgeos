@@ -451,7 +451,7 @@ if(TARGET geode_apptest)
     oliner:oliner:basicdb+treplib+spell ttype:ttype:treplib
     tgen:tgen:basicdb+treplib bkrt:bkrt:bckrst bounce:bounce: cwrite:cwrite:spline+bitmap+grobj+impex arabicwp:arabicwp:spline+bitmap+grobj+impex+arabtool iconed:iconed:spline+bitmap+grobj+impex+bmptools+rsftool+icmtool picalbum:picalbum:extgraph+streamc+photopc cgtest:cgtest:cgadget gadgtest:gadgtest:ansic+gadgets h4ptest:h4ptest:ansic+extgraph+text+html4par dose:dose:ansic+gadgets+math+text ipactest:ipactest:ansic+socket+netutils+tcpip+lnkdrv+resolver+accpnt+config:sockini  pppactest:pppactest:ansic+socket+netutils+tcpip+ppp+resolver+accpnt+config:pppini dirlapp:dirls11:ansic+text ffind:ffind:ansic+text arabsrtest:arabsr:ansic+text+arabtool idialctest:idialct:ansic+socket+netutils+idialc:idialcui mhtest:mhtest:ansic+socket+netutils+mailhub geozip:geozip:ansic+minizip+zlib+dirlist+extui geocon3:geocon3:ansic+color bbxbrow:bbxbrow:socket+netutils+extgraph+html4par+ibms+cookies+config+parentc+idialc+sound+stream+wav+mailhub newsread:newsread:socket+netutils+inetmsg+extui+parentc+idialc+spool+spell+config webbox:bw97:spool+spell bbxchat:bbxchat:socket+netutils+accpnt+config+parentc ftpc:ftpc:config+extui+socket+netutils+ftplib+flllib+sitelist+parentc sbarp:sbar:ansic+text+sbarutil hmbase:hmbase:ansic+text+spool+math hinv10:hinv10:ansic+text+spool mctest:mctest:ansic+extui+inetmsg idialup:IDialup:ansic+socket+netutils+tcpip+ppp+resolver+accpnt+config:idialini sbutest:sbutest:sbarutil mktest:mktest:easyarr+plugcol+text+styles+ruler+color+ansic+math wwtest:wwtest:winword8+wfwlib+sstor+impex+ansic+math hstest:hstest:spline+bitmap+grobj+hotspot+ansic+math fontmgck:FontMgck:gsol taide:taide:basicdb+treplib+gridlib oliner_old:oliner:basicdb+extui docui:docui: talk:talk:ansic+socket+netutils+tcpip+lnkdrv+resolver+accpnt+config:sockini ttextdir:ttextdir:text wccfloat:wccfloat:ansic+math)
   # Appl/Tools
-  list(APPEND _apps sngen:sngen: wlistgen:wlgen:wmlib)
+  list(APPEND _apps sngen:sngen: wlgen:wlgen:wmlib prntscrn:prntscrn:ansic+spool)
   foreach(_a IN LISTS _apps _apps_inst _apps_bb)
     string(REPLACE ":" ";" _p "${_a}")
     list(GET _p 0 _t)
@@ -756,4 +756,15 @@ if(TARGET geode_vconvert AND TARGET geode_vctest AND TARGET geode_meta)
                           spool math ansic compress spline bitmap grobj meta
                           vctest vconvert berkeley)
   geos_add_test(app.vconvert test_vconvert DISPLAY)
+endif()
+# Print to Screen (Appl/Tools/PrntScrn) started as the UI starts an
+# application, driven by prsctest: a spool file of three pages written,
+# chosen in the Open Spool File box, opened, page 2 shown, closed; the
+# pages' colors checked on the screen (Port32/ABI.md 13en)
+if(TARGET geode_prntscrn AND TARGET geode_prsctest)
+  geos_test_program(test_prntscrn
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic compress prntscrn prsctest
+                          berkeley)
+  geos_add_test(app.prntscrn.view test_prntscrn DISPLAY)
 endif()

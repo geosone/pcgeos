@@ -1,0 +1,188 @@
+/*
+ * prsctest.goc -- the driver of the app.prntscrn test
+ * (Port32/Tests/Appl/test_prntscrn.c): a process of its own that sends
+ * "Print to Screen" (Appl/Tools/PrntScrn), the application of "[ui]
+ * execOnStartup", what the user would, as caltest.goc does Calendar's: a
+ * spool file of three pages is written to the spool directory, chosen in
+ * the Open Spool File box and opened, a page shown, the file closed.  The
+ * checks made here count in pstState, the test prints them.
+ */
+@include <stdapp.goh>
+@include <spool.goh>
+@include "prntscrnInt.goh"
+#include "prntscrn32_res.h"
+#include "prntscrn32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	PSTS_process;
+    word	PSTS_attached;
+    word	PSTS_checks, PSTS_fails, PSTS_failLine;
+    word	PSTS_failLines[32];
+    word	PSTS_vals[16];		/* of the last step, to print */
+    char	PSTS_text[64];		/* of the last step, to print */
+} PSTState;
+
+PSTState pstState;
+
+#define CHECK(c) \
+    do { pstState.PSTS_checks++; if (!(c)) { \
+	if (pstState.PSTS_fails < 32) \
+	    pstState.PSTS_failLines[pstState.PSTS_fails] = __LINE__; \
+	pstState.PSTS_fails++; \
+	if (!pstState.PSTS_failLine) pstState.PSTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(pstState.PSTS_vals[i] = (word) (v))
+
+@class PSTProcessClass, GenProcessClass;
+    @message void MSG_PST_STEP(word step);
+@endc
+@classdecl PSTProcessClass, neverSaved;
+
+/* the application's geode */
+static GeodeHandle app;
+
+/* an object of the application's by its name in prntscrn.ui */
+#define PS(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(app, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+/* the application's process */
+#define PROCESS		ConstructOptr(app, 0)
+
+#define SPOOL_NAME	"pstest.spl"
+
+@method PSTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    pstState.PSTS_process = GeodeGetProcessHandle();
+    pstState.PSTS_attached++;
+}
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the application's queues worked off */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call PS(PrntScrnApp)::MSG_GEN_APPLICATION_GET_STATE();
+	@call PROCESS::MSG_META_DUMMY();
+	TimerSleep(2);
+    }
+}
+
+/* the spool file: three pages, each with a filled rectangle (the first
+ * and the third red, the second blue) and a title */
+static Boolean WriteSpoolFile(void)
+{
+    FileHandle fh;
+    GStateHandle gs;
+    word block;
+    word page;
+    static const Color colors[3] = { C_RED, C_BLUE, C_RED };
+
+    FilePushDir();
+    FileSetStandardPath(SP_SPOOL);
+    fh = FileCreate(SPOOL_NAME, FILE_CREATE_TRUNCATE | FILE_ACCESS_RW |
+			FILE_DENY_NONE, 0);
+    if (!fh) {
+	FilePopDir();
+	return FALSE;
+    }
+    gs = GrCreateGString(fh, GST_STREAM, &block);
+    for (page = 0; page < 3; page++) {
+	GrSetAreaColor(gs, CF_INDEX, colors[page], 0, 0);
+	GrFillRect(gs, 100, 100, 300, 200);
+	GrNewPage(gs, PEC_FORM_FEED);
+    }
+    GrEndGString(gs);
+    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    FileClose(fh, FALSE);
+    FilePopDir();
+    return TRUE;
+}
+
+@method PSTProcessClass, MSG_PST_STEP
+{
+    if (!app)
+	app = GeodeFind("prntscrn", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* up: the primary on the screen, the open trigger disabled
+	 * until a file is chosen, the close trigger disabled */
+	VAL(0, Realized(PS(PrntScrnPrimary)));
+	VAL(1, @call PS(CloseSpoolFile)::MSG_GEN_GET_ENABLED());
+	break;
+    case 2:
+	/* the spool file, and File > Open Spool File */
+	CHECK(app != 0);
+	VAL(0, WriteSpoolFile());
+	CHECK(pstState.PSTS_vals[0]);
+	@send PS(OpenSpoolFile)::MSG_GEN_INTERACTION_INITIATE();
+	Sync();
+	break;
+    case 3:
+	/* (polled) the box is up: the file chosen, as a click on it */
+	VAL(0, Realized(PS(OpenSpoolFileSelector)));
+	break;
+    case 4:
+	(void) @call PS(OpenSpoolFileSelector)::
+				MSG_GEN_FILE_SELECTOR_SET_SELECTION(SPOOL_NAME);
+	Sync();
+	/* the selection enables the Open trigger; OK opens the file */
+	VAL(0, @call PS(OpenSpoolFileTrigger)::MSG_GEN_GET_ENABLED());
+	@send PS(OpenSpoolFileTrigger)::MSG_GEN_TRIGGER_SEND_ACTION(0);
+	Sync();
+	break;
+    case 5:
+	/* (polled) the file is open: three pages, the close trigger
+	 * enabled, the name in the title */
+	VAL(0, @call PS(PageTotal)::MSG_GEN_VALUE_GET_INTEGER_VALUE());
+	VAL(1, (word) (@call PS(PageCurrent)::MSG_GEN_VALUE_GET_MAXIMUM() >> 16));
+	VAL(2, @call PS(CloseSpoolFile)::MSG_GEN_GET_ENABLED());
+	VAL(3, @call PS(PageCurrent)::MSG_GEN_VALUE_GET_INTEGER_VALUE());
+	(void) @call PS(FileName)::MSG_VIS_TEXT_GET_ALL_PTR(
+						pstState.PSTS_text);
+	break;
+    case 6:
+	/* page 2 */
+	@send PS(PageCurrent)::MSG_GEN_VALUE_SET_INTEGER_VALUE(2, FALSE);
+	@send PS(PageCurrent)::MSG_GEN_VALUE_SET_MODIFIED_STATE(TRUE);
+	@send PS(PageCurrent)::MSG_GEN_APPLY();
+	Sync();
+	VAL(0, @call PS(PageCurrent)::MSG_GEN_VALUE_GET_INTEGER_VALUE());
+	break;
+    case 7:
+	/* File > Close Spool File */
+	@send PS(CloseSpoolFile)::MSG_GEN_TRIGGER_SEND_ACTION(0);
+	Sync();
+	VAL(0, @call PS(CloseSpoolFile)::MSG_GEN_GET_ENABLED());
+	break;
+    case 20:
+	/* quit (File > Exit) */
+	@send PS(PrntScrnApp)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* the test's entry: run a step on the driver's thread */
+void PSTStep(word step)
+{
+    @call ConstructOptr(pstState.PSTS_process, 0)::MSG_PST_STEP(step);
+}

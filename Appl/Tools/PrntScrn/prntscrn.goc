@@ -1,0 +1,339 @@
+/***********************************************************************
+ * prntscrn.goc -- "Print to Screen" (prntscrn.asm) in C: a viewer of the
+ * graphics string files the spooler keeps (the pages an application
+ * printed), with the job's parameters from the spool queue.
+ * Port32/ABI.md 13en.
+ ***********************************************************************/
+@include "prntscrnInt.goh"
+@include "prntscrnObjs.goh"
+
+/* udata of prntscrn.asm */
+static WindowHandle	windowHandle = 0;	/* the view's window */
+static DiskHandle	diskHandle = 0;
+static char		filePath[PATH_BUFFER_SIZE];
+static char		fileName[FILE_LONGNAME_BUFFER_SIZE];
+static FileHandle	fileHandle = 0;
+static dword		pageFilePos[100];	/* positions of the pages */
+static Rectangle	pageRect;		/* bounds of the page */
+static Rectangle	marginRect;		/* bounds of the margins */
+
+@classdecl PrntScrnProcessClass;
+
+static void InvalidateWindow(void);
+static void CloseCurrentFile(void);
+
+/* SetStatusOfFileProperties: the Job Info box and the close trigger */
+static void SetStatusOfFileProperties(Boolean enabled)
+{
+    if (enabled) {
+	@send CloseSpoolFile::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send JobInfoDialog::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@send CloseSpoolFile::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@send JobInfoDialog::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+@method PrntScrnProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    @callsuper();
+}
+
+@method PrntScrnProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    /* close the current file; commit the print on/off setting */
+    CloseCurrentFile();
+    InitFileCommit();
+    return 0;
+}
+
+@method PrntScrnProcessClass, MSG_META_CONTENT_VIEW_WIN_OPENED
+{
+    windowHandle = viewWindow;
+}
+
+@method PrntScrnProcessClass, MSG_META_CONTENT_VIEW_WIN_CLOSED
+{
+    if (windowHandle == viewWindow) windowHandle = 0;
+}
+
+static void DrawRectOf(GStateHandle gs, const Rectangle *r)
+{
+    GrDrawRect(gs, r->R_left, r->R_top, r->R_right, r->R_bottom);
+}
+
+@method PrntScrnProcessClass, MSG_META_EXPOSED
+{
+    GStateHandle gs, gstr;
+    word page, options, last;
+    dword pos;
+
+    gs = GrCreateState(win);
+    GrBeginUpdate(gs);
+    if (fileHandle) {
+	/* position the GString file to the page's start */
+	page = @call PageCurrent::MSG_GEN_VALUE_GET_INTEGER_VALUE();
+	if (page < 1) page = 1;
+	pos = pageFilePos[page - 1];
+	FilePos(fileHandle, pos, FILE_POS_START);
+	gstr = GrLoadGString(fileHandle, GST_STREAM, 0);
+	/* draw the page */
+	GrDrawGString(gs, gstr, 0, 0, GSC_NEW_PAGE, &last);
+	GrDestroyGString(gstr, 0, GSKT_LEAVE_DATA);
+	/* and possibly the bounds */
+	options = @call DrawOptionsBoolean::
+			MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+	GrSetClipRect(gs, PCT_NULL, 0, 0, 0, 0);
+	GrSetLineColor(gs, CF_INDEX, C_RED, 0, 0);
+	GrSetLineWidth(gs, MakeWWFixed(1));
+	if (options & DO_PAGE_BOUNDS) DrawRectOf(gs, &pageRect);
+	if (options & DO_MARGIN_BOUNDS) {
+	    GrSetLineStyle(gs, LS_DASHED, 0, NULL, 0);
+	    DrawRectOf(gs, &marginRect);
+	}
+    }
+    GrEndUpdate(gs);
+    GrDestroyState(gs);
+}
+
+@method PrntScrnProcessClass, MSG_PRNT_SCRN_INVALIDATE_VIEW
+{
+    InvalidateWindow();
+}
+
+@method PrntScrnProcessClass, MSG_PRNT_SCRN_SELECT_SPOOL_FILE
+{
+    word type = entryFlags & GFSEF_TYPE;
+    Boolean isFile = (type == (GFSET_FILE << GFSEF_TYPE_OFFSET));
+
+    /* disable the "Open" trigger if a file is not selected */
+    if (isFile)
+	@send OpenSpoolFileTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@send OpenSpoolFileTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    /* a double click opens the file */
+    if (isFile && (entryFlags & GFSEF_OPEN))
+	@send OpenSpoolFileTrigger::MSG_GEN_TRIGGER_SEND_ACTION(0);
+}
+
+/* DisplayErrorToUser */
+static void DisplayErrorToUser(optr msg)
+{
+    UserStandardDialogOptr(0, 0, 0, 0, msg,
+			   (CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+			   (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+}
+
+/* FindJobInList: the parameters of the job with our spool file name, in
+ * the queue's list of job IDs (a block); the block of the parameters or 0 */
+static MemHandle FindJobInList(MemHandle list, word numJobs)
+{
+    word *ids, i;
+    MemHandle found = 0;
+
+    ids = MemLock(list);
+    for (i = 0; i < numJobs && !found; i++) {
+	SpoolInfoParams jp;
+	jp.SIP_jobParams.SIJP_jobID = ids[i];
+	if (SpoolInfo(SIT_JOB_PARAMETERS, &jp) == SPOOL_OPERATION_SUCCESSFUL) {
+	    JobParameters *p = MemLock(jp.SIP_jobParams.SIJP_retBlock);
+	    Boolean same = (strcmp(p->JP_fname, fileName) == 0);
+	    MemUnlock(jp.SIP_jobParams.SIJP_retBlock);
+	    if (same) found = jp.SIP_jobParams.SIJP_retBlock;
+	    else MemFree(jp.SIP_jobParams.SIJP_retBlock);
+	}
+    }
+    MemUnlock(list);
+    return found;
+}
+
+/* FindJobParameters: look through the serial ports, the parallel ports
+ * and the file queue for the job of our spool file */
+static MemHandle FindJobParameters(void)
+{
+    PrintPortInfo port;
+    SpoolInfoParams qp;
+    MemHandle found;
+    word n;
+
+    memset(&port, 0, sizeof port);
+    qp.SIP_queueParams.SIQP_activityQuery = 0;
+    qp.SIP_queueParams.SIQP_portInfo = &port;
+
+    port.PPI_type = PPT_SERIAL;
+    for (n = 0; n < 8; n++) {		/* SerialPortNum / 2 */
+	port.PPI_params.PP_serial.SPP_portNum = n * 2;
+	if (SpoolInfo(SIT_QUEUE_INFO, &qp) == SPOOL_OPERATION_SUCCESSFUL) {
+	    found = FindJobInList(qp.SIP_queueParams.SIQP_retBlock,
+				  qp.SIP_queueParams.SIQP_retNumJobs);
+	    MemFree(qp.SIP_queueParams.SIQP_retBlock);
+	    if (found) return found;
+	}
+    }
+    port.PPI_type = PPT_PARALLEL;
+    for (n = 0; n < 4; n++) {		/* ParallelPortNum / 2 */
+	port.PPI_params.PP_parallel.PPP_portNum = n * 2;
+	if (SpoolInfo(SIT_QUEUE_INFO, &qp) == SPOOL_OPERATION_SUCCESSFUL) {
+	    found = FindJobInList(qp.SIP_queueParams.SIQP_retBlock,
+				  qp.SIP_queueParams.SIQP_retNumJobs);
+	    MemFree(qp.SIP_queueParams.SIQP_retBlock);
+	    if (found) return found;
+	}
+    }
+    /* finally, the jobs printed to a file */
+    port.PPI_type = PPT_FILE;
+    if (SpoolInfo(SIT_QUEUE_INFO, &qp) == SPOOL_OPERATION_SUCCESSFUL) {
+	found = FindJobInList(qp.SIP_queueParams.SIQP_retBlock,
+			      qp.SIP_queueParams.SIQP_retNumJobs);
+	MemFree(qp.SIP_queueParams.SIQP_retBlock);
+	return found;
+    }
+    return 0;
+}
+
+/* LearnPrintJobDetails: the Job Info box and the page rectangles from
+ * the spooler's parameters of the job (when the file is one of the
+ * spooler's and its job is queued) */
+static void LearnPrintJobDetails(void)
+{
+    MemHandle jb = 0;
+    word width, height;
+
+    if (diskHandle == SP_SPOOL && filePath[0] == 0) jb = FindJobParameters();
+    if (jb) {
+	JobParameters *jp = MemLock(jb);
+
+	@call SpoolFileDocumentName::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+					jp->JP_documentName, 0);
+	@call SpoolFileCreatorName::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+					jp->JP_parent, 0);
+	@send SpoolFileNumPages::MSG_GEN_VALUE_SET_INTEGER_VALUE(
+					jp->JP_numPages, FALSE);
+	@call SpoolFileDocSize::MSG_PZC_SET_PAGE_SIZE(&jp->JP_docSizeInfo);
+	/* the bounds of the page and of the printable area */
+	width = (word) jp->JP_docSizeInfo.PSR_width;
+	height = (word) jp->JP_docSizeInfo.PSR_height;
+	pageRect.R_left = pageRect.R_top = 0;
+	pageRect.R_right = width;
+	pageRect.R_bottom = height;
+	marginRect.R_left = jp->JP_docSizeInfo.PSR_margins.PCMP_left;
+	marginRect.R_top = jp->JP_docSizeInfo.PSR_margins.PCMP_top;
+	marginRect.R_right = width - jp->JP_docSizeInfo.PSR_margins.PCMP_right;
+	marginRect.R_bottom = height -
+				jp->JP_docSizeInfo.PSR_margins.PCMP_bottom;
+	MemUnlock(jb);
+	MemFree(jb);
+	@send DrawOptionsBoolean::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send JobInfoDialog::MSG_GEN_SET_ENABLED(VUM_NOW);
+	/* bring up the Info dialog box */
+	@send JobInfoDialog::MSG_GEN_INTERACTION_INITIATE();
+	width = pageRect.R_right;
+	height = pageRect.R_bottom;
+    } else {
+	@send DrawOptionsBoolean::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@send JobInfoDialog::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	/* no rectangles; assume the page is 8.5 * 72 */
+	@send DrawOptionsBoolean::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(0, 0);
+	width = 17 * 36;
+	height = 11 * 72;
+    }
+    /* the page dimensions for the view (GenViewSetSimpleBounds) */
+    @send PrntScrnView::MSG_GEN_VIEW_SET_DOC_BOUNDS(height, width, 0, 0);
+}
+
+/* LearnGStringDetails: the pages of the file: only GR_NEW_PAGE opcodes
+ * count, which is what an application produces; the position of the start
+ * of every page; FALSE when the string is not a graphics string */
+static Boolean LearnGStringDetails(void)
+{
+    GStateHandle gs, gstr;
+    word pages = 0, last;
+    GSRetType ret;
+
+    @call FileName::MSG_VIS_TEXT_REPLACE_ALL_PTR(fileName, 0);
+
+    gs = GrCreateState(0);
+    gstr = GrLoadGString(fileHandle, GST_STREAM, 0);
+    for (;;) {
+	if (pages < 100)
+	    pageFilePos[pages] = FilePos(fileHandle, 0, FILE_POS_RELATIVE);
+	ret = GrDrawGString(gs, gstr, 0, 0, GSC_NEW_PAGE, &last);
+	if (ret == GSRT_FAULT) {
+	    GrDestroyGString(gstr, gs, GSKT_LEAVE_DATA);
+	    GrDestroyState(gs);
+	    return FALSE;			/* a bogus GString */
+	}
+	if (ret == GSRT_COMPLETE) break;
+	pages++;
+    }
+    GrDestroyGString(gstr, gs, GSKT_LEAVE_DATA);
+    GrDestroyState(gs);
+
+    if (pages > 99) pages = 99;
+    @send PageTotal::MSG_GEN_VALUE_SET_INTEGER_VALUE(pages, FALSE);
+    @send PageTotalReported::MSG_GEN_VALUE_SET_INTEGER_VALUE(pages, FALSE);
+    @send PageCurrent::MSG_GEN_VALUE_SET_MAXIMUM(MakeWWFixed(pages));
+    @send PageCurrent::MSG_GEN_VALUE_SET_INTEGER_VALUE(1, FALSE);
+    return TRUE;
+}
+
+static void CloseCurrentFile(void)
+{
+    FileHandle fh = fileHandle;
+
+    if (!fh) return;
+    fileHandle = 0;
+    FileClose(fh, FALSE);			/* accept errors */
+    SetStatusOfFileProperties(FALSE);
+}
+
+static void InvalidateWindow(void)
+{
+    if (windowHandle) WinInvalReg(windowHandle, NULL, 0xc000, 0xc000, 0x3fff, 0x3fff);
+}
+
+@method PrntScrnProcessClass, MSG_PRNT_SCRN_OPEN_SPOOL_FILE
+{
+    optr err = 0;
+    dword sel;
+    word flags;
+
+    CloseCurrentFile();
+    /* the path to the file and the selection itself */
+    (void) @call OpenSpoolFileSelector::MSG_GEN_PATH_GET(filePath,
+							(word) sizeof filePath);
+    diskHandle = @call OpenSpoolFileSelector::MSG_GEN_PATH_GET_DISK_HANDLE();
+    sel = @call OpenSpoolFileSelector::MSG_GEN_FILE_SELECTOR_GET_SELECTION(
+							fileName);
+    flags = (word) sel;
+    if ((flags & (GFSEF_NO_ENTRIES | GFSEF_PARENT_DIR)) ||
+	(flags & GFSEF_TYPE) != (GFSET_FILE << GFSEF_TYPE_OFFSET)) {
+	err = @NotFileErrorMsg;
+    } else {
+	FileHandle fh;
+	if (!FileSetCurrentPath(diskHandle, filePath)) {
+	    err = @BadPathErrorMsg;
+	} else {
+	    fh = FileOpen(fileName, FILE_DENY_W | FILE_ACCESS_R);
+	    if (!fh) {
+		err = @FileOpenErrorMsg;
+	    } else {
+		fileHandle = fh;
+		LearnPrintJobDetails();
+		if (!LearnGStringDetails()) err = @BadFileErrorMsg;
+		else SetStatusOfFileProperties(TRUE);
+	    }
+	}
+    }
+    if (err) {
+	DisplayErrorToUser(err);
+	CloseCurrentFile();
+    }
+    InvalidateWindow();
+}
+
+@method PrntScrnProcessClass, MSG_PRNT_SCRN_CLOSE_SPOOL_FILE
+{
+    CloseCurrentFile();
+    InvalidateWindow();
+}
