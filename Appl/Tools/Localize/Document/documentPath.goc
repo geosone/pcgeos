@@ -1,0 +1,175 @@
+/***********************************************************************
+ * documentPath.goc -- ResEdit (Document/documentPath.asm) in C: the full
+ * path of the source and destination geode (the top-level directory of
+ * the init file plus the relative path of the translation file), WORLD
+ * paths rewritten to the DISTAPPL fallback directory, and the creation
+ * of the destination's directories.  Port32/ABI.md 13et.
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+#include <strings.h>
+
+/* IsRelativePathWorldRooted: is it WORLD or WORLD\... ? */
+static Boolean IsRelativePathWorldRooted(const char *path)
+{
+    if (strncasecmp(path, "WORLD", 5) != 0) {
+	return FALSE;
+    }
+    return path[5] == '\0' || path[5] == '\\';
+}
+
+/*
+ * AppendDistapplRootPath: append \ and the DISTAPPL fallback directory
+ * to the path in dest if the relative path of the TMH is WORLD rooted.
+ * Returns TRUE if it was appended.
+ */
+static Boolean AppendDistapplRootPath(const TransMapHeader *tmh, char *dest)
+{
+    PathName fallback;
+
+    if (!IsRelativePathWorldRooted(tmh->TMH_relativePath)) {
+	return FALSE;
+    }
+    if (ReadDistapplFallbackPathFromInitFile(fallback)) {
+	return FALSE;
+    }
+    strcat(dest, "\\");
+    strcat(dest, fallback);
+    return TRUE;
+}
+
+/* BuildDistapplPathFromMap: the source path with WORLD rewritten to
+ * DISTAPPL.  Returns TRUE if the path was built. */
+Boolean BuildDistapplPathFromMap(const TransMapHeader *tmh, char *dest)
+{
+    if (ReadPathFromInitFile(dest, sourceKeyStr)) {
+	return FALSE;
+    }
+    AppendDistapplRootPath(tmh, dest);
+    return TRUE;
+}
+
+/*
+ * Fill the buffer with the top-level path of the init file key and the
+ * geode's relative path.  For the destination, a document whose source
+ * came from DISTAPPL has the WORLD part rewritten.
+ */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_GET_FULL_PATH
+{
+    Boolean	      rewrite = key == PATH_KEY_DESTINATION &&
+	(pself->REDI_state & DS_SOURCE_FROM_DISTAPPL);
+    TransMapHeader   *tmh;
+
+    if (ReadPathFromInitFile(buffer, PathKeyString(key))) {
+	buffer[0] = '\0';
+    }
+    tmh = @call oself::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+    if (!rewrite || !AppendDistapplRootPath(tmh, buffer)) {
+	if (tmh->TMH_pathLength > 1) {
+	    strcat(buffer, "\\");
+	    strncat(buffer, tmh->TMH_relativePath, tmh->TMH_pathLength);
+	}
+    }
+    DBUnlock(tmh);
+}
+
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_GET_FULL_SOURCE_PATH
+{
+    @call oself::MSG_RESEDIT_DOCUMENT_GET_FULL_PATH(buffer, PATH_KEY_SOURCE);
+}
+
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_GET_FULL_DESTINATION_PATH
+{
+    @call oself::MSG_RESEDIT_DOCUMENT_GET_FULL_PATH(buffer,
+						    PATH_KEY_DESTINATION);
+}
+
+/* Change to the full path of the key: returns 0 or the ErrorValue with
+ * RESEDIT_FAILED */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_CHANGE_TO_FULL_PATH
+{
+    PathName filePath;
+
+    @call oself::MSG_RESEDIT_DOCUMENT_GET_FULL_PATH(filePath, key);
+    if (FileSetCurrentPath(0, filePath) == 0) {
+	return RESEDIT_FAILED(EV_INVALID_PATH);
+    }
+    return 0;
+}
+
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_CHANGE_TO_FULL_SOURCE_PATH
+{
+    return @call oself::MSG_RESEDIT_DOCUMENT_CHANGE_TO_FULL_PATH(
+	PATH_KEY_SOURCE);
+}
+
+/* CreateSubdirs: create all levels of the path under the current
+ * directory (the path may have a leading drive); the current directory
+ * ends up at the bottom level.  Returns TRUE on error. */
+static Boolean CreateSubdirs(char *path)
+{
+    char *p = path + 1;
+
+    if (*p == ':') {
+	/* a drive letter: change to its root first */
+	char c;
+
+	p += 2;
+	c = *p;
+	*p = '\0';
+	if (FileSetCurrentPath(0, path) == 0) {
+	    return TRUE;
+	}
+	*p = c;
+    } else {
+	p = path;
+	if (*p == '\\') {
+	    p++;
+	}
+    }
+    while (*p != '\0') {
+	char *end = strchr(p, '\\');
+	char  saved = '\0';
+
+	if (end != NULL) {
+	    saved = *end;
+	    *end = '\0';
+	}
+	FileError err = FileCreateDir(p);
+
+	if (err != 0 && err != ERROR_FILE_EXISTS) {
+	    return TRUE;
+	}
+	if (FileSetCurrentPath(0, p) == 0) {
+	    return TRUE;
+	}
+	if (end == NULL) {
+	    break;
+	}
+	*end = saved;
+	p = end + 1;
+    }
+    return FALSE;
+}
+
+/*
+ * Change to the full destination path; if it does not exist, create it
+ * level by level.  The result is 0 or the failing ErrorValue.
+ */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_CHANGE_TO_FULL_DESTINATION_PATH
+{
+    PathName filePath;
+
+    if (!@call oself::MSG_RESEDIT_DOCUMENT_CHANGE_TO_FULL_PATH(
+	    PATH_KEY_DESTINATION)) {
+	return 0;
+    }
+    @call oself::MSG_RESEDIT_DOCUMENT_GET_FULL_PATH(filePath,
+						    PATH_KEY_DESTINATION);
+    if (CreateSubdirs(filePath)) {
+	return RESEDIT_FAILED(EV_NO_ERROR);
+    }
+    return 0;
+}

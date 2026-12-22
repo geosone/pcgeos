@@ -1,0 +1,205 @@
+/***********************************************************************
+ * documentInitfile.goc -- ResEdit (Document/documentInitfile.asm) in C:
+ * the paths in the [resedit] category of the init file (the top-level
+ * source and destination directories, the DISTAPPL fallback), the
+ * relative path of the source geode in the translation file, and the
+ * dialog that asks for the source geode.  Port32/ABI.md 13et.
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+#include <strings.h>
+
+const char resEditCategory[]	= "resedit";
+const char destinationKeyStr[]	= "destinationDir";
+const char sourceKeyStr[]	= "sourceDir";
+static const char distapplFallbackKey[]	    = "distapplFallback";
+static const char distapplFallbackPathKey[] = "distapplFallbackPath";
+
+/* the init file key of a PathKey */
+const char *PathKeyString(word key)
+{
+    return key == PATH_KEY_DESTINATION ? destinationKeyStr : sourceKeyStr;
+}
+
+/*
+ * ReadPathFromInitFile: read one of the ResEdit paths into the buffer
+ * (PATH_BUFFER_SIZE).  Returns an error (the init file has no such key).
+ */
+Boolean ReadPathFromInitFile(char *buffer, const char *key)
+{
+    word size;
+
+    return InitFileReadStringBuffer(resEditCategory, key, buffer,
+				    PATH_BUFFER_SIZE, &size);
+}
+
+/* ReadDistapplFallbackFromInitFile: is the DISTAPPL fallback enabled? */
+Boolean ReadDistapplFallbackFromInitFile(void)
+{
+    Boolean on;
+
+    return !InitFileReadBoolean(resEditCategory, distapplFallbackKey, &on)
+	&& on == TRUE;
+}
+
+/* ReadDistapplFallbackPathFromInitFile: the fallback path (TRUE if it
+ * could not be read or is empty) */
+Boolean ReadDistapplFallbackPathFromInitFile(char *buffer)
+{
+    word size;
+
+    buffer[0] = '\0';
+    if (InitFileReadStringBuffer(resEditCategory, distapplFallbackPathKey,
+				 buffer, PATH_BUFFER_SIZE, &size)) {
+	return TRUE;
+    }
+    return buffer[0] == '\0';
+}
+
+/*
+ * SetDirectoryFromInitFile: change to the top-level directory of the
+ * key.  Returns the ErrorValue, EV_NO_ERROR if it worked.
+ */
+word SetDirectoryFromInitFile(const char *key)
+{
+    PathName path;
+
+    if (ReadPathFromInitFile(path, key)) {
+	return EV_READ_FROM_INIT_FILE;
+    }
+    if (FileSetCurrentPath(0, path) == 0) {
+	return EV_INVALID_PATH;
+    }
+    return EV_NO_ERROR;
+}
+
+/*
+ * GetRelativePath: the path of the selected geode relative to the
+ * top-level source directory goes to the TransMapHeader.
+ */
+static word GetRelativePath(TransMapHeader *tmh, const char *topLevel,
+			    const char *selected)
+{
+    word len = strlen(topLevel);
+
+    if (strncasecmp(selected, topLevel, len) != 0) {
+	return EV_WRONG_PATH;
+    }
+    selected += len;
+    if (*selected != '\0') {
+	if (*selected != '\\') {
+	    return EV_WRONG_PATH;
+	}
+	selected++;
+    }
+    tmh->TMH_pathLength = strlen(selected) + 1;
+    memcpy(tmh->TMH_relativePath, selected, tmh->TMH_pathLength);
+    return EV_NO_ERROR;
+}
+
+/*
+ * ConstructRelativePath: the path of the file selector's directory,
+ * relative to the top-level source directory, into the TMH.  If the
+ * init file has no top-level source directory, the root of the system
+ * (SP_TOP) is written to it.
+ */
+word ConstructRelativePath(optr selector, TransMapHeader *tmh)
+{
+    PathName	partialPath, fullPath, top;
+    char       *p = fullPath;
+    DiskHandle	disk;
+
+    if (@call selector::MSG_GEN_PATH_GET(partialPath, sizeof(partialPath))) {
+	return EV_PATH_GET;
+    }
+    disk = @call selector::MSG_GEN_PATH_GET_DISK_HANDLE();
+    if (!FileConstructFullPath(&p, sizeof(fullPath), disk, partialPath,
+				 TRUE)) {
+	return EV_PATH_GET;
+    }
+    if (ReadPathFromInitFile(top, sourceKeyStr)) {
+	/* no top-level directory: it is the root of the system */
+	char *q = top;
+
+	top[0] = '\0';
+	FileConstructFullPath(&q, sizeof(top), SP_TOP, "", TRUE);
+	InitFileWriteString(resEditCategory, sourceKeyStr, top);
+	InitFileCommit();
+    }
+    return GetRelativePath(tmh, top, fullPath);
+}
+
+/*
+ * Get the name and relative path of the source geode from the user: the
+ * file selector starts in the top-level source directory.  Returns the
+ * error as RESEDIT_FAILED(ErrorValue) or 0.
+ */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_PROMPT_FOR_SOURCE_GEODE_NAME
+{
+    PathName	filePath;
+    word	result = 0;
+
+    for (;;) {
+	TransMapHeader *tmh;
+	word		selFlags, error;
+	optr		selector = @NewFileSelector;
+
+	if (!ReadPathFromInitFile(filePath, sourceKeyStr)) {
+	    if (@call selector::MSG_GEN_PATH_SET(filePath, 0)) {
+		result = RESEDIT_FAILED(EV_NO_ERROR);
+		break;
+	    }
+	}
+	if (UserDoDialog(@NewFileInteraction) == IC_DISMISS) {
+	    result = RESEDIT_FAILED(EV_NO_ERROR);
+	    break;
+	}
+	tmh = (TransMapHeader *)
+	    @call oself::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+	error = ConstructRelativePath(selector, tmh);
+	if (error != EV_NO_ERROR) {
+	    DBUnlock(tmh);
+	    result = RESEDIT_FAILED(error);
+	    break;
+	}
+	selFlags = (word) (@call selector::
+	    MSG_GEN_FILE_SELECTOR_GET_SELECTION(tmh->TMH_sourceName)
+	    >> 16);
+	DBDirty(tmh);
+	DBUnlock(tmh);
+	if ((selFlags & GFSEF_TYPE) == (GFSET_FILE << GFSEF_TYPE_OFFSET)) {
+	    break;
+	}
+	@call oself::MSG_RESEDIT_DOCUMENT_DISPLAY_MESSAGE(EV_NOT_A_FILE);
+    }
+    return result;
+}
+
+/*
+ * The source geode has moved: reset its path in the translation file
+ * (the file selector of the Project menu holds the new place).
+ */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_RESET_SOURCE_PATH
+{
+    FileLongName    fileName;
+    optr	    selector = @ResetSourcePathSelector;
+    TransMapHeader *tmh = (TransMapHeader *)
+	@call oself::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+    word	    error = EV_NOT_A_FILE;
+    dword	    sel;
+
+    sel = @call selector::MSG_GEN_FILE_SELECTOR_GET_SELECTION(fileName);
+    if (((word) (sel >> 16) & GFSEF_TYPE) == (GFSET_FILE << GFSEF_TYPE_OFFSET)) {
+	error = ConstructRelativePath(selector, tmh);
+	if (error == EV_NO_ERROR) {
+	    DBDirty(tmh);
+	}
+    }
+    DBUnlock(tmh);
+    if (error != EV_NO_ERROR) {
+	@call oself::MSG_RESEDIT_DOCUMENT_DISPLAY_MESSAGE(error);
+    }
+    SetResetSourcePathInteraction(oself);
+}
