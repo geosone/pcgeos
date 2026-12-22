@@ -16127,3 +16127,64 @@ without `[link]`, the serial ports Off; a name typed, 19200 baud and the
 first drive chosen, applied: `[link] name`, `baudRate` and `drives` written.
 The link itself (the remote file system driver of the swat stub, RFSD) is not
 ported (Port-Inventory.md); the module only sets the ini file's keys.
+
+## 13et. ResEdit (`Appl/Tools/Localize`), stage by stage
+
+ResEdit (`resedit.app`, the localization tool of the 16-bit build) works on a
+*translation file*, a VM file whose map block is a NameArray
+(`TransMapHeader` + `ResourceMapElement`; per resource a NameArray of
+`ResourceArrayElement`s; original, translated and instruction texts are DB
+items), made from a 16-bit geode and a `.vm` localization file written by the
+`loc` tool. The pipeline is `.rsc` (NC build) -> `loc` -> `.vm` -> ResEdit.
+
+**Layout and decisions.** One `.goc` per asm file, the UI by `uic -g` from the
+unchanged `UI/*.ui`. The translation file keeps its 16-bit layout on every
+host (`localizeInt.goh`: the records as `#define`s with the asm's bit
+positions, the structs `GEOS_PACKED`, the `ErrorValue` enum in steps of 2).
+Instance data of the classes follow the `.ui` component order; the two words
+the asm kept besides (`REDI_oldMapGroup`/`Item`) are the dword vardata
+`TEMP_RESEDIT_DOCUMENT_OLD_MAP`. Routines the asm called with registers are
+C functions (`localizeInt.goh` lists them); a message that answered with the
+carry and an `ErrorValue` in `ax` returns `RESEDIT_FAILED(ev)` (bit 15 set) or
+0. A routine that gave `ds:di` = the element gives a pointer into the DB item
+locked with `DBLockGetRef...`, which the caller unlocks with `DBUnlock`.
+`@extern method` is how a class declared in `documentManager.goc` gets
+methods from the other Document files (the goc rule: `@method` only in the
+file of the `@classdecl`).
+
+**Tools/uic** (shared host tool, 16-bit goc output unchanged): `compMaps` has
+`VisBitmap` (28 C variables for 31 components; the three line/area colors are
+one variable), and a data line `NAME = value` is an equate that makes no
+bytes. `OMIT_VARDATA ResEditBatchDirSelector:HINT_ITEM_GROUP_SCROLLABLE`
+drops a hint the .ui puts on a GenFileSelector.
+
+**Done** (`geode_resedit` builds, `resedit.geo`): the UI and all 12 classes
+(stage 1); `Main/mainProcess` (process and application classes, init file
+paths of the file selectors, batch mode flags, the error dialog; the source
+and destination directories must contain `SYSTEM/GEOS.GEO`, as the asm
+checks), `Main/mainList`, `Document/documentUtilities` (file/display of the
+document, filtered resource and chunk enumeration, target change, chunk
+bounds, shortcut text), `Document/documentInitfile` (the `[resedit]` keys, the
+relative source path, the prompt for the source geode, the reset of the
+source path), `Document/documentPath` (full source and destination path, the
+DISTAPPL fallback of WORLD paths, the creation of the destination directories).
+
+**Open: what blocks the rest.** The resources of the 16-bit geode that
+`documentDB.asm` (`LoadResource`, `ResEditLoadResourceLow`) loads as LMem
+blocks are 16-bit LMem blocks (16-bit handle table and chunk offsets, the
+`ExecutableFileHeader`, 16-bit relocations): the Port32 `MemAlloc` + LMem API
+does not take them, so the DB/Resource/Parse/Build/Update files need a small
+reader of the 16-bit LMem block format as bytes first (chunk handle table,
+chunk size word before the data), the way the document converter reads the
+chunk handles. Without it no geode can be opened, so no `app.resedit` test is
+registered yet: the geode does not load because `SetEditMenuState`
+(`documentClipboard`) and `SetResetSourcePathInteraction` (`documentOpenClose`)
+are not ported (the loader rejects the unresolved import; no stand-ins).
+Still to port, in this order: Document/{OpenClose, DB, Resource, Parse, List,
+Misc, Draw, TransView, SourceView, Mnemonic, Keyboard, Build, Update}, then
+{Clipboard, Search, Count, Print, Patch, ImpExp}, Main/mainBatch and
+Text/textDraw, textManager. The first test is a round trip: `loc`'s
+`banner.vm` and the 16-bit `banner.geo` open, a string changed, Build writes
+a geode, an identity build is byte-identical to `banner.geo`. ResEdit works
+on 16-bit geodes and `.vm` files only; the ELF/DXE3 geodes of the port are
+not translated by it.

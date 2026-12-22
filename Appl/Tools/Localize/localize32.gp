@@ -15,6 +15,7 @@ library	ui
 library	text
 library	spool
 library	ansic
+library	bitmap
 
 # Icons
 resource AppLCMonikerResource ui-object read-only discardable
