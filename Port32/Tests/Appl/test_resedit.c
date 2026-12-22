@@ -452,7 +452,69 @@ int main(int argc, char **argv)
 	}
     }
 
+    /* the ASCII translation file changed by hand, imported into a new
+     * document */
+    {
+	static unsigned char edited[200000];
+	static unsigned char atfSrc[200000];
+	long alen = GetNoCase("DOCUMENT/banner.atf", atfSrc, sizeof(atfSrc) - 1);
+	size_t elen = 0;
+	char *q;
+
+	CHECK(alen > 100);
+	if (alen > 100) {
+	    atfSrc[alen] = 0;
+	    memcpy(edited, atfSrc, alen + 1);
+	    elen = alen;
+#define EDIT(from, to) \
+	    q = strstr((char *) edited, from); \
+	    CHECK(q != NULL); \
+	    if (q) { \
+		size_t fl = strlen(from), tl = strlen(to); \
+		memmove(q + tl, q + fl, strlen(q + fl) + 1); \
+		memcpy(q, to, tl); \
+		elen = elen + tl - fl; \
+	    }
+	    EDIT("{Zed!}", "{Top {{x}} !}");
+	    EDIT("[translated] {Edit}\r\n[mnemonic  ] E",
+		 "[translated] {Bearbeiten}\r\n[mnemonic  ] B");
+	    EDIT("[translated] {Fonts}\r\n[mnemonic  ] n",
+		 "[translated] {Schriften}\r\n[mnemonic  ] x");
+	    EDIT("[translated] {Styles}\r\n[mnemonic  ] S",
+		 "[translated] {Stile}\r\n[mnemonic  ] esc");
+	    EDIT("[endresrc  ] Menus",
+		 "[chunk     ] NoSuchChunk\r\n[translated] {x}\r\n"
+		 "[mnemonic  ] null\t[shortcut  ] ,\r\n\r\n[endresrc  ] Menus");
+	    strcat((char *) edited, "[resource  ] NoSuchRes\r\n\r\n"
+		   "[endresrc  ] NoSuchRes\r\n");
+	    elen = strlen((char *) edited);
+	    Put("DOCUMENT/src/banner.atf", edited, elen);
+	}
+    }
+    step(12);
+    POLL(13, V(0));
+    printf("import dialog: %u\n", V(0));
+    CHECK(V(0));
+    step(14);
+    printf("import path set: error %u\n", V(0));
+    step(15);
+    printf("import names: ATF %u chars, geode %u chars\n", V(0), V(1));
+    CHECK(V(0) && V(1));
+    step(16);
+    POLL(17, V(0) >= 2);
+    printf("imported: documents %u, import flag %u\n", V(0), V(1));
+    CHECK(V(0) >= 2 && V(1) == 0);
+    step(18);
+    printf("imported: topPostfix \"%s\", Edit \"%s\" (mnemonic %u,%u), "
+	   "Fonts \"%s\" (%u,%u), Styles \"%s\" (%u,%u)\n",
+	   st->RETS_text[0], st->RETS_text[1], V(0), V(1), st->RETS_text[2],
+	   V(2), V(3), st->RETS_text[3], V(4), V(5));
+    printf("imported: untouched \"%s\"; missing items (%u chars): %s\n",
+	   st->RETS_text[4], V(7), st->RETS_text[5]);
+
+    Shot(19);
     step(20);
+    Shot(21);
     WAIT_FOR(!Find("resedit "));
     printf("quit: gone %u\n", !Find("resedit "));
     CHECK(!Find("resedit "));

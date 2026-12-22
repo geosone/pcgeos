@@ -17,6 +17,7 @@
 @include "localizeObjs.goh"
 
 #include <string.h>
+#include <stdlib.h>
 
 #define VM_DATA_OFFSET		3	/* VMT_mnemonicOffset of the moniker */
 
@@ -689,4 +690,915 @@ done:
 done:
     FilePopDir();
     MarkNotBusyAndResumeInput();
+}
+
+/***********************************************************************
+ *			the import
+ *
+ * The whole ATF is read into memory (the asm reads it in pieces through a
+ * buffer; the order of the scanning, the status flags, the messages and
+ * what is changed in the translation file are the same).  The text of the
+ * file is converted from the DOS code page; characters that cannot be
+ * mapped go to the UnmappedChars text.
+ ***********************************************************************/
+
+#define KEYWORD_NONE		0xff
+
+typedef struct {
+    const char	*IS_buf;		/* the ATF, in the GEOS code page */
+    dword	IS_size;
+    dword	IS_pos;
+    char	*IS_unf;		/* the text in the braces, unformatted */
+    word	IS_unfPos;		/* its length with the null */
+    byte	IS_status;		/* IBF_* */
+    byte	IS_parseStatus;		/* IPF_* */
+    byte	IS_keyword;		/* the keyword searched for */
+    byte	IS_mnemonicType;
+    byte	IS_mnemonicChar;
+    VMFileHandle IS_dbFile;
+    word	IS_rscGroup, IS_rscItem;
+    optr	IS_doc;
+    const char	*IS_rscName;		/* in the ATF */
+    word	IS_rscPos;
+    const char	*IS_chunkName;
+    word	IS_chunkPos;
+} ImportState;
+
+/* the name (at most 255 characters) of the buffer, null terminated */
+static const char *ImportName(const char *name, word length, char *out)
+{
+    if (length > 254) {
+	length = 254;
+    }
+    memcpy(out, name, length);
+    out[length] = 0;
+    return out;
+}
+
+/* WarnWithName: a notification, the name is the string argument */
+static void WarnWithName(optr message, const char *name, word length)
+{
+    char buffer[256];
+
+    ImportName(name, length, buffer);
+    WarnUser(message, buffer, buffer, GIT_NOTIFICATION);
+}
+
+/* HitEOF: the ATF ended where it should not: tell the user (where) */
+static void HitEOF(ImportState *is)
+{
+    if (is->IS_keyword == REKT_RSRC_BEGIN || is->IS_keyword == REKT_VERSION) {
+	return;
+    }
+    if (is->IS_chunkPos != 0) {
+	WarnWithName(@ErrorHitEOF, is->IS_chunkName, is->IS_chunkPos);
+    } else {
+	WarnWithName(@ErrorHitEOF, is->IS_rscName, is->IS_rscPos);
+    }
+}
+
+/*
+ * CheckFoundMatchingChar: is the character at the position the one
+ * wanted?  With IBF_NOT_IN_TEXT the characters in the braces of a text
+ * ({...}, braces doubled inside) are never a match, so that "[chunk     ]"
+ * in a text is not taken as a keyword.
+ */
+static Boolean CheckFoundMatchingChar(ImportState *is, char c, char wanted)
+{
+    byte status = is->IS_status;
+    Boolean match;
+
+    if (c == C_LEFT_BRACE || c == C_RIGHT_BRACE) {
+	if (!(status & IBF_NOT_IN_TEXT)) {
+	    match = (c == wanted);
+	} else if (c == C_LEFT_BRACE) {
+	    status |= IBF_SEEN_LEFT_BRACE;
+	    status &= ~IBF_RB_RUN_PARITY;
+	    match = FALSE;
+	} else if (!(status & IBF_SEEN_LEFT_BRACE)) {
+	    match = (c == wanted);
+	} else {
+	    status ^= IBF_RB_RUN_PARITY;
+	    match = FALSE;
+	}
+    } else if (!(status & IBF_NOT_IN_TEXT) ||
+	       !(status & IBF_SEEN_LEFT_BRACE) ||
+	       (status & IBF_RB_RUN_PARITY)) {
+	/* (in the text the run of right braces has to end with an odd
+	 * number of them) */
+	match = (c == wanted);
+    } else {
+	match = FALSE;
+    }
+    is->IS_status = status;
+    return match;
+}
+
+/* ScanForChar: the position is at the character, FALSE at the end of
+ * the file */
+static Boolean ScanForChar(ImportState *is, char wanted)
+{
+    while (is->IS_pos < is->IS_size) {
+	if (CheckFoundMatchingChar(is, is->IS_buf[is->IS_pos], wanted)) {
+	    return TRUE;
+	}
+	is->IS_pos++;
+    }
+    HitEOF(is);
+    return FALSE;
+}
+
+static Boolean KeywordAt(ImportState *is, byte keyword)
+{
+    const KeywordEntry *k = &keywords[keyword];
+
+    return is->IS_pos + k->KW_length <= is->IS_size &&
+	memcmp(is->IS_buf + is->IS_pos, k->KW_string, k->KW_length) == 0;
+}
+
+/* a keyword failed: tell the user why (as the asm does) */
+static void EvalKeywordFailure(ImportState *is, byte flags)
+{
+    if (is->IS_keyword == REKT_VERSION) {
+	WarnUser(@ErrorNoVersion, "", "", GIT_NOTIFICATION);
+    } else if (flags == 0) {
+	return;
+    } else if (flags & IBF_NO_INTERMEDIATES) {
+	WarnWithName(@ErrorExpectedKeywordInChunk, is->IS_chunkName,
+		     is->IS_chunkPos);
+    } else {
+	WarnWithName(@ErrorExpectedKeywordInRsc, is->IS_rscName,
+		     is->IS_rscPos);
+    }
+}
+
+/*
+ * FindNextKeyword: the position is behind the next instance of the
+ * keyword.  The status flags are those to be set before (IBF_NOT_IN_TEXT
+ * always).  On failure *failed has the flags that could not be satisfied
+ * (IBF_CHECK_IN_RSC before IBF_NO_INTERMEDIATES), 0 for the end of the
+ * file.
+ */
+static Boolean FindNextKeyword(ImportState *is, byte keyword, byte flags,
+			       byte *failed)
+{
+    Boolean found = FALSE;
+    byte    why = 0;
+
+    is->IS_keyword = keyword;
+    is->IS_status = flags;
+    for (;;) {
+	if (!ScanForChar(is, C_LEFT_BRACKET)) {
+	    break;
+	}
+	if (KeywordAt(is, keyword)) {
+	    is->IS_pos += keywords[keyword].KW_length;
+	    found = TRUE;
+	    break;
+	}
+	/* a different keyword */
+	if ((is->IS_status & IBF_CHECK_IN_RSC) &&
+	    KeywordAt(is, REKT_RSRC_END)) {
+	    why = IBF_CHECK_IN_RSC;
+	    break;
+	}
+	if (is->IS_status & IBF_NO_INTERMEDIATES) {
+	    why = IBF_NO_INTERMEDIATES;
+	    break;
+	}
+	is->IS_pos += KEYWORD_INCR;
+    }
+    if (!found && keyword != REKT_CHUNK && keyword != REKT_RSRC_BEGIN) {
+	EvalKeywordFailure(is, why);
+    }
+    is->IS_keyword = KEYWORD_NONE;
+    *failed = why;
+    return found;
+}
+
+/* SkipWhiteSpace: FALSE at the end of the file */
+static Boolean SkipWhiteSpace(ImportState *is)
+{
+    while (is->IS_pos < is->IS_size) {
+	if (!LocalIsSpace((unsigned char) is->IS_buf[is->IS_pos])) {
+	    return TRUE;
+	}
+	is->IS_pos++;
+    }
+    HitEOF(is);
+    return FALSE;
+}
+
+/* ReadProtocolNumber: one to five digits (decimal), the position is
+ * behind them */
+static Boolean ReadProtocolNumber(ImportState *is, sdword *number)
+{
+    char    digits[8];
+    word    n = 0;
+
+    if (is->IS_pos >= is->IS_size) {
+	HitEOF(is);
+	return FALSE;
+    }
+    while (is->IS_pos < is->IS_size && n < 6 &&
+	   LocalIsDigit((unsigned char) is->IS_buf[is->IS_pos])) {
+	digits[n++] = is->IS_buf[is->IS_pos++];
+    }
+    if (n == 0 || n == 6) {
+	NotifyError(EV_ERROR_READING_VERSION);
+	return FALSE;
+    }
+    digits[n] = 0;
+    if (UtilAsciiToHex32(digits, number)) {
+	NotifyError(EV_ERROR_READING_VERSION);
+	return FALSE;
+    }
+    return TRUE;
+}
+
+/*
+ * CopyTillChar: the name up to (not including) the character (the
+ * position stays there): its start and length.  FALSE at the end of the
+ * file.
+ */
+static Boolean NameTillChar(ImportState *is, char stop, const char **name,
+			    word *length)
+{
+    dword start = is->IS_pos;
+
+    while (is->IS_pos < is->IS_size) {
+	if (is->IS_buf[is->IS_pos] == stop) {
+	    *name = is->IS_buf + start;
+	    *length = (word) (is->IS_pos - start);
+	    return TRUE;
+	}
+	is->IS_pos++;
+    }
+    HitEOF(is);
+    return FALSE;
+}
+
+/*
+ * CopyTillChar into the unformatted buffer: the text in braces, the
+ * doubled braces undoubled, the delimiters dropped; stops at the
+ * character behind the closing brace.  FALSE at the end of the file.
+ */
+static Boolean CopyUnformatted(ImportState *is)
+{
+    is->IS_unfPos = 0;
+    while (is->IS_pos < is->IS_size) {
+	char	c = is->IS_buf[is->IS_pos];
+	byte	al = is->IS_status;
+	Boolean copy;
+
+	if (c == C_LEFT_BRACE) {
+	    copy = (al & IBF_LB_RUN_PARITY) != 0;
+	    al ^= IBF_LB_RUN_PARITY;
+	} else {
+	    al &= ~IBF_LB_RUN_PARITY;
+	    if (c == C_RIGHT_BRACE) {
+		copy = (al & IBF_RB_RUN_PARITY) != 0;
+		al ^= IBF_RB_RUN_PARITY;
+	    } else if (al & IBF_RB_RUN_PARITY) {
+		/* the closing brace was the one before */
+		is->IS_status = al;
+		return TRUE;
+	    } else {
+		copy = TRUE;
+	    }
+	}
+	is->IS_status = al;
+	if (copy) {
+	    is->IS_unf[is->IS_unfPos++] = c;
+	}
+	is->IS_pos++;
+    }
+    HitEOF(is);
+    return FALSE;
+}
+
+/*---------------------------------------------------------------------
+ *	the translation file
+ *---------------------------------------------------------------------*/
+
+/* RecordMissingItem: a resource or a chunk of the ATF that is not in the
+ * translation file */
+static void RecordMissingItem(ImportState *is, byte keyword, const char *name,
+			      word length)
+{
+    char buffer[2 * 256 + 64];
+    word n = 0;
+
+    is->IS_parseStatus = IPF_itemsMissing | IPF_importing;
+    if (length > 255) {
+	length = 255;
+    }
+    memcpy(buffer, keywords[keyword].KW_string, keywords[keyword].KW_length);
+    n = keywords[keyword].KW_length;
+    memcpy(buffer + n, name, length);
+    n += length;
+    if (keyword == REKT_CHUNK) {
+	word r = is->IS_rscPos > 255 ? 255 : is->IS_rscPos;
+
+	memcpy(buffer + n, " in ", 4);
+	n += 4;
+	memcpy(buffer + n, is->IS_rscName, r);
+	n += r;
+    }
+    buffer[n++] = C_CR;
+    @call MissingItems::MSG_VIS_TEXT_APPEND_PTR(buffer, n);
+}
+
+/* the name of an element of a name array: its size is the element's */
+static Boolean NameMatches(const char *name, word length, const byte *element,
+			   word headerSize, word elementSize)
+{
+    return elementSize - headerSize == length &&
+	memcmp(element + headerSize, name, length) == 0;
+}
+
+/* GetNextResource: TRUE if there is one (the ATF's), *known if it is in
+ * the translation file (IS_rscGroup/IS_rscItem set) */
+static Boolean GetNextResource(ImportState *is, Boolean *known)
+{
+    byte    failed;
+    optr    map;
+    void   *lock;
+    word    count, i, size;
+
+    if (!FindNextKeyword(is, REKT_RSRC_BEGIN, IBF_NOT_IN_TEXT, &failed)) {
+	return FALSE;
+    }
+    is->IS_rscPos = 0;
+    if (!NameTillChar(is, C_CR, &is->IS_rscName, &is->IS_rscPos)) {
+	return FALSE;
+    }
+    *known = FALSE;
+    lock = DBLockGetRefUngrouped(is->IS_dbFile, DBGetMap(is->IS_dbFile), &map);
+    count = ChunkArrayGetCount(map);
+    for (i = 0; i < count; i++) {
+	ResourceMapElement *m = (ResourceMapElement *)
+	    ChunkArrayElementToPtr(map, i, &size);
+
+	if (NameMatches(is->IS_rscName, is->IS_rscPos, (const byte *) m,
+			sizeof(ResourceMapElement), size)) {
+	    is->IS_rscGroup = m->RME_data.RMD_group;
+	    is->IS_rscItem = m->RME_data.RMD_item;
+	    *known = TRUE;
+	    break;
+	}
+    }
+    DBUnlock(lock);
+    if (!*known) {
+	RecordMissingItem(is, REKT_RSRC_BEGIN, is->IS_rscName, is->IS_rscPos);
+    }
+    return TRUE;
+}
+
+/* the element's address in the (locked) array of the resource */
+static ResourceArrayElement *LockElement(ImportState *is, word index,
+					 void **lock)
+{
+    optr    arr;
+    word    size;
+
+    *lock = DBLockGetRef(is->IS_dbFile, is->IS_rscGroup, is->IS_rscItem, &arr);
+    return (ResourceArrayElement *) ChunkArrayElementToPtr(arr, index, &size);
+}
+
+#define NEXT_CHUNK_ERROR	0
+#define NEXT_CHUNK_DONE		1	/* [endresrc] reached */
+#define NEXT_CHUNK_FOUND	2
+#define NEXT_CHUNK_MISSING	3	/* not in the translation file */
+
+/* GetNextChunk: the chunk of the ATF; *index is its element */
+static byte GetNextChunk(ImportState *is, word *index)
+{
+    byte    failed;
+    optr    arr;
+    void   *lock;
+    word    count, i, size;
+    byte    result = NEXT_CHUNK_MISSING;
+
+    if (!FindNextKeyword(is, REKT_CHUNK,
+			 IBF_NOT_IN_TEXT | IBF_CHECK_IN_RSC, &failed)) {
+	return failed == 0 ? NEXT_CHUNK_ERROR : NEXT_CHUNK_DONE;
+    }
+    is->IS_chunkPos = 0;
+    if (!NameTillChar(is, C_CR, &is->IS_chunkName, &is->IS_chunkPos)) {
+	return NEXT_CHUNK_ERROR;
+    }
+    lock = DBLockGetRef(is->IS_dbFile, is->IS_rscGroup, is->IS_rscItem, &arr);
+    count = ChunkArrayGetCount(arr);
+    for (i = 0; i < count; i++) {
+	ResourceArrayElement *e = (ResourceArrayElement *)
+	    ChunkArrayElementToPtr(arr, i, &size);
+
+	if (NameMatches(is->IS_chunkName, is->IS_chunkPos, (const byte *) e,
+			sizeof(ResourceArrayElement), size)) {
+	    *index = i;
+	    result = NEXT_CHUNK_FOUND;
+	    break;
+	}
+    }
+    DBUnlock(lock);
+    if (result == NEXT_CHUNK_MISSING) {
+	RecordMissingItem(is, REKT_CHUNK, is->IS_chunkName, is->IS_chunkPos);
+    }
+    return result;
+}
+
+/* ApplyATFToTrans: the translated text goes to the unformatted buffer */
+static Boolean ApplyATFToTrans(ImportState *is)
+{
+    byte failed;
+
+    if (!FindNextKeyword(is, REKT_TRANS_TEXT,
+			 IBF_NOT_IN_TEXT | IBF_CHECK_IN_RSC, &failed)) {
+	return FALSE;
+    }
+    is->IS_status = 0;
+    if (!ScanForChar(is, C_LEFT_BRACE)) {
+	return FALSE;
+    }
+    if (!CopyUnformatted(is)) {
+	return FALSE;
+    }
+    is->IS_unf[is->IS_unfPos++] = 0;
+    return TRUE;
+}
+
+/* MakeMnemonicOffset: where the mnemonic character is in the text */
+static byte MakeMnemonicOffset(ImportState *is, byte c)
+{
+    word i;
+
+    if (c == C_NULL) {
+	return VMO_NO_MNEMONIC;
+    }
+    if (c == C_ESC) {
+	return VMO_CANCEL;
+    }
+    for (i = 0; i < is->IS_unfPos; i++) {
+	if (is->IS_unf[i] == (char) c) {
+	    return (byte) i;
+	}
+    }
+    return VMO_MNEMONIC_NOT_IN_MKR_TEXT;
+}
+
+static Boolean ApplyATFToMnemonic(ImportState *is)
+{
+    byte failed, c;
+
+    if (!FindNextKeyword(is, REKT_MNEMONIC,
+			 IBF_NOT_IN_TEXT | IBF_CHECK_IN_RSC |
+			 IBF_NO_INTERMEDIATES, &failed)) {
+	return FALSE;
+    }
+    if (is->IS_pos >= is->IS_size) {
+	HitEOF(is);
+	return FALSE;
+    }
+    if (KeywordAt(is, REKT_NULL_MNEMONIC)) {
+	c = C_NULL;
+    } else if (KeywordAt(is, REKT_ESC_MNEMONIC)) {
+	c = C_ESC;
+    } else {
+	c = (byte) is->IS_buf[is->IS_pos];
+    }
+    is->IS_mnemonicChar = c;
+    is->IS_mnemonicType = MakeMnemonicOffset(is, c);
+    return TRUE;
+}
+
+/*
+ * GetShortcut: the modifiers (A, S, C, P up to four), a comma and the
+ * character, as the export writes them.  *shortcut is 0 without a
+ * character.  FALSE if the shortcut is not legal (the user is told).
+ */
+static Boolean GetShortcut(ImportState *is, word *shortcut, Boolean *error)
+{
+    const char *p;
+    word	modifiers = 0, n;
+
+    *error = FALSE;
+    *shortcut = 0;
+    if (!SkipWhiteSpace(is)) {
+	*error = TRUE;
+	return FALSE;
+    }
+    p = is->IS_buf + is->IS_pos;
+    for (n = 0; n < 4 && p < is->IS_buf + is->IS_size && *p != C_COMMA; n++) {
+	switch (*p) {
+	case C_CAP_A: modifiers |= KS_ALT; break;
+	case C_CAP_S: modifiers |= KS_SHIFT; break;
+	case C_CAP_C: modifiers |= KS_CTRL; break;
+	case C_CAP_P: modifiers |= KS_PHYSICAL; break;
+	default: goto illegal;
+	}
+	p++;
+    }
+    if (p + 2 >= is->IS_buf + is->IS_size || *p != C_COMMA) {
+	goto illegal;
+    }
+    p++;
+    if (p[1] == C_LF) {
+	return TRUE;			/* no character */
+    }
+    *shortcut = (word) ((byte) *p) | modifiers;
+    return TRUE;
+illegal:
+    WarnWithName(@ErrorIllegalShortcut, is->IS_chunkName, is->IS_chunkPos);
+    *error = TRUE;
+    return FALSE;
+}
+
+/* ApplyATFToShortcut: only objects have one; their translation is the
+ * text of the shortcut */
+static Boolean ApplyATFToShortcut(ImportState *is, word index)
+{
+    byte    failed, type;
+    word    shortcut, length, newItem, size, origItem, transItem;
+    char    buffer[SHORTCUT_BUFFER_SIZE];
+    void   *lock;
+    ResourceArrayElement *e;
+    Boolean error;
+    byte   *item;
+
+    if (!FindNextKeyword(is, REKT_SHORTCUT,
+			 IBF_NOT_IN_TEXT | IBF_CHECK_IN_RSC |
+			 IBF_NO_INTERMEDIATES, &failed)) {
+	return FALSE;
+    }
+    e = LockElement(is, index, &lock);
+    type = e->RAE_data.RAD_chunkType;
+    DBUnlock(lock);
+    if (!(type & CT_OBJECT)) {
+	return TRUE;
+    }
+    if (!GetShortcut(is, &shortcut, &error)) {
+	return !error;
+    }
+    length = ShortcutToAscii(buffer, shortcut);
+    e = LockElement(is, index, &lock);
+    transItem = e->RAE_data.RAD_transItem;
+    origItem = e->RAE_data.RAD_origItem;
+    e->RAE_data.RAD_kbdShortcut = shortcut;
+    DBDirty(lock);
+    DBUnlock(lock);
+    AllocNewTransItem(is->IS_dbFile, is->IS_rscGroup, transItem, origItem,
+		      length, &newItem);
+    e = LockElement(is, index, &lock);
+    e->RAE_data.RAD_transItem = newItem;
+    DBDirty(lock);
+    DBUnlock(lock);
+    item = (byte *) DBLock(is->IS_dbFile, is->IS_rscGroup, newItem);
+    memcpy(item, buffer, length);
+    DBDirty(item);
+    DBUnlock(item);
+    (void) size;
+    return TRUE;
+}
+
+/* SaveNewTransText: the unformatted text is the new translation (the
+ * texts of objects are those of their shortcuts: nothing here) */
+static void SaveNewTransText(ImportState *is, word index)
+{
+    ResourceArrayElement *e;
+    void    *lock;
+    byte    type;
+    word    origItem, transItem, newItem, size, headerItem;
+    byte    moniker[MONIKER_TEXT_OFFSET];
+    byte   *item;
+    byte    mnemonicType = is->IS_mnemonicType;
+
+    e = LockElement(is, index, &lock);
+    type = e->RAE_data.RAD_chunkType;
+    origItem = e->RAE_data.RAD_origItem;
+    transItem = e->RAE_data.RAD_transItem;
+    DBUnlock(lock);
+    if (type & CT_OBJECT) {
+	return;
+    }
+    size = is->IS_unfPos;
+    if (type & CT_MONIKER) {
+	/* the moniker's header is that of the present translation (or of
+	 * the original) */
+	headerItem = transItem ? transItem : origItem;
+	item = (byte *) DBLock(is->IS_dbFile, is->IS_rscGroup, headerItem);
+	memcpy(moniker, item, MONIKER_TEXT_OFFSET);
+	DBUnlock(item);
+	size += MONIKER_TEXT_OFFSET;
+	if (mnemonicType == VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+	    size++;
+	}
+    }
+    AllocNewTransItem(is->IS_dbFile, is->IS_rscGroup, transItem, origItem,
+		      size, &newItem);
+    e = LockElement(is, index, &lock);
+    e->RAE_data.RAD_transItem = newItem;
+    if (type & CT_MONIKER) {
+	e->RAE_data.RAD_mnemonicType = mnemonicType;
+	e->RAE_data.RAD_mnemonicChar = is->IS_mnemonicChar;
+    }
+    DBDirty(lock);
+    DBUnlock(lock);
+    item = (byte *) DBLock(is->IS_dbFile, is->IS_rscGroup, newItem);
+    if (type & CT_MONIKER) {
+	memcpy(item, moniker, MONIKER_TEXT_OFFSET);
+	memcpy(item + MONIKER_TEXT_OFFSET, is->IS_unf, is->IS_unfPos);
+	item[VM_DATA_OFFSET] = mnemonicType;
+	if (mnemonicType == VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+	    item[LMemGetChunkSizePtr(item) - 1] = is->IS_mnemonicChar;
+	}
+    } else {
+	memcpy(item, is->IS_unf, is->IS_unfPos);
+    }
+    DBDirty(item);
+    DBUnlock(item);
+}
+
+/* ApplyATFToChunks: all the chunks of the resource.  Returns FALSE on an
+ * error (the import stops), TRUE if the resource is done. */
+static Boolean ApplyATFToChunks(ImportState *is)
+{
+    for (;;) {
+	word	index;
+	byte	r = GetNextChunk(is, &index);
+	void   *lock;
+	ResourceArrayElement *e;
+	byte	type;
+
+	if (r == NEXT_CHUNK_ERROR) {
+	    return FALSE;
+	}
+	if (r == NEXT_CHUNK_DONE) {
+	    return TRUE;
+	}
+	if (r == NEXT_CHUNK_MISSING) {
+	    continue;
+	}
+	e = LockElement(is, index, &lock);
+	type = e->RAE_data.RAD_chunkType;
+	DBUnlock(lock);
+	if (!(type & (CT_TEXT | CT_OBJECT))) {
+	    continue;
+	}
+	is->IS_mnemonicType = 0;
+	is->IS_mnemonicChar = 0;
+	if (!ApplyATFToTrans(is) || !ApplyATFToMnemonic(is) ||
+	    !ApplyATFToShortcut(is, index)) {
+	    return FALSE;
+	}
+	SaveNewTransText(is, index);
+    }
+}
+
+/* ApplyATF: the ATF's resources and chunks into the translation file */
+static void ApplyATF(ImportState *is)
+{
+    @call MissingItems::MSG_VIS_TEXT_DELETE_ALL();
+    for (;;) {
+	Boolean known;
+
+	if (!GetNextResource(is, &known)) {
+	    return;
+	}
+	if (known && !ApplyATFToChunks(is)) {
+	    return;
+	}
+    }
+}
+
+/*
+ * CheckImportHeader: the version of the ATF against that of the geode.
+ * Returns FALSE if the import is not to go on (an error was told, or
+ * the user does not want an older ATF).
+ */
+static Boolean CheckImportHeader(ImportState *is)
+{
+    byte    failed;
+    sdword  major, minor;
+    TransMapHeader *tmh;
+    Boolean newer, ok;
+
+    is->IS_parseStatus |= IPF_checkingHeader;
+    if (!FindNextKeyword(is, REKT_VERSION, IBF_NOT_IN_TEXT, &failed) ||
+	!SkipWhiteSpace(is) || !ReadProtocolNumber(is, &major) ||
+	!SkipWhiteSpace(is) || is->IS_buf[is->IS_pos] != C_COMMA) {
+	NotifyError(EV_ERROR_PARSING_HEADER);
+	is->IS_parseStatus = IPF_importing;
+	return FALSE;
+    }
+    is->IS_pos++;
+    if (is->IS_pos >= is->IS_size || !ReadProtocolNumber(is, &minor)) {
+	NotifyError(EV_ERROR_PARSING_HEADER);
+	is->IS_parseStatus = IPF_importing;
+	return FALSE;
+    }
+    tmh = @call is->IS_doc::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+    newer = tmh->TMH_version.PN_major > major ||
+	tmh->TMH_version.PN_minor > minor;
+    DBUnlock(tmh);
+    ok = TRUE;
+    if (newer) {
+	ok = !WarnUser(@WarningGeodeNewer, "", "", GIT_AFFIRMATION);
+    }
+    is->IS_parseStatus = IPF_importing;
+    return ok;
+}
+
+/* the file read whole: the buffer, converted from the DOS code page */
+static Boolean ReadImportFile(FileHandle file, char **buffer, dword *size)
+{
+    dword   total = FileSize(file), done = 0, i;
+    char   *p = (char *) malloc(total + 1);
+
+    if (p == NULL) {
+	NotifyError(EV_ERROR_ALLOCATING_MEMORY);
+	return FALSE;
+    }
+    while (done < total) {
+	word want = total - done > 0x4000 ? 0x4000 : (word) (total - done);
+	word got = FileRead(file, p + done, want, TRUE);
+
+	if (got == 0) {
+	    break;
+	}
+	done += got;
+    }
+    for (i = 0; i < done; i++) {
+	if (LocalDosToGeos(p + i, 1, C_UNDERSCORE)) {
+	    RecordUnmappedText(p + i, (word) (done - i > 8 ? 8 : done - i));
+	}
+    }
+    *buffer = p;
+    *size = done;
+    return TRUE;
+}
+
+/* Imports an ASCII translation file: the file selector and the text have
+ * the ATF, the geode (localization file) was read into this document */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_ASCII_IMPORT
+{
+    PathName	pathName;
+    FileLongName fileName;
+    DiskHandle	disk;
+    FileHandle	file;
+    ImportState is;
+    word	n;
+    char       *unf;
+    char       *buffer;
+    dword	size;
+
+    MarkBusyAndHoldUpInput();
+    FilePushDir();
+    memset(&is, 0, sizeof(is));
+    if (@call ImportAsciiFileSelector::MSG_GEN_PATH_GET(pathName,
+							 sizeof(pathName))) {
+	NotifyError(EV_COULD_NOT_SET_PATH);
+	goto done;
+    }
+    disk = @call ImportAsciiFileSelector::MSG_GEN_PATH_GET_DISK_HANDLE();
+    n = @call ImportAsciiFileATFText::MSG_VIS_TEXT_GET_ALL_PTR(fileName);
+    if (n == 0) {
+	goto done;
+    }
+    ClearUnmappedChars();
+    if (FileSetCurrentPath(disk, pathName) == 0) {
+	NotifyError(EV_PATH_NOT_FOUND);
+	goto done;
+    }
+    file = FileOpen(fileName, FILE_DENY_W | FILE_ACCESS_R);
+    if (file == 0) {
+	NotifyError(EV_ERROR_OPENING_FILE);
+	goto done;
+    }
+    if (ReadImportFile(file, &buffer, &size)) {
+	unf = (char *) malloc(size + 4);
+	is.IS_buf = buffer;
+	is.IS_size = size;
+	is.IS_unf = unf;
+	is.IS_parseStatus = IPF_importing;
+	is.IS_keyword = KEYWORD_NONE;
+	is.IS_dbFile = GetFileHandle(oself);
+	is.IS_doc = oself;
+	if (CheckImportHeader(&is)) {
+	    ApplyATF(&is);
+	    NotifyUserUnmappedChars((is.IS_parseStatus & IPF_importing) != 0);
+	    if (is.IS_parseStatus & IPF_itemsMissing) {
+		@call ImportAsciiFileItemsMissing::MSG_GEN_INTERACTION_INITIATE();
+	    }
+	}
+	free(unf);
+	free(buffer);
+    }
+    if (FileClose(file, TRUE) != 0) {
+	NotifyError(EV_COULD_NOT_CLOSE_FILE);
+    }
+done:
+    FilePopDir();
+    MarkNotBusyAndResumeInput();
+}
+
+/*---------------------------------------------------------------------
+ *	the document control, the file selector and the text
+ *---------------------------------------------------------------------*/
+
+/* File > Import: the dialog with the ASCII file and the geode file */
+@extern method ResEditGenDocumentControlClass,
+	MSG_GEN_DOCUMENT_CONTROL_INITIATE_IMPORT_DOC
+{
+    @call ResEditImportInteraction::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* the dialog is dismissed without an import */
+@extern method ResEditGenDocumentControlClass,
+	MSG_RESEDIT_GEN_DOCUMENT_CONTROL_DISPLAY_DIALOG
+{
+    @send, forceQueue oself::MSG_GEN_DOCUMENT_CONTROL_IMPORT_CANCELLED();
+}
+
+@extern method ResEditGenDocumentControlClass,
+	MSG_RESEDIT_GEN_DOCUMENT_CONTROL_GET_IMPORT_FLAG
+{
+    return pself->REGDCI_import;
+}
+
+@extern method ResEditGenDocumentControlClass,
+	MSG_RESEDIT_GEN_DOCUMENT_CONTROL_CLR_IMPORT_FLAG
+{
+    pself->REGDCI_import = 0;
+}
+
+/* Import was chosen: both files are named: a new document, which is sent
+ * MSG_RESEDIT_DOCUMENT_ASCII_IMPORT when it is initialized */
+@extern method ResEditGenDocumentControlClass,
+	MSG_RESEDIT_GEN_DOCUMENT_CONTROL_OPEN_ASCII_IMPORT_SELECTED
+{
+    DocumentCommonParams params;
+    optr group;
+
+    if ((dword) @call ImportAsciiFileATFText::MSG_VIS_TEXT_GET_TEXT_SIZE() == 0 ||
+	(dword) @call ImportAsciiFileLocText::MSG_VIS_TEXT_GET_TEXT_SIZE() == 0) {
+	WarnUser(@WarningNeedTwoFiles, "", "", GIT_NOTIFICATION);
+	@call oself::MSG_RESEDIT_GEN_DOCUMENT_CONTROL_DISPLAY_DIALOG();
+	return;
+    }
+    pself->REGDCI_import = 1;
+    group = ((GenDocumentControlInstance *) ObjDerefGen(oself))->GDCI_documentGroup;
+    memset(&params, 0, sizeof(params));
+    params.DCP_flags = DOF_FORCE_REAL_EMPTY_DOCUMENT;
+    params.DCP_docAttrs = GDA_UNTITLED;
+    @send group::MSG_GEN_DOCUMENT_GROUP_NEW_DOC(&params);
+}
+
+/* a file was chosen in the selector: it goes to the ATF text, or to the
+ * geode text, whichever has not been modified last */
+@extern method ResEditFileSelectorClass, MSG_RESEDIT_FILE_SELECTOR_NOTIFY_TEXT
+{
+    char    selection[FILE_LONGNAME_BUFFER_SIZE];
+    optr    text;
+
+    (void) entryNum;
+    if (!(entryFlags & GFSEF_OPEN) ||
+	(entryFlags & GFSEF_TYPE) != (GFSET_FILE << GFSEF_TYPE_OFFSET)) {
+	return;
+    }
+    @call oself::MSG_GEN_FILE_SELECTOR_GET_SELECTION(selection);
+    text = @ImportAsciiFileATFText;
+    if ((dword) @call ImportAsciiFileATFText::MSG_VIS_TEXT_GET_TEXT_SIZE() != 0 &&
+	(dword) @call ImportAsciiFileLocText::MSG_VIS_TEXT_GET_TEXT_SIZE() != 0 &&
+	@call ImportAsciiFileATFText::MSG_GEN_TEXT_IS_MODIFIED()) {
+	text = @ImportAsciiFileLocText;
+    } else if ((dword) @call ImportAsciiFileATFText::MSG_VIS_TEXT_GET_TEXT_SIZE() != 0 &&
+	       (dword) @call ImportAsciiFileLocText::MSG_VIS_TEXT_GET_TEXT_SIZE() == 0) {
+	text = @ImportAsciiFileLocText;
+    }
+    @call text::MSG_VIS_TEXT_DELETE_ALL();
+    @call text::MSG_VIS_TEXT_REPLACE_SELECTION_PTR(selection, 0);
+    @call text::MSG_GEN_TEXT_SET_MODIFIED_STATE(TRUE);
+}
+
+/* a text is marked modified: the file selector's path is its path, the
+ * other text is not modified any more */
+@extern method ResEditImpTextClass, MSG_GEN_TEXT_SET_MODIFIED_STATE
+{
+    PathName path;
+    optr other;
+    DiskHandle disk;
+
+    @callsuper();
+    if (!modifiedState) {
+	return;
+    }
+    if (@call ImportAsciiFileSelector::MSG_GEN_PATH_GET(path, sizeof(path))) {
+	return;
+    }
+    disk = @call ImportAsciiFileSelector::MSG_GEN_PATH_GET_DISK_HANDLE();
+    @call oself::MSG_GEN_PATH_SET(path, disk);
+    other = (oself == @ImportAsciiFileATFText) ? @ImportAsciiFileLocText
+	: @ImportAsciiFileATFText;
+    @call other::MSG_GEN_TEXT_SET_MODIFIED_STATE(FALSE);
 }

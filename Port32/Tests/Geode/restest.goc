@@ -19,7 +19,7 @@ typedef struct {
     word	RETS_checks, RETS_fails, RETS_failLine;
     word	RETS_failLines[32];
     word	RETS_vals[16];		/* of the last step, to print */
-    char	RETS_text[2][96];
+    char	RETS_text[6][96];
 } RETState;
 
 RETState retState;
@@ -403,6 +403,60 @@ static void ExportableFn(word res, word chunk, const ResourceArrayElement *e,
     (*(word *) data)++;
 }
 
+
+/* a chunk of the file by name: its element and group; the text of its
+ * translation (the original if there is none) */
+static Boolean FindChunk(VMFileHandle file, const char *name,
+			 ResourceArrayElement *out, word *outGroup)
+{
+    optr map, arr;
+    void *pm;
+    word n, i, j, m, size;
+    word len = (word) strlen(name);
+    Boolean found = FALSE;
+
+    pm = DBLockGetRefUngrouped(file, DBGetMap(file), &map);
+    n = ChunkArrayGetCount(map);
+    for (i = 0; i < n && !found; i++) {
+	ResourceMapElement *rme = (ResourceMapElement *)
+	    ChunkArrayElementToPtr(map, i, &size);
+	word group = rme->RME_data.RMD_group;
+	void *pa = DBLockGetRef(file, group, rme->RME_data.RMD_item, &arr);
+
+	m = ChunkArrayGetCount(arr);
+	for (j = 0; j < m && !found; j++) {
+	    ResourceArrayElement *e = (ResourceArrayElement *)
+		ChunkArrayElementToPtr(arr, j, &size);
+
+	    if (size - sizeof(ResourceArrayElement) == len &&
+		!memcmp((byte *) e + sizeof(ResourceArrayElement), name, len)) {
+		*out = *e;
+		*outGroup = group;
+		found = TRUE;
+	    }
+	}
+	DBUnlock(pa);
+    }
+    DBUnlock(pm);
+    return found;
+}
+
+/* the document that is not the first one: the one that was imported */
+static optr firstDoc;
+
+static optr LastDoc(void)
+{
+    word n = @call RE(ResEditDocumentGroup)::MSG_GEN_COUNT_CHILDREN(), i;
+
+    for (i = 0; i < n; i++) {
+	optr d = @call RE(ResEditDocumentGroup)::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+
+	if (d != firstDoc)
+	    return d;
+    }
+    return 0;
+}
+
 @method RETProcessClass, MSG_RET_STEP
 {
     optr doc;
@@ -475,6 +529,7 @@ static void ExportableFn(word res, word chunk, const ResourceArrayElement *e,
 	ResEditDocumentInstance *pself;
 
 	doc = TheDoc();
+	firstDoc = doc;
 	VAL(0, doc != 0);
 	if (!doc)
 	    break;
@@ -649,9 +704,131 @@ static void ExportableFn(word res, word chunk, const ResourceArrayElement *e,
 	Sync();
 	break;
     }
+    case 12:
+	/* File > Import: the dialog */
+	@send RE(ResEditDocumentControl)::
+	    MSG_GEN_DOCUMENT_CONTROL_INITIATE_IMPORT_DOC();
+	break;
+    case 13:
+	/* (polled) */
+	VAL(0, Realized(RE(ResEditImportInteraction)));
+	break;
+    case 14:
+	/* the directory of both files: DOCUMENT\src */
+	VAL(0, @call RE(ImportAsciiFileSelector)::MSG_GEN_PATH_SET("src",
+								   SP_DOCUMENT));
+	break;
+    case 15: {
+	/* the names of the ATF and of the geode */
+	FileLongName longName;
+
+	FilePushDir();
+	FileSetStandardPath(SP_DOCUMENT);
+	longName[0] = 0;
+	FileGetPathExtAttributes("src\\banner.geo", FEA_NAME, longName,
+				 sizeof(longName));
+	FilePopDir();
+	(void) @call RE(ImportAsciiFileATFText)::
+	    MSG_VIS_TEXT_REPLACE_ALL_PTR("banner.atf", 0);
+	(void) @call RE(ImportAsciiFileLocText)::
+	    MSG_VIS_TEXT_REPLACE_ALL_PTR(longName, 0);
+	VAL(0, @call RE(ImportAsciiFileATFText)::MSG_VIS_TEXT_GET_TEXT_SIZE());
+	VAL(1, @call RE(ImportAsciiFileLocText)::MSG_VIS_TEXT_GET_TEXT_SIZE());
+	break;
+    }
+    case 16:
+	/* Import: a new document gets the geode, and the ATF is applied */
+	@send RE(ResEditDocumentControl)::
+	    MSG_RESEDIT_GEN_DOCUMENT_CONTROL_OPEN_ASCII_IMPORT_SELECTED();
+	break;
+    case 17:
+	/* (polled) the imported document is there, and the flag is clear */
+	VAL(0, @call RE(ResEditDocumentGroup)::MSG_GEN_COUNT_CHILDREN());
+	VAL(1, @call RE(ResEditDocumentControl)::
+	    MSG_RESEDIT_GEN_DOCUMENT_CONTROL_GET_IMPORT_FLAG());
+	if (retState.RETS_vals[0] >= 2) {
+	    Sync();
+	}
+	break;
+    case 18: {
+	/* what the import has done */
+	optr doc = LastDoc();
+	VMFileHandle file;
+	ResourceArrayElement e;
+	word group;
+	char buf[200];
+
+	CHECK(doc != 0);
+	if (!doc)
+	    break;
+	file = (VMFileHandle) @call doc::MSG_GEN_DOCUMENT_GET_FILE_HANDLE();
+	/* a text with braces */
+	CHECK(FindChunk(file, "topPostfix", &e, &group));
+	ChunkText(file, group, &e, ST_TRANSLATION, buf, sizeof(buf));
+	strncpy(retState.RETS_text[0], buf, 95);
+	CHECK(!strcmp(buf, "Top {x} !"));
+	/* a moniker, the mnemonic in the text */
+	CHECK(FindChunk(file, "EditMenu_moniker", &e, &group));
+	ChunkText(file, group, &e, ST_TRANSLATION, buf, sizeof(buf));
+	strncpy(retState.RETS_text[1], buf, 95);
+	CHECK(!strcmp(buf, "Bearbeiten") && e.RAE_data.RAD_mnemonicType == 0 &&
+	      e.RAE_data.RAD_mnemonicChar == (byte) 'B');
+	VAL(0, e.RAE_data.RAD_mnemonicType);
+	VAL(1, e.RAE_data.RAD_mnemonicChar);
+	/* a moniker, the mnemonic not in the text */
+	CHECK(FindChunk(file, "FontsMenu_moniker", &e, &group));
+	ChunkText(file, group, &e, ST_TRANSLATION, buf, sizeof(buf));
+	strncpy(retState.RETS_text[2], buf, 95);
+	CHECK(!strcmp(buf, "Schriften") &&
+	      e.RAE_data.RAD_mnemonicType == VMO_MNEMONIC_NOT_IN_MKR_TEXT &&
+	      e.RAE_data.RAD_mnemonicChar == (byte) 'x');
+	VAL(2, e.RAE_data.RAD_mnemonicType);
+	VAL(3, e.RAE_data.RAD_mnemonicChar);
+	/* esc: no mnemonic, cancel */
+	CHECK(FindChunk(file, "StylesMenu_moniker", &e, &group));
+	ChunkText(file, group, &e, ST_TRANSLATION, buf, sizeof(buf));
+	strncpy(retState.RETS_text[3], buf, 95);
+	CHECK(!strcmp(buf, "Stile") && e.RAE_data.RAD_mnemonicType == VMO_CANCEL &&
+	      e.RAE_data.RAD_mnemonicChar == C_ESC);
+	VAL(4, e.RAE_data.RAD_mnemonicType);
+	VAL(5, e.RAE_data.RAD_mnemonicChar);
+	/* not touched */
+	CHECK(FindChunk(file, "BannerDonePrint", &e, &group));
+	ChunkText(file, group, &e, ST_TRANSLATION, buf, sizeof(buf));
+	strncpy(retState.RETS_text[4], buf, 95);
+	CHECK(!strcmp(buf, "Print my banner."));
+	VAL(6, e.RAE_data.RAD_transItem != 0);
+	/* the missing items */
+	{
+	    dword size = @call RE(MissingItems)::MSG_VIS_TEXT_GET_TEXT_SIZE();
+	    char text[400];
+
+	    VAL(7, size);
+	    text[0] = 0;
+	    if (size < sizeof(text))
+		(void) @call RE(MissingItems)::MSG_VIS_TEXT_GET_ALL_PTR(text);
+	    strncpy(retState.RETS_text[5], text, 95);
+	    CHECK(size > 0 && size < sizeof(text) &&
+		  strstr(text, "NoSuchChunk in Menus") != NULL &&
+		  strstr(text, "NoSuchRes") != NULL);
+	}
+	break;
+    }
     case 20:
-	/* the document is saved (the string changed), then File > Exit */
-	(void) @call TheDoc()::MSG_GEN_DOCUMENT_SAVE();
+	/* the imported document is dropped, the first one is saved (the string
+	 * changed), then File > Exit */
+	{
+	    /* (the dialog with the missing items is dismissed) */
+	    @send RE(ImportAsciiFileItemsMissing)::
+		MSG_GEN_INTERACTION_ACTIVATE_COMMAND(IC_DISMISS);
+	    Sync();
+	    optr imported = LastDoc();
+
+	    if (imported != 0)
+		@send imported::MSG_GEN_DOCUMENT_REVERT_NO_PROMPT();
+	    Sync();
+	}
+	(void) @call firstDoc::MSG_GEN_DOCUMENT_SAVE();
 	@send,forceQueue RE(ResEditApp)::MSG_META_QUIT();
 	break;
     }
