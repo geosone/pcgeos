@@ -1,0 +1,451 @@
+/*
+ * bjatest.goc -- the driver of the app.bjack test
+ * (Port32/Tests/Appl/test_bjack.c): a process of its own that sends Black
+ * Jack's objects (Appl/Games/BJack) what the user would (the wager
+ * triggers, the hand, hit and stay, double down, split, the loan, cashing
+ * out) and looks at the decks, the texts and the game's instance data.
+ * The values of each step are in bjtState, the test checks them.  The
+ * questions of the game (insurance, double down, split) are answered
+ * through the boxes' IC_NO/IC_YES commands, the notification boxes
+ * through IC_OK.  The deal is random (TimerGetCount seeds it): the test
+ * checks what holds for every deal, among them the pay-off of the
+ * finished game against the rules of the game, computed here from the
+ * cards on the table (BJTOracle).
+ */
+@include <stdapp.goh>
+@include "bjackInt.goh"
+#include "bjack32_res.h"
+#include "bjack32_objs.h"
+#include <string.h>
+
+#define NVALS	32
+typedef struct {
+    GeodeHandle	BJTS_process;
+    word	BJTS_attached;
+    word	BJTS_w0;			/* the wager at the start of a game (set by the test) */
+    word	BJTS_yes;			/* bits of the boxes answered yes (step 5) */
+    word	BJTS_ins;			/* the insurance was bought (set by the test) */
+    word	BJTS_vals[NVALS];	/* of the last step, to print */
+    char	BJTS_cash[40];
+    char	BJTS_bet[40];
+    char	BJTS_line[200];
+    char	BJTS_hand[40];
+    char	BJTS_deck1[60];
+    char	BJTS_deck2[60];
+    char	BJTS_deck3[60];
+} BJTState;
+
+BJTState bjtState;
+
+#define VAL(i, v)	(bjtState.BJTS_vals[i] = (word) (v))
+
+@class BJTProcessClass, GenProcessClass;
+    @message void MSG_BJT_STEP(word step);
+@endc
+@classdecl BJTProcessClass, neverSaved;
+
+static GeodeHandle bj;
+
+#define HO(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(bj, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method BJTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    bjtState.BJTS_process = GeodeGetProcessHandle();
+    bjtState.BJTS_attached++;
+}
+
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+static word NCards(optr deck)
+{
+    return @call deck::MSG_DECK_GET_N_CARDS();
+}
+
+/* the text of a text object into buf */
+static void TextOf(optr text, char *buf, word size)
+{
+    char tmp[200];
+
+    tmp[0] = 0;
+    (void) @call text::MSG_VIS_TEXT_GET_ALL_PTR(tmp);
+    strncpy(buf, tmp, size - 1);
+    buf[size - 1] = 0;
+}
+
+/* the number behind the colon of "Cash : 95" */
+static word NumberOf(const char *s)
+{
+    word n = 0;
+
+    s = strchr(s, ':');
+    if (!s)
+	return 0xffff;
+    for (s++; *s == ' '; s++)
+	;
+    while (*s >= '0' && *s <= '9')
+	n = n * 10 + (*s++ - '0');
+    return n;
+}
+
+/* the oracle of the deck's sum: the rules of the game from the cards
+ * (face cards ten, an ace eleven while it does not bust); returns the
+ * total, *cards the number of cards */
+static word Sum(optr deck, word *cards)
+{
+    word n = NCards(deck), i, sum = 0, aces = 0;
+
+    *cards = n;
+    for (i = 0; i < n; i++) {
+	word r = (@call deck::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(i) & CA_RANK)
+							>> CA_RANK_OFFSET;
+
+	if (r == CR_ACE)
+	    aces++;
+	sum += r > 10 ? 10 : r;
+    }
+    if (aces && sum + 10 <= 21)
+	sum += 10;
+    return sum;
+}
+
+static void ReadGame(word *status, byte *special, word *wager, word *cash,
+		     word *markers)
+{
+    BJackGameInstance *g;
+    optr game = HO(MyPlayingTable);
+
+    ObjLockObjBlock(OptrToHandle(game));
+    g = (BJackGameInstance *) ObjDeref2(game);
+    *status = g->BGI_status;
+    *special = g->BGI_special;
+    *wager = g->BGI_wager;
+    *cash = (word) g->BGI_cash;
+    *markers = g->BGI_markers;
+    MemUnlock(OptrToHandle(game));
+}
+
+/* the pay-off of the finished game: the change of the total of cash and
+ * wager from the beginning of the game (wager w0 at the start) as the
+ * rules say.  Returns it in *delta; the dealer's sum and the hands' are
+ * in vals */
+static sword BJTOracle(word w0, byte special)
+{
+    word c1, c2, c3, d, p2, p3;
+    word wager = w0, wph, delta = 0;
+    Boolean split = (special & BJ_SPLIT) != 0;
+
+    d = Sum(HO(Deck1), &c1);
+    p2 = Sum(HO(Deck2), &c2);
+    p3 = split ? Sum(HO(Deck3), &c3) : 0;
+    /* the wager of the game: doubled by a double down or a split */
+    if (special & (BJ_DOUBLE_DOWN | BJ_SPLIT))
+	wager = w0 * 2;
+    wph = split ? wager / 2 : wager;
+    {
+	Boolean dealerBJ = (d == 21 && c1 == 2);
+	Boolean p2BJ = (!split && p2 == 21 && c2 == 2);
+
+	/* the first (only) hand */
+	if (p2 > 21)
+	    delta -= wph;
+	else if (p2BJ)
+	    delta += dealerBJ ? 0 : (wph / 2 + wph);
+	else if (d > 21)
+	    delta += wph;
+	else if (dealerBJ)
+	    delta -= wph;
+	else if (p2 == d)
+	    ;
+	else if (p2 < d)
+	    delta -= wph;
+	else
+	    delta += wph;
+	if (split) {
+	    if (p3 > 21)
+		delta -= wph;
+	    else if (d > 21 || p3 > d)
+		delta += wph;
+	    else if (p3 == d)
+		;
+	    else
+		delta -= wph;
+	}
+    }
+    /* the insurance: half the wager (up) pays twice, or is lost */
+    if (bjtState.BJTS_ins) {
+	word half = (w0 >> 1) + (w0 & 1);
+
+	if (d == 21 && c1 == 2)
+	    delta += half * 2;
+	else
+	    delta -= half;
+    }
+    VAL(24, d);
+    VAL(25, p2);
+    VAL(26, p3);
+    VAL(27, c1);
+    VAL(28, c2);
+    VAL(29, c3);
+    return (sword) delta;
+}
+
+/* the notification dialogs among the children of an application object;
+ * answered with OK when answer */
+static word Dialogs(optr app, Boolean answer)
+{
+    word n, i, found = 0;
+    optr child;
+
+    if (!app)
+	return 0;
+    n = @call app::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++) {
+	child = @call app::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	if (OptrToHandle(child) &&
+	    ObjIsObjectInClass(child, &GenInteractionClass) &&
+	    Realized(child) &&
+	    @call child::MSG_GEN_INTERACTION_GET_TYPE() == GIT_NOTIFICATION) {
+	    found++;
+	    if (answer)
+		@send child::MSG_GEN_GUP_INTERACTION_COMMAND(IC_OK);
+	}
+    }
+    return found;
+}
+
+static word AllDialogs(Boolean answer)
+{
+    GeodeHandle ui = GeodeFind("ui      ", GEODE_NAME_SIZE, 0, 0);
+    word n = Dialogs(GeodeGetAppObject(bj), answer);
+
+    if (ui)
+	n += Dialogs(GeodeGetAppObject(ui), answer);
+    return n;
+}
+
+@method BJTProcessClass, MSG_BJT_STEP
+{
+    if (!bj)
+	bj = GeodeFind("bjack   ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1: {
+	/* a snapshot: the texts, the decks, the boxes, the instance data */
+	word status, wager, cash, markers;
+	byte special;
+	word c1, c2, c3;
+
+	VAL(0, bj != 0);
+	TextOf(HO(CashTextDisplay), bjtState.BJTS_cash,
+	       sizeof(bjtState.BJTS_cash));
+	TextOf(HO(BetTextDisplay), bjtState.BJTS_bet,
+	       sizeof(bjtState.BJTS_bet));
+	TextOf(HO(InstructionsLine), bjtState.BJTS_line,
+	       sizeof(bjtState.BJTS_line));
+	TextOf(HO(HandInstructions), bjtState.BJTS_hand,
+	       sizeof(bjtState.BJTS_hand));
+	TextOf(HO(Deck1Instructions), bjtState.BJTS_deck1,
+	       sizeof(bjtState.BJTS_deck1));
+	TextOf(HO(Deck2Instructions), bjtState.BJTS_deck2,
+	       sizeof(bjtState.BJTS_deck2));
+	TextOf(HO(Deck3Instructions), bjtState.BJTS_deck3,
+	       sizeof(bjtState.BJTS_deck3));
+	VAL(1, NCards(HO(MyHand)));
+	VAL(2, NCards(HO(Deck1)));
+	VAL(3, NCards(HO(Deck2)));
+	VAL(4, NCards(HO(Deck3)));
+	VAL(5, NCards(HO(DiscardDeck)));
+	/* the game's sum of the decks against the oracle's */
+	VAL(6, SUM_TOTAL(@call HO(Deck1)::MSG_SUM_DECK()));
+	VAL(7, Sum(HO(Deck1), &c1));
+	VAL(8, SUM_TOTAL(@call HO(Deck2)::MSG_SUM_DECK()));
+	VAL(9, Sum(HO(Deck2), &c2));
+	VAL(10, SUM_TOTAL(@call HO(Deck3)::MSG_SUM_DECK()));
+	VAL(11, Sum(HO(Deck3), &c3));
+	VAL(12, Realized(HO(InsuranceSummons)));
+	VAL(13, Realized(HO(DoubleDown10Summons)));
+	VAL(14, Realized(HO(DoubleDown11Summons)));
+	VAL(15, Realized(HO(SplitSummons)));
+	VAL(16, Realized(HO(BJackBustedBox)));
+	VAL(17, Realized(HO(GetLoanBox)));
+	ReadGame(&status, &special, &wager, &cash, &markers);
+	VAL(18, status);
+	VAL(19, special);
+	VAL(20, wager);
+	VAL(21, cash);
+	VAL(22, markers);
+	VAL(23, Realized(HO(MyHand)));
+	VAL(30, NumberOf(bjtState.BJTS_cash));
+	VAL(31, NumberOf(bjtState.BJTS_bet));
+	break;
+    }
+    case 2:
+	/* the wager trigger of 25 (an amount in the data of the trigger) */
+	@send HO(MyPlayingTable)::MSG_ADJUST_WAGER_AND_CASH_FROM_TRIGGERS(25);
+	break;
+    case 3:
+	/* the wager trigger of -5 */
+	@send HO(MyPlayingTable)::MSG_ADJUST_WAGER_AND_CASH_FROM_TRIGGERS((word) -5);
+	break;
+    case 4:
+	/* the hand (a new game, or a hit) */
+	@send HO(MyPlayingTable)::MSG_GAME_HAND_SELECTED();
+	break;
+    case 5:
+	/* the boxes of the questions: yes to those in BJTS_yes (1 insurance,
+	 * 2 double down on 10, 4 on 11, 8 split), no to the others */
+	if (Realized(HO(InsuranceSummons))) {
+	    /* (the oracle needs to know that it was bought) */
+	    if (bjtState.BJTS_yes & 1)
+		bjtState.BJTS_ins = 1;
+	    @send HO(InsuranceSummons)::MSG_GEN_INTERACTION_ACTIVATE_COMMAND(
+		(bjtState.BJTS_yes & 1) ? IC_YES : IC_NO);
+	}
+	if (Realized(HO(DoubleDown10Summons)))
+	    @send HO(DoubleDown10Summons)::MSG_GEN_INTERACTION_ACTIVATE_COMMAND(
+		(bjtState.BJTS_yes & 2) ? IC_YES : IC_NO);
+	if (Realized(HO(DoubleDown11Summons)))
+	    @send HO(DoubleDown11Summons)::MSG_GEN_INTERACTION_ACTIVATE_COMMAND(
+		(bjtState.BJTS_yes & 4) ? IC_YES : IC_NO);
+	if (Realized(HO(SplitSummons)))
+	    @send HO(SplitSummons)::MSG_GEN_INTERACTION_ACTIVATE_COMMAND(
+		(bjtState.BJTS_yes & 8) ? IC_YES : IC_NO);
+	break;
+    case 22: {
+	/* a pair for the player: the second card of the player's deck
+	 * (Deck2) swapped for a card of the hand of the rank of the first
+	 * (VAL 0: the rank, 0 if there was none) */
+	optr hand = HO(MyHand), d2 = HO(Deck2), top, bottom, x;
+	word r = (@call d2::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(0) & CA_RANK) >>
+							CA_RANK_OFFSET;
+	word i, n = NCards(hand), done = 0;
+
+	for (i = 0; i < n && !done; i++) {
+	    word hr = (@call hand::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(i) &
+						CA_RANK) >> CA_RANK_OFFSET;
+
+	    if (hr == r) {
+		x = @call hand::MSG_DECK_REMOVE_NTH_CARD(0, i);
+		top = @call d2::MSG_DECK_REMOVE_NTH_CARD(0, 0);
+		bottom = @call d2::MSG_DECK_REMOVE_NTH_CARD(0, 0);
+		@call hand::MSG_DECK_PUSH_CARD_NO_EFFECTS(bottom);
+		@call d2::MSG_DECK_PUSH_CARD_NO_EFFECTS(x);
+		@call d2::MSG_DECK_PUSH_CARD_NO_EFFECTS(top);
+		@call d2::MSG_VIS_INVALIDATE();
+		done = 1;
+	    }
+	}
+	VAL(0, done ? r : 0);
+	break;
+    }
+    case 26: {
+	/* the light snapshot, for when a box may be up (the game's thread
+	 * blocked in it answers no messages: nothing is called here, the
+	 * flags and the instance data are read) */
+	word status, wager, cash, markers;
+	byte special;
+
+	VAL(12, Realized(HO(InsuranceSummons)));
+	VAL(13, Realized(HO(DoubleDown10Summons)));
+	VAL(14, Realized(HO(DoubleDown11Summons)));
+	VAL(15, Realized(HO(SplitSummons)));
+	VAL(16, Realized(HO(BJackBustedBox)));
+	VAL(17, Realized(HO(GetLoanBox)));
+	ReadGame(&status, &special, &wager, &cash, &markers);
+	VAL(18, status);
+	VAL(19, special);
+	VAL(20, wager);
+	VAL(21, cash);
+	VAL(22, markers);
+	VAL(23, Realized(HO(MyHand)));
+	break;
+    }
+    case 25:
+	/* the name in the loan box (once it is up) */
+	if (Realized(HO(GetLoanBox)))
+	    @call HO(GetLoanText)::MSG_VIS_TEXT_REPLACE_ALL_PTR("Tester", 0);
+	break;
+    case 24:
+	@send HO(MyPlayingTable)::MSG_INSURANCE();
+	break;
+    case 7:
+	@send HO(MyPlayingTable)::MSG_STAY();
+	break;
+    case 8:
+	@send HO(MyPlayingTable)::MSG_HIT();
+	break;
+    case 9:
+	@send HO(MyPlayingTable)::MSG_DOUBLE_DOWN();
+	break;
+    case 10:
+	@send HO(MyPlayingTable)::MSG_SPLIT();
+	break;
+    case 11:
+	/* the oracle's pay-off of the finished game (BJTS_w0 set by the test,
+	 * the special flags of the last snapshot) */
+	VAL(0, BJTOracle(bjtState.BJTS_w0, (byte) bjtState.BJTS_vals[19]));
+	break;
+    case 12: {
+	/* what to do at the table: as the first call (step 1), to see the
+	 * state changing, the number of the notification boxes in vals[0] */
+	VAL(0, AllDialogs(FALSE));
+	break;
+    }
+    case 13:
+	/* the notification boxes of the game answered */
+	VAL(0, AllDialogs(TRUE));
+	break;
+    case 14:
+	/* the loan: the name in the box, the trigger */
+	@send HO(BorrowTrigger)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 15:
+	/* the loan box signed */
+	if (Realized(HO(GetLoanBox)))
+	    @send HO(GetLoanBox)::MSG_GEN_INTERACTION_ACTIVATE_COMMAND(IC_OK);
+	break;
+    case 16:
+	@send HO(CashOutTrigger)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 17:
+	/* the player is broke: the box */
+	@send HO(MyPlayingTable)::MSG_BUST();
+	break;
+    case 18:
+	@send HO(BrokeBorrowOneHundredTrigger)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 19:
+	@send HO(BrokeCashOutTrigger)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    case 20:
+	/* a quit */
+	@send HO(BJackApp)::MSG_META_QUIT();
+	break;
+    case 21:
+	/* cash out of the game in the middle: the loan name */
+	VAL(0, 0);
+	break;
+    default:
+	break;
+    }
+}
+
+/* the test's entry: run a step on the driver's thread */
+void BJTStep(word step)
+{
+    @call ConstructOptr(bjtState.BJTS_process, 0)::MSG_BJT_STEP(step);
+}

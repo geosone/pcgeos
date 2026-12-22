@@ -133,7 +133,7 @@ are obsolete for Port32 by design (marked *obsolete*).
 | gwpoker | Appl/Games/GWPoker | 8410 (C port, 13er; app.gwpoker) | game, cards, wav |
 | soli | Appl/Games/Solitaire | 7730 (C port, 13dc; app.solitaire) | cards, wav |
 | hearts | Appl/Games/Hearts | 15.7k asm (C port, 13dd; app.hearts) | cards, wav, sound |
-| bjack | Appl/Games/BJack | 7073 | game, cards, wav |
+| bjack | Appl/Games/BJack | 7073 (C port, 13eq; app.bjack) | game, cards, wav |
 | uki | Appl/Games/Uki | 6496 (C port, 13es; app.uki) | sound |
 | pyramid | Appl/Games/Pyramid | 3469 (done, 13cp) | cards |
 | msweep | Appl/Games/Mine | 2442 (done, 13cs) | game |
@@ -334,7 +334,7 @@ build". Per group (asm and C lines, from the table above):
 | `Driver/Video` | 4 | 7.7k asm | `Cyber16` (D), `Simp2Bit`, `Simp4Bit`, `Simp2or4` (small, but no device uses them) |
 | `Driver/IFS` | 4 | 35k asm | IFS/DOS family: decided not to port |
 | `Appl/Test` | 6 | 3k | `DocUI`, `Talk`, `TestTextDir`, `WatcomCFloat` ported (13em, `app.docui`, `app.talk`, `app.ttextdir`, `app.wccfloat`); `KernelErrorTest` (asm that forces kernel errors on purpose) and `WebServ` (650 lines asm web server sample) not ported |
-| `Appl/Games` | 4 | 14k asm, 10k C | Solitaire, Mine, Taipei, GeoLadder, Uki (13es), GWPoker (13er) ported. **Open, pure asm with .ui** (a full C rewrite each): `Amateur` (shooting gallery, 9.3k), `BJack` (7.1k, cards, wav) |
+| `Appl/Games` | 4 | 14k asm, 10k C | Solitaire, Mine, Taipei, GeoLadder, Uki (13es), GWPoker (13er), BJack (13eq) ported. **Open, pure asm with .ui** (a full C rewrite): `Amateur` (shooting gallery, 9.3k asm; not started, not blocked: `game` and `sound` libraries are there) |
 | `Driver/Sound` | 4 | 18k asm | `BSD16` (SB16) and `BSD8ST` (SB Pro), the BestSound drivers of Breadbox, are **ported** (13eo, `driver.bsd16`, `driver.bsd8st`): DAC through a secondary DMA buffer, mixer, recording, NewWave play, on ghal_io, GHAL_IRQ_HW and Driver/DMA; the BestSound library that calls the extensions is not in the tree, so only the driver side is tested, and QEMU's SB16 has no ADC (recording is started, no data comes back). `Tandy` (Tandy 1000 PSG and DAC, 1.4k) and `WinNT` (the NT console box, 1k) are D: no emulator has the Tandy chip, the NT driver is for a host that is not ours |
 | `Driver/Socket` | 3 | 36k asm | `socket`, `tcpip`, `ppp`: see networking below |
 | `Driver/Printer` | 3 | 14k asm | Looked at one by one. `Gemini9` includes `printcomStarSGCursor.asm`, `Iwriter9` and `Escp2` include `citoh9*`/`epson24*` files; none of them is in the tree, so they never assembled. `CanonRGB` (GlobalPC 1999), `Nike56` and `Red64` have all their includes but need about 12 PrintCom files each in C that no driver has yet (jobStartCanonRGB, canonRGBColor, the Canon RGB page and graphics, the Redwood and Nike cursors, graphics and buffers; 1k to 2k asm lines each) and printers that no emulator has; `PSB` and `HP/Test` miss `printcomVariable.def` and the old `printcomCursor.asm`. All of them are open |

@@ -1,0 +1,1268 @@
+/***********************************************************************
+ * bjackGame.goc -- after bjackGame.asm: the Black Jack game object (Bryan
+ * Chow, 1993): the layout of the table, the wager and the cash, the deal,
+ * hit, stay, double down, split and insurance, the settling of the bets,
+ * the dealer's play, cashing out and borrowing, the high scores, the
+ * text lines, and the decks' sums.  The words of the asm's comments are
+ * those of the functions here.  Port32/ABI.md 13eq.
+ ***********************************************************************/
+@include "bjackInt.goh"
+@include "bjackObjs.goh"
+#include <chunkarr.h>
+#include <lmem.h>
+#include <system.h>
+
+#define BG(g)	BJackGameInstOf(g)
+
+/* the first n chars of the chunk (a string of the StuffResource) */
+#define LABEL_MAX	100
+
+/*----------------------------------------------------------------------
+ *			the text lines
+ *--------------------------------------------------------------------*/
+/* copy the chunk's text into buf (at most max chars with the null) */
+static word BJackCopyChunk(char *buf, word max, optr chunk)
+{
+    MemHandle mh = OptrToHandle(chunk);
+    const char *s;
+    word n = 0;
+
+    MemLock(mh);
+    s = (const char *) LMemDeref(chunk);
+    while (n < max - 1 && s[n]) {
+	buf[n] = s[n];
+	n++;
+    }
+    buf[n] = 0;
+    MemUnlock(mh);
+    return n;
+}
+
+/* SetInstructionString: the line above the table */
+static void SetInstructionString(optr chunk)
+{
+    char buf[150];
+
+    BJackCopyChunk(buf, sizeof(buf), chunk);
+    @call InstructionsLine::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+}
+
+/* AppendInstructionString: after the line above the table */
+static void AppendInstructionString(optr chunk)
+{
+    char buf[50];
+
+    BJackCopyChunk(buf, sizeof(buf), chunk);
+    @call InstructionsLine::MSG_VIS_TEXT_APPEND_PTR(buf, 0);
+}
+
+/* the texts over the hand and the decks: SetHandInstructionsString,
+ * SetDeck1/2/3InstructionsString */
+static void SetHandInstructionsString(optr chunk)
+{
+    char buf[50];
+
+    BJackCopyChunk(buf, sizeof(buf), chunk);
+    @call HandInstructions::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+}
+
+static void SetDeck1InstructionsString(optr chunk)
+{
+    char buf[50];
+
+    BJackCopyChunk(buf, sizeof(buf), chunk);
+    @call Deck1Instructions::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+}
+
+static void SetDeck2InstructionsString(optr chunk)
+{
+    char buf[50];
+
+    BJackCopyChunk(buf, sizeof(buf), chunk);
+    @call Deck2Instructions::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+}
+
+static void SetDeck3InstructionsString(optr chunk)
+{
+    char buf[50];
+
+    BJackCopyChunk(buf, sizeof(buf), chunk);
+    @call Deck3Instructions::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+}
+
+/* NumberToCashString: the number as decimal digits */
+static void NumberToCashString(char *buf, dword n)
+{
+    UtilHex32ToAscii(buf, n, UHTAF_NULL_TERMINATE);
+}
+
+/* label and number into a text object: DisplayCash, DisplayBet and
+ * DisplayYouWon/LostInDeck1/2/3Instructions */
+static void BJackDisplayNumber(optr text, optr label, dword n)
+{
+    char buf[LABEL_MAX];
+    word len = BJackCopyChunk(buf, sizeof(buf) - 12, label);
+
+    NumberToCashString(buf + len, n);
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+}
+
+static void DisplayCash(dword cash)
+{
+    BJackDisplayNumber(@CashTextDisplay, @CashText, cash);
+}
+
+static void DisplayBet(dword bet)
+{
+    BJackDisplayNumber(@BetTextDisplay, @BetText, bet);
+}
+
+static void DisplayYouWonInDeck1Instructions(dword n)
+{
+    BJackDisplayNumber(@Deck1Instructions, @YouWonText, n);
+}
+
+static void DisplayYouLostInDeck1Instructions(dword n)
+{
+    BJackDisplayNumber(@Deck1Instructions, @YouLostText, n);
+}
+
+static void DisplayYouWonInDeck2Instructions(dword n)
+{
+    BJackDisplayNumber(@Deck2Instructions, @YouWonText, n);
+}
+
+static void DisplayYouLostInDeck2Instructions(dword n)
+{
+    BJackDisplayNumber(@Deck2Instructions, @YouLostText, n);
+}
+
+static void DisplayYouWonInDeck3Instructions(dword n)
+{
+    BJackDisplayNumber(@Deck3Instructions, @YouWonText, n);
+}
+
+static void DisplayYouLostInDeck3Instructions(dword n)
+{
+    BJackDisplayNumber(@Deck3Instructions, @YouLostText, n);
+}
+
+/*----------------------------------------------------------------------
+ *			small helpers
+ *--------------------------------------------------------------------*/
+/* BJackPositionDeck: the object (a deck or a text) to its position */
+static void BJackPositionDeck(optr obj, word x, word y)
+{
+    @call obj::MSG_VIS_SET_POSITION(x, y);
+}
+
+/* the cards still fading in (the game's fade array) */
+static word BJackFadingCards(optr game)
+{
+    return ChunkArrayGetCount(
+		ConstructOptr(OptrToHandle(game), BG(game)->GI_fadeArray));
+}
+
+static void BJackIgnoreInput(void)
+{
+    @call BJackApp::MSG_GEN_APPLICATION_IGNORE_INPUT();
+}
+
+static void BJackAcceptInput(void)
+{
+    @call BJackApp::MSG_GEN_APPLICATION_ACCEPT_INPUT();
+}
+
+/* the rank (CR_*) of the nth card of the deck */
+static word BJackNthRank(optr deck, word n)
+{
+    word attrs = @call deck::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(n);
+
+    return (attrs & CA_RANK) >> CA_RANK_OFFSET;
+}
+
+/* the asm's BJackCheckHaveLoanName / BJackSetHaveLoanName */
+static word BJackCheckHaveLoanName(void)
+{
+    return @call BJackSummonsGroup::MSG_BJACK_CHECK_HAVE_NAME();
+}
+
+static void BJackSetHaveLoanName(word have)
+{
+    @send BJackSummonsGroup::MSG_BJACK_SET_HAVE_NAME(have);
+}
+
+/*----------------------------------------------------------------------
+ *			the table
+ *--------------------------------------------------------------------*/
+/* MSG_GAME_SETUP_GEOMETRY: the hand, the decks, the text over them */
+@extern method BJackGameClass, MSG_GAME_SETUP_GEOMETRY
+{
+    @callsuper();
+
+    BJackPositionDeck(@MyHand, HAND_LEFT, HAND_TOP);
+    BJackPositionDeck(@Deck1, DECK1_LEFT, DECK1_TOP);
+    /* the decks that are not used (yet) are off the table */
+    BJackPositionDeck(@Deck3, (word) -1000, (word) -1000);
+    BJackPositionDeck(@Deck2, DECK2_LEFT, DECK2_TOP);
+
+    BJackPositionDeck(@HandInstructions, HAND_INSTRUCTION_LEFT,
+		      HAND_INSTRUCTION_TOP);
+    @call HandInstructions::MSG_VIS_SET_SIZE(HAND_INSTRUCTION_WIDTH,
+					     INSTRUCTION_HEIGHT);
+    BJackPositionDeck(@Deck1Instructions, DECK1_INSTRUCTION_LEFT,
+		      DECK1_INSTRUCTION_TOP);
+    @call Deck1Instructions::MSG_VIS_SET_SIZE(INSTRUCTION_WIDTH,
+					      INSTRUCTION_HEIGHT);
+    BJackPositionDeck(@Deck2Instructions, DECK2_INSTRUCTION_LEFT,
+		      DECK2_INSTRUCTION_TOP);
+    @call Deck2Instructions::MSG_VIS_SET_SIZE(INSTRUCTION_WIDTH,
+					      INSTRUCTION_HEIGHT);
+    BJackPositionDeck(@Deck3Instructions, DECK3_INSTRUCTION_LEFT,
+		      DECK3_INSTRUCTION_TOP);
+    @call Deck3Instructions::MSG_VIS_SET_SIZE(INSTRUCTION_WIDTH,
+					      INSTRUCTION_HEIGHT);
+
+    BJackPositionDeck(@DiscardDeck, (word) -1000, (word) -1000);
+
+    @call MyPlayingTable::MSG_GAME_SET_UP_SPREADS(SPREAD, 0);
+    @call MyPlayingTable::MSG_GAME_SET_DOWN_SPREADS(SPREAD, 0);
+}
+
+/*----------------------------------------------------------------------
+ *			the wager and the cash
+ *--------------------------------------------------------------------*/
+/* MSG_ADJUST_WAGER_AND_CASH_FROM_TRIGGERS: the wager and cash triggers
+ * count only between the games */
+@extern method BJackGameClass, MSG_ADJUST_WAGER_AND_CASH_FROM_TRIGGERS
+{
+    if (pself->BGI_status == WAITING_FOR_NEW_GAME)
+	@call oself::MSG_ADJUST_WAGER_AND_CASH(change);
+}
+
+/* MSG_ADJUST_WAGER_AND_CASH: the wager is added to the cash, the change
+ * is added to the wager (at least 1, at most the cash and the maximum
+ * bet), and the new wager is taken from the cash again */
+@extern method BJackGameClass, MSG_ADJUST_WAGER_AND_CASH
+{
+    word cx;
+    word dx;
+
+    ObjMarkDirty(oself);
+    /* the old wager back to the cash */
+    pself->BGI_cash += pself->BGI_wager;
+    cx = (word) (change + pself->BGI_wager);
+    if (cx == 0 || (sword) cx < 0) {
+	cx = 1;
+    } else if ((word) (pself->BGI_cash >> 16) == 0 &&
+	       (sword) cx > (sword) (word) pself->BGI_cash) {
+	cx = (word) pself->BGI_cash;
+    }
+    dx = @call oself::MSG_CHECK_MAXIMUM_BET(cx);
+    cx = dx;
+    pself = BG(oself);
+    pself->BGI_wager = cx;
+    DisplayBet(cx);
+    pself = BG(oself);
+    pself->BGI_cash -= pself->BGI_wager;
+    DisplayCash(pself->BGI_cash);
+}
+
+/* the same without the maximum bet (the bet of a double down or a split
+ * can be twice) */
+@extern method BJackGameClass, MSG_ADJUST_WAGER_AND_CASH_NO_LIMIT
+{
+    word cx;
+
+    ObjMarkDirty(oself);
+    pself->BGI_cash += pself->BGI_wager;
+    cx = (word) (change + pself->BGI_wager);
+    if (cx == 0 || (sword) cx < 0) {
+	cx = 1;
+    } else if ((word) (pself->BGI_cash >> 16) == 0 &&
+	       (sword) cx > (sword) (word) pself->BGI_cash) {
+	cx = (word) pself->BGI_cash;
+    }
+    pself->BGI_wager = cx;
+    DisplayBet(cx);
+    pself = BG(oself);
+    pself->BGI_cash -= pself->BGI_wager;
+    DisplayCash(pself->BGI_cash);
+}
+
+/* MSG_GAME_UPDATE_SCORE: the cash (score) set to cx, or when cx and dx
+ * are zero too; else changed by dx */
+@extern method BJackGameClass, MSG_GAME_UPDATE_SCORE
+{
+    if (score != 0 || change == 0) {
+	pself->BGI_cash = score;
+    } else if ((sword) change > 0) {
+	pself->BGI_cash += (word) change;
+    } else {
+	pself->BGI_cash -= (word) -(sword) change;
+    }
+    DisplayCash(pself->BGI_cash);
+}
+
+/* MSG_UPDATE_WAGER: the wager set to cx, or (cx = 0) changed by dx */
+@extern method BJackGameClass, MSG_UPDATE_WAGER
+{
+    word cx = wager;
+
+    if (cx == 0 && change != 0)
+	cx = pself->BGI_wager + change;
+    pself->BGI_wager = cx;
+    DisplayBet(cx);
+}
+
+/* MSG_CHECK_MAXIMUM_BET: dx is at most the maximum payoff */
+@extern method BJackGameClass, MSG_CHECK_MAXIMUM_BET
+{
+    return amount > MAXIMUM_BET ? MAXIMUM_BET : amount;
+}
+
+/* MSG_CHECK_FUNDS: what the cash (without the wager) covers of dx */
+@extern method BJackGameClass, MSG_CHECK_FUNDS
+{
+    word ax;
+
+    if ((word) (pself->BGI_cash >> 16) != 0)
+	return amount;
+    ax = (word) pself->BGI_cash - pself->BGI_wager;
+    return amount > ax ? ax : amount;
+}
+
+/* MSG_GAME_SET_FONT_SIZE: the point size of the texts over the table */
+@extern method BJackGameClass, MSG_GAME_SET_FONT_SIZE
+{
+    WWFixed size;
+
+    (void) pointSize;
+    size.WWF_int = FONT_SIZE;
+    size.WWF_frac = 0;
+
+    @call HandInstructions::MSG_VIS_TEXT_SET_POINT_SIZE(size,
+							TEXT_ADDRESS_PAST_END, 0);
+    @call Deck1Instructions::MSG_VIS_TEXT_SET_POINT_SIZE(size,
+							 TEXT_ADDRESS_PAST_END, 0);
+    @call Deck2Instructions::MSG_VIS_TEXT_SET_POINT_SIZE(size,
+							 TEXT_ADDRESS_PAST_END, 0);
+    @call Deck3Instructions::MSG_VIS_TEXT_SET_POINT_SIZE(size,
+							 TEXT_ADDRESS_PAST_END, 0);
+
+    (void) @call MyPlayingTable::MSG_VIS_VUP_UPDATE_WIN_GROUP(
+						VUM_DELAYED_VIA_UI_QUEUE);
+    @call HandInstructions::MSG_VIS_UPDATE_GEOMETRY();
+    @call Deck1Instructions::MSG_VIS_UPDATE_GEOMETRY();
+    @call Deck2Instructions::MSG_VIS_UPDATE_GEOMETRY();
+    @call Deck3Instructions::MSG_VIS_UPDATE_GEOMETRY();
+}
+
+/* MSG_DISPLAY_CASH */
+@extern method BJackGameClass, MSG_DISPLAY_CASH
+{
+    DisplayCash(pself->BGI_cash);
+}
+
+/* MSG_DISPLAY_WELCOME_TEXT */
+@extern method BJackGameClass, MSG_DISPLAY_WELCOME_TEXT
+{
+    SetInstructionString(@WelcomeText);
+}
+
+/*----------------------------------------------------------------------
+ *			a new game
+ *--------------------------------------------------------------------*/
+/* MSG_DEAL: the dealer two cards, the player two; the second card of the
+ * dealer and the player's cards face up */
+@extern method BJackGameClass, MSG_DEAL
+{
+    optr card;
+
+    card = @call oself::MSG_GET_NEXT_CARD();
+    @call Deck1::MSG_DECK_GET_DEALT(card);
+    card = @call oself::MSG_GET_NEXT_CARD();
+    @call Deck1::MSG_DECK_GET_DEALT(card);
+
+    card = @call oself::MSG_GET_NEXT_CARD();
+    @call Deck2::MSG_DECK_GET_DEALT(card);
+    @call Deck2::MSG_CARD_FLIP_CARD();
+    card = @call oself::MSG_GET_NEXT_CARD();
+    @call Deck2::MSG_DECK_GET_DEALT(card);
+
+    @call Deck1::MSG_CARD_FLIP_CARD();
+    @call Deck2::MSG_CARD_FLIP_CARD();
+}
+
+/* MSG_GET_NEXT_CARD: the top card of the game's hand */
+@extern method BJackGameClass, MSG_GET_NEXT_CARD
+{
+    return @call MyHand::MSG_DECK_POP_CARD();
+}
+
+/* BJackGameClearCardsFromScreen: the cards of the decks to the discard
+ * deck, the texts back */
+static void BJackGameClearCardsFromScreen(void)
+{
+    @call MyHand::MSG_VIS_INVALIDATE();
+    @call Deck1::MSG_VIS_INVALIDATE();
+    @call Deck2::MSG_VIS_INVALIDATE();
+    @call Deck3::MSG_VIS_INVALIDATE();
+
+    @call Deck1::MSG_DECK_GET_RID_OF_CARDS(@DiscardDeck);
+    @call Deck2::MSG_DECK_GET_RID_OF_CARDS(@DiscardDeck);
+    @call Deck3::MSG_DECK_GET_RID_OF_CARDS(@DiscardDeck);
+
+    /* the third deck is off the table again */
+    BJackPositionDeck(@Deck3, (word) -1000, (word) -1000);
+    SetDeck3InstructionsString(@BlankText);
+    SetDeck1InstructionsString(@DealerText);
+}
+
+/* BJackGameDetermineIfShuffleTime: TRUE when there are fewer than 26
+ * cards left in the hand */
+static Boolean BJackGameDetermineIfShuffleTime(void)
+{
+    word n = @call MyHand::MSG_DECK_GET_N_CARDS();
+
+    return n < 26;
+}
+
+/* BJackGameShuffle: all cards back to the hand, shuffled */
+static void BJackGameShuffle(optr game)
+{
+    @call game::MSG_GAME_COLLECT_ALL_CARDS();
+    @call MyHand::MSG_HAND_SHUFFLE();
+}
+
+/* BJackGameShuffleIfNecessary */
+static void BJackGameShuffleIfNecessary(optr game)
+{
+    if (BJackGameDetermineIfShuffleTime())
+	BJackGameShuffle(game);
+}
+
+/* MSG_NEW_GAME: when waiting for one and there is a wager: the cards
+ * from the screen, shuffled, dealt (queued) */
+@extern method BJackGameClass, MSG_NEW_GAME
+{
+    if (pself->BGI_status != WAITING_FOR_NEW_GAME || pself->BGI_wager == 0)
+	return;
+    pself->BGI_status = BUSY;
+
+    /* the gadgets that let the user add more $$$ are disabled */
+    @call CashOutTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    @call BorrowTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    @call RulesInteraction::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+
+    BJackGameClearCardsFromScreen();
+    /* just in case it didn't get shuffled before */
+    BJackGameShuffleIfNecessary(oself);
+    @call MyHand::MSG_HAND_SHUFFLE();
+    BG(oself)->BGI_special = BJ_NONE;
+
+    /* the player does nothing stupid until the cards are on the screen
+     * and all dialog boxes have been displayed */
+    BJackIgnoreInput();
+
+    /* the cards are dealt, and the second half of the game (hit or stay)
+     * prepared, from the queue */
+    @send,forceQueue oself::MSG_DEAL();
+    @send,forceQueue oself::MSG_PREPARE_TO_HIT();
+}
+
+/*----------------------------------------------------------------------
+ *			the player's play
+ *--------------------------------------------------------------------*/
+/* HandleInsurance: the dealer shows an ace and the cash covers half the
+ * wager: ask whether to buy insurance */
+static void HandleInsurance(optr game)
+{
+    word attrs;
+    word half;
+    InteractionCommand ic;
+
+    if (BJackNthRank(@Deck1, 0) != CR_ACE)
+	return;
+    if ((word) (BG(game)->BGI_cash >> 16) == 0) {
+	half = BG(game)->BGI_wager;
+	half = (half >> 1) + (half & 1);
+	if ((sword) (word) BG(game)->BGI_cash < (sword) half)
+	    return;
+    }
+    (void) attrs;
+    ic = UserDoDialog(@InsuranceSummons);
+    if (ic == IC_NULL || ic == IC_NO)
+	return;
+    @send,forceQueue game::MSG_INSURANCE();
+}
+
+/* HandleBlackJack: the dealer or the player has black jack: stay.
+ * Returns TRUE then. */
+static Boolean HandleBlackJack(optr game)
+{
+    word sum = @call Deck1::MSG_SUM_DECK();
+
+    if (SUM_VALUE(sum) == BLACK_JACK_VALUE) {
+	SetInstructionString(@DealerBlackJackText);
+    } else {
+	sum = @call Deck2::MSG_SUM_DECK();
+	if (SUM_VALUE(sum) != BLACK_JACK_VALUE)
+	    return FALSE;
+    }
+    @call game::MSG_STAY();
+    return TRUE;
+}
+
+/* HandleDoubleDown: the player can afford it and the sum of the two
+ * cards is 11 (or 10 when the rule says so): ask.  TRUE when the player
+ * doubles down. */
+static Boolean HandleDoubleDown(optr game)
+{
+    word rule;
+    word sum;
+    InteractionCommand ic;
+    optr box;
+
+    if ((word) (BG(game)->BGI_cash >> 16) == 0 &&
+	(sword) (word) BG(game)->BGI_cash < (sword) BG(game)->BGI_wager)
+	return FALSE;
+    rule = @call DoubleDownRule::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    sum = SUM_TOTAL(@call Deck2::MSG_SUM_DECK_FOR_DOUBLE_DOWN());
+    if (sum == 11) {
+	box = @DoubleDown11Summons;
+    } else if (rule != DOUBLE_DOWN_TEN_AND_ELEVEN || sum != 10) {
+	return FALSE;
+    } else {
+	box = @DoubleDown10Summons;
+    }
+    ic = UserDoDialog(box);
+    if (ic == IC_NULL || ic == IC_NO)
+	return FALSE;
+    @send,forceQueue game::MSG_DOUBLE_DOWN();
+    return TRUE;
+}
+
+/* HandleSplit: a pair (an ace pair, or any pair as the rule says) and
+ * the cash covers the wager: ask */
+static void HandleSplit(optr game)
+{
+    word r0 = BJackNthRank(@Deck2, 0);
+    word r1 = BJackNthRank(@Deck2, 1);
+    InteractionCommand ic;
+
+    if (r0 != r1)
+	return;
+    if (r1 != CR_ACE &&
+	@call AcesSplitRule::MSG_GEN_ITEM_GROUP_GET_SELECTION() ==
+							ACES_ONLY_SPLIT)
+	return;
+    if ((word) (BG(game)->BGI_cash >> 16) == 0 &&
+	(sword) (word) BG(game)->BGI_cash < (sword) BG(game)->BGI_wager)
+	return;
+    ic = UserDoDialog(@SplitSummons);
+    if (ic == IC_NULL || ic == IC_NO)
+	return;
+    @send,forceQueue game::MSG_SPLIT();
+}
+
+/* MSG_PREPARE_TO_HIT: waits for the fading cards, then the line "Play
+ * your hand", the questions of insurance, black jack, double down and
+ * split, and the input is accepted again */
+@extern method BJackGameClass, MSG_PREPARE_TO_HIT
+{
+    if (BJackFadingCards(oself) != 0) {
+	@send,forceQueue oself::MSG_PREPARE_TO_HIT();
+	return;
+    }
+    BG(oself)->BGI_status = WAITING_TO_HIT;
+
+    SetInstructionString(@PlayText);
+    SetHandInstructionsString(@HitText);
+    SetDeck2InstructionsString(@StayText);
+
+    HandleInsurance(oself);
+    if (!HandleBlackJack(oself) && !HandleDoubleDown(oself))
+	HandleSplit(oself);
+    BJackAcceptInput();
+}
+
+/* MSG_HIT: a card for the hand being played (the second one of a split
+ * when waiting to hit2); a bust ends the hand, so does a double down */
+@extern method BJackGameClass, MSG_HIT
+{
+    optr card;
+    word sum;
+    byte special;
+    Boolean second;
+
+    if (BJackFadingCards(oself) != 0)
+	return;
+    if (pself->BGI_status != WAITING_TO_HIT2 &&
+	pself->BGI_status != WAITING_TO_HIT)
+	return;
+    special = pself->BGI_special;
+    card = @call oself::MSG_GET_NEXT_CARD();
+    second = BG(oself)->BGI_status != WAITING_TO_HIT;
+    if (!second) {
+	@call Deck2::MSG_DECK_GET_DEALT(card);
+	@call Deck2::MSG_CARD_FLIP_CARD();
+	sum = @call Deck2::MSG_SUM_DECK();
+    } else {
+	@call Deck3::MSG_DECK_GET_DEALT(card);
+	@call Deck3::MSG_CARD_FLIP_CARD();
+	sum = @call Deck3::MSG_SUM_DECK();
+    }
+    if (!(special & BJ_DOUBLE_DOWN)) {
+	if (SUM_TOTAL(sum) <= GAME_MAXIMUM)
+	    return;
+	/* busted */
+	if (BG(oself)->BGI_status == WAITING_TO_HIT)
+	    SetDeck2InstructionsString(@BustedText);
+	else
+	    SetDeck3InstructionsString(@BustedText);
+	BJackGameStandardSound(BS_PLAYER_BUST);
+    }
+    @call oself::MSG_STAY();
+}
+
+/* MSG_DOUBLE_DOWN: the wager is doubled and the player gets one card */
+@extern method BJackGameClass, MSG_DOUBLE_DOWN
+{
+    pself->BGI_special |= BJ_DOUBLE_DOWN;
+    ObjMarkDirty(oself);
+    @call oself::MSG_ADJUST_WAGER_AND_CASH_NO_LIMIT(BG(oself)->BGI_wager);
+    @call oself::MSG_HIT();
+}
+
+/* MSG_INSURANCE: the insurance is half the wager (rounded up); if the
+ * dealer has black jack the player is paid twice the insurance, else he
+ * loses it */
+@extern method BJackGameClass, MSG_INSURANCE
+{
+    word half = pself->BGI_wager;
+    sword dx;
+    word sum;
+
+    half = (half >> 1) + (half & 1);
+    sum = @call Deck1::MSG_SUM_DECK();
+    if (SUM_VALUE(sum) == BLACK_JACK_VALUE) {
+	dx = (sword) (half << 1);
+	DisplayYouWonInDeck1Instructions((word) dx);
+    } else {
+	DisplayYouLostInDeck1Instructions(half);
+	dx = -(sword) half;
+	/* the player is told that he lost the insurance money */
+	SetInstructionString(@LostInsuranceText);
+    }
+    if (dx != 0)
+	@call oself::MSG_GAME_UPDATE_SCORE(0, dx);
+}
+
+/* MSG_SPLIT: a second deck for the second card of the pair, each with a
+ * new card; a pair of aces gets one card each and the hands are over */
+@extern method BJackGameClass, MSG_SPLIT
+{
+    optr card;
+
+    pself->BGI_special |= BJ_SPLIT;
+    ObjMarkDirty(oself);
+    @call oself::MSG_ADJUST_WAGER_AND_CASH_NO_LIMIT(BG(oself)->BGI_wager);
+
+    BJackPositionDeck(@Deck3, DECK3_LEFT, DECK3_TOP);
+    SetDeck3InstructionsString(@PlayOtherHandText);
+
+    card = @call Deck2::MSG_DECK_POP_CARD();
+    @call Deck3::MSG_DECK_PUSH_CARD(card);
+
+    card = @call oself::MSG_GET_NEXT_CARD();
+    @call Deck2::MSG_DECK_GET_DEALT(card);
+    @call Deck2::MSG_CARD_FLIP_CARD();
+
+    card = @call oself::MSG_GET_NEXT_CARD();
+    @call Deck3::MSG_DECK_GET_DEALT(card);
+    @call Deck3::MSG_CARD_FLIP_CARD();
+
+    if (BJackNthRank(@Deck2, 1) == CR_ACE) {
+	/* split aces: one card each, no more */
+	BG(oself)->BGI_status = WAITING_TO_HIT2;
+	@call oself::MSG_STAY();
+    }
+}
+
+/* MSG_STAY: the hand is over; a split's first hand goes on to the
+ * second, else the bets are settled and the table is tidied up */
+@extern method BJackGameClass, MSG_STAY
+{
+    if (pself->BGI_status != WAITING_TO_HIT2 &&
+	pself->BGI_status != WAITING_TO_HIT)
+	return;
+    if (BJackFadingCards(oself) != 0) {
+	@send,forceQueue oself::MSG_STAY();
+	return;
+    }
+    if (pself->BGI_status != WAITING_TO_HIT2 &&
+	(pself->BGI_special & BJ_SPLIT)) {
+	pself->BGI_status = WAITING_TO_HIT2;
+	SetInstructionString(@Play2Text);
+	SetDeck2InstructionsString(@PlayOtherHandText);
+	SetDeck3InstructionsString(@StayText);
+	return;
+    }
+    SetDeck3InstructionsString(@BlankText);
+    SetDeck2InstructionsString(@BlankText);
+    SetHandInstructionsString(@BlankText);
+    @call oself::MSG_SETTLE_BETS();
+    @call oself::MSG_TIDY_UP();
+}
+
+/* MSG_GAME_HAND_SELECTED: the hand (its card) starts a game or hits */
+@extern method BJackGameClass, MSG_GAME_HAND_SELECTED
+{
+    if (pself->BGI_status == WAITING_FOR_NEW_GAME)
+	@call oself::MSG_NEW_GAME();
+    else if (pself->BGI_status == WAITING_TO_HIT ||
+	     pself->BGI_status == WAITING_TO_HIT2)
+	@call oself::MSG_HIT();
+}
+
+/* MSG_GAME_DECK_SELECTED: the player's deck (or the second one) stays */
+@extern method BJackGameClass, MSG_GAME_DECK_SELECTED
+{
+    (void) cardNumber;
+    if (deck == @Deck1)
+	return;
+    if (deck == @Deck2) {
+	if (pself->BGI_status == WAITING_TO_HIT)
+	    @call oself::MSG_STAY();
+    } else if (deck == @Deck3) {
+	if (pself->BGI_status == WAITING_TO_HIT2)
+	    @call oself::MSG_STAY();
+    }
+}
+
+/*----------------------------------------------------------------------
+ *			settling the bets
+ *--------------------------------------------------------------------*/
+typedef struct {
+    optr	game;
+    word	dealerSum;
+    word	deck2Sum;
+    word	deck3Sum;
+    word	split;
+    word	wagerPerHand;
+} BJackSettle;
+
+/* BJackGamePlayDealerUnlessPlayerHasBlackJack: the sum of the dealer's
+ * hand, the dealer plays unless the player has black jack (then the sum
+ * only, in case the dealer has black jack too) */
+static word BJackGamePlayDealerUnlessPlayerHasBlackJack(BJackSettle *s)
+{
+    if (!s->split && SUM_VALUE(s->deck2Sum) == BLACK_JACK_VALUE)
+	return SUM_VALUE(@call Deck1::MSG_SUM_DECK());
+    return SUM_VALUE(@call Deck1::MSG_PLAY());
+}
+
+/* BJackGameSettleDeck2Bets: the player's first (or only) hand against
+ * the dealer's */
+static void BJackGameSettleDeck2Bets(BJackSettle *s)
+{
+    optr game = s->game;
+    word ax;
+    word bx;
+    word wph = s->wagerPerHand;
+    word sound = BS_PLAYER_WON_HAND;
+    enum { WON, LOST, LOST_NO_SOUND, DRAW, PLAYER_BJ } outcome;
+
+    BG(game)->BGI_wager -= wph;
+    ax = SUM_VALUE(s->deck2Sum);
+    bx = s->dealerSum;
+    if (SUM_TOTAL(ax) > GAME_MAXIMUM) {
+	outcome = LOST_NO_SOUND;
+    } else if (!s->split && ax == BLACK_JACK_VALUE) {
+	outcome = (ax == bx) ? DRAW : PLAYER_BJ;
+    } else if (SUM_TOTAL(bx) > GAME_MAXIMUM) {
+	outcome = WON;
+    } else if (bx == BLACK_JACK_VALUE) {
+	outcome = LOST;
+    } else if (SUM_TOTAL(ax) == SUM_TOTAL(bx)) {
+	outcome = DRAW;
+    } else if (SUM_TOTAL(ax) < SUM_TOTAL(bx)) {
+	outcome = LOST;
+    } else {
+	outcome = WON;
+    }
+
+    switch (outcome) {
+    case WON:
+	BJackGameStandardSound(sound);
+	DisplayYouWonInDeck2Instructions(wph);
+	BG(game)->BGI_cash += (dword) wph + wph;
+	SetInstructionString(@FirstHandWinsText);
+	break;
+    case LOST:
+	BJackGameStandardSound(BS_PLAYER_LOST_HAND);
+	__attribute__((fallthrough));
+    case LOST_NO_SOUND:
+	DisplayYouLostInDeck2Instructions(wph);
+	SetInstructionString(@DealerWins1Text);
+	break;
+    case DRAW:
+	BJackGameStandardSound(BS_PUSH_HAND);
+	BG(game)->BGI_cash += wph;
+	SetDeck2InstructionsString(@YouPushText);
+	SetInstructionString(@FirstHandPushText);
+	break;
+    case PLAYER_BJ:
+	BJackGameStandardSound(BS_PLAYER_WON_HAND);
+	/* the wager plus half of it is shown, the player gets his wager
+	 * back besides */
+	DisplayYouWonInDeck2Instructions((word) ((wph >> 1) + wph));
+	BG(game)->BGI_cash += (dword) ((word) ((wph >> 1) + wph)) + wph;
+	SetInstructionString(@BlackJackText);
+	break;
+    }
+}
+
+/* BJackGameSettleDeck3Bets: the split's second hand against the dealer's */
+static void BJackGameSettleDeck3Bets(BJackSettle *s)
+{
+    optr game = s->game;
+    word wph = s->wagerPerHand;
+    word ax;
+    word dealer = SUM_TOTAL(s->dealerSum);
+    Boolean lost = FALSE;
+
+    if (!s->split)
+	return;
+    BG(game)->BGI_wager -= wph;
+    ax = SUM_TOTAL(s->deck3Sum);
+    if (ax > GAME_MAXIMUM) {
+	lost = TRUE;			/* no sound: it was the bust */
+    } else if (dealer > GAME_MAXIMUM || ax > dealer) {
+	BJackGameStandardSound(BS_PLAYER_WON_HAND);
+	DisplayYouWonInDeck3Instructions(wph);
+	BG(game)->BGI_cash += (dword) wph + wph;
+	AppendInstructionString(@SecondHandWinsText);
+	return;
+    } else if (ax == dealer) {
+	BJackGameStandardSound(BS_PUSH_HAND);
+	BG(game)->BGI_cash += wph;
+	SetDeck3InstructionsString(@YouPushText);
+	AppendInstructionString(@SecondHandPushText);
+	return;
+    } else {
+	BJackGameStandardSound(BS_PLAYER_LOST_HAND);
+	lost = TRUE;
+    }
+    if (lost) {
+	DisplayYouLostInDeck3Instructions(wph);
+	AppendInstructionString(@DealerWins2Text);
+    }
+}
+
+/* MSG_SETTLE_BETS: the dealer's hole card is turned, the dealer plays
+ * unless both of the player's hands busted, each hand is paid; the wager
+ * of the next game is the one of this game, and the gadgets are enabled
+ * again */
+@extern method BJackGameClass, MSG_SETTLE_BETS
+{
+    BJackSettle s;
+    word cx;
+
+    s.game = oself;
+    s.dealerSum = 0;
+    s.deck3Sum = 0;
+    s.split = FALSE;
+    s.wagerPerHand = pself->BGI_wager;
+    if (pself->BGI_special & BJ_SPLIT) {
+	s.wagerPerHand >>= 1;
+	s.split = TRUE;
+    }
+
+    /* flip the dealer's face down card */
+    @call Deck1::MSG_FLIP_SECOND_CARD();
+
+    /* sum the player's hands */
+    s.deck2Sum = @call Deck2::MSG_SUM_DECK();
+    if (s.split) {
+	s.deck3Sum = @call Deck3::MSG_SUM_DECK();
+	/* the dealer plays if at least one of the hands didn't bust */
+	if (SUM_TOTAL(s.deck3Sum) <= GAME_MAXIMUM ||
+	    SUM_TOTAL(s.deck2Sum) <= GAME_MAXIMUM)
+	    s.dealerSum = BJackGamePlayDealerUnlessPlayerHasBlackJack(&s);
+    } else if (SUM_TOTAL(s.deck2Sum) <= GAME_MAXIMUM) {
+	s.dealerSum = BJackGamePlayDealerUnlessPlayerHasBlackJack(&s);
+    }
+    BJackGameSettleDeck2Bets(&s);
+    BJackGameSettleDeck3Bets(&s);
+
+    /* if the player split or played a normal hand wagerPerHand is the
+     * wager at the beginning of this hand; if he doubled down it is
+     * twice that.  The wager (which is zero now) goes back to its value
+     * at the beginning and the cash is adjusted for the next hand */
+    cx = s.wagerPerHand;
+    if (BG(oself)->BGI_special & BJ_DOUBLE_DOWN)
+	cx >>= 1;
+    @call oself::MSG_ADJUST_WAGER_AND_CASH(cx);
+
+    /* the UI for the next game */
+    @call MoneyTriggers::MSG_GEN_SET_ENABLED(VUM_NOW);
+    @call CashOutTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+    @call BorrowTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+    @call RulesInteraction::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/* MSG_TIDY_UP: after the fading, the hand's text "Deal Me!" (and the
+ * hint that the deck will be shuffled), or the bust box when there is no
+ * cash and no wager */
+@extern method BJackGameClass, MSG_TIDY_UP
+{
+    pself->BGI_status = BUSY;
+    if (BJackFadingCards(oself) != 0) {
+	@send,forceQueue oself::MSG_TIDY_UP();
+	return;
+    }
+    if (pself->BGI_cash == 0 && pself->BGI_wager == 0) {
+	/* the player is broke */
+	@call oself::MSG_BUST();
+	SetHandInstructionsString(@BlankText);
+	SetDeck2InstructionsString(@BlankText);
+	return;
+    }
+    if (BJackGameDetermineIfShuffleTime()) {
+	/* the deck isn't actually being shuffled now, but it will be
+	 * before the next hand is dealt: tell the player now so that he
+	 * can count cards correctly */
+	SetInstructionString(@BeingShuffledText);
+	SetInstructionString(@HasBeenShuffledText);
+    }
+    SetHandInstructionsString(@DealText);
+    BG(oself)->BGI_status = WAITING_FOR_NEW_GAME;
+}
+
+/* MSG_BUST: the wager is 0; the box that says the player is broke (after
+ * the fading) */
+@extern method BJackGameClass, MSG_BUST
+{
+    @call oself::MSG_UPDATE_WAGER(0, 0);
+    if (BJackFadingCards(oself) != 0) {
+	@send,forceQueue oself::MSG_BUST();
+	return;
+    }
+    @send BJackBustedBox::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/*----------------------------------------------------------------------
+ *			cashing out, borrowing
+ *--------------------------------------------------------------------*/
+/* StartFresh: the score, a first wager (when there is none), the
+ * welcome text and the hand's text */
+static void StartFresh(optr game, word score, word change)
+{
+    @call game::MSG_GAME_UPDATE_SCORE(score, change);
+    if (BG(game)->BGI_wager == 0)
+	@call game::MSG_ADJUST_WAGER_AND_CASH(INITIAL_WAGER);
+    SetInstructionString(@WelcomeText);
+    SetHandInstructionsString(@DealText);
+    SetDeck2InstructionsString(@BlankText);
+    SetDeck3InstructionsString(@BlankText);
+}
+
+/* AddHighScore, AddLowScore: the score into the hall of fame (shame);
+ * when it didn't get in the name is cleared for the next game (not when
+ * it did: the name is not yet taken out of the loan box) */
+static void AddHighScore(dword score)
+{
+    if (!@call HallOfFame::MSG_HIGH_SCORE_ADD_SCORE(score, 0))
+	BJackSetHaveLoanName(0);
+}
+
+static void AddLowScore(dword score)
+{
+    if (!@call HallOfShame::MSG_HIGH_SCORE_ADD_SCORE(score, 0))
+	BJackSetHaveLoanName(0);
+}
+
+/* MSG_CASH_OUT_SET_WAITING_FOR_NEW_GAME: sent by the broke box */
+@extern method BJackGameClass, MSG_CASH_OUT_SET_WAITING_FOR_NEW_GAME
+{
+    @call oself::MSG_CASH_OUT();
+    BG(oself)->BGI_status = WAITING_FOR_NEW_GAME;
+}
+
+/* MSG_CASH_OUT: the markers (each a loan of 100) are paid, the rest is
+ * the score: a box tells how it went and the score may go into the hall
+ * of fame (or the shame); a new game starts with the initial cash */
+@extern method BJackGameClass, MSG_CASH_OUT
+{
+    char cashString[CURRENCY_SYMBOL_LENGTH + 11];
+    CustomDialogBoxFlags flags;
+    MemHandle mh;
+    optr text;
+    dword net;
+    dword abs;
+    word markers;
+    word hi;
+    word lo;
+    char *arg1 = NULL;
+
+    @send BJackBustedBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+
+    BJackGameClearCardsFromScreen();
+    BJackGameShuffle(oself);
+
+    /* the score: cash and wager less the markers */
+    pself = BG(oself);
+    markers = pself->BGI_markers;
+    pself->BGI_markers = 1;
+    net = pself->BGI_cash + pself->BGI_wager - (dword) markers * 100;
+    pself->BGI_wager = 0;
+    StartFresh(oself, INITIAL_CASH, 0);
+
+    hi = (word) (net >> 16);
+    lo = (word) net;
+    abs = net;
+    if ((sword) hi < 0) {
+	text = @LostMoneyText;
+	abs = 0 - net;
+	NumberToCashString(cashString, abs);
+	arg1 = cashString;
+    } else if ((sword) hi > 0 || lo != 0) {
+	text = @WonMoneyText;
+	NumberToCashString(cashString, abs);
+	arg1 = cashString;
+    } else {
+	text = @EvenMoneyText;
+    }
+
+    flags = (CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) |
+	    (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET);
+    mh = OptrToHandle(text);
+    MemLock(mh);
+    UserStandardDialog(0, 0, 0, arg1, (char *) LMemDeref(text), flags);
+    MemUnlock(mh);
+
+    /* the hall: the sign of the 32 bit score is tested word by word, high
+     * first, as the asm does */
+    if ((sword) hi > 0) {
+	AddHighScore(net);
+    } else if ((sword) hi < 0) {
+	AddLowScore(0 - net);
+    } else if ((sword) lo > 0) {
+	AddHighScore(net);
+    } else if ((sword) lo < 0) {
+	AddLowScore(0 - net);
+    } else {
+	/* in the case of a tie, clear the name for the next game */
+	BJackSetHaveLoanName(0);
+    }
+}
+
+/* MSG_BORROW_ONE_HUNDRED_DOLLARS_SET_WAITING_FOR_NEW_GAME: sent by the
+ * broke box */
+@extern method BJackGameClass, MSG_BORROW_ONE_HUNDRED_DOLLARS_SET_WAITING_FOR_NEW_GAME
+{
+    @call oself::MSG_BORROW_ONE_HUNDRED_DOLLARS();
+    BG(oself)->BGI_status = WAITING_FOR_NEW_GAME;
+}
+
+/* MSG_BORROW_ONE_HUNDRED_DOLLARS: the player signs for a loan once a game,
+ * gets 100, and one more marker is on the books */
+@extern method BJackGameClass, MSG_BORROW_ONE_HUNDRED_DOLLARS
+{
+    @send BJackBustedBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+
+    /* the name is asked once per game */
+    if (BJackCheckHaveLoanName() == 0) {
+	@call GetLoanText::MSG_VIS_TEXT_SELECT_ALL();
+	UserDoDialog(@GetLoanBox);
+    }
+    BJackSetHaveLoanName(TRUE);
+
+    StartFresh(oself, 0, INITIAL_CASH);
+    BG(oself)->BGI_markers++;
+}
+
+/* MSG_FREE_MILLION: a million dollars (a cheat of the programmers) */
+@extern method BJackGameClass, MSG_FREE_MILLION
+{
+    pself->BGI_cash += 999999;
+    StartFresh(oself, 0, 1);
+}
+
+/* MSG_GAME_SHUTDOWN: the sounds are stopped, freed */
+@extern method BJackGameClass, MSG_GAME_SHUTDOWN
+{
+    BJackSoundShutOffSounds();
+    @callsuper();
+}
+
+/*----------------------------------------------------------------------
+ *			the decks
+ *--------------------------------------------------------------------*/
+/* MSG_SUM_DECK: the sum of the cards, face cards 10, an ace 11 as long
+ * as that does not bust; the number of cards in the high byte; bit 15
+ * says "soft" (an ace counts 11) */
+@extern method MyDeckClass, MSG_SUM_DECK
+{
+    word n = @call oself::MSG_DECK_GET_N_CARDS();
+    word cards = n;
+    word aces = 0;
+    word sum = 0;
+    word soft = 0;
+
+    while (n) {
+	word rank;
+
+	n--;
+	rank = BJackNthRank(oself, n);
+	if (rank == CR_ACE)
+	    aces++;
+	if (rank > CR_TEN)
+	    rank = CR_TEN;
+	sum += rank;
+    }
+    /* each ace is worth 11 as long as the sum stays at most 21 */
+    while (aces && sum <= GAME_MAXIMUM - 10) {
+	sum += 10;
+	soft = SUM_SOFT;
+    }
+    return (word) ((cards << 8) | (sum & 0xff)) | soft;
+}
+
+/* MSG_SUM_DECK_FOR_DOUBLE_DOWN: the sum of the first two cards, an ace
+ * is 1 (the question for the double down must not come with black
+ * jack): an ace and a ten (or face card) are 21 */
+@extern method MyDeckClass, MSG_SUM_DECK_FOR_DOUBLE_DOWN
+{
+    word dx = BJackNthRank(oself, 0);
+    word al = BJackNthRank(oself, 1);
+
+    if (dx > CR_TEN)
+	dx = CR_TEN;
+    if (al > CR_TEN)
+	al = CR_TEN;
+    /* an ace and a ten (or a face card) are black jack: 21 */
+    if ((dx == CR_ACE && al == CR_TEN) || (al == CR_ACE && dx == CR_TEN))
+	return 21;
+    return (word) (al + dx) & 0xff;
+}
+
+/* MSG_PLAY: the dealer plays: draws cards (a pause between them) until
+ * he has to stay (hard or soft 17 as the rule says), with the words "the
+ * dealer hits", "stays" or "busts" after the line */
+@extern method MyDeckClass, MSG_PLAY
+{
+    word sum;
+    word rule;
+    word total;
+    Boolean soft;
+    optr card;
+    optr child;
+
+    sum = @call oself::MSG_SUM_DECK();
+    if (SUM_VALUE(sum) == BLACK_JACK_VALUE)
+	return SUM_VALUE(sum);
+
+    rule = @call DealerStayRule::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    SetInstructionString(@IPlayText);
+    for (;;) {
+	TimerSleep(DEAL_DELAY);
+	sum = @call oself::MSG_SUM_DECK();
+	total = SUM_TOTAL(sum);
+	soft = (sum & SUM_SOFT) != 0;
+	if (rule == DEALER_STAY_SOFT_SEVENTEEN) {
+	    /* stays at any 17 or more */
+	    if (total >= 17)
+		break;
+	} else if (total == 17) {
+	    /* stays at hard 17; takes another card at soft 17 */
+	    if (!soft)
+		break;
+	} else if (total >= 17) {
+	    break;
+	}
+	/* hit */
+	card = @call MyPlayingTable::MSG_GET_NEXT_CARD();
+	@call oself::MSG_DECK_GET_DEALT(card);
+	child = @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(0);
+	if (child) {
+	    @call child::MSG_CARD_FLIP();
+	    @call child::MSG_CARD_NORMAL_REDRAW();
+	}
+	AppendInstructionString(@IHitText);
+    }
+    if (total > GAME_MAXIMUM)
+	AppendInstructionString(@IBustText);
+    else
+	AppendInstructionString(@IStayText);
+    TimerSleep(DEAL_DELAY);
+    return SUM_VALUE(sum);
+}
+
+/* MSG_FLIP_SECOND_CARD: the second card of the deck (the dealer's face
+ * down card) face up, drawn again, the game told */
+@extern method MyDeckClass, MSG_FLIP_SECOND_CARD
+{
+    optr child = @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(1);
+
+    if (child)
+	@call child::MSG_CARD_FLIP();
+    child = @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(1);
+    if (child)
+	@call child::MSG_CARD_NORMAL_REDRAW();
+    @call MyPlayingTable::MSG_GAME_NOTIFY_CARD_FLIPPED();
+}
+
+/* MSG_SET_CARD: the attributes to the first card */
+@extern method MyDeckClass, MSG_SET_CARD
+{
+    optr child = @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(0);
+
+    if (child)
+	@call child::MSG_CARD_SET_ATTRIBUTES(attrs);
+}
+
+/* MSG_DECK_POP_CARD: the card, maximized (its size of a card in a hand
+ * of one) */
+@extern method MyDeckClass, MSG_DECK_POP_CARD
+{
+    optr card;
+    optr child;
+
+    card = @callsuper();
+    child = @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(0);
+
+    if (child)
+	@call child::MSG_CARD_MAXIMIZE();
+    return card;
+}
+
+/*----------------------------------------------------------------------
+ *			the loan name, the high score
+ *--------------------------------------------------------------------*/
+@extern method BJackInteractionClass, MSG_BJACK_CHECK_HAVE_NAME
+{
+    return pself->BI_askedForLoanNameThisGame;
+}
+
+@extern method BJackInteractionClass, MSG_BJACK_SET_HAVE_NAME
+{
+    pself->BI_askedForLoanNameThisGame = have;
+}
+
+/* MSG_HIGH_SCORE_GET_NAME: if the loan box gave a name this game it is
+ * the name of the score; else the dialog of the super class asks */
+@extern method BJackHighScoreClass, MSG_HIGH_SCORE_GET_NAME
+{
+    word len;
+
+    if (BJackCheckHaveLoanName() == 0 ||
+	(len = @call GetLoanText::MSG_VIS_TEXT_GET_ALL_PTR(buffer)) == 0)
+	len = @callsuper();
+    /* clear it so that we ask the player for the name next game if he
+     * requests a loan */
+    BJackSetHaveLoanName(0);
+    return len;
+}

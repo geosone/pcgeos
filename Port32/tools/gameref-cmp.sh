@@ -2,7 +2,7 @@
 # gameref-cmp.sh -- a game at its start in the original 16-bit GEOS and in
 # the C port, side by side (as sbref-cmp.sh the Scrapbook).
 #
-#   gameref-cmp.sh APP [BUILD]   (APP: msweep pyramid sokoban solitaire hearts)
+#   gameref-cmp.sh APP [BUILD]   (APP: msweep pyramid sokoban solitaire hearts bjack)
 #
 # The original: the ensemble target (Local/gbuild/localpc/ensemble) copied
 # to ~/mars/.tmptest/gameref-APP with an empty DOCUMENT folder, the game
@@ -28,6 +28,7 @@ pyramid)   geo=pyramid; var=PYR ;;
 sokoban)   geo=sokoban; var=SOKOBAN ;;
 solitaire) geo=soli;    var=SOL ;;
 hearts)    geo=hearts;  var=HRT ;;
+bjack)     geo=bjack;   var=BJK ;;
 *) echo "gameref-cmp: unknown app $app" >&2; exit 2 ;;
 esac
 shots=$top/Local/shots

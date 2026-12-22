@@ -16213,6 +16213,59 @@ buffer is programmed) and `BSDRecGetData` runs into its wait (8 s,
 `DR_cx` 1); the test accepts that and only checks the halves when a board
 delivers them.  Nothing is audible, no real card is touched.
 
+## 13eq. Black Jack (`Appl/Games/BJack`)
+
+`bjack.asm`, `bjackGame.asm` and `bjackSound.asm` are the three same-named
+`.goc` files; the UI is `uic -g` of `bjack.ui` (prolog `bjackUIClasses.goh`,
+which includes `bjackInt.goh`: the five classes `BJackProcessClass`,
+`BJackGameClass`, `MyDeckClass`, `BJackHighScoreClass` and
+`BJackInteractionClass` with their messages, the constants of `sizes.def`
+and the game, the packed sum). `bjack32.gp` is the port's `.gp` (the
+16-bit `bjack.gp` stays, `bjack32.gp` adds `text` and `ansic`). It uses the
+`game` and `cards` libraries as they are.
+
+- **The rules** as the asm has them: the wager is taken from the cash when
+  it is set; a win pays 2 times the wager of the hand, a draw returns it,
+  black jack pays 2.5 times; a double down doubles the wager and gives one
+  card; a split uses `Deck3` (split aces get one card each); the insurance is
+  half the wager rounded up; the dealer's rules (hard/soft 17, aces split,
+  double down) are the Rules items of the `.ui`. A loan is 100 and a marker;
+  cashing out scores the cash and wager less 100 per marker.
+- **`MSG_SUM_DECK`** returns the cards in the high byte, the sum in the low
+  byte and bit 15 for a soft sum (`SUM_*` in `bjackInt.goh`).
+- **Sound**: only the standard tunes (win, lose, bust, draw);
+  `BJackGameStandardSound` plays them with `SoundPlayMusic` when the
+  Sound setting is on and with `UserStandardSound(SST_CUSTOM_SOUND)` when it
+  is the system's. The asm passes a register that is not the tempo in the
+  second case; the port uses the same tempo as the first (8).
+- **State**: the options are in the ini file (`bjack` category: `whichBack`,
+  `playTunes`, `dealerStay`, `split`, `doubleDown`); the game itself has no
+  state file (it starts afresh, as the asm).
+
+Kept from the asm (they look like bugs): the sign of the score in
+`MSG_CASH_OUT` is tested word by word, the high word first and then the low
+word as signed; `MSG_NEW_GAME` shuffles the hand every time (not only when
+fewer than 26 cards are left; the check before it is the extra one).
+
+`app.bjack` (`test_bjack`, driver `bjatest`): up (52 cards in the hand, the
+texts of cash, bet and the welcome line, `Deal Me!`); the wager triggers;
+ten games (a stay, a hit to the bust, a hit and a stay, a double down, a
+split of a pair made from the first two cards, the insurance, stays with
+the boxes of the game answered yes and no, a second split) whose pay-off is
+checked against an oracle of the driver that computes the rules from the cards
+on the table (the dealer plays to 17, the sums of the game equal the oracle's);
+the loan (the box, the name, 100 more, one marker more); cashing out (the
+notification box, the game starts afresh); broke (the box, the loan from it,
+the cash out from it); quit. The game's thread is blocked in `UserDoDialog`
+while a box is up and answers no messages: the driver reads only flags and
+the game's instance data then (`bjtState` step 26) and answers the boxes with
+`@send`. The deal is random (the hand is shuffled at every game), so the
+insurance, double down and split boxes are answered when the deal brings
+them; the double down, the split and the insurance are also sent as the
+messages the boxes send (`MSG_DOUBLE_DOWN`, `MSG_SPLIT`, `MSG_INSURANCE`) so
+that they are checked in every run. Compared with the 16-bit original at its
+start (`gameref-cmp.sh bjack`).
+
 ## 13er. Poker (`Appl/Games/GWPoker`)
 
 `gwpoker.asm`, `pokerGame.asm`, `payoffDisplay.asm` and `pokerSound.asm` are
