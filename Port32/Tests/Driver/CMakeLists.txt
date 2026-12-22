@@ -154,6 +154,14 @@ if(GEOS_HOST STREQUAL "dos32")
   geos_add_test(driver.sblaster test_sblaster)
   set_tests_properties(driver.sblaster PROPERTIES
                        ENVIRONMENT "GEOS_AUDIO=null;DOSRUN_SB16=1")
+
+  # the BestSound Sound Blaster 16 driver (Driver/Sound/BSD16): the
+  # same hardware, with mixer, recording and NewWave play
+  geos_test_program(test_bsd16 EMBED sound stream bsd16 dosreal
+    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(driver.bsd16 test_bsd16)
+  set_tests_properties(driver.bsd16 PROPERTIES
+                       ENVIRONMENT "GEOS_AUDIO=null;DOSRUN_SB16=1")
 endif()
 
 # the C serial driver (Driver/Stream/Serial) with a pseudo terminal of
