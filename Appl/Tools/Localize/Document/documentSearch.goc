@@ -1,0 +1,604 @@
+/***********************************************************************
+ * documentSearch.goc -- ResEdit (Document/documentSearch.asm) in C: search
+ * and replace in the translation file.
+ *
+ * MSG_SEARCH (from the SearchReplaceControl): look for the string, from
+ * the selection of the edit text (or of the original text) through the
+ * resources and chunks, both ways, wrapping around at the end.  A match
+ * makes its chunk the current one and selects the text.  MSG_REPLACE_ALL_
+ * OCCURRENCES replaces in the translation of every text chunk of the
+ * file.  The state of a search is SearchParams (SearchReplaceParams of
+ * the asm).
+ *
+ * Not ported: the spell check (MSG_SPELL_CHECK and the search object
+ * handler of ResEditText are under `if 0' in the asm).
+ * Port32/ABI.md 13et.
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+
+#define VM_DATA_OFFSET		3	/* VMT_mnemonicOffset of the moniker */
+
+#define INST(doc)	((ResEditDocumentInstance *) ObjDerefGen(doc))
+
+typedef struct {
+    byte	    SP_flags;		/* SRF_* */
+    word	    SP_curResource;	/* where the search started */
+    word	    SP_curChunk;
+    byte	    SP_curSource;	/* ST_ORIGINAL or ST_TRANSLATION */
+    byte	    SP_chunkSource;	/* the source of the chunk searched */
+    VisTextRange    SP_textRange;	/* start of the search / the match */
+    word	    SP_endRange;	/* where to stop in the string, -1: end */
+    SearchReplaceStruct *SP_srs;	/* the strings follow it */
+    byte	    SP_searchOptions;
+    word	    SP_resourceNum;	/* resource and chunk looked at last */
+    word	    SP_chunkNum;
+    word	    SP_lastChunk;	/* the chunk of the start of the search */
+    VMFileHandle    SP_file;
+    byte	    SP_stateFilter;
+    byte	    SP_typeFilter;
+} SearchParams;
+
+typedef Boolean (*SearchEnumCallback)(SearchParams *p, optr arr,
+				      void *element, word index, word group);
+
+#define NO_RANGE	((word) 0xffff)
+
+/* the search string and the replace string of the block */
+static const char *SearchString(const SearchParams *p)
+{
+    return (const char *) (p->SP_srs + 1);
+}
+
+static const char *ReplaceString(const SearchParams *p, word *length)
+{
+    *length = p->SP_srs->replaceSize - 1;
+    return (const char *) (p->SP_srs + 1) + p->SP_srs->searchSize;
+}
+
+/* MyChunkArrayGetCount: the elements that meet the filters (of a
+ * ResourceArray) */
+static word MyChunkArrayGetCount(SearchParams *p, optr arr, Boolean resArray)
+{
+    if (resArray) {
+	return ResArrayGetCount(arr, p->SP_stateFilter, p->SP_typeFilter);
+    }
+    return ChunkArrayGetCount(arr);
+}
+
+static void *MyChunkArrayElementToPtr(SearchParams *p, optr arr,
+				      Boolean resArray, word element)
+{
+    word size;
+    void *e;
+
+    if (resArray) {
+	e = ResArrayElementToPtr(arr, element, p->SP_stateFilter,
+				 p->SP_typeFilter, &size);
+    } else {
+	e = ChunkArrayElementToPtr(arr, element, &size);
+    }
+    EC_ERROR_IF(e == NULL, CHUNK_ARRAY_ELEMENT_NOT_FOUND);
+    return e;
+}
+
+/*
+ * MyChunkArrayEnumRange: an enumeration that can go backwards as well as
+ * forwards.  `first' is the element to start at, `count' the number of
+ * elements or 0xffff for all up to the end (forwards) or down to the first
+ * one (backwards).  TRUE if the callback aborted it.
+ */
+static Boolean MyChunkArrayEnumRange(SearchParams *p, optr arr,
+				     Boolean resArray, word first, word count,
+				     SearchEnumCallback callback, word group)
+{
+    Boolean backward = (p->SP_searchOptions & SO_BACKWARD_SEARCH) != 0;
+
+    if (backward) {
+	if (count == 0xffff) {
+	    count = first + 1;
+	}
+    } else if (count == 0xffff) {
+	sword n = (sword) (MyChunkArrayGetCount(p, arr, resArray) - first);
+
+	if (n < 0) {
+	    return FALSE;
+	}
+	count = (word) n;
+    }
+    /* (the asm's loop runs 65536 times for a count of 0: there are no
+     * elements then) */
+    while (count != 0) {
+	void *e = MyChunkArrayElementToPtr(p, arr, resArray, first);
+
+	if (callback(p, arr, e, first, group)) {
+	    return TRUE;
+	}
+	first = backward ? (word) (first - 1) : (word) (first + 1);
+	count--;
+    }
+    return FALSE;
+}
+
+/*
+ * SearchStringInItem: look for the search string in the text of the item.
+ * The text is searched from textRange.start to endRange; backwards from
+ * there to the start of the text.  TRUE if found: textRange is the match.
+ */
+static Boolean SearchStringInItem(SearchParams *p, word group, word item,
+				  byte chunkType)
+{
+    byte *chunk = (byte *) DBLock(p->SP_file, group, item);
+    const char *base = (const char *) chunk;
+    const char *start, *end, *match;
+    word at, cx, chunkSize, matchLen;
+    Boolean backward = (p->SP_searchOptions & SO_BACKWARD_SEARCH) != 0;
+    Boolean found = FALSE;
+
+    if (chunkType & CT_MONIKER) {
+	base += MONIKER_TEXT_OFFSET;
+    }
+    at = (word) p->SP_textRange.VTR_start;
+    /* GetStringSize: the characters of the string, not counting the null */
+    cx = (word) strlen(base);
+    chunkSize = LMemGetChunkSizePtr(chunk);
+    if (chunkSize < cx) {
+	cx = chunkSize;
+    }
+    if (backward) {
+	if (at == 0) {
+	    goto unlock;
+	}
+	end = base;
+	if (at == NO_RANGE) {
+	    /* at the last character of the string */
+	    start = base + cx - 1;
+	    goto lastChar;
+	}
+	start = base + at - 1;
+	goto search;
+    } else {
+	if (at >= cx) {
+	    goto unlock;
+	}
+	end = base + cx - 1;
+	start = base + at;
+    }
+lastChar:
+    if (p->SP_endRange != NO_RANGE) {
+	end = base + p->SP_endRange;
+	if (*end == 0) {
+	    end--;
+	}
+    }
+search:
+    match = TextSearchInString(base, start, end, 0, SearchString(p), 0,
+			       p->SP_searchOptions, &matchLen);
+    if (match != NULL) {
+	p->SP_textRange.VTR_start = (dword) (match - base);
+	p->SP_textRange.VTR_end = (dword) (match - base) + matchLen;
+	found = TRUE;
+    }
+unlock:
+    DBUnlock(chunk);
+    return found;
+}
+
+/*
+ * SearchTextCallbackCallback: look for the string in this chunk, in
+ * the source it is in, then in the other one.  TRUE if found: chunkNum is
+ * the chunk, chunkSource the source and textRange the match.
+ */
+static Boolean SearchTextCallbackCallback(SearchParams *p, optr arr,
+					  void *element, word index, word group)
+{
+    ResourceArrayElement *e = (ResourceArrayElement *) element;
+    word	saved = p->SP_endRange;
+    Boolean	backward = (p->SP_searchOptions & SO_BACKWARD_SEARCH) != 0;
+    byte	type = e->RAE_data.RAD_chunkType;
+    byte	first, second;
+    word	item;
+    Boolean	result;
+
+    (void) arr;
+    p->SP_chunkNum = index;
+    if (!(type & CT_TEXT)) {
+	return FALSE;
+    }
+    if (p->SP_curResource != p->SP_resourceNum || index != p->SP_lastChunk ||
+	p->SP_chunkSource != p->SP_curSource) {
+	/* not where the search started: to the end of the string */
+	p->SP_endRange = NO_RANGE;
+    }
+    item = e->RAE_data.RAD_origItem;
+    if (p->SP_chunkSource != ST_ORIGINAL && e->RAE_data.RAD_transItem != 0) {
+	item = e->RAE_data.RAD_transItem;
+    }
+    if (SearchStringInItem(p, group, item, type)) {
+	result = TRUE;
+	goto done;
+    }
+    result = FALSE;
+    if (backward) {
+	p->SP_textRange.VTR_start = (dword) -1;
+	first = p->SP_chunkSource;
+	p->SP_chunkSource = ST_TRANSLATION;
+	if (first == ST_ORIGINAL) {
+	    goto done;
+	}
+	second = ST_ORIGINAL;
+    } else {
+	p->SP_textRange.VTR_start = 0;
+	if (p->SP_flags & SRF_REPLACE_ALL) {
+	    goto done;
+	}
+	first = p->SP_chunkSource;
+	p->SP_chunkSource = ST_ORIGINAL;
+	if (first == ST_TRANSLATION) {
+	    goto done;
+	}
+	second = ST_TRANSLATION;
+    }
+    /* the other source of the chunk */
+    first = p->SP_chunkSource;
+    p->SP_chunkSource = second;
+    if (p->SP_curResource == p->SP_resourceNum &&
+	p->SP_chunkNum == p->SP_lastChunk) {
+	p->SP_endRange = saved;
+	if (p->SP_curSource == first) {
+	    goto done;
+	}
+    }
+    item = e->RAE_data.RAD_origItem;
+    if (second != ST_ORIGINAL && e->RAE_data.RAD_transItem != 0) {
+	item = e->RAE_data.RAD_transItem;
+    }
+    if (SearchStringInItem(p, group, item, e->RAE_data.RAD_chunkType)) {
+	result = TRUE;
+	goto done;
+    }
+    if (backward) {
+	p->SP_textRange.VTR_start = (dword) -1;
+	p->SP_chunkSource = ST_TRANSLATION;
+    } else {
+	p->SP_chunkSource = ST_ORIGINAL;
+	p->SP_textRange.VTR_start = 0;
+    }
+done:
+    p->SP_endRange = saved;
+    return result;
+}
+
+/*
+ * SearchTextCallback: look for the string in this resource.  The current
+ * resource is searched from the chunk where the search started (or
+ * up to it, in the second round); the others whole.
+ */
+static Boolean SearchTextCallback(SearchParams *p, optr map, void *element,
+				  word index, word unused)
+{
+    ResourceMapElement *m = (ResourceMapElement *) element;
+    word	saved = p->SP_endRange;
+    word	group = m->RME_data.RMD_group;
+    word	item = m->RME_data.RMD_item;
+    Boolean	backward = (p->SP_searchOptions & SO_BACKWARD_SEARCH) != 0;
+    Boolean	result = FALSE;
+    optr	arr;
+    void       *lock;
+    word	ax, cx;
+
+    (void) map;
+    (void) unused;
+    p->SP_resourceNum = index;
+    lock = DBLockGetRef(p->SP_file, group, item, &arr);
+    if (index == p->SP_curResource) {
+	ax = p->SP_curChunk;
+	if (ax == 0xffff) {
+	    goto done;
+	}
+	cx = p->SP_lastChunk;
+	if (cx == 0xffff) {
+	    /* the first round: from the current chunk on */
+	} else if (!backward) {
+	    ax = 0;
+	    cx++;
+	} else {
+	    ax = MyChunkArrayGetCount(p, arr, TRUE);
+	    cx = ax - p->SP_lastChunk;
+	    ax--;
+	}
+    } else {
+	cx = MyChunkArrayGetCount(p, arr, TRUE);
+	if (cx == 0) {
+	    goto done;
+	}
+	ax = 0;
+	p->SP_chunkSource = ST_ORIGINAL;
+	p->SP_textRange.VTR_start = 0;
+	p->SP_endRange = NO_RANGE;
+	if (p->SP_flags & SRF_REPLACE_ALL) {
+	    p->SP_chunkSource = ST_TRANSLATION;
+	} else if (backward) {
+	    p->SP_textRange.VTR_start = (dword) -1;
+	    cx--;
+	    ax = cx;
+	    p->SP_chunkSource = ST_TRANSLATION;
+	    cx = 0xffff;
+	}
+    }
+    result = MyChunkArrayEnumRange(p, arr, TRUE, ax, cx,
+				   SearchTextCallbackCallback, group);
+done:
+    DBUnlock(lock);
+    p->SP_endRange = saved;
+    return result;
+}
+
+/*
+ * SearchText: look for the search string from the current position: in
+ * the rest of the current resource and the following ones, then (unless
+ * it is a replace all) wrapped around from the first resource.  TRUE if
+ * found.
+ */
+static Boolean SearchText(optr doc, SearchParams *p)
+{
+    ResEditDocumentInstance *pself = INST(doc);
+    optr	map;
+    void       *lock;
+    Boolean	found;
+    word	saved, curChunk, count;
+
+    p->SP_stateFilter = pself->REDI_stateFilter;
+    p->SP_typeFilter = pself->REDI_typeFilter;
+    curChunk = pself->REDI_curChunk;
+    p->SP_file = GetFileHandle(doc);
+    lock = DBLockGetRefUngrouped(p->SP_file, DBGetMap(p->SP_file), &map);
+    saved = p->SP_endRange;
+    p->SP_endRange = NO_RANGE;
+    p->SP_lastChunk = NO_RANGE;
+    found = MyChunkArrayEnumRange(p, map, FALSE, p->SP_curResource, 0xffff,
+				  SearchTextCallback, 0);
+    p->SP_endRange = saved;
+    if (found || (p->SP_flags & SRF_REPLACE_ALL)) {
+	goto done;
+    }
+    if (p->SP_curResource == 0 && p->SP_curChunk == 0 &&
+	p->SP_curSource == ST_ORIGINAL && p->SP_endRange == 0) {
+	goto done;
+    }
+    /* around the end: the part before the start of the search */
+    p->SP_textRange.VTR_start = 0;
+    p->SP_lastChunk = curChunk;
+    if (p->SP_searchOptions & SO_BACKWARD_SEARCH) {
+	p->SP_textRange.VTR_start = (dword) -1;
+	count = ChunkArrayGetCount(map);
+	found = MyChunkArrayEnumRange(p, map, FALSE, count - 1,
+				      count - p->SP_curResource,
+				      SearchTextCallback, 0);
+    } else {
+	found = MyChunkArrayEnumRange(p, map, FALSE, 0, p->SP_curResource + 1,
+				      SearchTextCallback, 0);
+    }
+done:
+    DBUnlock(lock);
+    return found;
+}
+
+/* HandleMatch: show the chunk of the match, with the matching text
+ * selected */
+static void HandleMatch(optr doc, SearchParams *p)
+{
+    optr text;
+
+    DocumentGoToResourceChunkTarget(doc, p->SP_chunkSource, p->SP_resourceNum,
+				    p->SP_chunkNum);
+    SetEditMenuState(doc);
+    text = INST(doc)->REDI_editText;
+    if (p->SP_chunkSource != ST_TRANSLATION) {
+	text = ConstructOptr(OptrToHandle(text), OptrToChunk(@OrigText));
+    }
+    @send, forceQueue text::MSG_VIS_TEXT_SELECT_RANGE(p->SP_textRange.VTR_end,
+						      p->SP_textRange.VTR_start);
+}
+
+/* The Search of the SearchReplaceControl: the block has the strings */
+@extern method ResEditDocumentClass, MSG_SEARCH
+{
+    SearchParams  p;
+    optr	  text;
+    VisTextRange  range;
+    Boolean	  found;
+    SearchReplaceStruct *srs;
+
+    memset(&p, 0, sizeof(p));
+    p.SP_curResource = pself->REDI_curResource;
+    p.SP_curChunk = pself->REDI_curChunk;
+    p.SP_curSource = p.SP_chunkSource = pself->REDI_curTarget;
+    text = pself->REDI_editText;
+    if (p.SP_curSource == ST_ORIGINAL) {
+	text = ConstructOptr(OptrToHandle(text), OptrToChunk(@OrigText));
+    }
+    @call text::MSG_VIS_TEXT_GET_SELECTION_RANGE(&range);
+    srs = (SearchReplaceStruct *) MemLock(searchInfo);
+    p.SP_srs = srs;
+    p.SP_searchOptions = srs->params;
+    EC_ERROR_IF((range.VTR_end >> 16) != 0 || (range.VTR_start >> 16) != 0,
+		RESEDIT_INTERNAL_LOGIC_ERROR);
+    if (p.SP_searchOptions & SO_BACKWARD_SEARCH) {
+	p.SP_textRange.VTR_start = range.VTR_start;
+	p.SP_endRange = (word) range.VTR_start;
+    } else {
+	p.SP_textRange.VTR_start = range.VTR_end;
+	p.SP_endRange = (word) range.VTR_end;
+    }
+    found = SearchText(oself, &p);
+    if (!found) {
+	/* the string is not found: tell the reply object */
+	optr reply = srs->replyObject;
+	Message msg = srs->replyMsg;
+
+	if (reply != 0) {
+	    @send reply::{MSG_META_DUMMY}(msg)();
+	}
+    }
+    MemFree(searchInfo);
+    if (found) {
+	HandleMatch(oself, &p);
+    }
+}
+
+/* The user wants the selection replaced by the string of the block */
+@extern method ResEditDocumentClass, MSG_REPLACE_CURRENT
+{
+    optr text;
+
+    if (pself->REDI_curTarget == ST_ORIGINAL) {
+	return;
+    }
+    text = pself->REDI_editText;
+
+    @call text::MSG_REPLACE_CURRENT(replaceInfo);
+    @send DocDisplayObject(oself, @RightView)::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/*
+ * HandleReplaceMatch: the match is replaced in the translation item of
+ * the chunk (made from the original if there is none).  A mnemonic
+ * of a moniker moves with the text.  Returns the translation item.
+ */
+static word HandleReplaceMatch(optr doc, SearchParams *p)
+{
+    optr	map, arr;
+    void       *mapLock, *arrLock, *item;
+    ResourceMapElement *m;
+    ResourceArrayElement *e;
+    word	size, group, transItem, replaceLength, offset;
+    byte	type;
+    const char *replace;
+
+    if (p->SP_chunkSource == ST_ORIGINAL) {
+	return 0;
+    }
+    mapLock = DBLockGetRefUngrouped(p->SP_file, DBGetMap(p->SP_file), &map);
+    m = (ResourceMapElement *) ChunkArrayElementToPtr(map, p->SP_resourceNum,
+						      &size);
+    group = m->RME_data.RMD_group;
+    arrLock = DBLockGetRef(p->SP_file, group, m->RME_data.RMD_item, &arr);
+    e = (ResourceArrayElement *) ChunkArrayElementToPtr(arr, p->SP_chunkNum,
+							&size);
+    if (e->RAE_data.RAD_transItem == 0) {
+	word origItem = e->RAE_data.RAD_origItem;
+	DBItem copy = DBCopyDBItem(p->SP_file, group, origItem, p->SP_file,
+				   group);
+
+	DBDirty(arrLock);
+	e = (ResourceArrayElement *) ChunkArrayElementToPtr(arr, p->SP_chunkNum,
+							    &size);
+	e->RAE_data.RAD_transItem = copy;
+    }
+    type = e->RAE_data.RAD_chunkType;
+    transItem = e->RAE_data.RAD_transItem;
+    offset = (word) p->SP_textRange.VTR_start;
+    if (type & CT_MONIKER) {
+	offset += MONIKER_TEXT_OFFSET;
+    }
+    DBDeleteAt(p->SP_file, group, transItem, offset,
+	       (word) (p->SP_textRange.VTR_end - p->SP_textRange.VTR_start));
+    replace = ReplaceString(p, &replaceLength);
+    DBInsertAt(p->SP_file, group, transItem, offset, replaceLength);
+    item = DBLock(p->SP_file, group, transItem);
+    memcpy((byte *) item + offset, replace, replaceLength);
+    if (type & CT_MONIKER) {
+	byte mnemonic = ((byte *) item)[VM_DATA_OFFSET];
+
+	if (mnemonic != VMO_NO_MNEMONIC && mnemonic != VMO_CANCEL &&
+	    mnemonic != VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+	    /* (the asm gives the style in a register that holds the high
+	     * byte of an item number: the mnemonic is underlined) */
+	    mnemonic = CalculateNewMnemonicOffset(&p->SP_textRange,
+						  replaceLength, mnemonic,
+						  TS_UNDERLINE);
+	    ((byte *) item)[VM_DATA_OFFSET] = mnemonic;
+	    e = (ResourceArrayElement *)
+		ChunkArrayElementToPtr(arr, p->SP_chunkNum, &size);
+	    e->RAE_data.RAD_mnemonicType = mnemonic;
+	    DBDirty(arrLock);
+	}
+    }
+    DBDirty(item);
+    DBUnlock(item);
+    DBUnlock(arrLock);
+    DBUnlock(mapLock);
+    return transItem;
+}
+
+/* UpdateDisplay: replace all is done: the current resource may have changed
+ * the heights of its chunks */
+static void UpdateDisplay(optr doc, SearchParams *p)
+{
+    ResEditDocumentInstance *pself = INST(doc);
+    word	height;
+
+    if (!(p->SP_flags & SRF_RESOURCE_DIRTY)) {
+	return;
+    }
+    height = RecalcChunkPositions(doc, pself->REDI_viewWidth);
+    if (height != INST(doc)->REDI_docHeight) {
+	SendToContentObjects(doc, MSG_VIS_INVALIDATE);
+    }
+    /* (the document itself has nothing to invalidate) */
+}
+
+/* The user wants every occurrence replaced (in the translations of the
+ * whole file) */
+@extern method ResEditDocumentClass, MSG_REPLACE_ALL_OCCURRENCES
+{
+    SearchParams p;
+    byte	 typeFilter = pself->REDI_typeFilter;
+    byte	 stateFilter = pself->REDI_stateFilter;
+    SearchReplaceStruct *srs;
+
+    memset(&p, 0, sizeof(p));
+    p.SP_flags = SRF_REPLACE_ALL;
+    pself->REDI_typeFilter = 0;
+    pself->REDI_stateFilter = 0;
+    srs = (SearchReplaceStruct *) MemLock(replaceInfo);
+    p.SP_srs = srs;
+    p.SP_searchOptions = srs->params;
+    p.SP_curResource = 0;
+    p.SP_curChunk = 0;
+    p.SP_curSource = p.SP_chunkSource = ST_TRANSLATION;
+    p.SP_textRange.VTR_start = 0;
+    p.SP_endRange = 0;
+    while (SearchText(oself, &p)) {
+	word transItem, replaceLength;
+
+	transItem = HandleReplaceMatch(oself, &p);
+	/* the search continues after the text inserted */
+	ReplaceString(&p, &replaceLength);
+	p.SP_textRange.VTR_start = (word) p.SP_textRange.VTR_start +
+	    replaceLength;
+	p.SP_curResource = p.SP_resourceNum;
+	pself = INST(oself);
+	if (p.SP_resourceNum == pself->REDI_curResource) {
+	    p.SP_flags |= SRF_RESOURCE_DIRTY;
+	    if (p.SP_chunkNum == pself->REDI_curChunk) {
+		pself->REDI_transItem = transItem;
+	    }
+	}
+	p.SP_curChunk = p.SP_chunkNum;
+    }
+    MemFree(replaceInfo);
+    pself = INST(oself);
+    pself->REDI_typeFilter = typeFilter;
+    pself->REDI_stateFilter = stateFilter;
+    UpdateDisplay(oself, &p);
+}
+
+/* The SearchReplaceControl wants an object on the screen (nothing to
+ * do: the match is shown with the chunk) */
+@extern method ResEditDocumentClass, MSG_META_DISPLAY_OBJECT_FOR_SEARCH_SPELL
+{
+}
