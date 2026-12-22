@@ -387,6 +387,71 @@ int main(int argc, char **argv)
     printf("the new string is in the geode: %lu times\n", (unsigned long) k);
     CHECK(k == 1);
 
+    /* the word count dialog */
+    step(8);
+    printf("words: total %u (port %u), different %u (port %u)\n", V(0), V(3),
+	   V(1), V(2));
+
+    /* the search through the file, forwards and backwards */
+    step(9);
+    printf("search \"%s\": %u occurrences, forwards %u hits, %u out of order, "
+	   "backwards %u out of order\n", st->RETS_text[0], V(0), V(1), V(2),
+	   V(3));
+
+    /* replace all */
+    step(10);
+    printf("replace all: \"XQ\" before %u, left %u, \"Zed!\" %u\n", V(0), V(1),
+	   V(2));
+
+    /* the ASCII translation file */
+    step(11);
+    {
+	static unsigned char atf[200000];
+	unsigned chunks = V(0);
+	long len = GetNoCase("DOCUMENT/banner.atf", atf, sizeof(atf) - 1);
+	unsigned nChunk = 0, nRes = 0, nEnd = 0, nOrig = 0, nTrans = 0, nMnem = 0,
+	    nShort = 0, nLoc = 0, nZed = 0;
+	const char *p;
+
+	printf("export: path set %u, %u exportable chunks, file %ld bytes\n",
+	       V(1), chunks, len);
+	CHECK(len > 100);
+	if (len > 0) {
+	    atf[len] = 0;
+#define COUNT(var, key) \
+	    for (p = (const char *) atf; (p = strstr(p, key)) != NULL; p++) var++
+	    COUNT(nChunk, "[chunk     ] ");
+	    COUNT(nRes, "[resource  ] ");
+	    COUNT(nEnd, "[endresrc  ] ");
+	    COUNT(nOrig, "[original  ] ");
+	    COUNT(nTrans, "[translated] ");
+	    COUNT(nMnem, "[mnemonic  ] ");
+	    COUNT(nShort, "[shortcut  ] ");
+	    COUNT(nLoc, "[localize  ] ");
+	    COUNT(nZed, "{Zed!}");
+	    printf("atf: %u chunks, %u resources, %u ends, %u original, %u "
+		   "translated, %u mnemonic, %u shortcut, %u localize, "
+		   "{Zed!} %u\n", nChunk, nRes, nEnd, nOrig, nTrans, nMnem,
+		   nShort, nLoc, nZed);
+	    CHECK(!strncmp((const char *) atf,
+			   "[*********** HEADER ***********]\r\n\r\n"
+			   "[source    ] ", 49));
+	    CHECK(strstr((const char *) atf,
+			 "[************ BODY ************]\r\n\r\n") != NULL);
+	    CHECK(nChunk == chunks && nOrig == chunks && nTrans == chunks);
+	    CHECK(nMnem == chunks && nShort == chunks && nLoc == chunks);
+	    CHECK(nRes >= 1 && nRes == nEnd);
+	    CHECK(nZed == 1);
+	    p = strstr((const char *) atf, "[************ BODY");
+	    if (p)
+		printf("---- header ----\n%.*s\n", (int) (p - (const char *) atf),
+		       atf);
+	    p = strstr((const char *) atf, "[chunk     ] ");
+	    if (p)
+		printf("---- first chunk ----\n%.*s\n", 330, p);
+	}
+    }
+
     step(20);
     WAIT_FOR(!Find("resedit "));
     printf("quit: gone %u\n", !Find("resedit "));

@@ -1,0 +1,692 @@
+/***********************************************************************
+ * documentImpExp.goc -- ResEdit (Document/documentImpExp.asm) in C: the
+ * ASCII translation file (ATF): the text of the translation file for
+ * translators, to be worked on in a text editor.  SBCS only, as the asm.
+ *
+ * The export (MSG_RESEDIT_DOCUMENT_ASCII_EXPORT) writes a header (the
+ * source geode, its path, the version and the DOS name) and a body of
+ * resources, each with its chunks: the name, the original text, the
+ * localization instructions, the translated text, the mnemonic and the
+ * shortcut.  The texts are in braces ({ and } doubled inside); the
+ * characters are converted to the DOS code page, and the strings that
+ * have characters that cannot be mapped go to the UnmappedChars text.
+ *
+ * Port32/ABI.md 13et.
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+
+#define VM_DATA_OFFSET		3	/* VMT_mnemonicOffset of the moniker */
+
+#define INST(doc)	((ResEditDocumentInstance *) ObjDerefGen(doc))
+
+/* the keywords of the ATF: the order is that of ResEditKeywordType (the
+ * data of ResEditKeywordResource in UI/uiImpExp.ui) */
+typedef struct {
+    const char *KW_string;
+    word	KW_length;
+} KeywordEntry;
+
+#define KW(s)	{ s, sizeof(s) - 1 }
+static const KeywordEntry keywords[] = {
+    KW("[chunk     ] "),		/* REKT_CHUNK */
+    KW("[resource  ] "),		/* REKT_RSRC_BEGIN */
+    KW("[endresrc  ] "),		/* REKT_RSRC_END */
+    KW("[original  ] "),		/* REKT_ORIG_TEXT */
+    KW("[translated] "),		/* REKT_TRANS_TEXT */
+    KW("[localize  ] "),		/* REKT_LOCALIZE */
+    KW("[mnemonic  ] "),		/* REKT_MNEMONIC */
+    KW("null"),				/* REKT_NULL_MNEMONIC */
+    KW("esc"),				/* REKT_ESC_MNEMONIC */
+    KW("[shortcut  ] "),		/* REKT_SHORTCUT */
+    KW("[************ BODY ************]"),	/* REKT_BODY */
+    KW("[*********** HEADER ***********]"),	/* REKT_HEADER */
+    KW("[source    ] "),		/* REKT_SOURCE */
+    KW("[path      ] "),		/* REKT_PATH */
+    KW("[version   ] "),		/* REKT_VERSION */
+    KW("[DOS name  ] "),		/* REKT_DOS_NAME */
+};
+
+typedef struct {
+    FileHandle	    ECS_exportFile;
+    VMFileHandle    ECS_transFile;
+    byte	    ECS_flags;		/* EF_* */
+    byte	    ECS_extra;
+    optr	    ECS_doc;
+} ExportState;
+
+/* NotifyError: tell the user that an error occurred */
+static void NotifyError(word error)
+{
+    if (autorunMode != TRUE) {
+	DisplayErrorString(error, NULL, NULL);
+    }
+}
+
+/* WarnUser: a warning with a yes and no (arg1 for \1, arg2 for \2): TRUE
+ * if the user says no */
+static Boolean WarnUser(optr message, const char *arg1, const char *arg2,
+			word interaction)
+{
+    MemHandle	block = OptrToHandle(message);
+    word	answer;
+
+    MemLock(block);
+    answer = UserStandardDialog(0, 0, (char *) arg2, (char *) arg1,
+				(char *) LMemDeref(message),
+				CDBF_SYSTEM_MODAL |
+				(CDT_WARNING << CDBF_DIALOG_TYPE_OFFSET) |
+				(interaction << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(block);
+    return answer == IC_NO;
+}
+
+/*--------------------------------------------------------------------
+ *	the UnmappedChars text: strings with characters that were not
+ *	mapped, for the user
+ *--------------------------------------------------------------------*/
+
+/* DIERecordUnmappedText: the text (up to its null) to the UnmappedChars */
+void RecordUnmappedText(const char *text, word length)
+{
+    char    buffer[204];
+    word    n;
+    dword   size;
+
+    if (length == 0) {
+	return;
+    }
+    size = @call UnmappedChars::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    if (size >= MAX_UNMAPPED_CHARS_TEXT_SIZE) {
+	return;
+    }
+    EC_ERROR_IF(length > 200, RESEDIT_INTERNAL_ERROR);
+    for (n = 0; n < length && text[n] != 0; n++) {
+    }
+    if (n == 0) {
+	return;
+    }
+    memcpy(buffer, text, n);
+    buffer[n] = C_ENTER;
+    @call UnmappedChars::MSG_VIS_TEXT_APPEND_PTR(buffer, n + 1);
+}
+
+/* ClearUnmappedChars: nothing to tell the user yet */
+void ClearUnmappedChars(void)
+{
+    @call UnmappedChars::MSG_VIS_TEXT_DELETE_ALL();
+}
+
+/* NotifyUserUnmappedChars: if there were strings with characters that
+ * could not be mapped, the user sees them */
+void NotifyUserUnmappedChars(Boolean importing)
+{
+    dword size = @call UnmappedChars::MSG_VIS_TEXT_GET_TEXT_SIZE();
+
+    if (size == 0) {
+	return;
+    }
+    if (size >= MAX_UNMAPPED_CHARS_TEXT_SIZE && importing) {
+	WarnUser(@WarningManyUnmappables, "", "", GIT_NOTIFICATION);
+    }
+    @call ExportAsciiFileUnmappedChars::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/*--------------------------------------------------------------------
+ *	writing to the export file
+ *--------------------------------------------------------------------*/
+
+/* GetStringLength: the text of a chunk: its start and the number of
+ * characters (without the header of a moniker and the null) */
+const char *ImpExpGetStringLength(const byte *p, byte chunkType,
+				  byte mnemonicType, word *length)
+{
+    sword cx = LMemGetChunkSizePtr(p);
+
+    if (chunkType & CT_MONIKER) {
+	p += MONIKER_TEXT_OFFSET;
+	cx -= MONIKER_TEXT_OFFSET;
+	if (mnemonicType == VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+	    cx--;
+	}
+    }
+    cx--;
+    *length = (cx < 0) ? 0 : (word) cx;
+    return (const char *) p;
+}
+
+/*
+ * ExportWrite: a string to the export file: the string alone, or in
+ * braces (REESF_FORMAT), with a new line (REESF_NEWLINE).  The characters
+ * go through the DOS code page.  Returns FALSE on an error, *unmapped is
+ * TRUE if characters could not be mapped.
+ */
+static Boolean ExportWrite(FileHandle file, const char *s, word length,
+			   byte flags, Boolean *unmapped)
+{
+    char    buffer[2 * 504 + 8];
+    word    n = 0, i;
+
+    EC_ERROR_IF(length > 500, RESEDIT_INTERNAL_ERROR);
+    if (flags & REESF_FORMAT) {
+	buffer[n++] = C_LEFT_BRACE;
+	for (i = 0; i < length; i++) {
+	    buffer[n++] = s[i];
+	    if (s[i] == C_LEFT_BRACE || s[i] == C_RIGHT_BRACE) {
+		buffer[n++] = s[i];
+	    }
+	}
+	buffer[n++] = C_RIGHT_BRACE;
+    } else {
+	memcpy(buffer, s, length);
+	n = length;
+    }
+    if (flags & REESF_NEWLINE) {
+	buffer[n++] = C_CR;
+	buffer[n++] = C_LF;
+    }
+    if (unmapped != NULL) {
+	*unmapped = LocalGeosToDos(buffer, n, C_UNDERSCORE);
+    } else {
+	(void) LocalGeosToDos(buffer, n, C_UNDERSCORE);
+    }
+    if (FileWrite(file, buffer, n, TRUE) != n) {
+	NotifyError(EV_ERROR_WRITING_TO_FILE);
+	return FALSE;
+    }
+    return TRUE;
+}
+
+static Boolean ExportKeyword(FileHandle file, byte keyword)
+{
+    return ExportWrite(file, keywords[keyword].KW_string,
+		       keywords[keyword].KW_length, 0, NULL);
+}
+
+/* ExportChar: one character */
+static Boolean ExportChar(FileHandle file, char c)
+{
+    char buffer[1];
+
+    buffer[0] = c;
+    (void) LocalGeosToDos(buffer, 1, C_UNDERSCORE);
+    if (FileWrite(file, buffer, 1, TRUE) != 1) {
+	NotifyError(EV_ERROR_WRITING_TO_FILE);
+	return FALSE;
+    }
+    return TRUE;
+}
+
+/* ExportCRLF: a line end (two if `two') */
+static Boolean ExportCRLF(FileHandle file, Boolean two)
+{
+    char buffer[4];
+    word n = 0;
+
+    buffer[n++] = C_CR;
+    buffer[n++] = C_LF;
+    if (two) {
+	buffer[n++] = C_CR;
+	buffer[n++] = C_LF;
+    }
+    (void) LocalGeosToDos(buffer, n, C_UNDERSCORE);
+    if (FileWrite(file, buffer, n, TRUE) != n) {
+	NotifyError(EV_ERROR_WRITING_TO_FILE);
+	return FALSE;
+    }
+    return TRUE;
+}
+
+/* ExportNumber: a number as text */
+static Boolean ExportNumber(FileHandle file, dword number)
+{
+    char buffer[UHTA_NULL_TERM_BUFFER_SIZE];
+    word n;
+
+    UtilHex32ToAscii(buffer, number, UHTAF_NULL_TERMINATE);
+    n = (word) strlen(buffer);
+    return ExportWrite(file, buffer, n, 0, NULL);
+}
+
+/*--------------------------------------------------------------------
+ *	the header
+ *--------------------------------------------------------------------*/
+
+static Boolean ExportHeader(optr doc, FileHandle file)
+{
+    TransMapHeader  *tmh;
+    Boolean	    ok = FALSE;
+
+    tmh = @call doc::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+    if (!ExportKeyword(file, REKT_HEADER) || !ExportCRLF(file, TRUE)) {
+	goto done;
+    }
+    if (!ExportKeyword(file, REKT_SOURCE) ||
+	!ExportWrite(file, tmh->TMH_sourceName,
+		     (word) strlen(tmh->TMH_sourceName), REESF_NEWLINE, NULL)) {
+	goto done;
+    }
+    if (!ExportKeyword(file, REKT_PATH) ||
+	!ExportWrite(file, tmh->TMH_relativePath,
+		     (word) strlen(tmh->TMH_relativePath), REESF_NEWLINE,
+		     NULL)) {
+	goto done;
+    }
+    /* the version: major, minor */
+    if (!ExportKeyword(file, REKT_VERSION) ||
+	!ExportNumber(file, tmh->TMH_version.PN_major) ||
+	!ExportChar(file, C_COMMA) ||
+	!ExportNumber(file, tmh->TMH_version.PN_minor) ||
+	!ExportCRLF(file, FALSE)) {
+	goto done;
+    }
+    if (!ExportKeyword(file, REKT_DOS_NAME) ||
+	!ExportWrite(file, tmh->TMH_dosName, (word) strlen(tmh->TMH_dosName),
+		     REESF_NEWLINE, NULL)) {
+	goto done;
+    }
+    ok = ExportCRLF(file, TRUE);
+done:
+    DBUnlock(tmh);
+    return ok;
+}
+
+/*--------------------------------------------------------------------
+ *	the body
+ *--------------------------------------------------------------------*/
+
+/* the text of an item of the chunk: a pointer to the locked item */
+static const char *LockText(ExportState *es, word group, word item,
+			    const ResourceArrayElement *e, word *length,
+			    void **lock)
+{
+    byte *p = (byte *) DBLock(es->ECS_transFile, group, item);
+
+    *lock = p;
+    if (e->RAE_data.RAD_chunkType & CT_OBJECT) {
+	/* the text of an object: up to its null */
+	*length = (word) strlen((const char *) p);
+	EC_ERROR_IF(*length >= 30, RESEDIT_INTERNAL_ERROR);
+	return (const char *) p;
+    }
+    return ImpExpGetStringLength(p, e->RAE_data.RAD_chunkType,
+				 e->RAE_data.RAD_mnemonicType, length);
+}
+
+/*
+ * CheckMnemonicOrShortcutChanged: whether the mnemonic or the
+ * shortcut of the chunk is different from the original's (the
+ * shortcut is the last word of an object chunk).  Returns TRUE if
+ * changed, *error TRUE if the chunk has no original.
+ */
+static Boolean CheckMnemonicOrShortcutChanged(ExportState *es, word group,
+					      const ResourceArrayElement *e,
+					      Boolean *error)
+{
+    byte    type = e->RAE_data.RAD_chunkType;
+    byte    *p;
+    Boolean changed = FALSE;
+
+    es->ECS_extra = type;
+    *error = FALSE;
+    if (e->RAE_data.RAD_origItem == 0) {
+	*error = TRUE;
+	return FALSE;
+    }
+    p = (byte *) DBLock(es->ECS_transFile, group, e->RAE_data.RAD_origItem);
+    if (type == (CT_TEXT | CT_MONIKER) ||
+	type == (CT_TEXT | CT_MONIKER | CT_OBJECT)) {
+	byte offset = p[VM_DATA_OFFSET];
+	byte c = 0;
+
+	if (offset != VMO_CANCEL && offset != VMO_NO_MNEMONIC) {
+	    word at = offset + MONIKER_TEXT_OFFSET;
+
+	    if (offset == VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+		at = LMemGetChunkSizePtr(p) - 1;
+	    }
+	    c = p[at];
+	}
+	if (e->RAE_data.RAD_mnemonicChar != c) {
+	    changed = TRUE;
+	    goto unlock;
+	}
+    }
+    if (type == CT_OBJECT) {
+	word shortcut = *(word *) (p + LMemGetChunkSizePtr(p) - 2);
+
+	changed = shortcut != e->RAE_data.RAD_kbdShortcut;
+    }
+unlock:
+    DBUnlock(p);
+    return changed;
+}
+
+/*
+ * CheckIfChangedChunk: with "changed only" the chunk is exported if its
+ * mnemonic, shortcut or text differ from the original.  Returns TRUE to
+ * export it, *error if an error was told to the user.
+ */
+static Boolean CheckIfChangedChunk(ExportState *es, word group,
+				   const ResourceArrayElement *e,
+				   Boolean *error)
+{
+    byte    *orig, *trans;
+    const char *a, *b;
+    word    la, lb;
+    Boolean changed;
+
+    *error = FALSE;
+    if (!(es->ECS_flags & EF_CHANGED_ONLY)) {
+	return TRUE;
+    }
+    if (CheckMnemonicOrShortcutChanged(es, group, e, error)) {
+	return TRUE;
+    }
+    if (*error) {
+	NotifyError(EV_COULD_NOT_FIND_A_CHUNK);
+	return FALSE;
+    }
+    if (e->RAE_data.RAD_transItem == 0) {
+	return FALSE;
+    }
+    orig = (byte *) DBLock(es->ECS_transFile, group, e->RAE_data.RAD_origItem);
+    trans = (byte *) DBLock(es->ECS_transFile, group,
+			    e->RAE_data.RAD_transItem);
+    a = ImpExpGetStringLength(orig, e->RAE_data.RAD_chunkType,
+			      e->RAE_data.RAD_mnemonicType, &la);
+    b = ImpExpGetStringLength(trans, e->RAE_data.RAD_chunkType,
+			      e->RAE_data.RAD_mnemonicType, &lb);
+    changed = la != lb || memcmp(a, b, la) != 0;
+    DBUnlock(trans);
+    DBUnlock(orig);
+    return changed;
+}
+
+/* ExportShortcut: the modifiers (P, A, C, S), a comma and the character */
+static Boolean ExportShortcut(ExportState *es, const ResourceArrayElement *e)
+{
+    word	shortcut = e->RAE_data.RAD_kbdShortcut;
+    FileHandle	file = es->ECS_exportFile;
+
+    if (shortcut != 0) {
+	if ((shortcut & KS_PHYSICAL) && !ExportChar(file, C_CAP_P)) {
+	    return FALSE;
+	}
+	if ((shortcut & KS_ALT) && !ExportChar(file, C_CAP_A)) {
+	    return FALSE;
+	}
+	if ((shortcut & KS_CTRL) && !ExportChar(file, C_CAP_C)) {
+	    return FALSE;
+	}
+	if ((shortcut & KS_SHIFT) && !ExportChar(file, C_CAP_S)) {
+	    return FALSE;
+	}
+    }
+    if (!ExportChar(file, C_COMMA)) {
+	return FALSE;
+    }
+    if ((shortcut & KS_CHAR_MASK) != 0) {
+	return ExportChar(file, (char) (shortcut & KS_CHAR_MASK));
+    }
+    return TRUE;
+}
+
+/* ExportMnemonic: the character, or null or esc */
+static Boolean ExportMnemonic(ExportState *es, const ResourceArrayElement *e)
+{
+    byte c = e->RAE_data.RAD_mnemonicChar;
+
+    if (c == C_NULL) {
+	return ExportKeyword(es->ECS_exportFile, REKT_NULL_MNEMONIC);
+    }
+    if (c == C_ESC) {
+	return ExportKeyword(es->ECS_exportFile, REKT_ESC_MNEMONIC);
+    }
+    return ExportChar(es->ECS_exportFile, (char) c);
+}
+
+/* ExportChunkType: the type of the chunk (as the strings of StringsUI) */
+static Boolean ExportChunkType(ExportState *es, const ResourceArrayElement *e)
+{
+    optr	string = @TypeText;
+    MemHandle	block;
+    Boolean	ok;
+    const char	*s;
+
+    if (e->RAE_data.RAD_chunkType & CT_OBJECT) {
+	string = @TypeObject;
+    } else if (e->RAE_data.RAD_chunkType & CT_MONIKER) {
+	string = @TypeTextMoniker;
+    }
+    block = OptrToHandle(string);
+    MemLock(block);
+    s = (const char *) LMemDeref(string);
+    ok = ExportWrite(es->ECS_exportFile, s, (word) strlen(s), 0, NULL);
+    MemUnlock(block);
+    return ok;
+}
+
+/* the texts of a chunk */
+#define TEXT_ORIGINAL		0
+#define TEXT_TRANSLATED		1
+#define TEXT_INSTRUCTIONS	3
+
+/*
+ * ExportText: the original, the translated or the instruction text of the
+ * chunk, in braces
+ */
+static Boolean ExportText(ExportState *es, word group,
+			  const ResourceArrayElement *e, word which)
+{
+    word	item = e->RAE_data.RAD_origItem;
+    void       *lock;
+    const char *text;
+    word	length;
+    Boolean	ok, unmapped = FALSE;
+
+    if (which == TEXT_TRANSLATED) {
+	item = e->RAE_data.RAD_transItem;
+	if (item == 0) {
+	    item = e->RAE_data.RAD_origItem;
+	}
+    } else if (which != TEXT_ORIGINAL) {
+	item = e->RAE_data.RAD_instItem;
+    }
+    if (item == 0) {
+	return TRUE;
+    }
+    text = LockText(es, group, item, e, &length, &lock);
+    ok = ExportWrite(es->ECS_exportFile, text, length, REESF_FORMAT,
+		     &unmapped);
+    if (ok && unmapped) {
+	RecordUnmappedText(text, length);
+    }
+    DBUnlock(lock);
+    return ok;
+}
+
+/* ExportLocalizeHints: the instructions, the maximum and minimum size and
+ * the type */
+static Boolean ExportLocalizeHints(ExportState *es, word group,
+				   const ResourceArrayElement *e)
+{
+    FileHandle file = es->ECS_exportFile;
+
+    return ExportKeyword(file, REKT_LOCALIZE) &&
+	ExportText(es, group, e, TEXT_INSTRUCTIONS) &&
+	ExportChar(file, C_SPACE) &&
+	ExportNumber(file, e->RAE_data.RAD_maxSize) &&
+	ExportChar(file, C_COMMA) &&
+	ExportNumber(file, e->RAE_data.RAD_minSize) &&
+	ExportChar(file, C_COMMA) &&
+	ExportChunkType(es, e) &&
+	ExportCRLF(file, FALSE);
+}
+
+/* ExportChunk: a chunk: the name, the texts, the mnemonic and the shortcut.
+ * `size' is the size of the element (the name is the rest). */
+static Boolean ExportChunk(ExportState *es, word group,
+			   const ResourceArrayElement *e, word size)
+{
+    FileHandle	file = es->ECS_exportFile;
+    Boolean	error;
+
+    if (!(e->RAE_data.RAD_chunkType & (CT_TEXT | CT_OBJECT))) {
+	return TRUE;
+    }
+    if (!CheckIfChangedChunk(es, group, e, &error)) {
+	return !error;
+    }
+    return ExportKeyword(file, REKT_CHUNK) &&
+	ExportWrite(file, (const char *) (e + 1),
+		    size - sizeof(ResourceArrayElement), REESF_NEWLINE, NULL) &&
+	ExportKeyword(file, REKT_ORIG_TEXT) &&
+	ExportText(es, group, e, TEXT_ORIGINAL) &&
+	ExportCRLF(file, FALSE) &&
+	ExportLocalizeHints(es, group, e) &&
+	ExportKeyword(file, REKT_TRANS_TEXT) &&
+	ExportText(es, group, e, TEXT_TRANSLATED) &&
+	ExportCRLF(file, FALSE) &&
+	ExportKeyword(file, REKT_MNEMONIC) &&
+	ExportMnemonic(es, e) &&
+	ExportChar(file, C_TAB) &&
+	ExportKeyword(file, REKT_SHORTCUT) &&
+	ExportShortcut(es, e) &&
+	ExportCRLF(file, TRUE);
+}
+
+/* ExportResourceName: the name of a resource, with the end of line */
+static Boolean ExportResourceName(FileHandle file, const ResourceMapElement *m,
+				  word size)
+{
+    return ExportWrite(file, (const char *) (m + 1),
+		       size - sizeof(ResourceMapElement), REESF_NEWLINE, NULL);
+}
+
+/* ExportBody: the resources and their chunks */
+static Boolean ExportBody(optr doc, ExportState *es)
+{
+    FileHandle	file = es->ECS_exportFile;
+    optr	map;
+    void       *lock;
+    word	count, i;
+    Boolean	ok = FALSE;
+
+    if (!ExportKeyword(file, REKT_BODY) || !ExportCRLF(file, TRUE)) {
+	return FALSE;
+    }
+    lock = DBLockGetRefUngrouped(es->ECS_transFile, DBGetMap(es->ECS_transFile),
+				 &map);
+    count = ChunkArrayGetCount(map);
+    for (i = 0; i < count; i++) {
+	word size, chunkSize, j, n;
+	ResourceMapElement *m = (ResourceMapElement *)
+	    ChunkArrayElementToPtr(map, i, &size);
+	word group = m->RME_data.RMD_group;
+	optr arr;
+	void *arrLock;
+
+	if (!ExportKeyword(file, REKT_RSRC_BEGIN) ||
+	    !ExportResourceName(file, m, size) || !ExportCRLF(file, FALSE)) {
+	    goto done;
+	}
+	arrLock = DBLockGetRef(es->ECS_transFile, group, m->RME_data.RMD_item,
+			       &arr);
+	n = ChunkArrayGetCount(arr);
+	for (j = 0; j < n; j++) {
+	    ResourceArrayElement *e = (ResourceArrayElement *)
+		ChunkArrayElementToPtr(arr, j, &chunkSize);
+
+	    if (!ExportChunk(es, group, e, chunkSize)) {
+		DBUnlock(arrLock);
+		goto done;
+	    }
+	}
+	DBUnlock(arrLock);
+	m = (ResourceMapElement *) ChunkArrayElementToPtr(map, i, &size);
+	if (!ExportKeyword(file, REKT_RSRC_END) ||
+	    !ExportResourceName(file, m, size) || !ExportCRLF(file, TRUE)) {
+	    goto done;
+	}
+    }
+    ok = TRUE;
+done:
+    DBUnlock(lock);
+    return ok;
+}
+
+/*--------------------------------------------------------------------
+ *	the message
+ *--------------------------------------------------------------------*/
+
+/* The user wants the ASCII translation file written */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_ASCII_EXPORT
+{
+    PathName	pathName;
+    FileLongName fileName;
+    DiskHandle	disk;
+    FileHandle	file;
+    ExportState es;
+    word	n, booleans;
+    Boolean	deleteIt = FALSE;
+
+    MarkBusyAndHoldUpInput();
+    FilePushDir();
+    ClearUnmappedChars();
+    disk = @call ExportAsciiFileSelector::MSG_GEN_PATH_GET_DISK_HANDLE();
+    if (@call ExportAsciiFileSelector::MSG_GEN_PATH_GET(pathName,
+							sizeof(pathName))) {
+	NotifyError(EV_COULD_NOT_SET_PATH);
+	goto done;
+    }
+    if (disk == 0) {
+	goto done;
+    }
+    n = @call ExportAsciiFileText::MSG_VIS_TEXT_GET_ALL_PTR(fileName);
+    if (n == 0) {
+	goto done;
+    }
+    /* the file is made in the directory (the user decides whether an
+     * existing file is overwritten) */
+    if (FileSetCurrentPath(disk, pathName) == 0) {
+	NotifyError(EV_PATH_NOT_FOUND);
+	goto done;
+    }
+    (void) FileGetAttributes(fileName);
+    if (ThreadGetError() == 0 &&
+	WarnUser(@WarningFileExists, pathName, fileName, GIT_AFFIRMATION)) {
+	goto done;
+    }
+    file = FileCreate(fileName, FCF_NATIVE | FILE_CREATE_TRUNCATE |
+		      FILE_DENY_W | FILE_ACCESS_W, 0);
+    if (file == 0) {
+	NotifyError(EV_COULD_NOT_CREATE_FILE);
+	goto done;
+    }
+    es.ECS_exportFile = file;
+    es.ECS_doc = oself;
+    es.ECS_transFile = GetFileHandle(oself);
+    booleans = @call ExportBooleanList::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    es.ECS_flags = (booleans & 1) ? EF_CHANGED_ONLY : 0;
+    es.ECS_extra = 0;
+    if (!ExportHeader(oself, file) || !ExportBody(oself, &es)) {
+	deleteIt = TRUE;
+    }
+    if (!deleteIt) {
+	NotifyUserUnmappedChars(FALSE);
+	if (FileClose(file, TRUE) != 0) {
+	    NotifyError(EV_COULD_NOT_CLOSE_FILE);
+	}
+    } else {
+	FileClose(file, TRUE);
+	if (FileDelete(fileName) != 0) {
+	    NotifyError(EV_ERROR_DELETING_FILE);
+	}
+    }
+done:
+    FilePopDir();
+    MarkNotBusyAndResumeInput();
+}

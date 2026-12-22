@@ -138,6 +138,271 @@ static Boolean ChangeAString(optr doc)
     return done;
 }
 
+
+
+/*---------------------------------------------------------------------
+ *	the word count, the search and the export of the document
+ *---------------------------------------------------------------------*/
+
+#include <ctype.h>
+#include <stdlib.h>
+
+#define MAX_HITS	64
+
+static int CmpNoCase(const char *a, const char *b, word n)
+{
+    for (; n; n--, a++, b++) {
+	int x = tolower((unsigned char) *a), y = tolower((unsigned char) *b);
+
+	if (x != y)
+	    return x - y;
+	if (!x)
+	    break;
+    }
+    return 0;
+}
+
+typedef struct {
+    word    res, chunk;
+    byte    src;		/* ST_ORIGINAL or ST_TRANSLATION */
+    word    start;
+} Hit;
+
+static Hit oracle[MAX_HITS], got[MAX_HITS + 4];
+static word oracleCount;
+
+/* the text of the chunk (the translation falls back to the original),
+ * without the header of a moniker; the length */
+static word ChunkText(VMFileHandle file, word group,
+		      const ResourceArrayElement *e, byte src, char *buf,
+		      word max)
+{
+    word item = e->RAE_data.RAD_origItem;
+    byte *p;
+    word size, off = 0, len;
+
+    if (src == ST_TRANSLATION && e->RAE_data.RAD_transItem)
+	item = e->RAE_data.RAD_transItem;
+    p = (byte *) DBLock(file, group, item);
+    size = LMemGetChunkSizePtr(p);
+    if (e->RAE_data.RAD_chunkType & CT_MONIKER) {
+	off = MONIKER_TEXT_OFFSET;
+	if (e->RAE_data.RAD_mnemonicType == VMO_MNEMONIC_NOT_IN_MKR_TEXT &&
+	    size > 0)
+	    size--;
+    }
+    len = size > off + 1 ? size - off - 1 : 0;
+    if (len >= max)
+	len = max - 1;
+    memcpy(buf, p + off, len);
+    buf[len] = 0;
+    DBUnlock(p);
+    return len;
+}
+
+/* all the text chunks of the file: fn(res, chunk, element, group) */
+typedef void (*ChunkFn)(word res, word chunk, const ResourceArrayElement *e,
+			word group, VMFileHandle file, void *data);
+
+static void ForEachChunk(optr doc, byte mask, ChunkFn fn, void *data)
+{
+    VMFileHandle file = (VMFileHandle) @call doc::MSG_GEN_DOCUMENT_GET_FILE_HANDLE();
+    optr map, arr;
+    void *pm;
+    word n, i, j, m, size;
+
+    pm = DBLockGetRefUngrouped(file, DBGetMap(file), &map);
+    n = ChunkArrayGetCount(map);
+    for (i = 0; i < n; i++) {
+	ResourceMapElement *rme = (ResourceMapElement *)
+	    ChunkArrayElementToPtr(map, i, &size);
+	word group = rme->RME_data.RMD_group;
+	void *pa = DBLockGetRef(file, group, rme->RME_data.RMD_item, &arr);
+
+	m = ChunkArrayGetCount(arr);
+	for (j = 0; j < m; j++) {
+	    ResourceArrayElement *e = (ResourceArrayElement *)
+		ChunkArrayElementToPtr(arr, j, &size);
+
+	    if (e->RAE_data.RAD_chunkType & mask)
+		fn(i, j, e, group, file, data);
+	}
+	DBUnlock(pa);
+    }
+    DBUnlock(pm);
+}
+
+/* the words of the original texts (the oracle of the word count) */
+static char words[800][20];
+typedef struct { word total, distinct; } CountData;
+
+static void CountFn(word res, word chunk, const ResourceArrayElement *e,
+		    word group, VMFileHandle file, void *data)
+{
+    CountData *cd = (CountData *) data;
+    char text[512], *p = text;
+    word k;
+
+    (void) res; (void) chunk;
+    ChunkText(file, group, e, ST_ORIGINAL, text, sizeof(text));
+    for (;;) {
+	char w[20];
+	word n = 0;
+
+	while (*p && (isspace((unsigned char) *p) || *p == C_GRAPHIC))
+	    p++;
+	if (!*p)
+	    break;
+	while (*p && !isspace((unsigned char) *p) && *p != C_GRAPHIC) {
+	    if (n < sizeof(w) - 1)
+		w[n] = *p;
+	    n++;
+	    p++;
+	}
+	w[n < sizeof(w) - 1 ? n : sizeof(w) - 1] = 0;
+	cd->total++;
+	for (k = 0; k < cd->distinct && k < 800; k++)
+	    if (!CmpNoCase(words[k], w, 255))
+		break;
+	if (k == cd->distinct && k < 800) {
+	    strcpy(words[k], w);
+	    cd->distinct++;
+	}
+    }
+}
+
+/* the needle of the search: the first two characters of the first text */
+static char needle[4];
+
+static void NeedleFn(word res, word chunk, const ResourceArrayElement *e,
+		     word group, VMFileHandle file, void *data)
+{
+    char text[512];
+
+    (void) res; (void) chunk; (void) data;
+    if (needle[0])
+	return;
+    if (ChunkText(file, group, e, ST_ORIGINAL, text, sizeof(text)) >= 2 &&
+	isalpha((unsigned char) text[0]) && isalpha((unsigned char) text[1])) {
+	needle[0] = text[0];
+	needle[1] = text[1];
+	needle[2] = 0;
+    }
+}
+
+/* the occurrences of the needle (the oracle of the search), in the order
+ * of the file: resource, chunk, original, translation */
+static void HitsFn(word res, word chunk, const ResourceArrayElement *e,
+		   word group, VMFileHandle file, void *data)
+{
+    char text[512];
+    byte src;
+    word len, k, nl = (word) strlen(needle);
+
+    (void) data;
+    for (src = ST_ORIGINAL; src <= ST_TRANSLATION; src++) {
+	len = ChunkText(file, group, e, src, text, sizeof(text));
+	for (k = 0; k + nl <= len; ) {
+	    if (!CmpNoCase(text + k, needle, nl)) {
+		if (oracleCount < MAX_HITS) {
+		    oracle[oracleCount].res = res;
+		    oracle[oracleCount].chunk = chunk;
+		    oracle[oracleCount].src = src;
+		    oracle[oracleCount].start = k;
+		}
+		oracleCount++;
+		k += nl;
+	    } else
+		k++;
+	}
+    }
+}
+
+/* the block of a search: the strings after the SearchReplaceStruct */
+static MemHandle SearchBlock(const char *search, const char *replace, byte opts)
+{
+    word sl = (word) strlen(search) + 1, rl = (word) strlen(replace) + 1;
+    MemHandle h = MemAlloc(sizeof(SearchReplaceStruct) + sl + rl,
+			   HF_DYNAMIC | HF_SHARABLE, HAF_LOCK | HAF_NO_ERR);
+    SearchReplaceStruct *srs = MemDeref(h);
+
+    memset(srs, 0, sizeof(*srs));
+    srs->searchSize = sl;
+    srs->replaceSize = rl;
+    srs->params = opts;
+    memcpy(srs + 1, search, sl);
+    memcpy((char *) (srs + 1) + sl, replace, rl);
+    MemUnlock(h);
+    return h;
+}
+
+#define SEARCH_OPTS	(SO_IGNORE_CASE | SO_PARTIAL_WORD | SO_NO_WILDCARDS)
+
+/* one search: where the match is (the chunk shown and the selection) */
+static Boolean SearchOnce(optr doc, byte opts, Hit *hit)
+{
+    ResEditDocumentInstance *pself;
+    optr text;
+    VisTextRange range;
+    byte target;
+    word res, chunk;
+
+    @call doc::MSG_SEARCH(SearchBlock(needle, "", opts));
+    Sync();
+    ObjLockObjBlock(OptrToHandle(doc));
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    res = pself->REDI_curResource;
+    chunk = pself->REDI_curChunk;
+    target = pself->REDI_curTarget;
+    text = pself->REDI_editText;
+    MemUnlock(OptrToHandle(doc));
+    if (target == ST_ORIGINAL)
+	text = ConstructOptr(OptrToHandle(text), __goc_xch_OrigText);
+    @call text::MSG_VIS_TEXT_GET_SELECTION_RANGE(&range);
+    hit->res = res;
+    hit->chunk = chunk;
+    hit->src = target;
+    hit->start = (word) range.VTR_start;
+    return range.VTR_end - range.VTR_start == strlen(needle);
+}
+
+static Boolean SameHit(const Hit *a, const Hit *b)
+{
+    return a->res == b->res && a->chunk == b->chunk && a->src == b->src &&
+	a->start == b->start;
+}
+
+/* the translation items that are exactly `s' (or contain `s'): count */
+typedef struct { const char *s; word exact, contains; } FindData;
+
+static void FindFn(word res, word chunk, const ResourceArrayElement *e,
+		   word group, VMFileHandle file, void *data)
+{
+    FindData *fd = (FindData *) data;
+    char text[512];
+
+    (void) res; (void) chunk;
+    if (!e->RAE_data.RAD_transItem)
+	return;
+    ChunkText(file, group, e, ST_TRANSLATION, text, sizeof(text));
+    if (!strcmp(text, fd->s))
+	fd->exact++;
+    if (strstr(text, fd->s))
+	fd->contains++;
+}
+
+static void ForEachTextChunk(optr doc, ChunkFn fn, void *data)
+{
+    ForEachChunk(doc, CT_TEXT, fn, data);
+}
+
+static void ExportableFn(word res, word chunk, const ResourceArrayElement *e,
+			 word group, VMFileHandle file, void *data)
+{
+    (void) res; (void) chunk; (void) e; (void) group; (void) file;
+    (*(word *) data)++;
+}
+
 @method RETProcessClass, MSG_RET_STEP
 {
     optr doc;
@@ -243,6 +508,117 @@ static Boolean ChangeAString(optr doc)
 	    CEN_ORIGINAL_NAME | (CED_DESTINATION_DIR << 8)));
 	Sync();
 	break;
+    case 8: {
+	/* the word count dialog: the numbers against our own count */
+	CountData cd;
+	char buf[16];
+
+	memset(&cd, 0, sizeof(cd));
+	doc = TheDoc();
+	CHECK(doc != 0);
+	if (!doc)
+	    break;
+	ForEachTextChunk(doc, CountFn, &cd);
+	@call doc::MSG_RESEDIT_DOCUMENT_COUNT_UNIQUE_WORDS();
+	Sync();
+	(void) @call RE(UniqueWords)::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+	VAL(2, atoi(buf));
+	(void) @call RE(TotalWords)::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+	VAL(3, atoi(buf));
+	VAL(0, cd.total);
+	VAL(1, cd.distinct);
+	CHECK(retState.RETS_vals[3] == cd.total);
+	/* (a word that is the beginning of another counts with it) */
+	CHECK(retState.RETS_vals[2] >= 1 &&
+	      retState.RETS_vals[2] <= cd.distinct);
+	@send RE(WordCount)::MSG_GEN_INTERACTION_ACTIVATE_COMMAND(IC_OK);
+	Sync();
+	break;
+    }
+    case 9: {
+	/* the search, forwards and backwards, against the occurrences */
+	word j, k, m, n, nmis = 0;
+	Hit back[MAX_HITS + 4];
+
+	doc = TheDoc();
+	CHECK(doc != 0);
+	if (!doc)
+	    break;
+	needle[0] = 0;
+	ForEachTextChunk(doc, NeedleFn, NULL);
+	oracleCount = 0;
+	ForEachTextChunk(doc, HitsFn, NULL);
+	strcpy(retState.RETS_text[0], needle);
+	VAL(0, oracleCount);
+	CHECK(needle[0] && oracleCount >= 2 && oracleCount <= MAX_HITS);
+	if (!needle[0] || oracleCount < 2 || oracleCount > MAX_HITS)
+	    break;
+	n = oracleCount;
+	for (m = 0; m < n + 2; m++) {
+	    CHECK(SearchOnce(doc, SEARCH_OPTS, &got[m]));
+	    if (m > 0 && SameHit(&got[m], &got[0]))
+		break;
+	}
+	VAL(1, m);
+	CHECK(m == n);
+	for (j = 0; j < n; j++)
+	    if (SameHit(&got[0], &oracle[j]))
+		break;
+	CHECK(j < n);
+	for (k = 0; k < m && j < n; k++)
+	    if (!SameHit(&got[k], &oracle[(j + k) % n]))
+		nmis++;
+	VAL(2, nmis);
+	CHECK(nmis == 0);
+	/* backwards from where it is (got[0]): the previous ones */
+	nmis = 0;
+	for (k = 0; k < n && k < MAX_HITS; k++) {
+	    CHECK(SearchOnce(doc, SEARCH_OPTS | SO_BACKWARD_SEARCH, &back[k]));
+	    if (j < n && !SameHit(&back[k], &oracle[(j + n - 1 - k) % n]))
+		nmis++;
+	}
+	VAL(3, nmis);
+	CHECK(nmis == 0);
+	break;
+    }
+    case 10: {
+	/* replace all: "XQ" (made in step 7) becomes "Zed!" */
+	FindData xq = { "XQ", 0, 0 }, xq2 = { "XQ", 0, 0 }, zed = { "Zed!", 0, 0 };
+
+	doc = TheDoc();
+	CHECK(doc != 0);
+	if (!doc)
+	    break;
+	ForEachTextChunk(doc, FindFn, &xq);
+	@call doc::MSG_REPLACE_ALL_OCCURRENCES(
+	    SearchBlock("XQ", "Zed!", SO_NO_WILDCARDS | SO_PARTIAL_WORD), TRUE);
+	Sync();
+	ForEachTextChunk(doc, FindFn, &xq2);
+	ForEachTextChunk(doc, FindFn, &zed);
+	VAL(0, xq.exact);
+	VAL(1, xq2.contains);
+	VAL(2, zed.exact);
+	CHECK(xq.exact == 1);
+	CHECK(xq2.contains == 0);
+	CHECK(zed.exact == 1);
+	break;
+    }
+    case 11: {
+	/* the ASCII translation file */
+	word chunks = 0;
+
+	doc = TheDoc();
+	CHECK(doc != 0);
+	if (!doc)
+	    break;
+	ForEachChunk(doc, CT_TEXT | CT_OBJECT, ExportableFn, &chunks);
+	VAL(0, chunks);
+	VAL(1, @call RE(ExportAsciiFileSelector)::MSG_GEN_PATH_SET("", SP_DOCUMENT));
+	(void) @call RE(ExportAsciiFileText)::MSG_VIS_TEXT_REPLACE_ALL_PTR("banner.atf", 0);
+	@call doc::MSG_RESEDIT_DOCUMENT_ASCII_EXPORT();
+	Sync();
+	break;
+    }
     case 20:
 	/* the document is saved (the string changed), then File > Exit */
 	(void) @call TheDoc()::MSG_GEN_DOCUMENT_SAVE();
