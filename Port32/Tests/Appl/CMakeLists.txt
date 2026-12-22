@@ -67,6 +67,21 @@ if(TARGET geode_manager)
                     INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
   geos_add_test(app.geomanager test_geomanager DISPLAY)
 endif()
+# ResEdit (Appl/Tools/Localize) builds a geode from a translation file: a
+# translation file is made of the 16-bit banner.geo and the banner.vm of
+# loc (Data/banner16.geo, banner16.vm), the geode built from it (as it is:
+# byte for byte the original; a string changed) is checked, driven by restest
+if(TARGET geode_resedit AND TARGET geode_restest)
+  geos_test_embed(banner16geo ${CMAKE_CURRENT_SOURCE_DIR}/Data/banner16.geo
+                  banner16_geo)
+  geos_test_embed(banner16vm ${CMAKE_CURRENT_SOURCE_DIR}/Data/banner16.vm
+                  banner16_vm)
+  geos_test_program(test_resedit
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic bitmap resedit restest compress
+                          berkeley banner16geo banner16vm)
+  geos_add_test(app.resedit.build test_resedit DISPLAY)
+endif()
 
 # The run tree (Loader/CMakeLists.txt) as a user starts it: installed
 # into RTTOP (runtree.install), then booted by the program geos in it

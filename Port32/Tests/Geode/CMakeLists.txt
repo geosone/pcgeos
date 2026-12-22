@@ -64,6 +64,13 @@ endif()
 # for the resolver's test: a socket data driver with an openable medium
 geos_geode(dnsdrv dnsdrv.c GP dnsdrv.gp PROTOCOL 7.2
            INCLUDES ${PROJECT_SOURCE_DIR}/Library/NetUtils)
+# the driver of app.resedit.build, as tetest the Text File Editor's
+if(TARGET geode_resedit)
+  geos_geode(restest GP restest.gp GOC restest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Tools/Localize
+                      ${CMAKE_BINARY_DIR}/Appl/Tools/Localize/goc/localize32)
+  add_dependencies(geode_restest geode_resedit)
+endif()
 
 # for the tests of the libraries (../Library)
 # the visual classes in a window

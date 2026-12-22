@@ -1,0 +1,257 @@
+/*
+ * restest.goc -- the driver of the app.resedit.build test
+ * (Port32/Tests/Appl/test_resedit.c): a process of its own that sends
+ * ResEdit's objects (Appl/Tools/Localize, the application of "[ui]
+ * execOnStartup") what the user would, as tetest.goc does the Text File
+ * Editor's.  The objects are found by their resource and chunk
+ * (localize32_res.h and localize32_objs.h of ResEdit's build directory).
+ * The checks made here count in retState, the test prints them.
+ */
+@include "localizeInt.goh"
+#include "localize32_res.h"
+#include "localize32_objs.h"
+#include <string.h>
+#include <strings.h>
+
+typedef struct {
+    GeodeHandle	RETS_process;
+    word	RETS_attached;
+    word	RETS_checks, RETS_fails, RETS_failLine;
+    word	RETS_failLines[32];
+    word	RETS_vals[16];		/* of the last step, to print */
+    char	RETS_text[2][96];
+} RETState;
+
+RETState retState;
+
+#define CHECK(c) \
+    do { retState.RETS_checks++; if (!(c)) { \
+	if (retState.RETS_fails < 32) \
+	    retState.RETS_failLines[retState.RETS_fails] = __LINE__; \
+	retState.RETS_fails++; \
+	if (!retState.RETS_failLine) retState.RETS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(retState.RETS_vals[i] = (word) (v))
+
+@class RETProcessClass, GenProcessClass;
+    @message void MSG_RET_STEP(word step);
+@endc
+@classdecl RETProcessClass, neverSaved;
+
+static GeodeHandle re;
+
+#define RE(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(re, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method RETProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    retState.RETS_process = GeodeGetProcessHandle();
+    retState.RETS_attached++;
+}
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+#define PROCESS		ConstructOptr(re, 0)
+
+/* ResEdit's queues worked off */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call RE(ResEditApp)::MSG_GEN_APPLICATION_GET_STATE();
+	(void) @call RE(ResEditDocumentGroup)::MSG_GEN_COUNT_CHILDREN();
+	@call PROCESS::MSG_META_DUMMY();
+	TimerSleep(2);
+    }
+}
+
+/* the (only) document */
+static optr TheDoc(void)
+{
+    if (@call RE(ResEditDocumentGroup)::MSG_GEN_COUNT_CHILDREN() == 0)
+	return 0;
+    return @call RE(ResEditDocumentGroup)::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+}
+
+/* the first text element of the translation file with room for
+ * a short string: its translation item becomes "XQ" */
+static Boolean ChangeAString(optr doc)
+{
+    VMFileHandle file = (VMFileHandle) @call doc::MSG_GEN_DOCUMENT_GET_FILE_HANDLE();
+    optr map, arr;
+    void *pm;
+    word n, i, j, size, m;
+    Boolean done = FALSE;
+
+    pm = DBLockGetRefUngrouped(file, DBGetMap(file), &map);
+    n = ChunkArrayGetCount(map);
+    for (i = 0; i < n && !done; i++) {
+	ResourceMapElement *rme = (ResourceMapElement *)
+	    ChunkArrayElementToPtr(map, i, &size);
+	word group = rme->RME_data.RMD_group;
+
+	(void) DBLockGetRef(file, group, rme->RME_data.RMD_item, &arr);
+	m = ChunkArrayGetCount(arr);
+	for (j = 0; j < m && !done; j++) {
+	    ResourceArrayElement *e = (ResourceArrayElement *)
+		ChunkArrayElementToPtr(arr, j, &size);
+
+	    if ((e->RAE_data.RAD_chunkType & CT_REAL_TYPES) == CT_TEXT &&
+		(e->RAE_data.RAD_chunkType & CT_NOT_EDITABLE) == 0 &&
+		e->RAE_data.RAD_stringArgs == 0 &&
+		e->RAE_data.RAD_minSize <= 3 &&
+		(e->RAE_data.RAD_maxSize == 0 || e->RAE_data.RAD_maxSize >= 16)) {
+		DBItem item = DBAlloc(file, group, 3);
+		void *p;
+
+		/* (the block of the array may have moved) */
+		e = (ResourceArrayElement *) ChunkArrayElementToPtr(arr, j, &size);
+		VMDirty(OptrToHandle(arr));
+		e->RAE_data.RAD_transItem = item;
+		p = DBLock(file, group, item);
+		memcpy(p, "XQ", 3);
+		DBDirty(p);
+		DBUnlock(p);
+		done = TRUE;
+	    }
+	}
+	VMUnlock(OptrToHandle(arr));
+    }
+    DBUnlock(pm);
+    return done;
+}
+
+@method RETProcessClass, MSG_RET_STEP
+{
+    optr doc;
+
+    memset(retState.RETS_vals, 0, sizeof(retState.RETS_vals));
+    if (!re)
+	re = GeodeFind("resedit ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* up: the primary on the screen */
+	VAL(0, Realized(RE(ResEditPrimary)));
+	VAL(1, @call RE(ResEditDocumentGroup)::MSG_GEN_COUNT_CHILDREN());
+	break;
+    case 2: {
+	/* the destination: the DOCUMENT directory */
+	char path[256], *p = path;
+
+	if (FileConstructFullPath(&p, sizeof(path), SP_DOCUMENT, "", TRUE))
+	    InitFileWriteString("resedit", "destinationDir", path);
+	{
+	    char *q = retState.RETS_text[0], *r = retState.RETS_text[1];
+
+	    FileConstructFullPath(&q, 96, SP_TOP, "", TRUE);
+	    FileConstructFullPath(&r, 96, SP_DOCUMENT, "src", TRUE);
+	}
+	InitFileCommit();
+	/* File > New (the dialog asks for the source geode) */
+	{
+	    DocumentCommonParams dp;
+
+	    memset(&dp, 0, sizeof(dp));
+	    dp.DCP_diskHandle = SP_DOCUMENT;
+	    strcpy(dp.DCP_name, "banner.rt");
+	    @send,forceQueue RE(ResEditDocumentGroup)::
+		MSG_GEN_DOCUMENT_GROUP_NEW_DOC(&dp);
+	}
+	break;
+    }
+    case 3:
+	/* (polled) the dialog is up */
+	VAL(0, Realized(RE(NewFileInteraction)));
+	break;
+    case 4:
+	/* the directory: DOCUMENT\src */
+	VAL(0, @call RE(NewFileSelector)::MSG_GEN_PATH_SET("src", SP_DOCUMENT));
+	break;
+    case 41: {
+	/* (polled) banner.geo selected */
+	FileLongName sel, longName;
+
+	/* (the selector lists the long names) */
+	FilePushDir();
+	FileSetStandardPath(SP_DOCUMENT);
+	longName[0] = 0;
+	FileGetPathExtAttributes("src\\banner.geo", FEA_NAME, longName,
+				 sizeof(longName));
+	FilePopDir();
+	@call RE(NewFileSelector)::MSG_GEN_FILE_SELECTOR_SET_SELECTION(longName);
+	(void) @call RE(NewFileSelector)::MSG_GEN_FILE_SELECTOR_GET_SELECTION(sel);
+	strncpy(retState.RETS_text[0], sel, 95);
+	VAL(0, longName[0] && !strcmp(sel, longName));
+	break;
+    }
+    case 42:
+	@send RE(NewFileInteraction)::MSG_GEN_INTERACTION_ACTIVATE_COMMAND(
+	    IC_OK);
+	break;
+    case 5: {
+	/* (polled) the translation file is read: the document */
+	ResEditDocumentInstance *pself;
+
+	doc = TheDoc();
+	VAL(0, doc != 0);
+	if (!doc)
+	    break;
+	Sync();
+	ObjLockObjBlock(OptrToHandle(doc));
+	pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+	VAL(1, pself->REDI_totalResources);
+	MemUnlock(OptrToHandle(doc));
+	break;
+    }
+    case 6:
+	/* the geode built from the unchanged translation file */
+	doc = TheDoc();
+	CHECK(doc != 0);
+	if (!doc)
+	    break;
+	VAL(0, !@call doc::MSG_RESEDIT_DOCUMENT_CREATE_EXECUTABLE(
+	    CET_TRANSLATED_GEODE, CEU_DO_NOT_ATTEMPT_UPDATE,
+	    CEN_ORIGINAL_NAME | (CED_DESTINATION_DIR << 8)));
+	Sync();
+	break;
+    case 7:
+	/* a string changed, the geode built again */
+	doc = TheDoc();
+	CHECK(doc != 0);
+	if (!doc)
+	    break;
+	VAL(0, ChangeAString(doc));
+	VAL(1, !@call doc::MSG_RESEDIT_DOCUMENT_CREATE_EXECUTABLE(
+	    CET_TRANSLATED_GEODE, CEU_DO_NOT_ATTEMPT_UPDATE,
+	    CEN_ORIGINAL_NAME | (CED_DESTINATION_DIR << 8)));
+	Sync();
+	break;
+    case 20:
+	/* the document is saved (the string changed), then File > Exit */
+	(void) @call TheDoc()::MSG_GEN_DOCUMENT_SAVE();
+	@send,forceQueue RE(ResEditApp)::MSG_META_QUIT();
+	break;
+    }
+}
+
+void RETStep(word step)
+{
+    @call ConstructOptr(retState.RETS_process, 0)::MSG_RET_STEP(step);
+}
