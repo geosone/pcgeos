@@ -1,0 +1,1058 @@
+/*
+ * gwptest.goc -- the driver of the app.gwpoker test
+ * (Port32/Tests/Appl/test_gwpoker.c): a process of its own that sends
+ * Poker's objects (Appl/Games/GWPoker) what the user would, and checks
+ * the game against a model of poker written independently of the game's
+ * (a hand is rated by trying every card for every wild card and rating
+ * the five cards as in any book): the rating of hands of every
+ * category and of random hands, with no wild cards, jokers wild and
+ * deuces wild; the payoffs and the payoff chart; the wager and the cash;
+ * rounds of the game (the deal, the cards kept and drawn, the settling of
+ * the bets); the flashing of the chart; borrowing, going bust, cashing
+ * out.  The values of each step are in gwtState, the test checks them.
+ */
+@include <stdapp.goh>
+@include "gwpokerInt.goh"
+@include <Objects/gCtrlC.goh>
+#include "gwpoker32_res.h"
+#include "gwpoker32_objs.h"
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+
+typedef struct {
+    GeodeHandle	GWTS_process;
+    word	GWTS_attached;
+    word	GWTS_vals[16];		/* of the last step, to print */
+} GWTState;
+
+GWTState gwtState;
+
+#define VAL(i, v)	(gwtState.GWTS_vals[i] = (word) (v))
+
+@class GWTProcessClass, GenProcessClass;
+    @message void MSG_GWT_STEP(word step);
+@endc
+@classdecl GWTProcessClass, neverSaved;
+
+static GeodeHandle gw;
+
+#define PY(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(gw, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method GWTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    gwtState.GWTS_process = GeodeGetProcessHandle();
+    gwtState.GWTS_attached++;
+}
+
+#define GAME	PY(MyPlayingTable)
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call PY(PokerApp)::MSG_GEN_APPLICATION_GET_STATE();
+	@call ConstructOptr(gw, 0)::MSG_META_DUMMY();
+	TimerSleep(2);
+    }
+}
+
+typedef struct {
+    dword	cash;
+    word	markers, wager;
+    byte	status;
+    optr	flasher;
+    TimerHandle	timer;
+    word	haveName;
+    HandAnalysis ha;
+} Game;
+
+static void GetGame(Game *g)
+{
+    PokerGameInstance *p;
+
+    ObjLockObjBlock(OptrToHandle(GAME));
+    p = (PokerGameInstance *) ObjDeref2(GAME);
+    g->cash = p->PGI_cash;
+    g->markers = p->PGI_markers;
+    g->wager = p->PGI_wager;
+    g->status = p->PGI_status;
+    g->flasher = p->PGI_flasher;
+    g->timer = p->PGI_flasherTimer;
+    g->ha = p->PGI_handAnalysis;
+    MemUnlock(OptrToHandle(GAME));
+}
+
+static optr Deck(word i)
+{
+    switch (i) {
+    case 0:	return PY(Deck1);
+    case 1:	return PY(Deck2);
+    case 2:	return PY(Deck3);
+    case 3:	return PY(Deck4);
+    default:	return PY(Deck5);
+    }
+}
+
+static optr Display(word hand)
+{
+    switch (hand) {
+    case 1:	return PY(LostDisplay);
+    case 2:	return PY(PairDisplay);
+    case 3:	return PY(TwoPairDisplay);
+    case 4:	return PY(ThreeOfAKindDisplay);
+    case 5:	return PY(StraightDisplay);
+    case 6:	return PY(FlushDisplay);
+    case 7:	return PY(FullHouseDisplay);
+    case 8:	return PY(FourOfAKindDisplay);
+    case 11:	return PY(StraightFlushDisplay);
+    case 13:	return PY(FiveOfAKindDisplay);
+    default:	return PY(LostDisplay);
+    }
+}
+
+static word NCards(optr deck)
+{
+    return @call deck::MSG_DECK_GET_N_CARDS();
+}
+
+static word TopAttrs(optr deck)
+{
+    return @call deck::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(0);
+}
+
+static void ChunkText(optr c, char *buf)
+{
+    MemHandle mh = OptrToHandle(c);
+
+    MemLock(mh);
+    strcpy(buf, (const char *) LMemDeref(c));
+    MemUnlock(mh);
+}
+
+/* the label chunk and the number, as the game shows them */
+static void Expect(char *out, optr label, dword n)
+{
+    ChunkText(label, out);
+    sprintf(out + strlen(out), "%lu", (unsigned long) n);
+}
+
+static Boolean TextIs(optr obj, const char *want)
+{
+    char buf[200];
+
+    buf[0] = 0;
+    @call obj::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    return strcmp(buf, want) == 0;
+}
+
+static Boolean ChunkIs(optr obj, optr chunk)
+{
+    char want[100];
+
+    ChunkText(chunk, want);
+    return TextIs(obj, want);
+}
+
+static word RunsOf(optr obj)
+{
+    word r;
+
+    ObjLockObjBlock(OptrToHandle(obj));
+    r = ((VisTextInstance *) ObjDerefVis(obj))->VTI_charAttrRuns;
+    MemUnlock(OptrToHandle(obj));
+    return r;
+}
+
+static word VisAttrsOf(optr obj)
+{
+    word r;
+
+    ObjLockObjBlock(OptrToHandle(obj));
+    r = ((VisInstance *) ObjDerefVis(obj))->VI_attrs;
+    MemUnlock(OptrToHandle(obj));
+    return r;
+}
+
+static void BoundsOf(optr obj, word *l, word *t, word *r, word *b)
+{
+    VisInstance *v;
+
+    ObjLockObjBlock(OptrToHandle(obj));
+    v = (VisInstance *) ObjDerefVis(obj);
+    *l = v->VI_bounds.R_left;
+    *t = v->VI_bounds.R_top;
+    *r = v->VI_bounds.R_right;
+    *b = v->VI_bounds.R_bottom;
+    MemUnlock(OptrToHandle(obj));
+}
+
+/* the wild cards the user picks */
+static void PickWild(word wild)
+{
+    @call PY(WildList)::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(wild, 0);
+    @call GAME::MSG_SET_WILD();
+    Sync();
+}
+
+static void WaitStatus(byte s)
+{
+    Game g;
+    word i;
+
+    for (i = 0; i < 300; i++) {
+	GetGame(&g);
+	if (g.status == s)
+	    return;
+	Sync();
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * The model of poker
+ * ------------------------------------------------------------------- */
+#define NOWILD	0
+#define JOKERS	1
+#define DEUCES	2
+
+/* a card by rank (1 ace .. 13 king, 15 joker) and suit (0..3) */
+#define CARD(r, s)	((word) (((r) << CA_RANK_OFFSET) | \
+				 ((s) << CA_SUIT_OFFSET) | CA_FACE_UP))
+#define RANKOF(c)	(((c) & CA_RANK) >> CA_RANK_OFFSET)
+#define SUITOF(c)	(((c) & CA_SUIT) >> CA_SUIT_OFFSET)
+
+/* the rating of five cards with no wild one (the codes of the game's
+ * PokerHand: 0 nothing, 1 a pair of tens or less, 2 jacks or better,
+ * 3 two pair, 4 three, 5 straight, 6 flush, 7 full house, 8 four,
+ * 11 straight flush (a royal flush too), 13 five of a kind) */
+static word Rate5(const word *c, Boolean jacksOrBetter)
+{
+    word count[16], i, pairs = 0, most = 0, mostRank = 0;
+    Boolean flush = TRUE, straight = FALSE;
+    word distinct = 0, lo = 99, hi = 0;
+
+    memset(count, 0, sizeof(count));
+    for (i = 0; i < 5; i++) {
+	count[RANKOF(c[i])]++;
+	if (SUITOF(c[i]) != SUITOF(c[0]))
+	    flush = FALSE;
+    }
+    for (i = 1; i <= 13; i++) {
+	if (count[i]) {
+	    distinct++;
+	    if (i < lo)
+		lo = i;
+	    if (i > hi)
+		hi = i;
+	}
+	if (count[i] == 2)
+	    pairs++;
+	if (count[i] >= most && count[i]) {
+	    most = count[i];
+	    mostRank = i;
+	}
+    }
+    if (distinct == 5) {
+	if (hi - lo == 4)
+	    straight = TRUE;
+	/* ten jack queen king ace */
+	if (count[1] && count[10] && count[11] && count[12] && count[13])
+	    straight = TRUE;
+    }
+    if (most == 5)
+	return 13;
+    if (straight && flush)
+	return 11;
+    if (most == 4)
+	return 8;
+    if (most == 3 && pairs == 1)
+	return 7;
+    if (flush)
+	return 6;
+    if (straight)
+	return 5;
+    if (most == 3)
+	return 4;
+    if (pairs == 2)
+	return 3;
+    if (pairs == 1) {
+	for (i = 1; i <= 13; i++)
+	    if (count[i] == 2)
+		break;
+	return (jacksOrBetter && (i == 1 || i >= 11)) ? 2 : 1;
+    }
+    (void) mostRank;
+    return 0;
+}
+
+/* the best rating of the cards, every wild card tried as every card */
+static word RateWild(word *c, word n, word k, word wild, Boolean jb)
+{
+    word best = 0, r, s, i, v;
+
+    if (k == n) {
+	return Rate5(c, jb);
+    }
+    if (!(RANKOF(c[k]) == 15 || (wild == DEUCES && RANKOF(c[k]) == 2)))
+	return RateWild(c, n, k + 1, wild, jb);
+    {
+	word save = c[k];
+
+	for (r = 1; r <= 13; r++)
+	    for (s = 0; s < 4; s++) {
+		c[k] = CARD(r, s);
+		v = RateWild(c, n, k + 1, wild, jb);
+		if (v > best)
+		    best = v;
+	    }
+	c[k] = save;
+    }
+    (void) i;
+    return best;
+}
+
+static word Wilds(const word *c, word wild)
+{
+    word i, n = 0;
+
+    for (i = 0; i < 5; i++)
+	if (RANKOF(c[i]) == 15 || (wild == DEUCES && RANKOF(c[i]) == 2))
+	    n++;
+    return n;
+}
+
+static word Model(const word *hand, word wild)
+{
+    word c[5], i;
+
+    for (i = 0; i < 5; i++)
+	c[i] = hand[i];
+    /* four wild cards and any other are five of a kind */
+    if (Wilds(c, wild) >= 4)
+	return 13;
+    return RateWild(c, 5, 0, wild, wild == NOWILD);
+}
+
+/* the payoff of a rating in each game: x for 1 (the .ui's schemas) */
+static word Odds(word wild, word code)
+{
+    static const word no[14] =  { 0, 0, 1, 2, 3, 5, 8, 20, 50, 0, 0, 100, 0, 0 };
+    static const word jk[14] =  { 0, 0, 0, 1, 2, 4, 6, 10, 20, 0, 0, 50, 0, 100 };
+    static const word du[14] =  { 0, 0, 0, 1, 1, 2, 4, 6, 8, 0, 0, 15, 0, 25 };
+
+    return (wild == NOWILD ? no : wild == JOKERS ? jk : du)[code];
+}
+
+/* the game's rating of five cards */
+static word GameRate(const word *c)
+{
+    return @call GAME::MSG_ANALYZE_HAND(c[0], c[1], c[2], c[3], c[4]);
+}
+
+static dword seed = 12345;
+
+static word Rnd(word n)
+{
+    seed = seed * 1103515245UL + 12345UL;
+    return (word) ((seed >> 16) % n);
+}
+
+/* five different cards of the pack (jokers in it: jokers wild) */
+static void RandomHand(word *c, word wild)
+{
+    word used[54], n, i;
+    word total = (wild == JOKERS) ? 54 : 52;
+
+    for (;;) {
+	memset(used, 0, sizeof(used));
+	for (i = 0; i < 5; i++) {
+	    do
+		n = Rnd(total);
+	    while (used[n]);
+	    used[n] = 1;
+	    c[i] = (n >= 52) ? CARD(15, 3) : CARD(n / 4 + 1, n % 4);
+	}
+	/* (three wild cards take long to try) */
+	if (Wilds(c, wild) <= 2)
+	    return;
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * Hands to rate
+ * ------------------------------------------------------------------- */
+typedef struct {
+    byte	wild, expect;
+    word	c[5];
+} HandCase;
+
+#define S	0	/* diamonds */
+#define Hh	1
+#define Cl	2
+#define Sp	3
+#define J	15
+
+static const HandCase cases[] = {
+    /* no wild cards */
+    { NOWILD, 0,  { CARD(2,Sp), CARD(5,S), CARD(9,Cl), CARD(11,Hh), CARD(13,Sp) } },
+    { NOWILD, 0,  { CARD(1,Sp), CARD(2,S), CARD(3,Cl), CARD(4,Hh), CARD(6,Sp) } },
+    { NOWILD, 0,  { CARD(12,Sp), CARD(13,S), CARD(1,Cl), CARD(2,Hh), CARD(3,Sp) } },
+    { NOWILD, 1,  { CARD(5,Sp), CARD(5,S), CARD(9,Cl), CARD(11,Hh), CARD(13,Sp) } },
+    { NOWILD, 1,  { CARD(10,Sp), CARD(10,S), CARD(2,Cl), CARD(3,Hh), CARD(4,Sp) } },
+    { NOWILD, 2,  { CARD(11,Sp), CARD(11,S), CARD(2,Cl), CARD(3,Hh), CARD(4,Sp) } },
+    { NOWILD, 2,  { CARD(1,Sp), CARD(1,S), CARD(2,Cl), CARD(3,Hh), CARD(5,Sp) } },
+    { NOWILD, 2,  { CARD(13,Sp), CARD(7,S), CARD(2,Cl), CARD(3,Hh), CARD(13,Cl) } },
+    { NOWILD, 3,  { CARD(3,Sp), CARD(3,S), CARD(9,Cl), CARD(9,Hh), CARD(13,Sp) } },
+    { NOWILD, 7,  { CARD(1,Sp), CARD(1,S), CARD(2,Cl), CARD(2,Hh), CARD(2,Sp) } },
+    { NOWILD, 4,  { CARD(6,Sp), CARD(6,S), CARD(6,Cl), CARD(9,Hh), CARD(13,Sp) } },
+    { NOWILD, 5,  { CARD(5,Sp), CARD(6,S), CARD(7,Cl), CARD(8,Hh), CARD(9,Sp) } },
+    { NOWILD, 5,  { CARD(1,Sp), CARD(2,S), CARD(3,Cl), CARD(4,Hh), CARD(5,Sp) } },
+    { NOWILD, 5,  { CARD(10,Sp), CARD(11,S), CARD(12,Cl), CARD(13,Hh), CARD(1,Sp) } },
+    { NOWILD, 6,  { CARD(2,Hh), CARD(5,Hh), CARD(9,Hh), CARD(11,Hh), CARD(13,Hh) } },
+    { NOWILD, 7,  { CARD(4,Sp), CARD(4,S), CARD(4,Cl), CARD(9,Hh), CARD(9,Sp) } },
+    { NOWILD, 8,  { CARD(8,Sp), CARD(8,S), CARD(8,Cl), CARD(8,Hh), CARD(3,Sp) } },
+    { NOWILD, 11, { CARD(5,Cl), CARD(6,Cl), CARD(7,Cl), CARD(8,Cl), CARD(9,Cl) } },
+    { NOWILD, 11, { CARD(10,Sp), CARD(11,Sp), CARD(12,Sp), CARD(13,Sp), CARD(1,Sp) } },
+    { NOWILD, 11, { CARD(1,S), CARD(2,S), CARD(3,S), CARD(4,S), CARD(5,S) } },
+    /* jokers wild */
+    { JOKERS, 1,  { CARD(J,Sp), CARD(2,S), CARD(5,Cl), CARD(9,Hh), CARD(13,Sp) } },
+    { JOKERS, 4,  { CARD(J,Sp), CARD(5,S), CARD(5,Cl), CARD(9,Hh), CARD(13,Sp) } },
+    { JOKERS, 7,  { CARD(J,Sp), CARD(5,S), CARD(5,Cl), CARD(9,Hh), CARD(9,Sp) } },
+    { JOKERS, 6,  { CARD(J,Sp), CARD(2,Hh), CARD(5,Hh), CARD(9,Hh), CARD(13,Hh) } },
+    { JOKERS, 5,  { CARD(J,Sp), CARD(5,S), CARD(6,Cl), CARD(8,Hh), CARD(9,Sp) } },
+    { JOKERS, 11, { CARD(J,Sp), CARD(5,Cl), CARD(6,Cl), CARD(8,Cl), CARD(9,Cl) } },
+    { JOKERS, 11, { CARD(J,Sp), CARD(10,Hh), CARD(11,Hh), CARD(12,Hh), CARD(13,Hh) } },
+    { JOKERS, 8,  { CARD(J,Sp), CARD(J,Cl), CARD(5,Cl), CARD(5,Hh), CARD(13,Sp) } },
+    { JOKERS, 13, { CARD(J,Sp), CARD(J,Cl), CARD(5,Cl), CARD(5,Hh), CARD(5,S) } },
+    { JOKERS, 13, { CARD(J,Sp), CARD(7,Cl), CARD(7,Hh), CARD(7,S), CARD(7,Sp) } },
+    { JOKERS, 8,  { CARD(J,Sp), CARD(7,Cl), CARD(7,Hh), CARD(7,S), CARD(3,Sp) } },
+    { JOKERS, 1,  { CARD(13,Sp), CARD(13,Cl), CARD(7,Hh), CARD(8,S), CARD(3,Sp) } },
+    /* deuces wild */
+    { DEUCES, 0,  { CARD(3,Sp), CARD(5,S), CARD(9,Cl), CARD(11,Hh), CARD(13,Sp) } },
+    { DEUCES, 1,  { CARD(2,Sp), CARD(5,S), CARD(9,Cl), CARD(11,Hh), CARD(13,Sp) } },
+    { DEUCES, 4,  { CARD(2,Sp), CARD(5,S), CARD(5,Cl), CARD(11,Hh), CARD(13,Sp) } },
+    { DEUCES, 6,  { CARD(2,Sp), CARD(5,Hh), CARD(8,Hh), CARD(11,Hh), CARD(13,Hh) } },
+    { DEUCES, 3,  { CARD(3,Sp), CARD(3,S), CARD(9,Cl), CARD(9,Hh), CARD(13,Sp) } },
+    { DEUCES, 7,  { CARD(2,Sp), CARD(3,S), CARD(3,Cl), CARD(9,Hh), CARD(9,Sp) } },
+    { DEUCES, 4,  { CARD(2,Sp), CARD(2,Cl), CARD(3,Cl), CARD(9,Hh), CARD(13,Sp) } },
+    { DEUCES, 8,  { CARD(2,Sp), CARD(2,Cl), CARD(2,Hh), CARD(9,Hh), CARD(13,Sp) } },
+    { DEUCES, 13, { CARD(2,Sp), CARD(2,Cl), CARD(2,Hh), CARD(2,S), CARD(13,Sp) } },
+    { DEUCES, 13, { CARD(2,Sp), CARD(2,Cl), CARD(2,Hh), CARD(9,Hh), CARD(9,Sp) } },
+    { DEUCES, 11, { CARD(2,Sp), CARD(2,Cl), CARD(5,Hh), CARD(6,Hh), CARD(7,Hh) } },
+    { DEUCES, 5,  { CARD(2,Sp), CARD(5,Cl), CARD(6,Hh), CARD(8,S), CARD(9,Hh) } },
+    { DEUCES, 5,  { CARD(2,Sp), CARD(1,Cl), CARD(12,Hh), CARD(11,S), CARD(13,Hh) } },
+};
+#define NCASES	((word) (sizeof(cases) / sizeof(cases[0])))
+
+/* the cases and a few hundred random hands of a game: the game rates
+ * them as the model */
+static void RateStep(word wild)
+{
+    word i, hits = 0, bad = 0, seen = 0, rated, model, tested = 0;
+    word badModel = 0, c[5], n;
+    word mask = 0;
+
+    PickWild(wild);
+    for (i = 0; i < NCASES; i++) {
+	if (cases[i].wild != wild)
+	    continue;
+	tested++;
+	rated = GameRate(cases[i].c);
+	model = Model(cases[i].c, wild);
+	if (rated != cases[i].expect)
+	    bad++;
+	if (model != cases[i].expect)
+	    badModel++;
+	mask |= 1 << cases[i].expect;
+    }
+    for (n = 0; n < 400; n++) {
+	RandomHand(c, wild);
+	rated = GameRate(c);
+	model = Model(c, wild);
+	seen++;
+	if (rated == model)
+	    hits++;
+	mask |= 0;
+    }
+    VAL(0, tested);
+    VAL(1, bad);
+    VAL(2, badModel);
+    VAL(3, seen);
+    VAL(4, seen - hits);
+    VAL(5, mask);
+}
+
+/* ---------------------------------------------------------------------
+ * A game
+ * ------------------------------------------------------------------- */
+/* the user's wager triggers (only between games) */
+static void Adjust(sword change)
+{
+    @call GAME::MSG_ADJUST_WAGER_AND_CASH_FROM_TRIGGERS(change);
+    Sync();
+}
+
+/* the game's text lines as they should be for the cash and wager */
+static Boolean LinesShow(Game *g)
+{
+    char want[100];
+
+    Expect(want, PY(CashText), g->cash);
+    if (!TextIs(PY(CashTextDisplay), want))
+	return FALSE;
+    Expect(want, PY(BetText), g->wager);
+    return TextIs(PY(BetTextDisplay), want);
+}
+
+/* the five decks with a hand (the cards face up) */
+static void SetHand(const word *c)
+{
+    word i;
+
+    for (i = 0; i < 5; i++) {
+	optr card = @call Deck(i)::MSG_VIS_FIND_CHILD_AT_POSITION(0);
+
+	@call card::MSG_CARD_SET_ATTRIBUTES(c[i] | CA_FACE_UP);
+    }
+}
+
+typedef struct {
+    byte	wild;
+    byte	flip;		/* the decks (bits) the player draws */
+    word	c[5];
+} Round;
+
+static const Round rounds[] = {
+    { NOWILD, 0x00, { CARD(2,Hh), CARD(5,Hh), CARD(9,Hh), CARD(11,Hh), CARD(13,Hh) } },
+    { NOWILD, 0x00, { CARD(5,Sp), CARD(5,S), CARD(9,Cl), CARD(11,Hh), CARD(13,Sp) } },
+    { NOWILD, 0x00, { CARD(11,Sp), CARD(11,S), CARD(9,Cl), CARD(3,Hh), CARD(4,Sp) } },
+    { JOKERS, 0x00, { CARD(J,Sp), CARD(7,Cl), CARD(7,Hh), CARD(7,S), CARD(7,Sp) } },
+    { DEUCES, 0x00, { CARD(2,Sp), CARD(2,Cl), CARD(2,Hh), CARD(9,Hh), CARD(13,Sp) } },
+    { NOWILD, 0x1c, { CARD(13,Sp), CARD(13,S), CARD(9,Cl), CARD(3,Hh), CARD(4,Sp) } },
+    { NOWILD, 0x1f, { CARD(13,Sp), CARD(13,S), CARD(9,Cl), CARD(3,Hh), CARD(4,Sp) } },
+};
+
+/* the line over the cards for n cards drawn */
+static optr DrawLine(word n)
+{
+    switch (n) {
+    case 0:	return PY(KeepEmAllText);
+    case 1:	return PY(DealMe1Text);
+    case 2:	return PY(DealMe2Text);
+    case 3:	return PY(DealMe3Text);
+    case 4:	return PY(DealMe4Text);
+    default:	return PY(DealMe5Text);
+    }
+}
+
+/* one game: the hand clicked, the cards stacked, some of them drawn, the
+ * hand clicked again, the bets settled; what the cash, the wager and the
+ * lines should be is the model's */
+static void PlayRound(const Round *rd)
+{
+    Game before, after;
+    word dealt[5], fin[5], i, flipped = 0, code, odds, handBefore, handAfter;
+    char want[100];
+    Boolean ok;
+    dword won;
+    word w;
+
+    PickWild(rd->wild);
+    GetGame(&before);
+    handBefore = NCards(PY(MyHand));
+    @call GAME::MSG_GAME_HAND_SELECTED();
+    WaitStatus(1);
+    GetGame(&after);
+    /* 0: dealt, waiting for the cards to be replaced, five cards face up
+     * with a deck each, the cards taken from the hand, the lines say what
+     * to do */
+    ok = after.status == 1;
+    for (i = 0; i < 5; i++) {
+	dealt[i] = TopAttrs(Deck(i));
+	if (!(dealt[i] & CA_FACE_UP) || NCards(Deck(i)) != 1)
+	    ok = FALSE;
+    }
+    if (NCards(PY(MyHand)) != 49)
+	ok = FALSE;
+    if (!ChunkIs(PY(InstructionDisplay), PY(KeepEmAllText)) ||
+	!ChunkIs(PY(Instruction2Display), PY(DiscardText)))
+	ok = FALSE;
+    VAL(0, ok);
+    /* the wild game: no joker dealt unless jokers are wild */
+    ok = TRUE;
+    for (i = 0; i < 5; i++)
+	if (RANKOF(dealt[i]) == 15 && rd->wild != JOKERS)
+	    ok = FALSE;
+    VAL(1, ok);
+
+    /* the player's cards, which are drawn */
+    SetHand(rd->c);
+    for (i = 0; i < 5; i++)
+	if (rd->flip & (1 << i)) {
+	    @call GAME::MSG_GAME_DECK_SELECTED(Deck(i));
+	    flipped++;
+	}
+    Sync();
+    ok = ChunkIs(PY(InstructionDisplay), DrawLine(flipped));
+    for (i = 0; i < 5; i++)
+	if (((TopAttrs(Deck(i)) & CA_FACE_UP) == 0) !=
+	    ((rd->flip >> i) & 1))
+	    ok = FALSE;
+    VAL(2, ok);
+
+    GetGame(&before);
+    handBefore = NCards(PY(MyHand));
+    @call GAME::MSG_GAME_HAND_SELECTED();
+    WaitStatus(0);
+    Sync();
+    GetGame(&after);
+    handAfter = NCards(PY(MyHand));
+    VAL(3, after.status == 0);
+
+    /* the final hand: the kept cards are as stacked, the drawn ones are
+     * face up cards of the pack */
+    ok = TRUE;
+    for (i = 0; i < 5; i++) {
+	fin[i] = TopAttrs(Deck(i)) & (CA_SUIT | CA_RANK);
+	if (!(TopAttrs(Deck(i)) & CA_FACE_UP))
+	    ok = FALSE;
+	if (!(rd->flip & (1 << i)) && fin[i] != (rd->c[i] & (CA_SUIT | CA_RANK)))
+	    ok = FALSE;
+	if ((rd->flip & (1 << i)) && RANKOF(fin[i]) == 15 && rd->wild != JOKERS)
+	    ok = FALSE;
+    }
+    VAL(4, ok);
+    VAL(5, handAfter == handBefore - flipped);
+
+    /* the model: the rating, what is won or lost */
+    code = Model(fin, rd->wild);
+    odds = Odds(rd->wild, code);
+    w = before.wager;
+    if (odds > 0) {
+	won = (dword) w * (odds - 1);
+	ok = after.cash == before.cash + won && after.wager == w;
+	if (won == 0)
+	    ChunkText(PY(KeptYourBetText), want);
+	else
+	    Expect(want, PY(YouWonText), won);
+    } else {
+	word nw = w;
+
+	if ((before.cash >> 16) == 0 && nw > (word) before.cash)
+	    nw = (word) before.cash;
+	if (nw == 0)
+	    nw = 1;
+	ok = after.wager == nw && after.cash == before.cash - nw;
+	Expect(want, PY(YouLostText), w);
+    }
+    VAL(6, ok);
+    VAL(7, TextIs(PY(Instruction2Display), want));
+    /* the rated hand the game found, the display that flashes */
+    VAL(8, GameRate(fin) == code);
+    VAL(9, after.flasher == Display(code) ||
+	   (odds == 0 && before.cash == 0));
+    VAL(10, LinesShow(&after));
+    VAL(11, ChunkIs(PY(InstructionDisplay), PY(DealText)));
+    VAL(12, code);
+    VAL(13, (word) after.cash);
+    VAL(14, after.wager);
+    @call GAME::MSG_REGISTER_FLASHER(0);
+    Sync();
+}
+
+/* ---------------------------------------------------------------------
+ * The test steps
+ * ------------------------------------------------------------------- */
+/* a dialog of the application (a UserStandardDialog, its child) */
+static Boolean AnswerDialog(void)
+{
+    optr app = GeodeGetAppObject(gw), child;
+    word n, i;
+    Boolean found = FALSE;
+
+    n = @call app::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++) {
+	child = @call app::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	if (OptrToHandle(child) &&
+	    ObjIsObjectInClass(child, &GenInteractionClass) &&
+	    Realized(child) &&
+	    @call child::MSG_GEN_INTERACTION_GET_TYPE() == GIT_NOTIFICATION) {
+	    @send child::MSG_GEN_GUP_INTERACTION_COMMAND(IC_OK);
+	    found = TRUE;
+	}
+    }
+    return found;
+}
+
+static word cashBeforeOut;
+
+static void GWTStepRun(word step)
+{
+    Game g;
+    word i, j, n;
+    char want[100];
+
+    memset(gwtState.GWTS_vals, 0, sizeof(gwtState.GWTS_vals));
+    if (!gw)
+	gw = GeodeFind("gwpoker ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* up: the hand of 54 cards (two jokers), no wager but the first,
+	 * 95 of the 100, the lines of text show them, nothing dealt */
+	GetGame(&g);
+	VAL(0, Realized(PY(PokerPrimary)));
+	VAL(1, NCards(PY(MyHand)));
+	VAL(2, (word) g.cash);
+	VAL(3, g.wager);
+	VAL(4, g.markers);
+	VAL(5, g.status);
+	VAL(6, LinesShow(&g));
+	VAL(7, NCards(Deck(0)) + NCards(Deck(1)) + NCards(Deck(2)) +
+	       NCards(Deck(3)) + NCards(Deck(4)));
+	VAL(8, ChunkIs(PY(InstructionDisplay), PY(DealText)));
+	VAL(9, g.flasher == 0 && g.timer == 0);
+	break;
+    case 2: {
+	/* the table of a field 640 x 480: the hand, the decks, the lines
+	 * and the chart where the VGA layout puts them */
+	word l, t, r, b, l2, cw;
+
+	BoundsOf(PY(MyHand), &l, &t, &r, &b);
+	VAL(0, l == VGA_HAND_LEFT && t == VGA_HAND_TOP);
+	BoundsOf(PY(Deck1), &l, &t, &r, &b);
+	cw = r - l;
+	VAL(1, l == VGA_DECK_LEFT);
+	BoundsOf(PY(Deck2), &l2, &t, &r, &b);
+	VAL(2, l2 > l + cw - 1);
+	BoundsOf(PY(Deck5), &l2, &t, &r, &b);
+	VAL(3, l2 > VGA_DECK_LEFT + 4 * cw);
+	BoundsOf(PY(InstructionDisplay), &l, &t, &r, &b);
+	VAL(4, l == VGA_INSTRUCTION_LEFT && t == VGA_INSTRUCTION_TOP &&
+	       r - l == INSTRUCTION_WIDTH);
+	BoundsOf(PY(Instruction2Display), &l, &t, &r, &b);
+	VAL(5, l == VGA_INSTRUCTION2_LEFT && r - l == INSTRUCTION2_WIDTH);
+	BoundsOf(PY(ThePayoffChart), &l, &t, &r, &b);
+	VAL(6, l == VGA_CHART_LEFT && t == VGA_CHART_TOP);
+	BoundsOf(PY(FlushDisplay), &l, &t, &r, &b);
+	VAL(7, r - l == CHART_WIDTH && b - t == CHART_HEIGHT);
+	VAL(8, VisAttrsOf(PY(PairDisplay)) & VA_DRAWABLE);
+	VAL(9, !(VisAttrsOf(PY(FiveOfAKindDisplay)) & VA_DRAWABLE));
+	break;
+    }
+    case 3: {
+	/* the wager and the cash: the triggers add and subtract, a wager
+	 * is at least 1, at most the money, at most the maximum bet */
+	dword total;
+	sword steps[] = { 1, 5, -3, 25, -100, 100, -1000, 1 };
+	word w, ok = 0;
+
+	GetGame(&g);
+	total = g.cash + g.wager;
+	w = g.wager;
+	for (i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+	    sdword nw = (sdword) w + steps[i];
+
+	    if (nw <= 0)
+		nw = 1;
+	    else {
+		if ((dword) nw > total)
+		    nw = (sdword) total;
+		if (nw > 5000)
+		    nw = 5000;
+	    }
+	    Adjust(steps[i]);
+	    GetGame(&g);
+	    if (g.wager == (word) nw && g.cash + g.wager == total &&
+		LinesShow(&g))
+		ok++;
+	    w = (word) nw;
+	}
+	VAL(0, ok);
+	VAL(1, i);
+	VAL(2, g.wager);
+	/* the sum of the maximum bet */
+	@call GAME::MSG_FREE_MILLION();
+	Sync();
+	GetGame(&g);
+	VAL(3, g.cash + g.wager == total + 32001UL - 0 ||
+	       g.cash + g.wager == total + 32000UL);
+	Adjust(6000);
+	GetGame(&g);
+	VAL(4, g.wager);
+	VAL(5, @call GAME::MSG_CHECK_MAXIMUM_BET(7000));
+	VAL(6, @call GAME::MSG_CHECK_MAXIMUM_BET(4000));
+	Adjust(-5000);
+	GetGame(&g);
+	VAL(7, g.wager);
+	/* the wager is the first (5) again; the cash is back at 100 */
+	@call GAME::MSG_GAME_UPDATE_SCORE(100, 0);
+	@call GAME::MSG_UPDATE_WAGER(0, 0);
+	@call GAME::MSG_ADJUST_WAGER_AND_CASH(5);
+	Sync();
+	GetGame(&g);
+	VAL(8, g.wager == 5 && g.cash == 95 && LinesShow(&g));
+	VAL(9, @call GAME::MSG_CHECK_FUNDS(500));
+	break;
+    }
+    case 4:
+	RateStep(NOWILD);
+	break;
+    case 5:
+	RateStep(JOKERS);
+	break;
+    case 6:
+	RateStep(DEUCES);
+	break;
+    case 7: {
+	/* the payoffs: what the game says is won for every rating in
+	 * every game, and the display that flashes */
+	word wild, code, bad = 0, badFlash = 0, tested = 0, h[5];
+	static const word codes[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 13 };
+
+	@call GAME::MSG_GAME_UPDATE_SCORE(100, 0);
+	@call GAME::MSG_UPDATE_WAGER(7, 0);
+	for (wild = 0; wild < 3; wild++) {
+	    PickWild(wild);
+	    for (i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
+		sdword want2, got;
+		word odds;
+
+		code = codes[i];
+		if (wild == NOWILD && code == 13)
+		    continue;
+		@call GAME::MSG_REGISTER_FLASHER(0);
+		got = (sdword) @call GAME::MSG_CALCULATE_WINNINGS(code);
+		odds = Odds(wild, code);
+		want2 = odds ? (sdword) 7 * (odds - 1) : -7;
+		tested++;
+		if (got != want2)
+		    bad++;
+		GetGame(&g);
+		if (g.flasher != Display(code))
+		    badFlash++;
+	    }
+	}
+	(void) h;
+	@call GAME::MSG_REGISTER_FLASHER(0);
+	/* a player without money does not get the lost hand's flash */
+	@call GAME::MSG_GAME_UPDATE_SCORE(0, 0);
+	@call GAME::MSG_CALCULATE_WINNINGS(0);
+	GetGame(&g);
+	VAL(0, tested);
+	VAL(1, bad);
+	VAL(2, badFlash);
+	VAL(3, g.flasher == 0);
+	@call GAME::MSG_GAME_UPDATE_SCORE(100, 0);
+	@call GAME::MSG_UPDATE_WAGER(5, 0);
+	PickWild(NOWILD);
+	break;
+    }
+    case 8: {
+	/* the payoff chart: no wild cards shows jacks or better and no
+	 * five of a kind, the others the reverse; the texts say the
+	 * payoffs of the game */
+	word wild;
+
+	for (wild = 0; wild < 3; wild++) {
+	    char name[100], line[100];
+	    word odds;
+
+	    PickWild(wild);
+	    VAL(wild * 3, ((VisAttrsOf(PY(PairDisplay)) & VA_DRAWABLE) != 0) ==
+			  (wild == NOWILD));
+	    VAL(wild * 3 + 1, ((VisAttrsOf(PY(FiveOfAKindDisplay)) &
+				VA_DRAWABLE) != 0) == (wild != NOWILD));
+	    /* the line of the full house */
+	    odds = Odds(wild, 7);
+	    ObjLockObjBlock(OptrToHandle(PY(FullHouseDisplay)));
+	    {
+		ChunkHandle nameChunk = ((PayoffDisplayInstance *)
+			ObjDerefVis(PY(FullHouseDisplay)))->PDI_pokerHandName;
+
+		strcpy(name, (const char *) LMemDeref(ConstructOptr(
+			OptrToHandle(PY(FullHouseDisplay)), nameChunk)));
+	    }
+	    MemUnlock(OptrToHandle(PY(FullHouseDisplay)));
+	    strcpy(line, name);
+	    ChunkText(PY(PaysText), want);
+	    strcat(line, want);
+	    sprintf(line + strlen(line), "%u", odds);
+	    ChunkText(PY(ToText), want);
+	    strcat(line, want);
+	    strcat(line, "1");
+	    VAL(wild * 3 + 2, TextIs(PY(FullHouseDisplay), line));
+	}
+	PickWild(NOWILD);
+	break;
+    }
+    case 9: {
+	/* the flashing: a display registered flashes (red and white) with
+	 * its tune (no sound here), and again; stopped, it ends red, the
+	 * timer is gone */
+	optr d = PY(FlushDisplay);
+	word seenW = 0, seenR = 0, white, red, r;
+
+	white = OptrToChunk(PY(WhitePayoffStyle));
+	red = OptrToChunk(PY(RedPayoffStyle));
+	@call GAME::MSG_REGISTER_FLASHER(d);
+	for (i = 0; i < 80; i++) {
+	    TimerSleep(5);
+	    r = RunsOf(d);
+	    if (r == white)
+		seenW++;
+	    if (r == red)
+		seenR++;
+	}
+	GetGame(&g);
+	VAL(0, seenW > 0);
+	VAL(1, seenR > 0);
+	VAL(2, g.flasher == d && g.timer != 0);
+	/* a second display takes over: the first ends red */
+	@call GAME::MSG_REGISTER_FLASHER(PY(StraightDisplay));
+	Sync();
+	TimerSleep(10);
+	VAL(3, RunsOf(d) == white);
+	GetGame(&g);
+	VAL(4, g.flasher == PY(StraightDisplay));
+	@call GAME::MSG_POKER_STOP_FLASHING();
+	Sync();
+	GetGame(&g);
+	VAL(5, g.flasher == 0 && g.timer == 0);
+	VAL(6, RunsOf(PY(StraightDisplay)) == white);
+	/* no more flashes */
+	r = RunsOf(PY(StraightDisplay));
+	TimerSleep(120);
+	VAL(7, RunsOf(PY(StraightDisplay)) == r);
+	break;
+    }
+    case 10: case 11: case 12: case 13: case 14: case 15: case 16:
+	PlayRound(&rounds[step - 10]);
+	break;
+    case 17: {
+	/* the loan: the broke player gets the box; a borrow asks the name
+	 * once, gives 100 and a marker */
+	word markers, ok;
+
+	@call GAME::MSG_GAME_UPDATE_SCORE(0, 0);
+	@call GAME::MSG_UPDATE_WAGER(0, 0);
+	@call GAME::MSG_TIDY_UP();
+	Sync();
+	for (i = 0; i < 40 && !Realized(PY(PokerBustedBox)); i++)
+	    Sync();
+	VAL(0, Realized(PY(PokerBustedBox)));
+	VAL(1, ChunkIs(PY(InstructionDisplay), PY(InsertText)));
+	GetGame(&g);
+	markers = g.markers;
+	@call PY(GetLoanText)::MSG_VIS_TEXT_REPLACE_ALL_PTR("Joe", 0);
+	/* the borrow waits in the loan's dialog; the user signs it */
+	@send GAME::MSG_BORROW_ONE_HUNDRED_DOLLARS();
+	for (i = 0; i < 100 && !Realized(PY(GetLoanBox)); i++)
+	    TimerSleep(2);
+	VAL(2, Realized(PY(GetLoanBox)));
+	@send PY(GetLoanBox)::MSG_GEN_GUP_INTERACTION_COMMAND(IC_OK);
+	for (i = 0; i < 100; i++) {
+	    GetGame(&g);
+	    if (g.cash + g.wager == 100)
+		break;
+	    TimerSleep(2);
+	}
+	Sync();
+	GetGame(&g);
+	ok = g.cash + g.wager == 100 && g.wager == 5 && g.markers == markers + 1;
+	VAL(3, ok);
+	VAL(4, LinesShow(&g));
+	VAL(5, !Realized(PY(PokerBustedBox)));
+	VAL(6, ChunkIs(PY(InstructionDisplay), PY(DealText)));
+	VAL(7, g.markers);
+	break;
+    }
+    case 18:
+	/* cash out: cash and wager 100, 2 markers (200 owed): lost money,
+	 * the box tells, the hall of shame is asked; no, 1 marker: even
+	 * money */
+	@call GAME::MSG_GAME_UPDATE_SCORE(95, 0);
+	@call GAME::MSG_UPDATE_WAGER(5, 0);
+	GetGame(&g);
+	VAL(0, g.markers == 2);
+	@send GAME::MSG_SOLITAIRE_CASH_OUT();
+	for (i = 0; i < 200 && !AnswerDialog(); i++)
+	    TimerSleep(3);
+	VAL(1, i < 200);
+	break;
+    case 19:
+	/* the hall of shame may ask for the name: the loan's name is used;
+	 * afterwards a new game: 100 and the first wager, a marker */
+	for (i = 0; i < 300; i++) {
+	    GetGame(&g);
+	    if (g.markers == 1 && g.cash == 95 &&
+		NCards(PY(MyHand)) == 54)
+		break;
+	    AnswerDialog();
+	    TimerSleep(3);
+	}
+	Sync();
+	GetGame(&g);
+	VAL(0, g.markers == 1);
+	VAL(1, g.cash == 95 && g.wager == 5);
+	VAL(2, LinesShow(&g));
+	VAL(3, ChunkIs(PY(InstructionDisplay), PY(DealText)));
+	VAL(4, TextIs(PY(Instruction2Display), ""));
+	VAL(5, NCards(PY(MyHand)) == 54);
+	break;
+    case 20:
+	/* cash out with the money one had: even money (a box only) */
+	@send GAME::MSG_SOLITAIRE_CASH_OUT();
+	for (i = 0; i < 200 && !AnswerDialog(); i++)
+	    TimerSleep(3);
+	VAL(0, i < 200);
+	break;
+    case 21:
+	Sync();
+	GetGame(&g);
+	VAL(0, g.markers == 1 && g.cash == 95 && g.wager == 5);
+	VAL(1, LinesShow(&g));
+	VAL(2, NCards(PY(MyHand)) == 54);
+	break;
+    case 22:
+	/* quit */
+	@send PY(PokerApp)::MSG_META_QUIT();
+	break;
+    default:
+	break;
+    }
+    (void) j;
+    (void) n;
+    (void) cashBeforeOut;
+}
+
+@method GWTProcessClass, MSG_GWT_STEP
+{
+    GWTStepRun(step);
+}
+
+/* the test's entry: run a step on the driver's thread */
+void GWTStep(word step)
+{
+    @call ConstructOptr(gwtState.GWTS_process, 0)::MSG_GWT_STEP(step);
+}

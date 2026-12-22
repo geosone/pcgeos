@@ -450,6 +450,20 @@ if(TARGET geode_macror)
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/Breadbox/MacroR/goc/macror32)
   add_dependencies(geode_mcrtest geode_macror)
 endif()
+# the driver of app.bjack (Black Jack), the same way
+if(TARGET geode_bjack)
+  geos_geode(bjatest GP bjatest.gp GOC bjatest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/BJack
+                      ${CMAKE_BINARY_DIR}/Appl/Games/BJack/goc/bjack32)
+  add_dependencies(geode_bjatest geode_bjack)
+endif()
+# the driver of app.gwpoker (Poker), the same way
+if(TARGET geode_gwpoker)
+  geos_geode(gwptest GP gwptest.gp GOC gwptest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/GWPoker
+                      ${CMAKE_BINARY_DIR}/Appl/Games/GWPoker/goc/gwpoker32)
+  add_dependencies(geode_gwptest geode_gwpoker)
+endif()
 # the driver of app.hearts, the same way
 if(TARGET geode_hearts)
   geos_geode(heartest GP heartest.gp GOC heartest.goc

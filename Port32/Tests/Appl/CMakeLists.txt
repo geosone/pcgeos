@@ -582,6 +582,29 @@ if(TARGET geode_hearts AND TARGET geode_cards AND TARGET embed_deck)
   # minute on the host, three on qemu)
   set_property(TEST app.hearts APPEND PROPERTY ENVIRONMENT DOSRUN_TIMEOUT=400)
 endif()
+# Black Jack (Appl/Games/BJack) the same way, driven by bjatest
+if(TARGET geode_bjack AND TARGET geode_cards AND TARGET embed_deck)
+  geos_test_program(test_bjack
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic game cards deck wav sound stream
+                          bjack
+                          bjatest compress berkeley)
+  geos_add_test(app.bjack test_bjack DISPLAY)
+  # the dealer's play waits a second between the cards; ten games
+  set_property(TEST app.bjack APPEND PROPERTY ENVIRONMENT DOSRUN_TIMEOUT=900)
+endif()
+# Poker (Appl/Games/GWPoker) the same way, driven by gwptest: the rating of
+# hands (every category, random hands, three wild-card games) against a model
+# of poker, the payoffs, the wager and the cash, rounds of the game, the
+# flashing, the loan, going broke, cashing out
+if(TARGET geode_gwpoker AND TARGET geode_cards AND TARGET embed_deck)
+  geos_test_program(test_gwpoker
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic game cards deck wav sound stream
+                          gwpoker gwptest compress berkeley)
+  geos_add_test(app.gwpoker test_gwpoker DISPLAY)
+  set_property(TEST app.gwpoker APPEND PROPERTY ENVIRONMENT DOSRUN_TIMEOUT=900)
+endif()
 # The Teacher's Lounge (Appl/EduApps/TLounge, an IRC client) started as the
 # UI starts an application, the TCP/IP domain over the test link driver;
 # the driver irctest has a small IRC server it talks to over the loopback,
