@@ -245,7 +245,7 @@ int main(int argc, char **argv)
 #define V(i)	(st->GWTS_vals[i])
 
     /* 1. up: the hand with the two jokers, the first wager */
-    POLL(1, V(0) && V(1) == 54);
+    POLL(1, V(0) && V(1) == 54 && V(2) == 95 && V(3) == 5 && V(6));
     printf("up: primary %u, hand %u, cash %u, wager %u, markers %u,"
 	   " status %u, lines %u, decks %u, line %u, no flasher %u\n",
 	   V(0), V(1), V(2), V(3), V(4), V(5), V(6), V(7), V(8), V(9));

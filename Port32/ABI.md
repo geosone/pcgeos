@@ -16213,6 +16213,67 @@ buffer is programmed) and `BSDRecGetData` runs into its wait (8 s,
 `DR_cx` 1); the test accepts that and only checks the halves when a board
 delivers them.  Nothing is audible, no real card is touched.
 
+## 13er. Poker (`Appl/Games/GWPoker`)
+
+`gwpoker.asm`, `pokerGame.asm`, `payoffDisplay.asm` and `pokerSound.asm` are
+the four same-named `.goc` files; the UI is `uic -g` of `gwpoker.ui`
+(unchanged; prolog `gwpokerUIClasses.goh`, which includes `gwpokerInt.goh`:
+the classes, the constants of `sizes.def`, `PayoffSchema` and `HandAnalysis`).
+`gwpoker32.gp` is the port's `.gp`; the 16-bit `gwpoker.gp` stays. The
+instance data of `PokerGameClass`, `PayoffDisplayClass` and `InstDisplayClass`
+are in the order of the `.ui` (uic -g writes them by position). The
+`PayoffSchema` data chunks of the `.ui` are `GOC_PayoffSchema(...)`
+initializers.
+
+- **Rating**: `MSG_ANALYZE_HAND` (clean, count the five cards, check the
+  distribution, determine the hand) returns the `PokerHand` like the asm leaves
+  it in `bp`. The asm's rules as they are: `DetermineHand` never returns the
+  royal flush (a royal flush is a straight flush, 11), a wild card (a joker, or
+  a two with deuces wild) takes no suit, a straight needs the variety and the
+  wild cards to be 5 and a span of 4 with the aces high or low, "jacks or
+  better" is the rank of the most of a kind (the highest card with a wild card)
+  against `minimumPair` (`CR_WILD` in the wild games: no high pair there).
+- **Payoffs**: the schema is a chunk of the game's block; `MSG_CALCULATE_WINNINGS`
+  is the wager times the odds less the wager, or minus the wager; the payoff
+  display of the hand flashes (a timer of 40 ticks, `PokerStartAnotherFlashTimer`)
+  and plays its tune; a player without cash gets no flash for a lost hand. The
+  last flash state of a display that stops is white (`MSG_STOP_FLASHING` turns it
+  red and flashes once more, which toggles).
+- **Wager and cash**: as the asm (cash is the money without the wager;
+  `MSG_CHECK_FUNDS` subtracts the wager once more, as the asm does).
+- **Sound**: the eleven tunes (`STANDARD_SOUND`) as music buffers;
+  `PS_WON_MONEY_ON_CASH_OUT` and `PS_LOST_MONEY_ON_CASH_OUT` are 0 and 1, the
+  numbers of the five of a kind and the straight flush tunes, as in the asm. The
+  borrow plays tune 0 (the asm's `dx` is not set there).
+- **Game state**: the asm's `if 0` blocks (save and restore of the game) are not
+  ported; `MSG_SHOW_WINNINGS`, `MSG_SOLITAIRE_SET_FADE_STATUS` and a few others
+  are declared and have no handler, as in the asm.
+
+Deviations from the asm: `MSG_GET_NEXT_NON_WILD_CARD` takes the next places in
+turn after 100 failed exchanges. The game's random numbers are a
+multiplicative generator (`MSG_GAME_RANDOM`); with an unlucky seed it visits a
+few places only, which can all hold jokers, and the asm's loop would not end.
+A real run hung there.
+
+`app.gwpoker` (`test_gwpoker`, driver `gwptest`): the driver keeps a model of
+poker of its own, which tries every card for every wild card and rates the five
+cards as in any book. Steps: up (54 cards, 95 and the first wager of 5, the
+lines of text); the table (the hand, decks, lines and chart where the VGA layout
+puts them); the wager and the cash against the model (steps, the minimum of 1,
+the money, the maximum of 5000, free money); the rating in the three games (no
+wild cards, jokers wild, deuces wild): hands of every kind (a literal table the
+model agrees with) and 400 random hands each, game against model; the payoffs
+(wager times odds less one, or the loss, and the display that flashes, in each
+game); the chart (pair and five of a kind shown or hidden, the texts); the
+flashing (white and red seen, a second display takes over, stop); seven rounds
+(deal; five cards face up with a deck each; cards stacked by the driver; some
+drawn; bets settled against the model: cash, wager, the line under the cards,
+the flasher; jokers only in the jokers wild game); the loan (going broke, the
+box, the name, 100 more, a marker); cashing out with a loss (the box, the
+hall of shame with the loan's name) and at even money; quit. Checked on amd64,
+arm64 and djgpp. There is no 16-bit build of Poker to compare with (the asm is
+the reference: read line by line, the model of the test independent).
+
 ## 13es. Uki (`Appl/Games/Uki`, Othello)
 
 `uki.asm`, `ukiCommon.asm`, `ukiMouse.asm` and `ukiKbd.asm` are the four
