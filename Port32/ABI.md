@@ -16228,22 +16228,6 @@ relative source path, the prompt for the source geode, the reset of the
 source path), `Document/documentPath` (full source and destination path, the
 DISTAPPL fallback of WORLD paths, the creation of the destination directories).
 
-**Open: what blocks the rest.** The resources of the 16-bit geode that
-`documentDB.asm` (`LoadResource`, `ResEditLoadResourceLow`) loads as LMem
-blocks are 16-bit LMem blocks (16-bit handle table and chunk offsets, the
-`ExecutableFileHeader`, 16-bit relocations): the Port32 `MemAlloc` + LMem API
-does not take them, so the DB/Resource/Parse/Build/Update files need a small
-reader of the 16-bit LMem block format as bytes first (chunk handle table,
-chunk size word before the data), the way the document converter reads the
-chunk handles. Without it no geode can be opened, so no `app.resedit` test is
-registered yet: the geode does not load because `SetEditMenuState`
-(`documentClipboard`) and `SetResetSourcePathInteraction` (`documentOpenClose`)
-are not ported (the loader rejects the unresolved import; no stand-ins).
-Still to port, in this order: Document/{OpenClose, DB, Resource, Parse, List,
-Misc, Draw, TransView, SourceView, Mnemonic, Keyboard, Build, Update}, then
-{Clipboard, Search, Count, Print, Patch, ImpExp}, Main/mainBatch and
-Text/textDraw, textManager. The first test is a round trip: `loc`'s
-`banner.vm` and the 16-bit `banner.geo` open, a string changed, Build writes
-a geode, an identity build is byte-identical to `banner.geo`. ResEdit works
-on 16-bit geodes and `.vm` files only; the ELF/DXE3 geodes of the port are
-not translated by it.
+**The 16-bit data (stage 2).** The kernel exports `LMemFromDOS16`, `LMemToDOS16` and `LMemDOS16Size` (`geos.gp`): a resource of a 16-bit geode, read from the file as bytes, becomes a block of the port whose chunk handles are `LMEM_DOS16_DELTA` (4) higher than in the file. `Document/documentDB.goc` reads the geode as data (`Geode16ReadHeader`: the `ExecutableFileHeader`, the resource tables at 88 + 14 per import + 4 per export; checked on `banner.geo`), keeps the handle table of at most 10 loaded resources (`LoadResource`, `MyMemLock`, `MyMemFree`), creates the translation file's ResourceMap and ResourceArrays (`AllocMapItem`, `AllocResourceGroups`, `InitResArrays`; `RAD_handle` holds the handle of the file, so the translation file stays 16-bit) and copies the localization file in (`CopyLocToTrans`). The `.vm` file of `loc` is read by the kernel's load-time DOS16 conversion as any 16-bit VM file.
+
+**Open.** No `app.resedit` test is registered: the geode does not load because `SetEditMenuState` (`documentClipboard`) and `SetResetSourcePathInteraction` (`documentOpenClose`) are not ported (the loader rejects the unresolved import; no stand-ins). Still to port, in this order: Document/{OpenClose (the read of the source geode: `ProcessGeodeHeader`, `LoadTables` is `Geode16ReadResourceTables`), Resource (`ParseResources`: the object, moniker, text, gstring and bitmap parsers of 16-bit data), List, Misc, Draw, TransView, SourceView, Mnemonic, Keyboard, Build, Update}, then {Clipboard, Search, Count, Print, Patch, ImpExp}, Main/mainBatch and Text/textDraw, textManager. The first test is a round trip: `loc`'s `banner.vm` and the 16-bit `banner.geo` open, a string changed, Build writes a geode, an identity build is byte-identical to `banner.geo`. ResEdit works on 16-bit geodes and `.vm` files only; the ELF/DXE3 geodes of the port are not translated by it.
