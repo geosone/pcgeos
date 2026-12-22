@@ -130,7 +130,7 @@ are obsolete for Port32 by design (marked *obsolete*).
 | hearts | Appl/Games/Hearts | 14729 | cards, wav |
 | sokoban | Appl/Games/Sokoban | 14387 | game |
 | amateur | Appl/Games/Amateur | 9266 | game, sound |
-| gwpoker | Appl/Games/GWPoker | 8410 | game, cards, wav |
+| gwpoker | Appl/Games/GWPoker | 8410 (not ported: 100 procedures in pokerGame.asm 6204 lines - hand rating, draw, the computer players, betting, payoff animation - plus a 975-line .ui; all libraries it needs, game/cards/wav, are ported, so nothing blocks it but the size; needs its own session with a driver and a test of the hand ratings against a model) | game, cards, wav |
 | soli | Appl/Games/Solitaire | 7730 (C port, 13dc; app.solitaire) | cards, wav |
 | hearts | Appl/Games/Hearts | 15.7k asm (C port, 13dd; app.hearts) | cards, wav, sound |
 | bjack | Appl/Games/BJack | 7073 | game, cards, wav |
