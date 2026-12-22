@@ -1,0 +1,739 @@
+/***********************************************************************
+ * documentParse.goc -- ResEdit (Document/documentParse.asm) in C: the
+ * checks that tell what a chunk of a 16-bit resource holds (a text, a
+ * moniker, a graphics string, a bitmap, an object of the UI library)
+ * and the routines that copy it into an item of the translation file.
+ * Port32/ABI.md 13et.
+ *
+ * The chunks are the DOS16 data of the geode: the byte offsets of the
+ * 16-bit structures (VisMoniker, Bitmap, CBitmap, the instance data of
+ * GenClass) are named below.  The class of an object is checked by
+ * the relocation of its class pointer (an entry of the UI library).
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+
+/* VisMoniker: VM_type byte, VM_width word, VM_data */
+#define VM_TYPE_OFFSET		0
+#define VM_WIDTH_OFFSET		1
+#define VM_DATA_OFFSET		3
+#define VMT_MONIKER_LIST_BIT	0x80
+#define VMT_GSTRING_BIT		0x40
+#define VMT_GS_ASPECT_RATIO_BITS 0x30
+#define MONIKER_SIZE		3	/* size VisMoniker */
+#define MONIKER_TEXT_OFFSET	4	/* VM_data + VMT_text */
+#define MONIKER_GSTRING_OFFSET	5	/* VM_data + VMGS_gstring */
+#define VMO_CANCEL		0xfd
+#define VMO_MNEMONIC_NOT_IN_MKR_TEXT 0xfe
+#define VMO_NO_MNEMONIC		0xff
+
+/* Bitmap, CBitmap (the 16-bit shape) */
+#define BITMAP_SIZE		6
+#define CBITMAP_SIZE		20
+#define B_WIDTH_OFFSET		0
+#define B_HEIGHT_OFFSET		2
+#define B_COMPACT_OFFSET	4
+#define B_TYPE_OFFSET		5
+#define CB_DATA_OFFSET		12
+#define CB_PALETTE_OFFSET	14
+#define CB_XRES_OFFSET		16
+#define CB_YRES_OFFSET		18
+#define BMT_MASK_BIT		0x10
+#define BMT_COMPLEX_BIT		0x08
+#define BMT_FORMAT_BITS		0x07
+#define BMF_MONO_V		0
+#define BMF_4BIT_V		1
+#define BMF_8BIT_V		2
+#define BMF_24BIT_V		3
+#define BMF_LAST_V		5
+#define MAX_BITMAP_WIDTH	640
+#define MAX_BITMAP_HEIGHT	400
+
+/* the highest opcode of a graphics string, an invalid element */
+#define GSE_LAST_OPCODE_V	0xaf
+#define GSE_INVALID_V		0xff
+
+#define Get16(p)	(*(const word *) (p))
+
+/* the entry numbers of a library are those of its .gp: the class of an
+ * entry of the UI library */
+static GeodeHandle uiLibrary(void)
+{
+    static GeodeHandle ui;
+
+    if (ui == 0) {
+	ui = GeodeFind("ui      ", 8, 0, 0);
+    }
+    return ui;
+}
+
+/*
+ * CheckIfSubclass: are the two entries of the UI library classes,
+ * the second a subclass of the first?
+ */
+static Boolean CheckIfSubclassEntries(ClassStruct *super, word subEntry)
+{
+    ClassStruct *sub;
+    GeodeHandle  ui = uiLibrary();
+
+    if (ui == 0 || super == NULL) {
+	return FALSE;
+    }
+    sub = (ClassStruct *) ProcGetLibraryEntry(ui, subEntry);
+    if (sub == NULL) {
+	return FALSE;
+    }
+    return ObjIsClassADescendant(sub, super);
+}
+
+/*
+ * CheckLibraryEntry: is the imported library `index' the UI library?
+ */
+static Boolean CheckLibraryEntry(ParseFrame *pf, word index)
+{
+    DocumentHandlesStruct *dhs = pf->PF_tff->TFF_handles;
+    const byte *table;
+    Boolean     same;
+
+    if (dhs->DHS_importTable == 0 || index >= dhs->DHS_importCount) {
+	return FALSE;
+    }
+    table = (const byte *) MemLock(dhs->DHS_importTable);
+    same = memcmp(table + index * 14, "ui      ", 8) == 0;
+    MemUnlock(dhs->DHS_importTable);
+    return same;
+}
+
+/* read `size' bytes of the geode file at `pos' into a new block (locked
+ * pointer in *data); 0 if the file cannot be read */
+static MemHandle FilePosAndReadBlock(FileHandle file, dword pos, word size,
+				     byte **data)
+{
+    MemHandle mh;
+
+    if (size == 0) {
+	return 0;
+    }
+    mh = MemAlloc(size, HF_SWAPABLE, HAF_STANDARD);
+    if (mh == 0) {
+	return 0;
+    }
+    *data = (byte *) MemLock(mh);
+    FilePos(file, pos, FILE_POS_START);
+    if (FileRead(file, *data, size, TRUE) != size) {
+	MemFree(mh);
+	return 0;
+    }
+    return mh;
+}
+
+#define GRI_SOURCE_MASK		0xf0
+#define GRI_TYPE_MASK		0x0f
+#define GRS_LIBRARY_V		(1 << 4)
+#define GRS_RESOURCE_V		(2 << 4)
+#define GRT_OFFSET_V		1
+#define GRT_SEGMENT_V		2
+#define GEODE_RELOC_SIZE	4	/* GeodeRelocationEntry */
+
+/*
+ * CheckExportedEntry: is the class the geode itself exports as entry
+ * `entry' a subclass of `super' of the UI library?  Its superclass is
+ * found by the relocations of the resource that holds the class: its
+ * first words are relocated either to an entry of the UI library or to
+ * another resource of the geode (whose class is then checked in turn).
+ */
+static Boolean CheckExportedEntry(ParseFrame *pf, ClassStruct *super, word entry)
+{
+    DocumentHandlesStruct *dhs = pf->PF_tff->TFF_handles;
+    const byte *exports;
+    word	exportOffset, exportResource;
+    word	guard;
+
+    if (dhs->DHS_exportTable == 0 || entry >= dhs->DHS_exportCount) {
+	return FALSE;
+    }
+    exports = (const byte *) MemLock(dhs->DHS_exportTable);
+    exportOffset = Get16(exports + 4 * entry);
+    exportResource = Get16(exports + 4 * entry + 2);
+    MemUnlock(dhs->DHS_exportTable);
+
+    for (guard = 0; guard < 64; guard++) {
+	dword	  relocPos, resPos;
+	word	  relocSize, resSize, count, i;
+	MemHandle reloc;
+	byte	 *relocs;
+	Boolean	  found = FALSE;
+	byte	  info = 0, extra = 0;
+
+	if (!Geode16FindRelocation(dhs, exportResource, &relocPos, &relocSize) ||
+	    !Geode16FindResource(dhs, exportResource, &resPos, &resSize)) {
+	    return FALSE;
+	}
+	reloc = FilePosAndReadBlock(dhs->DHS_geode, relocPos, relocSize,
+				    &relocs);
+	if (reloc == 0) {
+	    return FALSE;
+	}
+	count = relocSize / GEODE_RELOC_SIZE;
+	for (i = 0; i < count; i++) {
+	    const byte *e = relocs + i * GEODE_RELOC_SIZE;
+	    word off = Get16(e + 2);
+
+	    if (off == exportOffset || off == (word) (exportOffset + 2)) {
+		info = e[0];
+		extra = e[1];
+		found = TRUE;
+		break;
+	    }
+	}
+	MemFree(reloc);
+	if (!found) {
+	    return FALSE;
+	}
+	if ((info & GRI_SOURCE_MASK) == GRS_LIBRARY_V) {
+	    word entryNumber;
+
+	    if ((info & GRI_TYPE_MASK) != GRT_OFFSET_V ||
+		!CheckLibraryEntry(pf, extra)) {
+		return FALSE;
+	    }
+	    FilePos(dhs->DHS_geode, resPos + exportOffset, FILE_POS_START);
+	    if (FileRead(dhs->DHS_geode, &entryNumber, 2, TRUE) != 2) {
+		return FALSE;
+	    }
+	    return CheckIfSubclassEntries(super, entryNumber);
+	}
+	if ((info & GRI_SOURCE_MASK) == GRS_RESOURCE_V &&
+	    (info & GRI_TYPE_MASK) == GRT_SEGMENT_V) {
+	    word farPtr[2];
+
+	    FilePos(dhs->DHS_geode, resPos + exportOffset, FILE_POS_START);
+	    if (FileRead(dhs->DHS_geode, farPtr, 4, TRUE) != 4) {
+		return FALSE;
+	    }
+	    exportOffset = farPtr[0];
+	    exportResource = farPtr[1];
+	    continue;
+	}
+	return FALSE;
+    }
+    return FALSE;
+}
+
+/*
+ * CheckIfUIObject: is the object of the chunk of the frame of the class
+ * `super' (or a subclass of it) of the UI library?  Its class pointer is
+ * still a relocation: the word of the library entry or the export of
+ * the geode, with the entry number in the word that follows.
+ */
+Boolean CheckIfUIObject(ParseFrame *pf, ClassStruct *super)
+{
+    word	size;
+    const byte *obj = (const byte *) ParseChunkData(pf, pf->PF_chunk, &size);
+    word	reloc, entry, source;
+
+    if (obj == NULL || size < 4) {
+	return FALSE;
+    }
+    reloc = Get16(obj);
+    entry = Get16(obj + 2);
+    if (pf->PF_flags & PF_UI_LIBRARY) {
+	return CheckIfSubclassEntries(super, entry);
+    }
+    source = reloc & 0xf000;
+    if (source == (ORS_LIBRARY << RID_SOURCE_OFFSET)) {
+	if (!CheckLibraryEntry(pf, reloc & 0x0fff)) {
+	    return FALSE;
+	}
+	return CheckIfSubclassEntries(super, entry);
+    }
+    if (source == (ORS_OWNING_GEODE_ENTRY_POINT << RID_SOURCE_OFFSET)) {
+	return CheckExportedEntry(pf, super, entry);
+    }
+    return FALSE;
+}
+
+/*
+ * PutDataInItem: a new item in the group of the resource, the data
+ * copied into it.  Returns the item.
+ */
+DBItem PutDataInItem(ParseFrame *pf, const void *data, word size)
+{
+    DBItem item = DBAlloc(pf->PF_transFile, pf->PF_group, size);
+    void  *p = DBLock(pf->PF_transFile, pf->PF_group, item);
+
+    DBDirty(p);
+    memcpy(p, data, size);
+    DBUnlock(p);
+    return item;
+}
+
+/*
+ * PutStringInItem: the text in a new item; the replacement characters
+ * \1 and \2 are written as @1 and @2.
+ */
+static DBItem PutStringInItem(ParseFrame *pf, const byte *text, word args)
+{
+    DBItem item;
+    byte  *d, *start;
+    word   i, size;
+
+    if (args == 0) {
+	return PutDataInItem(pf, text, pf->PF_size);
+    }
+    size = pf->PF_size + (args >> 8) + (args & 0xff);
+    item = DBAlloc(pf->PF_transFile, pf->PF_group, size);
+    start = d = (byte *) DBLock(pf->PF_transFile, pf->PF_group, item);
+    DBDirty(d);
+    for (i = 0; i < pf->PF_size; i++) {
+	byte c = text[i];
+
+	if (c != 0 && c <= 2) {
+	    *d++ = '@';
+	    c = (byte) (c + '0');
+	}
+	*d++ = c;
+    }
+    DBUnlock(start);
+    return item;
+}
+
+/* the current element of the frame's ResourceArray */
+static ResourceArrayElement *ParseElement(ParseFrame *pf)
+{
+    word size;
+
+    return (ResourceArrayElement *)
+	ChunkArrayElementToPtr(pf->PF_resArray, pf->PF_element, &size);
+}
+
+/*
+ * CheckIfText: is the chunk a text string?  Returns TRUE and the number
+ * of the replacement characters in *args (the high byte counts \1, the
+ * low byte \2).
+ */
+static Boolean CheckIfText(ParseFrame *pf, const byte *p, word *args)
+{
+    word i, n;
+    byte first = 0, second = 0;
+
+    *args = 0;
+    if (pf->PF_size < 1) {
+	return FALSE;
+    }
+    n = pf->PF_size - 1;
+    /* the loop of the asm runs at least once */
+    i = 0;
+    do {
+	byte c = p[i];
+
+	if (c == 13 || c == 9 || c == 10) {
+	    ;
+	} else if (c == 1) {
+	    if (++first > 1) {
+		return FALSE;
+	    }
+	} else if (c == 2) {
+	    if (++second > 1) {
+		return FALSE;
+	    }
+	} else if (c < ' ' || c == 0x7f) {
+	    *args = (word) ((first << 8) | second);
+	    return FALSE;
+	}
+	i++;
+    } while (i < n);
+    *args = (word) ((first << 8) | second);
+    return TRUE;
+}
+
+/*
+ * SetOptrTypeLow of the draw commands of a graphics string that draw
+ * from an optr: it is looked at, its text or bitmap chunk is marked.
+ * PF_mnemonic becomes 0 (no such command), 1 (found), 0xff (the chunk of
+ * the optr could not be found).
+ */
+static void CheckForGStringOptrs(ParseFrame *pf, GStateHandle gs)
+{
+    pf->PF_mnemonic = 0;
+    GrSetGStringPos(gs, GSSPT_BEGINNING, 0);
+    for (;;) {
+	byte	elem[16];
+	word	elSize;
+	byte	op, type;
+
+	op = GrGetGStringElement(0, gs, sizeof(elem), elem, &elSize);
+	if (op == GR_END_GSTRING || op == GSE_INVALID_V) {
+	    return;
+	}
+	if (op == GR_DRAW_TEXT_OPTR) {
+	    type = CT_TEXT;
+	} else if (op == GR_DRAW_BITMAP_OPTR || op == GR_FILL_BITMAP_OPTR) {
+	    type = CT_BITMAP;
+	} else {
+	    GrSetGStringPos(gs, GSSPT_SKIP_1, 0);
+	    continue;
+	}
+	pf->PF_mnemonic = SetOptrType(pf, Get16(elem + 7), Get16(elem + 5), 0,
+				      type) ? 0xff : 1;
+	return;
+    }
+}
+
+/*
+ * CheckIfGString: is the chunk a graphics string that ends where the
+ * chunk does?  (A string that draws from optrs is not editable.)
+ */
+static Boolean CheckIfGString(ParseFrame *pf, const byte *p, word size)
+{
+    MemHandle  mh;
+    byte      *buf;
+    GStateHandle gs;
+    Boolean    ok = FALSE;
+    word       pos = 0;
+
+    if (size == 0 || p[0] == 0 || p[size - 1] != GR_END_GSTRING ||
+	p[0] > GSE_LAST_OPCODE_V) {
+	return FALSE;
+    }
+    /* the elements are read from a copy, a damaged one cannot run over */
+    mh = MemAlloc((dword) size + 0x10000L, HF_SWAPABLE,
+		  HAF_ZERO_INIT | HAF_LOCK);
+    if (mh == 0) {
+	return FALSE;
+    }
+    buf = (byte *) MemDeref(mh);
+    memcpy(buf, p, size);
+    gs = GrLoadGStringPtr(buf);
+    for (;;) {
+	word	elSize;
+	byte	op = GrGetGStringElement(0, gs, 0, NULL, &elSize);
+
+	pos = (word) (pos + elSize);
+	if (op == GSE_INVALID_V || op > GSE_LAST_OPCODE_V) {
+	    break;
+	}
+	if (op == GR_END_GSTRING) {
+	    ok = (pos == size);
+	    break;
+	}
+	GrSetGStringPos(gs, GSSPT_SKIP_1, 0);
+	if (pos >= size) {
+	    break;
+	}
+    }
+    if (ok) {
+	CheckForGStringOptrs(pf, gs);
+	ok = (pf->PF_mnemonic == 0);
+    }
+    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    MemFree(mh);
+    return ok;
+}
+
+/*
+ * CheckIfMoniker: is the chunk a moniker with a text or a graphics
+ * string?  Returns the ChunkType in *type, sets the mnemonic of the
+ * frame.  A list of monikers is not a moniker (FALSE, CT_MONIKER_LIST).
+ */
+Boolean CheckIfMoniker(ParseFrame *pf, const byte *p, byte *type)
+{
+    word    savedSize = pf->PF_size, args;
+    Boolean ok = FALSE;
+    byte    mn, c;
+
+    *type = CT_NOT_EDITABLE;
+    if (pf->PF_size <= MONIKER_SIZE + 1) {
+	goto done;
+    }
+    if (p[VM_TYPE_OFFSET] & VMT_MONIKER_LIST_BIT) {
+	*type = CT_MONIKER_LIST;
+	goto done;
+    }
+    if (p[VM_TYPE_OFFSET] & VMT_GSTRING_BIT) {
+	if (Get16(p + VM_WIDTH_OFFSET) > 640 ||
+	    Get16(p + VM_DATA_OFFSET) > 0x800) {
+	    goto done;
+	}
+	pf->PF_size -= MONIKER_GSTRING_OFFSET;
+	if (!CheckIfGString(pf, p + MONIKER_GSTRING_OFFSET, pf->PF_size)) {
+	    goto done;
+	}
+	pf->PF_size += MONIKER_GSTRING_OFFSET;
+	if (CheckIfText(pf, p, &args) || args != 0) {
+	    goto done;
+	}
+	*type = CT_GSTRING;
+	ok = TRUE;
+	goto done;
+    }
+    /* a text moniker */
+    mn = p[VM_DATA_OFFSET];
+    pf->PF_size -= MONIKER_TEXT_OFFSET;
+    if (mn == VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+	pf->PF_size--;
+    }
+    if (!CheckIfText(pf, p + MONIKER_TEXT_OFFSET, &args)) {
+	goto done;
+    }
+    if (p[VM_TYPE_OFFSET] & VMT_GS_ASPECT_RATIO_BITS) {
+	goto done;
+    }
+    pf->PF_mnemonic = mn;
+    c = 0;
+    if (mn != VMO_NO_MNEMONIC && mn != VMO_CANCEL) {
+	word at;
+
+	if (mn == VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+	    at = pf->PF_size;
+	} else {
+	    at = mn;
+	    if (at >= pf->PF_size) {
+		goto done;
+	    }
+	}
+	c = p[MONIKER_TEXT_OFFSET + at];
+    }
+    pf->PF_mnemonicChar = c;
+    *type = CT_TEXT;
+    ok = TRUE;
+done:
+    pf->PF_size = savedSize;
+    if (!ok && *type != CT_MONIKER_LIST) {
+	*type = CT_NOT_EDITABLE;
+    }
+    return ok;
+}
+
+/* the chunk of the frame; NULL if it is not a chunk of the block */
+byte *ParseChunkData(ParseFrame *pf, word chunk, word *size)
+{
+    LMemBlockHeader *h = (LMemBlockHeader *) pf->PF_base;
+    word handle = (word) (chunk + SHELL_LMEM_DOS16_DELTA), off;
+
+    if (chunk == 0 || (handle & 1) || handle < h->LMBH_offset ||
+	handle >= h->LMBH_offset + 2 * h->LMBH_nHandles) {
+	return NULL;
+    }
+    off = *(word *) (pf->PF_base + handle);
+    if (off == 0 || off == 0xffff) {
+	return NULL;
+    }
+    *size = (word) (*(word *) (pf->PF_base + off - 2) - 2);
+    return pf->PF_base + off;
+}
+
+/*
+ * StoreMoniker: the chunk may be a text or a graphics string moniker,
+ * put it into an item.  TRUE if it was stored.
+ */
+Boolean StoreMoniker(ParseFrame *pf)
+{
+    word		  size;
+    const byte		 *p = ParseChunkData(pf, pf->PF_chunk, &size);
+    byte		  type;
+    DBItem		  item;
+    ResourceArrayElement *e;
+
+    if (p == NULL || !CheckIfMoniker(pf, p, &type)) {
+	return FALSE;
+    }
+    if (!(type & (CT_TEXT | CT_GSTRING))) {
+	return FALSE;
+    }
+    item = PutDataInItem(pf, p, pf->PF_size);
+    e = ParseElement(pf);
+    e->RAE_data.RAD_origItem = item;
+    e->RAE_data.RAD_mnemonicType = pf->PF_mnemonic;
+    e->RAE_data.RAD_mnemonicChar = pf->PF_mnemonicChar;
+    e->RAE_data.RAD_chunkType |= type | CT_MONIKER;
+    return TRUE;
+}
+
+/*
+ * CheckIfBitmap: could the chunk hold a bitmap of its size?
+ */
+static word DocumentCalcLineSize(byte type, word width)
+{
+    byte  format = type & BMT_FORMAT_BITS;
+    word  bytes = (word) ((width + 7) >> 3), line;
+
+    if (format <= BMF_MONO_V) {
+	line = bytes;
+    } else if (format == BMF_8BIT_V) {
+	line = width;
+    } else if (format < BMF_8BIT_V) {
+	line = (word) ((width + 1) >> 1);
+    } else if (format == BMF_24BIT_V) {
+	line = (word) (3 * width);
+    } else {
+	line = (word) (4 * bytes);
+    }
+    if (type & BMT_MASK_BIT) {
+	line = (word) (line + bytes);
+    }
+    return line;
+}
+
+/* the bytes of the compacted scan lines of `total' uncompacted bytes;
+ * 0 if they do not end at the end of the data */
+static word DocumentCalcPackbitsBytes(const byte *p, const byte *end,
+				      word total)
+{
+    word bytes = 0;
+
+    while (total != 0) {
+	byte c;
+	word count;
+
+	if (p >= end) {
+	    return 0;
+	}
+	c = *p++;
+	bytes++;
+	if (c & 0x80) {
+	    count = (word) (257 - c);
+	    bytes++;
+	    p++;
+	} else {
+	    count = (word) c + 1;
+	    bytes = (word) (bytes + count);
+	    p += count;
+	}
+	if (count > total) {
+	    return 0;
+	}
+	total = (word) (total - count);
+    }
+    return bytes;
+}
+
+static Boolean CalculateBitmapChunkSize(const byte *p, word dataSize,
+					const byte *data, const byte *end)
+{
+    byte  type = p[B_TYPE_OFFSET];
+    word  width = Get16(p + B_WIDTH_OFFSET), height = Get16(p + B_HEIGHT_OFFSET);
+    word  line = DocumentCalcLineSize(type, width);
+    dword total;
+
+    if (line == 0 || line > 0x8000) {
+	return FALSE;
+    }
+    total = (dword) line * height;
+    if (p[B_COMPACT_OFFSET] == 0) {
+	return total < 0x10000L && (word) total == dataSize;
+    }
+    if (height == 0) {
+	return FALSE;
+    }
+    {
+	word packed = DocumentCalcPackbitsBytes(data, end, (word) total);
+
+	return packed != 0 && packed == dataSize;
+    }
+}
+
+static Boolean CheckIfBitmap(ParseFrame *pf, const byte *p)
+{
+    word	  rest = pf->PF_size;
+    byte	  type;
+    word	  width, height;
+    const byte	 *data;
+
+    if (rest <= BITMAP_SIZE) {
+	return FALSE;
+    }
+    type = p[B_TYPE_OFFSET];
+    if (type & BMT_COMPLEX_BIT) {
+	word dataOff;
+
+	if (rest <= CBITMAP_SIZE ||
+	    Get16(p + CB_XRES_OFFSET) != Get16(p + CB_YRES_OFFSET)) {
+	    return FALSE;
+	}
+	dataOff = Get16(p + CB_DATA_OFFSET);
+	if (dataOff >= rest) {
+	    return FALSE;
+	}
+	if (Get16(p + CB_PALETTE_OFFSET) == 0 && dataOff != CBITMAP_SIZE) {
+	    return FALSE;
+	}
+	rest = (word) (rest - dataOff);
+	data = p + dataOff;
+    } else {
+	rest = (word) (rest - BITMAP_SIZE);
+	data = p + BITMAP_SIZE;
+    }
+    if ((type & BMT_FORMAT_BITS) > BMF_LAST_V || p[B_COMPACT_OFFSET] > 1) {
+	return FALSE;
+    }
+    width = Get16(p + B_WIDTH_OFFSET);
+    height = Get16(p + B_HEIGHT_OFFSET);
+    if (width > MAX_BITMAP_WIDTH || height > MAX_BITMAP_HEIGHT) {
+	return FALSE;
+    }
+    return CalculateBitmapChunkSize(p, rest, data, p + pf->PF_size);
+}
+
+/* StoreBitmap: a bitmap chunk goes into an item.  TRUE if stored. */
+Boolean StoreBitmap(ParseFrame *pf)
+{
+    word	  size;
+    const byte	 *p = ParseChunkData(pf, pf->PF_chunk, &size);
+    DBItem	  item;
+    ResourceArrayElement *e;
+
+    if (p == NULL || !CheckIfBitmap(pf, p)) {
+	return FALSE;
+    }
+    item = PutDataInItem(pf, p, pf->PF_size);
+    e = ParseElement(pf);
+    e->RAE_data.RAD_origItem = item;
+    e->RAE_data.RAD_chunkType |= CT_BITMAP;
+    pf->PF_number++;
+    return TRUE;
+}
+
+/* StoreGString: a graphics string chunk into an item; `check' to test
+ * it first.  TRUE if stored. */
+Boolean StoreGString(ParseFrame *pf, Boolean check)
+{
+    word	  size;
+    const byte	 *p = ParseChunkData(pf, pf->PF_chunk, &size);
+    DBItem	  item;
+    ResourceArrayElement *e;
+
+    if (p == NULL || (check && !CheckIfGString(pf, p, pf->PF_size))) {
+	return FALSE;
+    }
+    item = PutDataInItem(pf, p, pf->PF_size);
+    e = ParseElement(pf);
+    e->RAE_data.RAD_origItem = item;
+    e->RAE_data.RAD_chunkType |= CT_GSTRING;
+    pf->PF_number++;
+    pf->PF_mnemonic = 0;
+    return TRUE;
+}
+
+/* StoreText: a text chunk into an item; `check' to test it first.
+ * TRUE if stored. */
+Boolean StoreText(ParseFrame *pf, Boolean check)
+{
+    word	  size, args = 0;
+    const byte	 *p = ParseChunkData(pf, pf->PF_chunk, &size);
+    DBItem	  item;
+    ResourceArrayElement *e;
+
+    if (p == NULL || (check && !CheckIfText(pf, p, &args))) {
+	return FALSE;
+    }
+    item = PutStringInItem(pf, p, args);
+    e = ParseElement(pf);
+    e->RAE_data.RAD_origItem = item;
+    e->RAE_data.RAD_chunkType |= CT_TEXT;
+    e->RAE_data.RAD_stringArgs = args;
+    pf->PF_number++;
+    return TRUE;
+}

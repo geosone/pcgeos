@@ -1,0 +1,632 @@
+/***********************************************************************
+ * documentResource.goc -- ResEdit (Document/documentResource.asm) in C:
+ * the parse of the resources of the geode.  The elements of the
+ * ResourceArrays are marked with what the chunks hold (see
+ * documentParse.goc), in three passes: the objects first (their
+ * monikers, texts and shortcuts), then the chunks nothing is known
+ * about, then the chunks that are not editable are deleted.
+ * Port32/ABI.md 13et.
+ *
+ * The chunks are the DOS16 data of the geode: the offsets of the
+ * 16-bit structures (the class pointer of an object, GenInstance,
+ * VisMonikerListEntry, the headers of the GCN lists) are named below.
+ * A chunk is named by the handle it has in the file (RAD_handle); the
+ * block of the port has the handles SHELL_LMEM_DOS16_DELTA higher.
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+
+/* an object: MB_class (4 bytes), then Gen_offset */
+#define OBJ_GEN_OFFSET_OFFSET	4
+/* GenInstance: GI_link 4, GI_comp 4, GI_visMoniker, GI_kbdAccelerator ... */
+#define GI_VISMONIKER_OFFSET	8
+#define GI_KBDACCELERATOR_OFFSET 10
+#define GENINSTANCE_SIZE	14
+/* GTXI_text follows GenInstance, VTI_text follows VisInstance (17) */
+#define GTXI_TEXT_OFFSET	GENINSTANCE_SIZE
+#define VTI_TEXT_OFFSET		17
+
+/* ChunkArrayHeader */
+#define CAH_COUNT		0
+#define CAH_ELEMENT_SIZE	2
+#define CAH_OFFSET		6
+#define CAH_SIZE		8
+/* the GCN lists: GCNListOfListsElement 6, GCNListHeader 14, GCNListElement 4 */
+#define GCNLOLE_SIZE		6
+#define GCNLOLE_LIST_OFFSET	4
+#define GCNLH_SIZE		14
+#define GCNLE_SIZE		4
+/* VisMoniker: VM_type byte */
+#define VMT_MONIKER_LIST_BIT	0x80
+#define VMT_GSTRING_BIT		0x40
+/* VisMonikerListEntry: VMLE_type word, VMLE_moniker optr */
+#define VMLE_SIZE		6
+#define VMLE_MONIKER_OFFSET	2
+
+#define Get16(p)	(*(const word *) (p))
+
+typedef struct {
+    ParseFrame	pf;
+    TranslationFileFrame *tff;
+} ResEditParse;
+
+static ResourceArrayElement *DerefParseElement(ParseFrame *pf)
+{
+    word size;
+
+    return (ResourceArrayElement *)
+	ChunkArrayElementToPtr(pf->PF_resArray, pf->PF_element, &size);
+}
+
+/* SetChunkType: set the flags of the element whose chunk is `chunk' */
+typedef struct {
+    word chunk;
+    word check;
+    byte type;
+} SetChunkTypeData;
+
+static Boolean SetChunkTypeCallback(void *element, void *enumData)
+{
+    ResourceArrayElement *e = (ResourceArrayElement *) element;
+    SetChunkTypeData *d = (SetChunkTypeData *) enumData;
+
+    if (e->RAE_data.RAD_handle != d->chunk) {
+	return FALSE;
+    }
+    if (!d->check) {
+	e->RAE_data.RAD_chunkType |= d->type;
+    }
+    return TRUE;
+}
+
+/* TRUE if the chunk is not in the array */
+static Boolean SetChunkType(ParseFrame *pf, word chunk, word check, byte type)
+{
+    SetChunkTypeData d;
+
+    d.chunk = chunk;
+    d.check = check;
+    d.type = type;
+    return !ChunkArrayEnum(pf->PF_resArray, &d, SetChunkTypeCallback);
+}
+
+/* GetOptrResourceNumber: the resource of an unrelocated optr; TRUE if
+ * it cannot be told */
+static Boolean GetOptrResourceNumber(ParseFrame *pf, word rid, word *resource)
+{
+    word source = rid & 0xf000;
+
+    if (source == 0) {
+	*resource = rid & 0x0fff;
+	return FALSE;
+    }
+    if (source & (ORS_CURRENT_BLOCK << RID_SOURCE_OFFSET)) {
+	*resource = pf->PF_resource;
+	return FALSE;
+    }
+    if (!(source & (ORS_OWNING_GEODE << RID_SOURCE_OFFSET))) {
+	return TRUE;
+    }
+    *resource = rid & 0x0fff;
+    return FALSE;
+}
+
+/*
+ * SetOptrType: an editable chunk, an unrelocated optr names it: find its
+ * resource and chunk, set its flags (check = 1: only see that it
+ * exists).  TRUE if it fails.
+ */
+Boolean SetOptrType(ParseFrame *pf, word rid, word chunk, word check,
+		    byte type)
+{
+    word    resource;
+    optr    map, array, saved;
+    void   *pMap, *pArray;
+    TransMapHeader *tmh;
+    ResourceMapElement *rme;
+    word    index, group, item;
+    Boolean fail;
+
+    if (GetOptrResourceNumber(pf, rid, &resource)) {
+	return TRUE;
+    }
+    if (resource == pf->PF_resource) {
+	return SetChunkType(pf, chunk, check, type);
+    }
+    pMap = DBLockGetRefUngrouped(pf->PF_transFile, DBGetMap(pf->PF_transFile),
+				 &map);
+    tmh = (TransMapHeader *) LMemDeref(map);
+    if (resource >= tmh->TMH_totalResources) {
+	DBUnlock(pMap);
+	return TRUE;
+    }
+    rme = FindResourceNumber(map, resource, &index);
+    if (rme == NULL) {
+	DBUnlock(pMap);
+	return TRUE;
+    }
+    group = rme->RME_data.RMD_group;
+    item = rme->RME_data.RMD_item;
+    DBUnlock(pMap);
+    pArray = DBLockGetRef(pf->PF_transFile, group, item, &array);
+    saved = pf->PF_resArray;
+    pf->PF_resArray = array;
+    fail = SetChunkType(pf, chunk, check, type);
+    pf->PF_resArray = saved;
+    DBUnlock(pArray);
+    return fail;
+}
+
+/* the chunk handle `chunk' of the file is in the block: its address */
+static byte *Chunk(ParseFrame *pf, word chunk, word *size)
+{
+    return ParseChunkData(pf, chunk, size);
+}
+
+/* the handles of the file the table of the block has */
+static word FirstFileHandle(ParseFrame *pf)
+{
+    return (word) (((LMemBlockHeader *) pf->PF_base)->LMBH_offset -
+		   SHELL_LMEM_DOS16_DELTA);
+}
+
+static word HandleCount(ParseFrame *pf)
+{
+    return ((LMemBlockHeader *) pf->PF_base)->LMBH_nHandles;
+}
+
+/*
+ * MarkGCNList: does the chunk hold a GCNList?  Its items are looked up
+ * (and its own chunk marked as not editable).  TRUE if it is one.
+ */
+static Boolean MarkGCNList(ParseFrame *pf, word listChunk, word check)
+{
+    word	size, i, count;
+    const byte *p = Chunk(pf, listChunk, &size);
+
+    if (p == NULL || size < GCNLH_SIZE ||
+	Get16(p + CAH_ELEMENT_SIZE) != GCNLE_SIZE ||
+	Get16(p + CAH_OFFSET) != GCNLH_SIZE) {
+	return FALSE;
+    }
+    count = Get16(p + CAH_COUNT);
+    if ((word) ((count & 0xff) * GCNLE_SIZE + GCNLH_SIZE) != size) {
+	return FALSE;
+    }
+    for (i = 0; i < count; i++) {
+	const byte *e = p + GCNLH_SIZE + i * GCNLE_SIZE;
+
+	if (SetOptrType(pf, Get16(e + 2), Get16(e), check, 0)) {
+	    return FALSE;
+	}
+    }
+    return !SetChunkType(pf, listChunk, check, CT_NOT_EDITABLE);
+}
+
+/*
+ * MarkGCNListOfLists: does the chunk hold a list of GCN lists?  The
+ * result is FALSE (the carry of the asm: set) if it is not.
+ */
+static Boolean MarkGCNListOfLists(ParseFrame *pf, word check)
+{
+    word	size, i, count, first, last;
+    const byte *p = Chunk(pf, pf->PF_chunk, &size);
+
+    if (p == NULL || size < CAH_SIZE ||
+	Get16(p + CAH_ELEMENT_SIZE) != GCNLOLE_SIZE ||
+	Get16(p + CAH_OFFSET) != CAH_SIZE) {
+	return FALSE;
+    }
+    count = Get16(p + CAH_COUNT);
+    if ((word) ((count & 0xff) * GCNLOLE_SIZE + CAH_SIZE) != size) {
+	return FALSE;
+    }
+    first = FirstFileHandle(pf);
+    last = (word) (first + 2 * HandleCount(pf));
+    for (i = 0; i < count; i++) {
+	word list = Get16(p + CAH_SIZE + i * GCNLOLE_SIZE + GCNLOLE_LIST_OFFSET);
+
+	if ((list & 1) || list < first || list >= last ||
+	    !MarkGCNList(pf, list, check)) {
+	    return FALSE;
+	}
+    }
+    SetChunkType(pf, pf->PF_chunk, check, CT_NOT_EDITABLE);
+    return TRUE;
+}
+
+/*
+ * MarkMonikerList: does the chunk hold a list of monikers?  Its
+ * monikers are marked.  TRUE if it is one.
+ */
+static Boolean MarkMonikerList(ParseFrame *pf, word chunk, word check)
+{
+    word	size, i, count;
+    const byte *p;
+
+    if (chunk == 0 || (p = Chunk(pf, chunk, &size)) == NULL) {
+	return FALSE;
+    }
+    if ((size % VMLE_SIZE) != 0 || size == 0) {
+	return FALSE;
+    }
+    count = size / VMLE_SIZE;
+    for (i = 0; i < count; i++) {
+	const byte *e = p + i * VMLE_SIZE;
+	byte type;
+
+	if (!(e[0] & VMT_MONIKER_LIST_BIT)) {
+	    return FALSE;
+	}
+	type = (e[0] & VMT_GSTRING_BIT) ? CT_GSTRING : CT_TEXT;
+	if (SetOptrType(pf, Get16(e + VMLE_MONIKER_OFFSET + 2),
+			Get16(e + VMLE_MONIKER_OFFSET), check,
+			(byte) (type | CT_MONIKER))) {
+	    return FALSE;
+	}
+    }
+    return TRUE;
+}
+
+/*
+ * MarkOptrLists: could the chunk be a list of optrs (a tool list)?
+ * TRUE if it is.
+ */
+static Boolean MarkOptrLists(ParseFrame *pf)
+{
+    word	size, i, count;
+    const byte *p = Chunk(pf, pf->PF_chunk, &size);
+
+    if (p == NULL || (size % 4) != 0 || size == 0) {
+	return FALSE;
+    }
+    count = size / 4;
+    for (i = 0; i < count; i++) {
+	if (SetOptrType(pf, Get16(p + 4 * i + 2), Get16(p + 4 * i), 1, 0)) {
+	    return FALSE;
+	}
+    }
+    return TRUE;
+}
+
+/*
+ * MarkMonikers: the object has a moniker in the chunk pf->PF_chunk:
+ * mark it (a list: its monikers).  FALSE if it holds unexpected data.
+ */
+static Boolean MarkMonikers(ParseFrame *pf)
+{
+    word	size;
+    const byte *p;
+    byte	type;
+
+    if (pf->PF_chunk == 0) {
+	return TRUE;
+    }
+    p = Chunk(pf, pf->PF_chunk, &size);
+    if (p == NULL) {
+	return TRUE;
+    }
+    if (p[0] & VMT_MONIKER_LIST_BIT) {
+	if (MarkMonikerList(pf, pf->PF_chunk, 1)) {
+	    MarkMonikerList(pf, pf->PF_chunk, 0);
+	    SetChunkType(pf, pf->PF_chunk, 0, CT_NOT_EDITABLE);
+	    return TRUE;
+	}
+	return FALSE;
+    }
+    type = (p[0] & VMT_GSTRING_BIT) ? CT_GSTRING : CT_TEXT;
+    SetChunkType(pf, pf->PF_chunk, 0, (byte) (type | CT_MONIKER));
+    return TRUE;
+}
+
+/* the instance data of the Gen part of the object */
+static const byte *GenPart(ParseFrame *pf, word *size)
+{
+    const byte *obj = Chunk(pf, pf->PF_chunk, size);
+
+    if (obj == NULL || *size < OBJ_GEN_OFFSET_OFFSET + 2) {
+	return NULL;
+    }
+    return obj + Get16(obj + OBJ_GEN_OFFSET_OFFSET);
+}
+
+/*
+ * MarkText: the object is a GenText or a VisText: mark the chunk of its
+ * text.
+ */
+static void MarkText(ParseFrame *pf)
+{
+    word	size;
+    const byte *part;
+    word	offset;
+
+    if (CheckIfUIObject(pf, (ClassStruct *) &GenTextClass)) {
+	offset = GTXI_TEXT_OFFSET;
+    } else if (CheckIfUIObject(pf, (ClassStruct *) &VisTextClass)) {
+	offset = VTI_TEXT_OFFSET;
+    } else {
+	return;
+    }
+    part = GenPart(pf, &size);
+    if (part == NULL) {
+	return;
+    }
+    SetChunkType(pf, Get16(part + offset), 0, CT_TEXT);
+}
+
+/*
+ * MarkGenClassStuff: an object of GenClass: its text, the shortcut and
+ * the moniker(s).
+ */
+static void MarkGenClassStuff(ParseFrame *pf)
+{
+    word	size, saved = pf->PF_chunk, kbd, moniker;
+    const byte *part;
+
+    MarkText(pf);
+    part = GenPart(pf, &size);
+    if (part == NULL) {
+	return;
+    }
+    kbd = Get16(part + GI_KBDACCELERATOR_OFFSET);
+    moniker = Get16(part + GI_VISMONIKER_OFFSET);
+    DerefParseElement(pf)->RAE_data.RAD_kbdShortcut = kbd;
+    pf->PF_chunk = moniker;
+    MarkMonikers(pf);
+    pf->PF_chunk = saved;
+}
+
+/* ParseObjectChunks: the first pass over an element */
+static Boolean ParseObjectChunks(void *element, void *enumData)
+{
+    ResourceArrayElement *e = (ResourceArrayElement *) element;
+    ParseFrame *pf = (ParseFrame *) enumData;
+    LMemBlockHeader *h = (LMemBlockHeader *) pf->PF_base;
+    word	number, size;
+    const byte *flags;
+
+    if (e->RAE_data.RAD_chunkType != 0) {
+	return FALSE;
+    }
+    pf->PF_chunk = e->RAE_data.RAD_handle;
+    pf->PF_element = ChunkArrayPtrToElement(pf->PF_resArray, element);
+    number = e->RAE_data.RAD_number;
+    if (h->LMBH_lmemType != LMEM_TYPE_OBJ_BLOCK) {
+	return FALSE;
+    }
+    if (number == 0 || number >= h->LMBH_nHandles) {
+	e->RAE_data.RAD_chunkType = CT_NOT_EDITABLE;
+	return FALSE;
+    }
+    /* chunk 0 of an object block holds the flags of the chunks */
+    flags = Chunk(pf, FirstFileHandle(pf), &size);
+    if (flags == NULL || number >= size || !(flags[number] & OCF_IS_OBJECT)) {
+	return FALSE;
+    }
+    if (!CheckIfUIObject(pf, (ClassStruct *) &GenClass)) {
+	DerefParseElement(pf)->RAE_data.RAD_chunkType = CT_NOT_EDITABLE;
+	return FALSE;
+    }
+    DerefParseElement(pf)->RAE_data.RAD_chunkType |= CT_OBJECT;
+    MarkGenClassStuff(pf);
+    return FALSE;
+}
+
+/* StoreObject: has the object an editable shortcut?  Then it is kept */
+static Boolean StoreObject(ParseFrame *pf)
+{
+    word	 shortcut = DerefParseElement(pf)->RAE_data.RAD_kbdShortcut;
+    byte	 buffer[SHORTCUT_BUFFER_SIZE];
+    word	 length;
+    DBItem	 item;
+
+    if (shortcut == 0 || CheckIfEditableShortcut(shortcut)) {
+	return FALSE;
+    }
+    length = ShortcutToAscii((char *) buffer, shortcut);
+    memcpy(buffer + length, &shortcut, 2);
+    pf->PF_size = (word) (length + 2);
+    item = PutDataInItem(pf, buffer, pf->PF_size);
+    DerefParseElement(pf)->RAE_data.RAD_origItem = item;
+    return TRUE;
+}
+
+/*
+ * ParseChunk: try to parse a chunk nothing is known about.  TRUE if it
+ * was an editable chunk.
+ */
+static Boolean ParseChunk(ParseFrame *pf)
+{
+    word size;
+    const byte *p = Chunk(pf, pf->PF_chunk, &size);
+
+    if (MarkMonikerList(pf, pf->PF_chunk, 1)) {
+	MarkMonikerList(pf, pf->PF_chunk, 0);
+	return FALSE;
+    }
+    if (MarkGCNListOfLists(pf, 1)) {
+	MarkGCNListOfLists(pf, 0);
+	return FALSE;
+    }
+    if (MarkOptrLists(pf)) {
+	return FALSE;
+    }
+    (void) p;
+    if (StoreMoniker(pf)) {
+	return TRUE;
+    }
+    if (StoreText(pf, TRUE)) {
+	return TRUE;
+    }
+    return StoreBitmap(pf);
+}
+
+/* ParseUnknownChunks: the second pass over an element */
+static Boolean ParseUnknownChunks(void *element, void *enumData)
+{
+    ResourceArrayElement *e = (ResourceArrayElement *) element;
+    ParseFrame *pf = (ParseFrame *) enumData;
+    word	size, number, handle;
+    byte	type;
+    Boolean	stored = FALSE;
+    const byte *p;
+
+    if (e->RAE_data.RAD_chunkType & CT_NOT_EDITABLE) {
+	return FALSE;
+    }
+    pf->PF_element = ChunkArrayPtrToElement(pf->PF_resArray, element);
+    number = e->RAE_data.RAD_number;
+    handle = e->RAE_data.RAD_handle;
+    if (handle == 0) {
+	handle = (word) (FirstFileHandle(pf) + 2 * number);
+	e->RAE_data.RAD_handle = handle;
+    }
+    pf->PF_chunk = handle;
+    p = Chunk(pf, handle, &size);
+    if (p == NULL) {
+	DerefParseElement(pf)->RAE_data.RAD_chunkType |= CT_NOT_EDITABLE;
+	return FALSE;
+    }
+    pf->PF_size = size;
+    type = e->RAE_data.RAD_chunkType;
+    if (type == 0) {
+	stored = ParseChunk(pf);
+    } else if (type & CT_OBJECT) {
+	stored = StoreObject(pf);
+    } else if (type & CT_MONIKER) {
+	stored = StoreMoniker(pf);
+    } else if (type & CT_TEXT) {
+	stored = StoreText(pf, TRUE);
+    } else if (type & CT_GSTRING) {
+	stored = StoreGString(pf, TRUE);
+    } else if (type & CT_BITMAP) {
+	stored = StoreBitmap(pf);
+    }
+    if (!stored) {
+	DerefParseElement(pf)->RAE_data.RAD_chunkType |= CT_NOT_EDITABLE;
+    }
+    return FALSE;
+}
+
+/* ParseResourcesCallback: one pass over the chunks of a resource */
+static Boolean ParseResourcesCallback(void *element, void *enumData)
+{
+    ResourceMapElement *rme = (ResourceMapElement *) element;
+    ParseFrame *pf = (ParseFrame *) enumData;
+    DocumentHandlesStruct *dhs = pf->PF_tff->TFF_handles;
+    MemHandle	block;
+    word	error, group, item;
+    optr	array;
+    void       *p;
+
+    if (rme->RME_data.RMD_resourceType & RT_NOT_EDITABLE) {
+	return FALSE;
+    }
+    pf->PF_resource = rme->RME_data.RMD_number;
+    group = rme->RME_data.RMD_group;
+    item = rme->RME_data.RMD_item;
+    error = LoadResource(dhs, pf->PF_resource, &block);
+    if (error != LRE_NONE || block == 0) {
+	return TRUE;
+    }
+    pf->PF_block = block;
+    pf->PF_group = group;
+    pf->PF_base = (byte *) MyMemLock(dhs, block);
+    p = DBLockGetRef(pf->PF_transFile, group, item, &array);
+    DBDirty(p);
+    pf->PF_resArray = array;
+    ChunkArrayEnum(array, pf, (pf->PF_flags & PF_FIRST_PASS)
+		   ? ParseObjectChunks : ParseUnknownChunks);
+    MemUnlock(block);
+    MyMemFree(dhs, block);
+    DBUnlock(p);
+    return FALSE;
+}
+
+/* DeleteUnknownChunks: the third pass over an element */
+static Boolean DeleteUnknownChunks(void *element, void *enumData)
+{
+    ResourceArrayElement *e = (ResourceArrayElement *) element;
+    ParseFrame *pf = (ParseFrame *) enumData;
+
+    if (e->RAE_data.RAD_chunkType & CT_NOT_EDITABLE) {
+	ChunkArrayDelete(pf->PF_resArray, element);
+    }
+    return FALSE;
+}
+
+/*
+ * DeleteChunksAndResources: the chunks that are not editable are
+ * deleted from the ResourceArrays, the resources that are not editable
+ * (or that have no chunk left) from the map.
+ */
+static Boolean DeleteChunksAndResources(void *element, void *enumData)
+{
+    ResourceMapElement *rme = (ResourceMapElement *) element;
+    ParseFrame *pf = (ParseFrame *) enumData;
+    optr	map = pf->PF_resArray;	/* the map, see ParseResources */
+
+    if (!(rme->RME_data.RMD_resourceType & RT_NOT_EDITABLE)) {
+	word	count, group = rme->RME_data.RMD_group,
+		item = rme->RME_data.RMD_item, index;
+	optr	array;
+	void   *p;
+
+	index = ChunkArrayPtrToElement(map, element);
+	p = DBLockGetRef(pf->PF_transFile, group, item, &array);
+	pf->PF_resArray = array;
+	ChunkArrayEnum(array, pf, DeleteUnknownChunks);
+	count = ChunkArrayGetCount(array);
+	DBUnlock(p);
+	pf->PF_resArray = map;
+	{
+	    word size;
+
+	    rme = (ResourceMapElement *) ChunkArrayElementToPtr(map, index, &size);
+	}
+	rme->RME_data.RMD_numChunks = count;
+	if (count != 0) {
+	    return FALSE;
+	}
+    }
+    DBGroupFree(pf->PF_transFile, rme->RME_data.RMD_group);
+    ChunkArrayDelete(map, rme);
+    return FALSE;
+}
+
+/*
+ * ParseResources: the resource groups have all been added: go through
+ * them and look for what can be edited.  Returns the number of
+ * resources that have chunks.
+ */
+word ParseResources(optr doc, TranslationFileFrame *tff)
+{
+    ParseFrame pf;
+    optr	map;
+    void       *pMap;
+    word	count;
+    TransMapHeader *tmh;
+
+    memset(&pf, 0, sizeof(pf));
+    pf.PF_signature = PARSE_FRAME_SIG;
+    pf.PF_tff = tff;
+    pf.PF_transFile = tff->TFF_transFile;
+    pf.PF_numResources = tff->TFF_numResources;
+    pMap = DBLockGetRefUngrouped(tff->TFF_transFile,
+				 DBGetMap(tff->TFF_transFile), &map);
+    tmh = (TransMapHeader *) LMemDeref(map);
+    if (tmh->TMH_flags & TMHF_UI_LIBRARY) {
+	pf.PF_flags |= PF_UI_LIBRARY;
+    }
+    pf.PF_flags |= PF_FIRST_PASS;
+    ChunkArrayEnum(map, &pf, ParseResourcesCallback);
+    pf.PF_flags ^= PF_FIRST_PASS | PF_SECOND_PASS;
+    ChunkArrayEnum(map, &pf, ParseResourcesCallback);
+    pf.PF_resArray = map;
+    ChunkArrayEnum(map, &pf, DeleteChunksAndResources);
+    count = ChunkArrayGetCount(map);
+    DBUnlock(pMap);
+    return count;
+}
