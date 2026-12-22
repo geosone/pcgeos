@@ -162,6 +162,15 @@ if(GEOS_HOST STREQUAL "dos32")
   geos_add_test(driver.bsd16 test_bsd16)
   set_tests_properties(driver.bsd16 PROPERTIES
                        ENVIRONMENT "GEOS_AUDIO=null;DOSRUN_SB16=1")
+
+  # the Sound Blaster Pro one (Driver/Sound/BSD8ST), on the DSP 3.02 of a
+  # Pro: its mixer, stereo in the high speed mode
+  geos_test_program(test_bsd8st EMBED sound stream bsd8st dosreal
+    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(driver.bsd8st test_bsd8st)
+  set_tests_properties(driver.bsd8st PROPERTIES
+                       ENVIRONMENT
+                       "GEOS_AUDIO=null;DOSRUN_SB16=1;DOSRUN_SB16_VERSION=0x302")
 endif()
 
 # the C serial driver (Driver/Stream/Serial) with a pseudo terminal of

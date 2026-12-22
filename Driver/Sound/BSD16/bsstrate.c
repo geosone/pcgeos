@@ -14,8 +14,8 @@
  * its address, DR_cx its size, DR_ax its real-mode segment, DR_dx 0.
  *
  * The numbers of the asm's table that are not functions (the table had
- * nothing at their place) return carry set; so does
- * DRE_SOUND_DAC_IS_DAC_EMPTY.
+ * nothing at their place), DRE_SOUND_DAC_IS_DAC_EMPTY among them, do
+ * nothing and tell no error.
  */
 #include "bsd16.h"
 

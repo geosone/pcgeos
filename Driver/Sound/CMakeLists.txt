@@ -68,4 +68,31 @@ if(GEOS_HOST STREQUAL "dos32")
              ${bs16_inst}
              GP BSD16/bsd16_32.gp PROTOCOL 3.0
              INCLUDES ${bs16_dir} ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+
+  # the same for the Sound Blaster Pro (BSD8ST): 8 bits, stereo in the DSP's
+  # high speed mode, the Pro's mixer
+  set(bs8_dir ${CMAKE_CURRENT_SOURCE_DIR}/BSD8ST)
+  set(bs8_inst ${CMAKE_CURRENT_BINARY_DIR}/bsd8stInstruments.c)
+  add_custom_command(OUTPUT ${bs8_inst}
+    COMMAND ${GEOS_SBIGEN} -n bsInstruments -t SBIEnvelope -o ${bs8_inst}
+            ${bs8_dir}/bsvoice.asm
+    DEPENDS ${bs8_dir}/bsvoice.asm ${GEOS_SBIGEN} geos_host_tools
+    COMMENT "sbigen bsd8st"
+    VERBATIM)
+  geos_geode(bsd8st TREE SYSTEM/SOUND
+             ${bs8_dir}/bsstrate.c
+             ${bs8_dir}/bsinit.c
+             ${bs8_dir}/bsregs.c
+             ${bs8_dir}/bsdelay.c
+             ${bs8_dir}/bsint.c
+             ${bs8_dir}/bsvoice.c
+             ${bs8_dir}/bsdac.c
+             ${bs8_dir}/bsstream.c
+             ${bs8_dir}/bswav.c
+             ${bs8_dir}/bsmixer.c
+             ${bs8_dir}/bsrecord.c
+             ${bs8_dir}/bsnwav.c
+             ${bs8_inst}
+             GP BSD8ST/bsd8st_32.gp PROTOCOL 3.0
+             INCLUDES ${bs8_dir} ${PROJECT_SOURCE_DIR}/CInclude/Internal)
 endif()
