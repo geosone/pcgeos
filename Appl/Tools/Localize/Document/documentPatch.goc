@@ -1,0 +1,890 @@
+/***********************************************************************
+ * documentPatch.goc -- ResEdit (Document/documentPatch.asm and the two
+ * messages of Document/documentBuild.asm) in C: the patch file that makes
+ * a translated geode out of the original one (or out of the null geode).
+ *
+ * Both geodes are 16-bit .geo files read as data.  For every resource
+ * (and the core block, resource 0) of the new geode that differs from the
+ * old one a PatchedResourceEntry is written and the list of PatchElements
+ * that turn the old resource, and then its relocation table, into the new
+ * one: a replace, delete, insert or insert-zero of a run of bytes.  The
+ * elements are written from the last (highest position) to the first, so
+ * the kernel (Library/Kernel/Geodes/geodesPatchResource.asm) applies them
+ * without positions shifting under it.
+ *
+ * Where the port differs from the asm, the asm is wrong:
+ *  - the core blocks are compared at the fields of the header up to
+ *    GH_resPosOff and the export tables (the asm compared 40 bytes from
+ *    GH_driverTabOff, with the geode's file handle in them, and
+ *    clobbered DS before using it); the file handle never takes part;
+ *  - resources of the same size are equal only if their relocation tables
+ *    are also the same size (the asm checked the size of the resource
+ *    twice) and the padding between the resource and its relocations is
+ *    not compared;
+ *  - the end of a relocation table is its last byte plus one, not the
+ *    last byte;
+ *  - the common tail of the two byte strings does not reach into the
+ *    common head (the asm's backwards compare ran on over it);
+ *  - an element holds at most 4095 bytes (the size has 12 bits); longer
+ *    runs are several elements.
+ * Port32/ABI.md 13et.
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+#include <stdlib.h>
+
+#define PATCH_GRANULARITY	8
+#define MAX_PATCH_SIZE		4095
+
+#define PT_REPLACE_		0
+#define PT_DELETE_		1
+#define PT_INSERT_		2
+#define PT_INSERT_ZERO_		3
+
+/* the 16-bit GeodeHeader (the part that is in the file) and the other
+ * structures */
+#define GH_ATTR			2
+#define GH_RELEASE		6	/* ReleaseNumber (8), ProtocolNumber (4) */
+#define GH_NAME			20
+#define GH_NAME_SIZE		8
+#define GH_NAME_EXT		28
+#define GH_TOKEN		32
+#define GH_DRIVER_TAB		40
+#define GH_EXPORT_LIB_TAB	48
+#define GH_EXPORT_COUNT		50
+#define GH_LIB_COUNT		52
+#define GH_RES_COUNT		56
+#define GH_RES_HANDLE_OFF	58
+#define GH_RES_POS_OFF		60
+#define GH_END_OF_VARIABLES	64
+#define GEODE_HEADER_SIZE	80	/* size GeodeHeader */
+#define PROCESS_HEADER_SIZE	100	/* size ProcessHeader */
+#define EXEC_HEADER_SIZE	24
+#define IMPORT_ENTRY_SIZE	14
+#define PATCH_FILE_HEADER_SIZE	64
+#define PATCHED_RESOURCE_SIZE	18
+
+typedef struct {
+    word    pos;
+    word    flags;		/* the type in bits 14 and 15, the size */
+    byte   *data;		/* a copy, for replace and insert */
+} PatchEl;
+
+typedef struct {
+    PatchEl *el;
+    word     n, cap;
+} PatchList;
+
+typedef struct {
+    word    id;
+    word    size;		/* of the elements of the resource */
+    dword   pos;
+    word    relocSize;		/* of the elements of the relocations */
+    word    resourceSizeDiff;
+    word    maxResourceSize;
+    word    maxRelocSize;
+    byte    heapFlags, allocFlags;
+    PatchList res, reloc;
+} PatchedResource;
+
+/* what is known of a geode file */
+typedef struct {
+    FileHandle	file;
+    byte	exec[EXEC_HEADER_SIZE];
+    byte	hdr[GH_END_OF_VARIABLES + 2];
+    DocumentHandlesStruct dhs;
+    byte       *core;		/* the image of the core block */
+    word	coreSize;
+    word	resourceCount;
+} GeodeInfo;
+
+typedef struct {
+    PatchedResource *pr;
+    word	     count, cap;
+    PatchedResource *cur;
+    const byte	    *oldBuf, *newBuf;
+    word	     oldAligned;
+    Boolean	     relocPatching;
+    word	     failed;
+} PatchState;
+
+/* free(NULL) is an error of the geode's library */
+static void Free(void *p)
+{
+    if (p != NULL) {
+	free(p);
+    }
+}
+
+/* the array a (n elements of size, room for cap) grown to hold more: the
+ * library's realloc is not relied on */
+static void *Grow(void *a, word n, word newCap, word size)
+{
+    void *g = malloc((dword) newCap * size);
+
+    if (g == NULL) {
+	return NULL;
+    }
+    if (n != 0) {
+	memcpy(g, a, (dword) n * size);
+    }
+    Free(a);
+    return g;
+}
+
+static word Get16(const byte *p)
+{
+    return (word) (p[0] | (p[1] << 8));
+}
+
+static void Put16(byte *p, word v)
+{
+    p[0] = (byte) v;
+    p[1] = (byte) (v >> 8);
+}
+
+/*---------------------------------------------------------------------
+ *			     the patch elements
+ *---------------------------------------------------------------------*/
+
+static PatchedResource *NewPatchedResource(PatchState *ps, word id)
+{
+    PatchedResource *pr;
+
+    if (ps->count == ps->cap) {
+	word cap = ps->cap ? ps->cap * 2 : 16;
+	PatchedResource *n = (PatchedResource *)
+	    Grow(ps->pr, ps->count, cap, sizeof(PatchedResource));
+
+	if (!n) {
+	    ps->failed = TRUE;
+	    return NULL;
+	}
+	ps->pr = n;
+	ps->cap = cap;
+    }
+    pr = &ps->pr[ps->count++];
+    memset(pr, 0, sizeof(*pr));
+    pr->id = id;
+    ps->cur = pr;
+    return pr;
+}
+
+static void AddElement(PatchState *ps, word pos, word type, word size,
+		       const byte *data)
+{
+    PatchList *l = ps->relocPatching ? &ps->cur->reloc : &ps->cur->res;
+    PatchEl *e;
+    word len = (type == PT_DELETE_ || type == PT_INSERT_ZERO_) ? 4 : size + 4;
+
+    if (l->n == l->cap) {
+	word cap = l->cap ? l->cap * 2 : 16;
+	PatchEl *n = (PatchEl *) Grow(l->el, l->n, cap, sizeof(PatchEl));
+
+	if (!n) {
+	    ps->failed = TRUE;
+	    return;
+	}
+	l->el = n;
+	l->cap = cap;
+    }
+    e = &l->el[l->n];
+    e->pos = pos;
+    e->flags = (word) (type << 14) | size;
+    e->data = NULL;
+    if (data != NULL && (type == PT_REPLACE_ || type == PT_INSERT_) &&
+	size != 0) {
+	e->data = (byte *) malloc(size);
+	if (!e->data) {
+	    ps->failed = TRUE;
+	    return;
+	}
+	memcpy(e->data, data, size);
+    }
+    l->n++;
+    if (ps->relocPatching) {
+	ps->cur->relocSize += len;
+    } else {
+	ps->cur->size += len;
+    }
+}
+
+/*
+ * CreatePatchElement: pos is where in the old resource the patch is
+ * applied; for a replace and an insert the data are the bytes
+ * [start, end) of the new resource, for a delete [start, end) are the
+ * bytes of the old one to go.  (The size of a delete and an insert-zero
+ * is kept in the element, but no data are written for them.)
+ */
+static void CreatePatchElement(PatchState *ps, word pos, word type, word start,
+			       word end)
+{
+    word size = end - start, done = 0;
+
+    while (done < size) {
+	word piece = size - done > MAX_PATCH_SIZE ? MAX_PATCH_SIZE : size - done;
+	word at = pos;
+
+	if (type == PT_REPLACE_ || type == PT_DELETE_) {
+	    at = pos + done;
+	}
+	if (ps->relocPatching) {
+	    at -= ps->oldAligned;
+	}
+	AddElement(ps, at, type, piece,
+		   type == PT_DELETE_ || type == PT_INSERT_ZERO_ ? NULL :
+		   ps->newBuf + start + done);
+	done += piece;
+    }
+}
+
+/*---------------------------------------------------------------------
+ *			  the difference of two strings
+ *---------------------------------------------------------------------*/
+
+/* OutOfBytes: one of the strings is used up: the rest of the new one is
+ * inserted (replaced at the start of the resource), the rest of the old
+ * one deleted */
+static void OutOfBytes(PatchState *ps, word os, word oe, word ns, word ne)
+{
+    if (os == oe) {
+	if (ns == ne) {
+	    return;
+	}
+	CreatePatchElement(ps, os, os != 0 ? PT_INSERT_ : PT_REPLACE_, ns, ne);
+    } else if (ns == ne) {
+	CreatePatchElement(ps, os, PT_DELETE_, os, oe);
+    }
+}
+
+/* FindLargestMatchSimple: the longest run of equal bytes of the two
+ * ranges, along every diagonal that starts at the start of one of them.
+ * At least PATCH_GRANULARITY or there is none (returns FALSE). */
+static Boolean FindLargestMatch(const byte *o, word os, word oe,
+				const byte *n, word ns, word ne,
+				word *mo, word *mn)
+{
+    dword best = 0;
+    dword i;
+
+    /* the diagonals that start in the old range, then in the new one */
+    for (i = 0; i < (dword) (oe - os) + (dword) (ne - ns); i++) {
+	dword so, sn, len, k, run;
+
+	if (i < (dword) (oe - os)) {
+	    so = os + i;
+	    sn = ns;
+	} else {
+	    so = os;
+	    sn = ns + (i - (oe - os));
+	}
+	len = (oe - so) < (ne - sn) ? (oe - so) : (ne - sn);
+	if (len <= best) {
+	    continue;
+	}
+	run = 0;
+	for (k = 0; k <= len; k++) {
+	    if (k < len && o[so + k] == n[sn + k]) {
+		run++;
+		continue;
+	    }
+	    if (run > best) {
+		best = run;
+		*mo = (word) (so + k - run);
+		*mn = (word) (sn + k - run);
+	    }
+	    run = 0;
+	}
+    }
+    return best >= PATCH_GRANULARITY;
+}
+
+/*
+ * CompareBytes: the patch elements for the old bytes [os, oe) to become
+ * the new bytes [ns, ne): what is the same at the start and at the end
+ * stays; of what is left the longest run that is the same is kept and the
+ * parts before and after it are done the same way; if there is no such
+ * run the new bytes replace the old ones.
+ */
+static void CompareBytes(PatchState *ps, word os, word oe, word ns, word ne)
+{
+    const byte *o = ps->oldBuf, *n = ps->newBuf;
+    word a, c, tail, mo, mn;
+
+    if (os > oe || ns > ne || ps->failed) {
+	return;
+    }
+    a = os;
+    c = ns;
+    while (a < oe && c < ne && o[a] == n[c]) {
+	a++;
+	c++;
+    }
+    if (a >= oe || c >= ne) {
+	OutOfBytes(ps, a, oe, c, ne);
+	return;
+    }
+    tail = 0;
+    while (tail < oe - a && tail < ne - c &&
+	   o[oe - 1 - tail] == n[ne - 1 - tail]) {
+	tail++;
+    }
+    oe -= tail;
+    ne -= tail;
+    if (FindLargestMatch(o, a, oe, n, c, ne, &mo, &mn)) {
+	CompareBytes(ps, a, mo, c, mn);
+	CompareBytes(ps, mo, oe, mn, ne);
+    } else {
+	word oldLen = oe - a, newLen = ne - c;
+	word replace = oldLen < newLen ? oldLen : newLen;
+
+	CreatePatchElement(ps, a, PT_REPLACE_, c, ne);
+	OutOfBytes(ps, a + replace, oe, c + replace, ne);
+    }
+}
+
+/*---------------------------------------------------------------------
+ *			     reading the geodes
+ *---------------------------------------------------------------------*/
+
+static Boolean ReadAt(FileHandle file, dword pos, byte *buf, dword size)
+{
+    FilePos(file, pos, FILE_POS_START);
+    while (size != 0) {
+	word n = size > 16384 ? 16384 : (word) size;
+
+	if (FileRead(file, buf, n, TRUE) != n) {
+	    return FALSE;
+	}
+	buf += n;
+	size -= n;
+    }
+    return TRUE;
+}
+
+/* PatchGeodeReadHeaders: the ExecutableFileHeader and the GeodeHeader of
+ * the geode, the tables of its resources */
+static Boolean ReadGeode(GeodeInfo *g, FileHandle file)
+{
+    word fileType;
+
+    memset(g, 0, sizeof(*g));
+    g->file = file;
+    if (FileGetHandleExtAttributes(file, FEA_FILE_TYPE, &fileType,
+				   sizeof(fileType))) {
+	return FALSE;
+    }
+    if (!ReadAt(file, 0, g->exec, EXEC_HEADER_SIZE) ||
+	!ReadAt(file, EXEC_HEADER_SIZE, g->hdr, GH_END_OF_VARIABLES)) {
+	return FALSE;
+    }
+    if (Geode16ReadHeader(file, &g->dhs) != EV_NO_ERROR) {
+	return FALSE;
+    }
+    g->resourceCount = Get16(g->hdr + GH_RES_COUNT);
+    if (g->resourceCount != g->dhs.DHS_resourceCount) {
+	return FALSE;
+    }
+    g->dhs.DHS_resourceTable = Geode16ReadResourceTables(file, &g->dhs);
+    return g->dhs.DHS_resourceTable != 0;
+}
+
+static void FreeGeode(GeodeInfo *g)
+{
+    if (g->dhs.DHS_resourceTable) {
+	MemFree(g->dhs.DHS_resourceTable);
+    }
+    Free(g->core);
+}
+
+/*
+ * PatchBuildCoreBlock: an image of the core block of the geode, as the
+ * kernel makes it: the GeodeHeader (or ProcessHeader), the table of the
+ * imported libraries, the exported entry points; the table of the
+ * resource handles follows.
+ */
+static Boolean BuildCoreBlock(GeodeInfo *g)
+{
+    word hs = (Get16(g->hdr + GH_ATTR) & GA_PROCESS) ? PROCESS_HEADER_SIZE :
+	GEODE_HEADER_SIZE;
+    word libCount = Get16(g->hdr + GH_LIB_COUNT);
+    word exports = Get16(g->hdr + GH_EXPORT_COUNT);
+    word tab = hs + libCount * 2;
+    word size = tab + exports * 4;
+
+    g->core = (byte *) calloc(size, 1);
+    if (!g->core) {
+	return FALSE;
+    }
+    memcpy(g->core, g->hdr, GH_END_OF_VARIABLES);
+    Put16(g->core + GH_EXPORT_LIB_TAB, tab);
+    Put16(g->core + GH_RES_HANDLE_OFF, size);
+    g->coreSize = size;
+    return ReadAt(g->file, EXEC_HEADER_SIZE + GH_END_OF_VARIABLES +
+		  (dword) libCount * IMPORT_ENTRY_SIZE, g->core + tab,
+		  (dword) exports * 4);
+}
+
+/* HackExportTables: the export tables hold the numbers of the resources,
+ * which become segments when the geode is loaded; where only the low byte
+ * of such a number differs, the old one gets the other high byte too so
+ * that the patch of the table is a patch of the whole word */
+static void HackExportTables(GeodeInfo *old, const GeodeInfo *new_)
+{
+    word o = Get16(old->core + GH_EXPORT_LIB_TAB);
+    word n = Get16(new_->core + GH_EXPORT_LIB_TAB);
+    word end = Get16(old->core + GH_RES_HANDLE_OFF);
+
+    for (o += 2, n += 2; o + 1 < end && n + 1 < new_->coreSize; o += 4, n += 4) {
+	if (old->core[o] != new_->core[n] &&
+	    old->core[o + 1] == new_->core[n + 1]) {
+	    old->core[o + 1] = (byte) ~new_->core[n + 1];
+	}
+    }
+}
+
+/* PatchCompareCoreBlocks: resource 0 */
+static void CompareCoreBlocks(PatchState *ps, GeodeInfo *old, GeodeInfo *new_,
+			      word *count)
+{
+    word oh = Get16(old->core + GH_RES_HANDLE_OFF);
+    word nh = Get16(new_->core + GH_RES_HANDLE_OFF);
+    word exports = Get16(old->hdr + GH_EXPORT_COUNT);
+    word oe = Get16(old->core + GH_EXPORT_LIB_TAB);
+    word ne = Get16(new_->core + GH_EXPORT_LIB_TAB);
+    word oldCount = old->resourceCount, newCount = new_->resourceCount;
+    PatchedResource *pr;
+
+    if (oh == nh &&
+	memcmp(old->core + GH_DRIVER_TAB, new_->core + GH_DRIVER_TAB,
+	       GH_RES_POS_OFF - GH_DRIVER_TAB) == 0 &&
+	memcmp(old->core + oe, new_->core + ne, exports * 4) == 0) {
+	return;
+    }
+    (*count)++;
+    pr = NewPatchedResource(ps, 0);
+    if (!pr) {
+	return;
+    }
+    pr->resourceSizeDiff = nh - oh;
+    ps->relocPatching = FALSE;
+    ps->oldAligned = 0;
+    ps->oldBuf = old->core;
+    ps->newBuf = new_->core;
+    HackExportTables(old, new_);
+    CompareBytes(ps, GH_DRIVER_TAB, GH_RES_POS_OFF, GH_DRIVER_TAB,
+		 GH_RES_POS_OFF);
+    CompareBytes(ps, oe, oh, ne, nh);
+    if (newCount > oldCount) {
+	CreatePatchElement(ps, oldCount * 2 + oh, PT_INSERT_ZERO_, 0,
+			   (newCount - oldCount) * 2);
+    }
+}
+
+/* the resource and its relocations in one buffer; the sizes */
+typedef struct {
+    byte   *buf;
+    word    size, relocSize, aligned;
+    word    flags;
+} LoadedResource;
+
+static Boolean LoadResourceFromGeode(GeodeInfo *g, word resource,
+				     LoadedResource *r)
+{
+    dword pos, relocPos;
+    word  relocSize;
+
+    memset(r, 0, sizeof(*r));
+    if (!Geode16FindResource(&g->dhs, resource, &pos, &r->size) ||
+	!Geode16FindRelocation(&g->dhs, resource, &relocPos, &relocSize)) {
+	return FALSE;
+    }
+    r->relocSize = relocSize;
+    r->aligned = (r->size + 15) & 0xfff0;
+    if (r->size > 0xfff0) {
+	r->aligned = 0;		/* (a segment of 64K: not a resource that
+				 * the kernel loads) */
+    }
+    r->flags = GetResourceFlags(g->dhs.DHS_resourceTable, resource,
+				g->dhs.DHS_resourceCount);
+    r->buf = (byte *) calloc((dword) r->aligned + relocSize + 1, 1);
+    if (!r->buf) {
+	return FALSE;
+    }
+    return ReadAt(g->file, pos, r->buf, (dword) r->aligned + relocSize);
+}
+
+/* PatchCompareResources */
+static Boolean CompareResources(PatchState *ps, GeodeInfo *old, GeodeInfo *new_,
+				word *resourceCount, word *newResourceCount)
+{
+    word resource;
+    Boolean ok = TRUE;
+
+    for (resource = 1; resource < new_->resourceCount && ok; resource++) {
+	LoadedResource nr, or_;
+	Boolean onlyNew = resource >= old->resourceCount;
+	Boolean same;
+
+	if (!LoadResourceFromGeode(new_, resource, &nr)) {
+	    Free(nr.buf);
+	    return FALSE;
+	}
+	if (onlyNew) {
+	    memset(&or_, 0, sizeof(or_));
+	    or_.buf = (byte *) calloc(1, 1);
+	} else if (!LoadResourceFromGeode(old, resource, &or_)) {
+	    Free(nr.buf);
+	    Free(or_.buf);
+	    return FALSE;
+	}
+	same = !onlyNew && or_.size == nr.size && or_.relocSize == nr.relocSize &&
+	    memcmp(or_.buf, nr.buf, nr.size) == 0 &&
+	    memcmp(or_.buf + or_.aligned, nr.buf + nr.aligned,
+		   nr.relocSize) == 0;
+	if (!same) {
+	    PatchedResource *pr;
+
+	    (*resourceCount)++;
+	    if (onlyNew) {
+		(*newResourceCount)++;
+	    }
+	    pr = NewPatchedResource(ps, resource);
+	    if (!pr) {
+		ok = FALSE;
+	    } else {
+		pr->heapFlags = (byte) nr.flags;
+		pr->allocFlags = (byte) (nr.flags >> 8);
+		pr->maxResourceSize = or_.size;
+		pr->resourceSizeDiff = nr.size - or_.size;
+		pr->maxRelocSize = or_.relocSize > nr.relocSize ?
+		    or_.relocSize : nr.relocSize;
+		ps->oldBuf = or_.buf;
+		ps->newBuf = nr.buf;
+		ps->oldAligned = or_.aligned;
+		ps->relocPatching = FALSE;
+		CompareBytes(ps, 0, or_.size, 0, nr.size);
+		ps->relocPatching = TRUE;
+		CompareBytes(ps, or_.aligned, or_.aligned + or_.relocSize,
+			     nr.aligned, nr.aligned + nr.relocSize);
+		ps->relocPatching = FALSE;
+		if (ps->failed) {
+		    ok = FALSE;
+		}
+	    }
+	}
+	Free(nr.buf);
+	Free(or_.buf);
+    }
+    return ok;
+}
+
+/*---------------------------------------------------------------------
+ *			     writing the patch file
+ *---------------------------------------------------------------------*/
+
+/* PatchCreatePatchFile: <the geode's name>.P<two digits of the release's
+ * change number> in the current directory */
+static FileHandle CreatePatchFile(const GeodeInfo *old)
+{
+    char name[GH_NAME_SIZE + 5];
+    word n = 0, i, change = Get16(old->hdr + GH_RELEASE + 4);
+
+    for (i = 0; i < GH_NAME_SIZE && old->hdr[GH_NAME + i] != ' ' &&
+	 old->hdr[GH_NAME + i] != 0; i++) {
+	name[n++] = (char) old->hdr[GH_NAME + i];
+    }
+    name[n++] = '.';
+    name[n++] = 'P';
+    name[n++] = (char) ('0' + (change / 10) % 10);
+    name[n++] = (char) ('0' + change % 10);
+    name[n] = 0;
+    return FileCreate(name, FCF_NATIVE | FILE_CREATE_TRUNCATE |
+		      FILE_DENY_NONE | FILE_ACCESS_W, 0);
+}
+
+/* ComputeMaxSize: the greatest size a resource (or its relocation table)
+ * of the starting size has while the elements are applied, in the order
+ * of the file (the last created first) */
+static word ComputeMaxSize(const PatchList *l, word start)
+{
+    word cur = start, max = start;
+    int  i;
+
+    for (i = (int) l->n - 1; i >= 0; i--) {
+	word type = l->el[i].flags >> 14, size = l->el[i].flags & 0x0fff;
+
+	if (type == PT_REPLACE_) {
+	    continue;
+	}
+	if (type == PT_DELETE_) {
+	    cur -= size;
+	} else {
+	    cur += size;
+	    if (cur > max) {
+		max = cur;
+	    }
+	}
+    }
+    return max;
+}
+
+static Boolean WriteBytes(FileHandle f, const void *p, word n)
+{
+    return FileWrite(f, p, n, TRUE) == n;
+}
+
+static Boolean WriteElements(FileHandle f, const PatchList *l)
+{
+    int i;
+
+    for (i = (int) l->n - 1; i >= 0; i--) {
+	byte e[4];
+	word type = l->el[i].flags >> 14, size = l->el[i].flags & 0x0fff;
+
+	Put16(e, l->el[i].pos);
+	Put16(e + 2, l->el[i].flags);
+	if (!WriteBytes(f, e, 4)) {
+	    return FALSE;
+	}
+	if ((type == PT_REPLACE_ || type == PT_INSERT_) && size != 0 &&
+	    !WriteBytes(f, l->el[i].data, size)) {
+	    return FALSE;
+	}
+    }
+    return TRUE;
+}
+
+static void FreeState(PatchState *ps)
+{
+    word i, j;
+
+    for (i = 0; i < ps->count; i++) {
+	for (j = 0; j < ps->pr[i].res.n; j++) {
+	    Free(ps->pr[i].res.el[j].data);
+	}
+	for (j = 0; j < ps->pr[i].reloc.n; j++) {
+	    Free(ps->pr[i].reloc.el[j].data);
+	}
+	Free(ps->pr[i].res.el);
+	Free(ps->pr[i].reloc.el);
+    }
+    Free(ps->pr);
+}
+
+/*
+ * GeneratePatchFile: the patch file for the new geode to be made out of
+ * the old one, in the current directory.  Returns FALSE; TRUE if a
+ * geode could not be read or the file not be written.  No file is made if
+ * the geodes are the same.
+ */
+static Boolean GeneratePatchFile(FileHandle oldFile, FileHandle newFile)
+{
+    GeodeInfo	old, new_;
+    PatchState	ps;
+    byte	h[PATCH_FILE_HEADER_SIZE];
+    word	resourceCount = 0, newResourceCount = 0, i;
+    dword	pos;
+    FileHandle	out;
+    Boolean	failed = FALSE;
+
+    memset(&ps, 0, sizeof(ps));
+    memset(&old, 0, sizeof(old));
+    memset(&new_, 0, sizeof(new_));
+    if (!ReadGeode(&new_, newFile) || !ReadGeode(&old, oldFile) ||
+	!BuildCoreBlock(&old) || !BuildCoreBlock(&new_)) {
+	FreeGeode(&old);
+	FreeGeode(&new_);
+	return TRUE;
+    }
+    /* PatchFileCreateHeader */
+    memset(h, 0, sizeof(h));
+    if (memcmp(old.hdr + GH_NAME, new_.hdr + GH_NAME,
+	       GH_NAME_SIZE + 4) == 0) {
+	memcpy(h, "PATC", 4);
+	memcpy(h + 4, old.hdr + GH_NAME, GH_NAME_SIZE + 4 + 6);
+	if (Get16(old.hdr + GH_ATTR) == Get16(new_.hdr + GH_ATTR)) {
+	    memcpy(h + 24, old.hdr + GH_RELEASE, 12);	/* the old release */
+	    memcpy(h + 36, new_.hdr + GH_RELEASE, 12);	/* the new one */
+	    memcpy(h + 54, old.exec + 14, 10);	/* udataSize, class, appObj */
+	}
+    }
+    CompareCoreBlocks(&ps, &old, &new_, &resourceCount);
+    if (!CompareResources(&ps, &old, &new_, &resourceCount,
+			  &newResourceCount)) {
+	failed = TRUE;
+    }
+    if (failed || ps.count == 0) {
+	FreeState(&ps);
+	FreeGeode(&old);
+	FreeGeode(&new_);
+	return failed;
+    }
+    Put16(h + 48, resourceCount);
+    Put16(h + 50, newResourceCount);
+    out = CreatePatchFile(&old);
+    if (out == 0) {
+	FreeState(&ps);
+	FreeGeode(&old);
+	FreeGeode(&new_);
+	return TRUE;
+    }
+    failed = !WriteBytes(out, h, sizeof(h));
+    /* WritePatchResourceList: the entries, with the positions of their
+     * patches in the file */
+    pos = PATCH_FILE_HEADER_SIZE + (dword) ps.count * PATCHED_RESOURCE_SIZE;
+    for (i = 0; i < ps.count && !failed; i++) {
+	PatchedResource *pr = &ps.pr[i];
+	byte e[PATCHED_RESOURCE_SIZE];
+
+	pr->maxResourceSize = ComputeMaxSize(&pr->res, pr->maxResourceSize);
+	pr->maxRelocSize = ComputeMaxSize(&pr->reloc, pr->maxRelocSize);
+	pr->pos = pos;
+	Put16(e, pr->id);
+	Put16(e + 2, pr->size);
+	Put16(e + 4, (word) pos);
+	Put16(e + 6, (word) (pos >> 16));
+	Put16(e + 8, pr->relocSize);
+	Put16(e + 10, pr->resourceSizeDiff);
+	Put16(e + 12, pr->maxResourceSize);
+	Put16(e + 14, pr->maxRelocSize);
+	e[16] = pr->heapFlags;
+	e[17] = pr->allocFlags;
+	failed = !WriteBytes(out, e, sizeof(e));
+	pos += (dword) pr->size + pr->relocSize;
+    }
+    /* WritePatchLists */
+    for (i = 0; i < ps.count && !failed; i++) {
+	failed = !WriteElements(out, &ps.pr[i].res) ||
+	    !WriteElements(out, &ps.pr[i].reloc);
+    }
+    FileClose(out, FALSE);
+    FreeState(&ps);
+    FreeGeode(&old);
+    FreeGeode(&new_);
+    return failed;
+}
+
+/*---------------------------------------------------------------------
+ *			       the messages
+ *---------------------------------------------------------------------*/
+
+static void BatchTempGeode(Boolean error)
+{
+    if (IsBatchMode()) {
+	BatchReportTab();
+	BatchReportOptr(error ? @ResEditBatchTempGeodeError :
+			@ResEditBatchTempGeodeCreated);
+	BatchReportReturn();
+    }
+}
+
+/* the geode that is in the waste basket under the document's DOS name,
+ * opened for reading (0 if it is not there) */
+static FileHandle OpenTempGeode(optr doc)
+{
+    TransMapHeader *tmh = @call doc::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+    FileHandle	    file;
+
+    FileSetStandardPath(SP_WASTE_BASKET);
+    file = FileOpen(tmh->TMH_dosName, FILE_DENY_W | FILE_ACCESS_R);
+    DBUnlock(tmh);
+    return file;
+}
+
+static void DeleteTempGeode(optr doc)
+{
+    TransMapHeader *tmh = @call doc::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+
+    FileSetStandardPath(SP_WASTE_BASKET);
+    FileDelete(tmh->TMH_dosName);
+    DBUnlock(tmh);
+}
+
+/*
+ * The translated geode is made in the waste basket, the patch file that
+ * makes it out of the original geode is made in the destination
+ * directory, the translated geode goes.  Returns TRUE on an error.
+ */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_CREATE_PATCH_FILE
+{
+    TranslationFileFrame tff;
+    FileHandle	orig, trans;
+    Boolean	failed = TRUE;
+    word	result;
+
+    FilePushDir();
+    if (@call oself::MSG_RESEDIT_DOCUMENT_CREATE_EXECUTABLE(
+	    CET_TRANSLATED_GEODE, CEU_UPDATE_IF_NECESSARY,
+	    CEN_ORIGINAL_NAME | (CED_SP_WASTE_BASKET << 8))) {
+	BatchTempGeode(TRUE);
+	FilePopDir();
+	return TRUE;
+    }
+    BatchTempGeode(FALSE);
+    MarkBusyAndHoldUpInput();
+    memset(&tff, 0, sizeof(tff));
+    tff.TFF_signature = TRANSLATION_FILE_FRAME_SIG;
+    tff.TFF_handles = AllocResourceHandleTable(oself);
+    result = @call oself::MSG_RESEDIT_DOCUMENT_OPEN_SOURCE_GEODE(&tff);
+    if (result == 0) {
+	orig = tff.TFF_geodeFile;
+	trans = OpenTempGeode(oself);
+	if (trans != 0) {
+	    if (@call oself::MSG_RESEDIT_DOCUMENT_CHANGE_TO_FULL_DESTINATION_PATH()
+		== 0) {
+		failed = GeneratePatchFile(orig, trans);
+	    }
+	    FileClose(trans, FALSE);
+	    DeleteTempGeode(oself);
+	}
+    }
+    CloseGeodeAndFreeTables(oself, &tff);	/* (and the source geode) */
+    MarkNotBusyAndResumeInput();
+    FilePopDir();
+    return failed;
+}
+
+/*
+ * The null geode is made in the destination directory and the translated
+ * one in the waste basket; the patch file takes the null geode to the
+ * translated one.  Returns TRUE on an error.
+ */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_CREATE_NULL_PATCH_FILE
+{
+    FileHandle	nullGeode, trans;
+    Boolean	failed = TRUE;
+    TransMapHeader *tmh;
+
+    FilePushDir();
+    if (@call oself::MSG_RESEDIT_DOCUMENT_CREATE_EXECUTABLE(
+	    CET_NULL_GEODE, CEU_UPDATE_IF_NECESSARY,
+	    CEN_ORIGINAL_NAME | (CED_DESTINATION_DIR << 8)) ||
+	@call oself::MSG_RESEDIT_DOCUMENT_CREATE_EXECUTABLE(
+	    CET_TRANSLATED_GEODE, CEU_DO_NOT_ATTEMPT_UPDATE,
+	    CEN_ORIGINAL_NAME | (CED_SP_WASTE_BASKET << 8))) {
+	FilePopDir();
+	return TRUE;
+    }
+    MarkBusyAndHoldUpInput();
+    trans = OpenTempGeode(oself);
+    if (trans != 0) {
+	if (@call oself::MSG_RESEDIT_DOCUMENT_CHANGE_TO_FULL_DESTINATION_PATH()
+	    == 0) {
+	    tmh = @call oself::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+	    nullGeode = FileOpen(tmh->TMH_dosName, FILE_DENY_W | FILE_ACCESS_R);
+	    DBUnlock(tmh);
+	    if (nullGeode != 0) {
+		failed = GeneratePatchFile(nullGeode, trans);
+		FileClose(nullGeode, FALSE);
+	    }
+	}
+	FileClose(trans, FALSE);
+	DeleteTempGeode(oself);
+    }
+    MarkNotBusyAndResumeInput();
+    FilePopDir();
+    return failed;
+}

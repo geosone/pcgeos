@@ -217,6 +217,137 @@ static long GetNoCase(const char *rel, unsigned char *buf, size_t size)
 
 static unsigned char built[16384];
 
+/* ---- the patch file: the kernel's way of applying it (Library/Kernel/
+ * Geodes/geodesPatchResource.asm), on the files read back ---- */
+static unsigned W(const unsigned char *p) { return p[0] | (p[1] << 8); }
+
+typedef struct {
+    const unsigned char *f;
+    unsigned n;
+    const unsigned char *data, *reloc;
+    unsigned size, relocSize;
+} GeoRes;
+
+/* (the file starts with the 256 bytes of the GEOS file header) */
+static int GeoResource(const unsigned char *file, unsigned id, GeoRes *r)
+{
+    const unsigned char *f = file + 256;
+    unsigned nres = W(f + 8), nimp = W(f + 10), nexp = W(f + 12);
+    unsigned long base = 88 + nimp * 14 + nexp * 4, pos;
+
+    if (id >= nres)
+	return 0;
+    r->size = W(f + base + 2 * id);
+    pos = W(f + base + 2 * nres + 4 * id) | ((unsigned long) W(f + base + 2 * nres + 4 * id + 2) << 16);
+    r->relocSize = W(f + base + 6 * nres + 2 * id);
+    r->data = f + pos;
+    r->reloc = f + pos + ((r->size + 15) & ~15u);
+    return 1;
+}
+
+/* ApplyElements: elements from p for len bytes to the segment of seg bytes */
+static int ApplyElements(unsigned char *buf, unsigned seg, const unsigned char *p,
+			 unsigned len)
+{
+    const unsigned char *end = p + len;
+
+    while (p < end) {
+	unsigned pos = W(p), flags = W(p + 2), type = flags >> 14, size = flags & 0xfff;
+
+	p += 4;
+	if (type == 1) {			/* delete */
+	    if (pos + size > seg)
+		return 0;
+	    memmove(buf + pos, buf + pos + size, seg - pos - size);
+	} else {
+	    if (type >= 2) {		/* insert */
+		if (pos + size > seg)
+		    return 0;
+		memmove(buf + pos + size, buf + pos, seg - pos - size);
+	    }
+	    if (pos + size > seg)
+		return 0;
+	    if (type == 3)
+		memset(buf + pos, 0, size);
+	    else {
+		memcpy(buf + pos, p, size);
+		p += size;
+	    }
+	}
+    }
+    return p == end;
+}
+
+/* VerifyPatch: the patch file banner.P?? of the destination directory
+ * applied to the resources of the old geode must give those of the new one */
+static void VerifyPatch(const char *what, const unsigned char *oldGeo,
+			unsigned long oldLen, const unsigned char *newGeo,
+			unsigned long newLen)
+{
+    static unsigned char patch[200000];
+    static unsigned char seg[70000];
+    char name[64];
+    long pl = 0;
+    unsigned i, n, ok = 0, differing = 0, id;
+    long ol = (long) oldLen, nl = (long) newLen;
+
+    name[0] = 0;
+    for (i = 0; i < 100 && pl <= 0; i++) {
+	snprintf(name, sizeof(name), "DOCUMENT/DOCUMENT/src/banner.P%02u", i);
+	pl = GetNoCase(name, patch, sizeof(patch));
+    }
+    printf("%s: patch file %s: %ld bytes (old geode %ld, new %ld)\n", what,
+	   name, pl, ol, nl);
+    CHECK(ol > 0 && nl > 0 && pl >= 64 && !memcmp(patch, "PATC", 4));
+    if (ol <= 0 || nl <= 0 || pl < 64)
+	return;
+    n = W(patch + 48);
+    printf("%s: patch: %u resources, %u new\n", what, n, W(patch + 50));
+    for (id = 1; id < W(newGeo + 256 + 8); id++) {
+	GeoRes o, nw;
+
+	if (GeoResource(oldGeo, id, &o) && GeoResource(newGeo, id, &nw) &&
+	    (o.size != nw.size || memcmp(o.data, nw.data, o.size) ||
+	     o.relocSize != nw.relocSize ||
+	     memcmp(o.reloc, nw.reloc, o.relocSize)))
+	    differing++;
+    }
+    printf("%s: differing resources of the files: %u\n", what, differing);
+    CHECK(n == differing && n > 0);
+    for (i = 0; i < n; i++) {
+	const unsigned char *e = patch + 64 + 18 * i;
+	unsigned pid = W(e), size = W(e + 2), relocSize = W(e + 8);
+	unsigned long pos = W(e + 4) | ((unsigned long) W(e + 6) << 16);
+	unsigned maxRes = W(e + 12), maxReloc = W(e + 14);
+	GeoRes o, nw;
+	int good = 0;
+
+	if (pid && GeoResource(oldGeo, pid, &o) && GeoResource(newGeo, pid, &nw) &&
+	    maxRes <= sizeof(seg) && maxReloc <= sizeof(seg) &&
+	    pos + size + relocSize <= (unsigned long) pl) {
+	    memset(seg, 0, sizeof(seg));
+	    memcpy(seg, o.data, o.size);
+	    good = ApplyElements(seg, maxRes ? maxRes : 1, patch + pos, size) &&
+		!memcmp(seg, nw.data, nw.size);
+	    memset(seg, 0, sizeof(seg));
+	    memcpy(seg, o.reloc, o.relocSize);
+	    good = good && ApplyElements(seg, maxReloc ? maxReloc : 1,
+					 patch + pos + size, relocSize) &&
+		!memcmp(seg, nw.reloc, nw.relocSize);
+	}
+	printf("  resource %u: %u bytes of patches, %u of relocation patches, "
+	       "max %u/%u: %s\n", pid, size, relocSize, maxRes, maxReloc,
+	       good ? "makes the new resource" : "WRONG");
+	ok += good;
+    }
+    CHECK(ok == n);
+}
+
+static void __attribute__((constructor)) LineBuffered(void)
+{
+    setvbuf(stdout, NULL, _IOLBF, 0);
+}
+
 int main(int argc, char **argv)
 {
     static const char ini[] =
@@ -276,6 +407,7 @@ int main(int argc, char **argv)
     Put("PRIVDATA", NULL, 0);
     Put("PRIVDATA/SPOOL", NULL, 0);
     Put("PRIVDATA/STATE", NULL, 0);
+    Put("PRIVDATA/WASTE", NULL, 0);
     ClearDir("PRIVDATA/STATE");
     Put("USERDATA", NULL, 0);
     Put("USERDATA/FONT", NULL, 0);
@@ -537,6 +669,36 @@ int main(int argc, char **argv)
     CHECK(V(0) == 1 && V(1) == 0 && V(2) == 0);
     step(24);
     printf("commit: changed+added+deleted %u, state %u\n", V(0), V(1));
+    /* the patch file: the translated geode in the destination directory,
+     * the patch that makes it out of the source geode */
+    step(25);
+    printf("translated geode: %u\n", V(0));
+    CHECK(V(0));
+    step(26);
+    printf("create patch file: %u\n", V(0));
+    CHECK(V(0));
+    {
+	static unsigned char oldGeo[200000], newGeo[200000];
+	long ol = GetNoCase("DOCUMENT/src/banner.geo", oldGeo, sizeof(oldGeo));
+	long nl = GetNoCase("DOCUMENT/DOCUMENT/src/banner.geo", newGeo, sizeof(newGeo));
+
+	CHECK(ol > 0 && nl > 0);
+	VerifyPatch("source geode", oldGeo, ol, newGeo, nl);
+	/* the same, from the null geode (made in the destination directory,
+	 * where the translated geode was) */
+	{
+	    static unsigned char nullGeo[200000];
+	    long zl;
+
+	    step(27);
+	    printf("create null patch file: %u\n", V(0));
+	    CHECK(V(0));
+	    zl = GetNoCase("DOCUMENT/DOCUMENT/src/banner.geo", nullGeo, sizeof(nullGeo));
+	    printf("null geode: %ld bytes\n", zl);
+	    CHECK(zl > 0);
+	    VerifyPatch("null geode", nullGeo, zl, newGeo, nl);
+	}
+    }
     step(20);
     Shot(21);
     WAIT_FOR(!Find("resedit "));
