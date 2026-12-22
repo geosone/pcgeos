@@ -1,0 +1,727 @@
+/***********************************************************************
+ * documentUpdate.goc -- ResEdit (Document/documentUpdate.asm) in C: the
+ * update of a translation file with a new version of the geode.
+ *
+ * The geode and the localization file are read into a new ResourceMap
+ * (TFF_destGroup/Item, not the map of the file yet), exactly as for a new
+ * translation file.  Then every chunk of the new map is looked up in the
+ * old translation file: by name in the resource of the same name, else by
+ * its original data in any chunk of that resource, else in any resource.
+ * A chunk found takes the translation, mnemonic and shortcut of the old
+ * one and is marked "unchanged" or "changed" (the originals differ); a
+ * chunk not found is "added".  Chunks of the old file that no chunk of
+ * the new one matched go to the new resource "Deleted Chunks" marked
+ * "deleted".  The old map and its groups are freed and the new map
+ * becomes the map of the file.  The user sees the counts, and commits the
+ * update (MSG_RESEDIT_DOCUMENT_COMMIT_UPDATE) when the states of the
+ * chunks have been looked at: the states are cleared and "Deleted
+ * Chunks" is removed.
+ *
+ * Port32/ABI.md 13et.
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+
+#define INST(doc) ((ResEditDocumentInstance *) ObjDerefGen(doc))
+
+typedef struct {
+    VMFileHandle    file;
+    word	    oldMapGroup, oldMapItem;
+    word	    newMapGroup, newMapItem;
+    word	    delGroup, delItem;	/* "Deleted Chunks", 0 if none yet */
+    word	    delNumber;
+} UpdateState;
+
+static const char deletedChunksName[] = "Deleted Chunks";
+
+/* the name of an element (the bytes behind the header, no null) */
+static const byte *ElementName(const void *e, word headerSize, word size,
+			       word *length)
+{
+    *length = size - headerSize;
+    return (const byte *) e + headerSize;
+}
+
+/*---------------------------------------------------------------------
+ *	committing an update
+ *---------------------------------------------------------------------*/
+
+/* SetUpdateState: the state of the document, and in the map's header */
+static void SetUpdateState(optr doc, byte state)
+{
+    TransMapHeader *tmh;
+
+    INST(doc)->REDI_state = state;
+    tmh = @call doc::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+    tmh->TMH_stateFlags = state;
+    DBDirty(tmh);
+    DBUnlock(tmh);
+}
+
+/* ClearState: the chunk state flags of an element */
+static Boolean ClearStateCallback(optr resArray, ResourceArrayElement *e,
+				  VMFileHandle file, word group, void *data)
+{
+    (void) resArray; (void) file; (void) group; (void) data;
+    e->RAE_data.RAD_chunkState = 0;
+    return FALSE;
+}
+
+static void SetCommitTriggerState(Boolean enabled)
+{
+    if (enabled) {
+	@send CommitTrigger::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    } else {
+	@send CommitTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    }
+}
+
+/* the update is accepted: no chunk states, no "Deleted Chunks" */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_COMMIT_UPDATE
+{
+    VMFileHandle file;
+    optr	 map;
+    void	*p;
+    word	 count, i, size;
+
+    SetCommitTriggerState(FALSE);
+    MarkBusyAndHoldUpInput();
+    file = GetFileHandle(oself);
+    VMSave(file);
+    EnumAllChunks(oself, ClearStateCallback, NULL);
+    p = DBLockGetRefUngrouped(file, DBGetMap(file), &map);
+    count = ChunkArrayGetCount(map);
+    for (i = 0; i < count; i++) {
+	ResourceMapElement *m = (ResourceMapElement *)
+	    ChunkArrayElementToPtr(map, i, &size);
+	word length;
+	const byte *name = ElementName(m, sizeof(ResourceMapElement), size,
+				       &length);
+
+	if (length == strlen(deletedChunksName) &&
+	    memcmp(name, deletedChunksName, length) == 0) {
+	    DBGroupFree(file, m->RME_data.RMD_group);
+	    ChunkArrayDelete(map, m);
+	    DBDirty(p);
+	    DBUnlock(p);
+	    INST(oself)->REDI_mapResources--;
+	    @call DocDisplayObject(oself, @ResourceList)::
+		MSG_GEN_DYNAMIC_LIST_INITIALIZE(INST(oself)->REDI_mapResources);
+	    @call DocDisplayObject(oself, @ResourceList)::
+		MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, 0);
+	    @call oself::MSG_RESEDIT_DOCUMENT_CHANGE_RESOURCE(0);
+	    @call oself::MSG_RESEDIT_DOCUMENT_CHANGE_CHUNK(0);
+	    p = NULL;
+	    break;
+	}
+    }
+    if (p != NULL) {
+	DBUnlock(p);
+    }
+    SetUpdateState(oself, INST(oself)->REDI_state & ~DS_UPDATE_NOT_COMMITTED);
+    MarkNotBusyAndResumeInput();
+}
+
+/*---------------------------------------------------------------------
+ *	comparing a chunk of the new file with those of the old one
+ *---------------------------------------------------------------------*/
+
+/* CompareData: the original data of the two chunks (the flags so far in
+ * `flags'): MT_MATCH if the bytes up to the smaller size are the same */
+static byte CompareData(UpdateState *us, word oldGroup, word oldItem,
+			word newGroup, word newItem, byte flags)
+{
+    byte   *o = (byte *) DBLock(us->file, oldGroup, oldItem);
+    byte   *n = (byte *) DBLock(us->file, newGroup, newItem);
+    word    so = LMemGetChunkSizePtr(o), sn = LMemGetChunkSizePtr(n), len;
+    Boolean differ;
+
+    if (so != sn) {
+	flags |= MT_SIZE_MISMATCH;
+    }
+    len = so < sn ? so : sn;
+    differ = memcmp(o, n, len) != 0;
+    DBUnlock(n);
+    DBUnlock(o);
+    return flags | (differ ? MT_DATA_MISMATCH : MT_MATCH);
+}
+
+/* VerifyElementsMatch: do the old and the new element have the same chunk?
+ * (MatchType) */
+static byte VerifyElementsMatch(UpdateState *us, const ResourceArrayData *o,
+				word oldGroup, const ResourceArrayData *n,
+				word newGroup)
+{
+    byte flags = 0;
+
+    if (o->RAD_chunkState != 0) {
+	return MT_ALREADY_MATCHED;
+    }
+    if (o->RAD_chunkType != n->RAD_chunkType) {
+	return MT_WRONG_TYPE;
+    }
+    if (o->RAD_handle != n->RAD_handle) {
+	flags = MT_DIFFERENT_HANDLES;
+    }
+    return CompareData(us, oldGroup, o->RAD_origItem, newGroup,
+		       n->RAD_origItem, flags);
+}
+
+/* TryAllTranslationChunks: any element of the old array with the data
+ * of the new one */
+static Boolean TryAllTranslationChunks(UpdateState *us, optr oldArr,
+				       word oldGroup,
+				       const ResourceArrayData *n,
+				       word newGroup, word *found)
+{
+    word count = ChunkArrayGetCount(oldArr), i, size;
+
+    for (i = 0; i < count; i++) {
+	ResourceArrayElement *o = (ResourceArrayElement *)
+	    ChunkArrayElementToPtr(oldArr, i, &size);
+
+	if (VerifyElementsMatch(us, &o->RAE_data, oldGroup, n, newGroup) &
+	    MT_MATCH) {
+	    *found = i;
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/*
+ * FindMatchingElement: by name in the old array; if the data does not
+ * match, any element with the same data is taken instead.  Returns TRUE
+ * if one was found: *index is the old element, *match its MatchType.
+ * (The asm returns garbage in ax when the element is found by its data
+ * alone; MT_MATCH is what it means.)
+ */
+static Boolean FindMatchingElement(UpdateState *us, optr oldArr, word oldGroup,
+				   const ResourceArrayElement *n, word nSize,
+				   word newGroup, word *index, byte *match)
+{
+    word count = ChunkArrayGetCount(oldArr), i, size, length;
+    const byte *name = ElementName(n, sizeof(ResourceArrayElement), nSize,
+				   &length);
+
+    for (i = 0; i < count; i++) {
+	ResourceArrayElement *o = (ResourceArrayElement *)
+	    ChunkArrayElementToPtr(oldArr, i, &size);
+	word oLength;
+	const byte *oName = ElementName(o, sizeof(ResourceArrayElement), size,
+					&oLength);
+
+	if (oLength == length && memcmp(oName, name, length) == 0) {
+	    byte mt = VerifyElementsMatch(us, &o->RAE_data, oldGroup,
+					  &n->RAE_data, newGroup);
+	    word other;
+
+	    if (!(mt & MT_MATCH)) {
+		if (TryAllTranslationChunks(us, oldArr, oldGroup, &n->RAE_data,
+					    newGroup, &other)) {
+		    i = other;
+		} else {
+		    mt = MT_DATA_MISMATCH;
+		}
+	    }
+	    *index = i;
+	    *match = mt;
+	    return TRUE;
+	}
+    }
+    if (TryAllTranslationChunks(us, oldArr, oldGroup, &n->RAE_data, newGroup,
+				&i)) {
+	*index = i;
+	*match = MT_MATCH;
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * FindElementsInResourceCallback: a match for the new element `index'
+ * of the new array (group, item) in the old array.  A match marks both
+ * and the new element gets the old one's translation.
+ */
+static void MatchElement(UpdateState *us, word newGroup, word newItem,
+			 word index, word oldGroup, word oldItem)
+{
+    optr	 newArr, oldArr;
+    void	*pn, *po;
+    ResourceArrayElement *n, *o;
+    word	 size, nSize, oldIndex, transItem, kbd;
+    byte	 match, state, mnemonicType, mnemonicChar;
+
+    pn = DBLockGetRef(us->file, newGroup, newItem, &newArr);
+    n = (ResourceArrayElement *) ChunkArrayElementToPtr(newArr, index, &nSize);
+    if (n->RAE_data.RAD_chunkState != 0) {
+	DBUnlock(pn);
+	return;
+    }
+    po = DBLockGetRef(us->file, oldGroup, oldItem, &oldArr);
+    if (!FindMatchingElement(us, oldArr, oldGroup, n, nSize, newGroup,
+			     &oldIndex, &match)) {
+	DBUnlock(po);
+	DBUnlock(pn);
+	return;
+    }
+    o = (ResourceArrayElement *) ChunkArrayElementToPtr(oldArr, oldIndex, &size);
+    DBDirty(po);
+    DBDirty(pn);
+    state = (match & MT_MATCH) ? CS_UNCHANGED : CS_CHANGED;
+    o->RAE_data.RAD_chunkState = state;
+    n->RAE_data.RAD_chunkState = state;
+    transItem = o->RAE_data.RAD_transItem;
+    kbd = o->RAE_data.RAD_kbdShortcut;
+    mnemonicType = o->RAE_data.RAD_mnemonicType;
+    mnemonicChar = o->RAE_data.RAD_mnemonicChar;
+    DBUnlock(pn);
+    DBUnlock(po);
+    if (transItem == 0) {
+	return;
+    }
+    /* the translation is copied into the group of the new resource (which
+     * may move the array: it is locked again) */
+    transItem = DBCopyDBItem(us->file, oldGroup, transItem, us->file, newGroup);
+    pn = DBLockGetRef(us->file, newGroup, newItem, &newArr);
+    n = (ResourceArrayElement *) ChunkArrayElementToPtr(newArr, index, &nSize);
+    n->RAE_data.RAD_transItem = transItem;
+    n->RAE_data.RAD_mnemonicType = mnemonicType;
+    n->RAE_data.RAD_mnemonicChar = mnemonicChar;
+    n->RAE_data.RAD_kbdShortcut = kbd;
+    DBDirty(pn);
+    DBUnlock(pn);
+}
+
+/* the element's chunk state in the new array */
+static byte NewElementState(UpdateState *us, word group, word item, word index)
+{
+    optr arr;
+    void *p = DBLockGetRef(us->file, group, item, &arr);
+    word size;
+    byte state = ((ResourceArrayElement *)
+		  ChunkArrayElementToPtr(arr, index, &size))->RAE_data.RAD_chunkState;
+
+    DBUnlock(p);
+    return state;
+}
+
+/* FixChunkState: not matched: added; unchanged: no state */
+static void FixChunkState(UpdateState *us, word group, word item, word index)
+{
+    optr arr;
+    void *p = DBLockGetRef(us->file, group, item, &arr);
+    word size;
+    ResourceArrayElement *e = (ResourceArrayElement *)
+	ChunkArrayElementToPtr(arr, index, &size);
+
+    if (e->RAE_data.RAD_chunkState == 0) {
+	e->RAE_data.RAD_chunkState = CS_ADDED;
+	DBDirty(p);
+    } else if (e->RAE_data.RAD_chunkState & CS_UNCHANGED) {
+	e->RAE_data.RAD_chunkState = 0;
+	DBDirty(p);
+    }
+    DBUnlock(p);
+}
+
+/* MergeResource: all the chunks of a resource of the new map */
+static void MergeResource(UpdateState *us, word newIndex)
+{
+    optr    newMap, oldMap;
+    void   *pn, *po;
+    word    size, newGroup, newItem, count, i, j, oldCount;
+    ResourceMapElement *m;
+    const byte *name;
+    word    length;
+    Boolean found = FALSE;
+    word    oldGroup = 0, oldItem = 0;
+
+    pn = DBLockGetRef(us->file, us->newMapGroup, us->newMapItem, &newMap);
+    m = (ResourceMapElement *) ChunkArrayElementToPtr(newMap, newIndex, &size);
+    name = ElementName(m, sizeof(ResourceMapElement), size, &length);
+    newGroup = m->RME_data.RMD_group;
+    newItem = m->RME_data.RMD_item;
+    po = DBLockGetRef(us->file, us->oldMapGroup, us->oldMapItem, &oldMap);
+    oldCount = ChunkArrayGetCount(oldMap);
+    for (i = 0; i < oldCount; i++) {
+	word oSize, oLength;
+	ResourceMapElement *o = (ResourceMapElement *)
+	    ChunkArrayElementToPtr(oldMap, i, &oSize);
+	const byte *oName = ElementName(o, sizeof(ResourceMapElement), oSize,
+					&oLength);
+
+	if (oLength == length && memcmp(oName, name, length) == 0) {
+	    oldGroup = o->RME_data.RMD_group;
+	    oldItem = o->RME_data.RMD_item;
+	    found = TRUE;
+	    break;
+	}
+    }
+    if (!found) {
+	m->RME_data.RMD_resourceType |= RT_NEW_RESOURCE;
+	DBDirty(pn);
+    }
+    {
+	optr arr;
+	void *pa = DBLockGetRef(us->file, newGroup, newItem, &arr);
+
+	count = ChunkArrayGetCount(arr);
+	DBUnlock(pa);
+    }
+    if (found) {
+	for (j = 0; j < count; j++) {
+	    MatchElement(us, newGroup, newItem, j, oldGroup, oldItem);
+	}
+    }
+    /* what is still unmatched is looked for in the other resources */
+    for (j = 0; j < count; j++) {
+	if (NewElementState(us, newGroup, newItem, j) == 0) {
+	    for (i = 0; i < oldCount; i++) {
+		word oSize;
+		ResourceMapElement *o = (ResourceMapElement *)
+		    ChunkArrayElementToPtr(oldMap, i, &oSize);
+
+		MatchElement(us, newGroup, newItem, j, o->RME_data.RMD_group,
+			     o->RME_data.RMD_item);
+		if (NewElementState(us, newGroup, newItem, j) != 0) {
+		    break;
+		}
+	    }
+	}
+	FixChunkState(us, newGroup, newItem, j);
+    }
+    DBUnlock(po);
+    DBUnlock(pn);
+}
+
+/*
+ * MergeUpdateAndTrans: every resource of the new map is merged; the names
+ * and the notes of the old file become those of the new one.
+ */
+static word MergeUpdateAndTrans(optr doc, UpdateState *us)
+{
+    optr    newMap;
+    void   *p;
+    word    count, i, total;
+    TransMapHeader *newTmh, *oldTmh;
+
+    p = DBLockGetRef(us->file, us->newMapGroup, us->newMapItem, &newMap);
+    count = ChunkArrayGetCount(newMap);
+    DBUnlock(p);
+    for (i = 0; i < count; i++) {
+	MergeResource(us, i);
+    }
+    p = DBLockGetRef(us->file, us->newMapGroup, us->newMapItem, &newMap);
+    newTmh = (TransMapHeader *) LMemDeref(newMap);
+    oldTmh = (TransMapHeader *) @call doc::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+    memcpy(newTmh->TMH_destName, oldTmh->TMH_destName,
+	   sizeof(newTmh->TMH_destName));
+    memcpy(newTmh->TMH_relativePath, oldTmh->TMH_relativePath,
+	   sizeof(newTmh->TMH_relativePath));
+    memcpy(newTmh->TMH_userNotes, oldTmh->TMH_userNotes,
+	   sizeof(newTmh->TMH_userNotes));
+    memcpy(newTmh->TMH_sourceName, oldTmh->TMH_sourceName,
+	   sizeof(newTmh->TMH_sourceName));
+    newTmh->TMH_pathLength = oldTmh->TMH_pathLength;
+    memcpy(newTmh->TMH_dosName, oldTmh->TMH_dosName,
+	   sizeof(newTmh->TMH_dosName));
+    newTmh->TMH_copyrightGroup = oldTmh->TMH_copyrightGroup;
+    newTmh->TMH_copyrightItem = oldTmh->TMH_copyrightItem;
+    total = newTmh->TMH_totalResources;
+    DBDirty(p);
+    DBUnlock(oldTmh);
+    DBUnlock(p);
+    INST(doc)->REDI_totalResources = total;
+    return EV_NO_ERROR;
+}
+
+/*---------------------------------------------------------------------
+ *	the chunks that are gone, the counts
+ *---------------------------------------------------------------------*/
+
+/* MoveDeletedChunks: the chunks of the old file that no new chunk matched
+ * go to "Deleted Chunks" in the new map */
+static void MoveDeletedChunks(UpdateState *us)
+{
+    optr    oldMap;
+    void   *po;
+    word    i, oldCount, size;
+
+    po = DBLockGetRef(us->file, us->oldMapGroup, us->oldMapItem, &oldMap);
+    oldCount = ChunkArrayGetCount(oldMap);
+    for (i = 0; i < oldCount; i++) {
+	ResourceMapElement *m = (ResourceMapElement *)
+	    ChunkArrayElementToPtr(oldMap, i, &size);
+	word    group = m->RME_data.RMD_group, item = m->RME_data.RMD_item;
+	optr    oldArr;
+	void   *pa = DBLockGetRef(us->file, group, item, &oldArr);
+	word    count = ChunkArrayGetCount(oldArr), j;
+
+	for (j = 0; j < count; j++) {
+	    ResourceArrayElement *e = (ResourceArrayElement *)
+		ChunkArrayElementToPtr(oldArr, j, &size);
+	    ResourceArrayData data;
+	    char    name[MAX_NAME_LEN + 1];
+	    word    length;
+	    const byte *src;
+	    optr    delArr;
+	    void   *pd;
+
+	    if (e->RAE_data.RAD_chunkState != 0) {
+		continue;
+	    }
+	    if (us->delGroup == 0) {
+		word error = AddNamedResource(us->file, us->newMapGroup,
+					      us->newMapItem, deletedChunksName,
+					      0, &us->delGroup, &us->delItem);
+
+		if (error != EV_NO_ERROR) {
+		    break;
+		}
+	    }
+	    data = e->RAE_data;
+	    src = ElementName(e, sizeof(ResourceArrayElement), size, &length);
+	    if (length > MAX_NAME_LEN) {
+		length = MAX_NAME_LEN;
+	    }
+	    memcpy(name, src, length);
+	    name[length] = 0;
+	    data.RAD_chunkState = CS_DELETED;
+	    data.RAD_number = ++us->delNumber;
+	    if (data.RAD_origItem) {
+		data.RAD_origItem = DBCopyDBItem(us->file, group,
+						 data.RAD_origItem, us->file,
+						 us->delGroup);
+	    }
+	    if (data.RAD_transItem) {
+		data.RAD_transItem = DBCopyDBItem(us->file, group,
+						  data.RAD_transItem, us->file,
+						  us->delGroup);
+	    }
+	    if (data.RAD_instItem) {
+		data.RAD_instItem = DBCopyDBItem(us->file, group,
+						 data.RAD_instItem, us->file,
+						 us->delGroup);
+	    }
+	    pd = DBLockGetRef(us->file, us->delGroup, us->delItem, &delArr);
+	    NameArrayAdd(delArr, name, length, 0, &data);
+	    DBDirty(pd);
+	    DBUnlock(pd);
+	}
+	DBUnlock(pa);
+    }
+    DBUnlock(po);
+}
+
+/* DeleteGeodeGroups: the old map and all the groups of its resources */
+static void DeleteOldGroups(UpdateState *us)
+{
+    optr    oldMap;
+    void   *po = DBLockGetRef(us->file, us->oldMapGroup, us->oldMapItem,
+			      &oldMap);
+    word    count = ChunkArrayGetCount(oldMap), i, size;
+
+    for (i = 0; i < count; i++) {
+	ResourceMapElement *m = (ResourceMapElement *)
+	    ChunkArrayElementToPtr(oldMap, i, &size);
+
+	DBGroupFree(us->file, m->RME_data.RMD_group);
+    }
+    DBUnlock(po);
+    DBGroupFree(us->file, us->oldMapGroup);
+}
+
+/* FinishUpdate: the resources without chunks are dropped, the changed and
+ * new chunks counted.  The new map becomes the map of the file.  Returns
+ * the number of resources of the map; *changed, *deleted and *added are
+ * the counts. */
+static word FinishUpdate(UpdateState *us, word *changed, word *deleted,
+			 word *added)
+{
+    optr    map;
+    void   *p;
+    word    i, size, count;
+
+    us->delGroup = us->delItem = 0;
+    us->delNumber = 0;
+    MoveDeletedChunks(us);
+    DeleteOldGroups(us);
+    DBSetMapUngrouped(us->file, DBCombineGroupAndItem(us->newMapGroup,
+						      us->newMapItem));
+    *changed = *added = *deleted = 0;
+    p = DBLockGetRef(us->file, us->newMapGroup, us->newMapItem, &map);
+    for (i = 0; i < ChunkArrayGetCount(map); ) {
+	ResourceMapElement *m = (ResourceMapElement *)
+	    ChunkArrayElementToPtr(map, i, &size);
+	word    group = m->RME_data.RMD_group, item = m->RME_data.RMD_item;
+	optr    arr;
+	void   *pa = DBLockGetRef(us->file, group, item, &arr);
+	word    n = ChunkArrayGetCount(arr), j;
+
+	if (group == us->delGroup) {
+	    *deleted = n;
+	}
+	for (j = 0; j < n; j++) {
+	    ResourceArrayElement *e = (ResourceArrayElement *)
+		ChunkArrayElementToPtr(arr, j, &size);
+
+	    if (e->RAE_data.RAD_chunkState & CS_ADDED) {
+		(*added)++;
+	    } else if (e->RAE_data.RAD_chunkState & CS_CHANGED) {
+		(*changed)++;
+	    }
+	}
+	DBUnlock(pa);
+	if (n == 0) {
+	    DBGroupFree(us->file, group);
+	    m = (ResourceMapElement *) ChunkArrayElementToPtr(map, i, &size);
+	    ChunkArrayDelete(map, m);
+	} else {
+	    i++;
+	}
+    }
+    count = ChunkArrayGetCount(map);
+    DBDirty(p);
+    DBUnlock(p);
+    return count;
+}
+
+/*---------------------------------------------------------------------
+ *	the message
+ *---------------------------------------------------------------------*/
+
+static void DisplayChunkStateCounts(word changed, word deleted, word added)
+{
+    @call NewChunks::MSG_GEN_VALUE_SET_VALUE((dword) added << 16, FALSE);
+    @call DeletedChunks::MSG_GEN_VALUE_SET_VALUE((dword) deleted << 16, FALSE);
+    @call ChangedChunks::MSG_GEN_VALUE_SET_VALUE((dword) changed << 16, FALSE);
+    @call UpdateReport::MSG_GEN_INTERACTION_INITIATE();
+}
+
+static void BatchDisplayChunkStateCounts(word changed, word deleted, word added)
+{
+    if (changed == 0 && deleted == 0 && added == 0) {
+	BatchReportTab();
+	BatchReportTab();
+	BatchReportOptr(@ResEditBatchNoChange);
+	BatchReportReturn();
+	return;
+    }
+    if (changed) {
+	BatchReportTab();
+	BatchReportTab();
+	BatchReportNumber(changed);
+	BatchReportOptr(@ResEditBatchChunksChanged);
+	BatchReportReturn();
+    }
+    if (deleted) {
+	BatchReportTab();
+	BatchReportTab();
+	BatchReportNumber(deleted);
+	BatchReportOptr(@ResEditBatchChunksDeleted);
+	BatchReportReturn();
+    }
+    if (added) {
+	BatchReportTab();
+	BatchReportTab();
+	BatchReportNumber(added);
+	BatchReportOptr(@ResEditBatchChunksAdded);
+	BatchReportReturn();
+    }
+}
+
+/*
+ * The geode (and its localization file) has a new version: the translation
+ * file is updated.  On an error the file is reverted to the state it had
+ * (saved by the commit of an earlier update).
+ */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_UPDATE_TRANSLATION
+{
+    TranslationFileFrame tff;
+    UpdateState	 us;
+    DBGroupAndItem map;
+    word	 result = 0, error = EV_NO_ERROR, changed, deleted, added, count;
+    byte	 oldState = pself->REDI_state;
+    VMFileHandle file;
+    TransMapHeader *tmh;
+    Boolean	 reverting = FALSE;
+
+    MarkBusyAndHoldUpInput();
+    memset(&tff, 0, sizeof(tff));
+    tff.TFF_handles = AllocResourceHandleTable(oself);
+    file = GetFileHandle(oself);
+    tff.TFF_transFile = file;
+    map = AllocMapItem(file);
+    tff.TFF_destGroup = DBGroupFromGroupAndItem(map);
+    tff.TFF_destItem = DBItemFromGroupAndItem(map);
+    tff.TFF_signature = TRANSLATION_FILE_FRAME_SIG;
+    tff.TFF_documentState = oldState;
+    result = @call oself::MSG_RESEDIT_DOCUMENT_OPEN_LOCALIZATION_FILE(&tff);
+    if (result) {
+	if (IsBatchMode()) {
+	    BatchReportTab();
+	    BatchReportError(@ResEditBatchOpenLocalizationError);
+	}
+    } else {
+	/* an update that was not committed is committed first */
+	@call oself::MSG_RESEDIT_DOCUMENT_COMMIT_UPDATE();
+	reverting = TRUE;
+	result = @call oself::MSG_RESEDIT_DOCUMENT_READ_SOURCE_GEODE(&tff);
+	if (!result && tff.TFF_editableResources == 0) {
+	    result = RESEDIT_FAILED(EV_NO_RESOURCES);
+	}
+	if (!result) {
+	    error = ReadLocalizationFile(&tff);
+	    if (error != EV_NO_ERROR) {
+		result = RESEDIT_FAILED(error);
+	    }
+	}
+    }
+    if (result) {
+	error = RESEDIT_ERROR_VALUE(result);
+	CloseFilesAndFreeBlocks(oself, &tff);
+	if (reverting && !(INST(oself)->REDI_state & DS_UPDATE_NOT_COMMITTED)) {
+	    VMRevert(file);
+	    INST(oself)->REDI_state |= oldState & DS_UPDATE_NOT_COMMITTED;
+	    SetCommitTriggerState(FALSE);
+	}
+	if (error != EV_NO_ERROR) {
+	    if (error == EV_NUM_RESOURCES) {
+		error = EV_NUM_RESOURCES_UPDATE;
+	    }
+	    @call oself::MSG_RESEDIT_DOCUMENT_DISPLAY_MESSAGE(error, NULL, NULL);
+	}
+	MarkNotBusyAndResumeInput();
+	return;
+    }
+    us.file = file;
+    us.newMapGroup = tff.TFF_destGroup;
+    us.newMapItem = tff.TFF_destItem;
+    tmh = (TransMapHeader *) @call oself::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+    DBUnlock(tmh);
+    {
+	DBGroupAndItem oldMap = DBGetMap(file);
+
+	us.oldMapGroup = DBGroupFromGroupAndItem(oldMap);
+	us.oldMapItem = DBItemFromGroupAndItem(oldMap);
+    }
+    MergeUpdateAndTrans(oself, &us);
+    count = FinishUpdate(&us, &changed, &deleted, &added);
+    SetUpdateState(oself, INST(oself)->REDI_state | DS_UPDATE_NOT_COMMITTED);
+    SetCopyrightInteraction(oself);
+    INST(oself)->REDI_mapResources = count;
+    @call DocDisplayObject(oself, @ResourceList)::
+	MSG_GEN_DYNAMIC_LIST_INITIALIZE(count);
+    INST(oself)->REDI_curResource = 1;
+    DocumentGoToResourceChunkTarget(oself, ST_TRANSLATION, 0, 0);
+    SetCommitTriggerState(TRUE);
+    MarkNotBusyAndResumeInput();
+    if (IsBatchMode()) {
+	BatchDisplayChunkStateCounts(changed, deleted, added);
+    } else {
+	DisplayChunkStateCounts(changed, deleted, added);
+    }
+}

@@ -513,6 +513,30 @@ int main(int argc, char **argv)
 	   st->RETS_text[4], V(7), st->RETS_text[5]);
 
     Shot(19);
+    /* the geode has a new version (a string changed): Update */
+    {
+	static unsigned char newer[100000];
+	unsigned char *q2;
+
+	CHECK(banner16_geo_size < sizeof(newer));
+	memcpy(newer, banner16_geo, banner16_geo_size);
+	q2 = memmem(newer, banner16_geo_size, "Print my banner.", 16);
+	CHECK(q2 != NULL);
+	if (q2) {
+	    q2[14] = 'z';
+	    Put("DOCUMENT/src/banner.geo", newer, banner16_geo_size);
+	}
+    }
+    step(22);
+    step(23);
+    printf("update: changed %u, added %u, deleted %u, unmarked %u; "
+	   "BannerDonePrint state %u, translation item %u, state %u, "
+	   "resources %u\n", V(0), V(1), V(2), V(3), V(4), V(5), V(6), V(7));
+    printf("update: original \"%s\", translation \"%s\", topPostfix \"%s\"\n",
+	   st->RETS_text[0], st->RETS_text[1], st->RETS_text[2]);
+    CHECK(V(0) == 1 && V(1) == 0 && V(2) == 0);
+    step(24);
+    printf("commit: changed+added+deleted %u, state %u\n", V(0), V(1));
     step(20);
     Shot(21);
     WAIT_FOR(!Find("resedit "));
