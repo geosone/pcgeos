@@ -1,0 +1,227 @@
+/***********************************************************************
+ * documentTransView.goc -- ResEdit (Document/documentTransView.asm) in C:
+ * the document as the TransView's content (the translations, on the
+ * right): the view's size, its drawing, and the mouse (which chunk is
+ * hit, which text object gets the events).
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+/* the view's size has changed: the positions of the chunks are recalculated
+ * for the new width; returns the height of the document */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_VIEW_SIZE_CHANGED
+{
+    optr doc = oself;
+
+    pself->REDI_viewHeight = viewHeight;
+    if (viewWidth == pself->REDI_viewWidth) {
+	return pself->REDI_docHeight;
+    }
+    pself->REDI_viewWidth = viewWidth;
+    return RecalcChunkPositions(doc, viewWidth);
+}
+
+/* the document has been exposed: it draws the translations */
+@extern method ResEditDocumentClass, MSG_VIS_DRAW
+{
+    optr doc = oself;
+
+    if (pself->REDI_chunkType & CT_TEXT) {
+	@call doc::MSG_META_MUP_ALTER_FTVMC_EXCL(pself->REDI_editText,
+						 MAEF_FOCUS);
+    }
+    @call doc::MSG_RESEDIT_DOCUMENT_DRAW(drawFlags, ST_TRANSLATION, gstate);
+}
+
+/*
+ * FindChunkInView: the chunk at a height of the document.  Returns FALSE
+ * and the chunk if the height is in a chunk, TRUE and the closest chunk
+ * if the height is outside of the view or between chunks.
+ */
+static Boolean FindChunkInView(optr doc, sword y, word *chunk)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    const PosElement *pos;
+    word	n, i;
+    sword	end;
+    Boolean	outOfView = FALSE;
+
+    *chunk = (word) PA_NULL_ELEMENT;
+    if (pself->REDI_posArray == 0) {
+	return TRUE;
+    }
+    n = pself->REDI_numChunks;
+    pos = (const PosElement *) MemLock(pself->REDI_posArray);
+    end = pos[0].PE_top;
+    if (y < 0) {
+	outOfView = TRUE;
+    } else {
+	for (i = 0; i < n; i++) {
+	    if (y >= end) {
+		end += pos[i].PE_height + SELECT_LINE_WIDTH * 2;
+		if (y <= end) {
+		    *chunk = i;
+		    MemUnlock(pself->REDI_posArray);
+		    return FALSE;
+		}
+	    }
+	}
+	/* not in a chunk: below the document, or between chunks */
+	{
+	    RectDWord bounds;
+	    optr      view = DocDisplayObject(doc, @RightView);
+
+	    @call view::MSG_GEN_VIEW_GET_DOC_BOUNDS(&bounds);
+	    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+	    if ((word) y < (word) bounds.RD_bottom) {
+		outOfView = TRUE;
+	    } else {
+		*chunk = pself->REDI_numChunks - 1;
+	    }
+	}
+    }
+    MemUnlock(pself->REDI_posArray);
+    if (outOfView) {
+	Rectangle b;
+	optr	  view = DocDisplayObject(doc, @RightView);
+	word	  next;
+
+	@call view::MSG_VIS_GET_BOUNDS(&b);
+	if (y > b.R_top) {
+	    (void) FindChunkInView(doc, b.R_bottom - 1, &next);
+	    next++;
+	    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+	    if (next == pself->REDI_numChunks) {
+		next--;
+	    }
+	    *chunk = next;
+	} else {
+	    (void) FindChunkInView(doc, y + 1, &next);
+	    if (next != 0) {
+		next--;
+	    }
+	    *chunk = next;
+	}
+    }
+    return TRUE;
+}
+
+/*
+ * SendToTarget: a mouse message goes to the content of the text object
+ * that has the target: the document's (the translation), or the
+ * SourceView's content (the original).
+ */
+static void SendToTarget(optr doc, Message msg, sword x, sword y, word state)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    MouseReturnParams mrp;
+    struct {
+	MouseReturnParams *r;
+	sword		   x, y;
+	word		   state;
+    } p;
+
+    if (!(pself->REDI_chunkType & CT_TEXT)) {
+	return;
+    }
+    p.r = &mrp;
+    p.x = x;
+    p.y = y;
+    p.state = state;
+    mrp.flags = 0;
+    if (pself->REDI_curTarget == ST_TRANSLATION) {
+	(void) CObjCallSuperP((ClassStruct *) &ResEditDocumentClass, doc, msg,
+			      &p, sizeof(p), NULL, 0);
+    } else {
+	optr content = ConstructOptr(OptrToHandle(pself->REDI_editText),
+				     OptrToChunk(@OrigContent));
+
+	(void) CObjCallSuperP((ClassStruct *) &ResEditContentClass, content,
+			      msg, &p, sizeof(p), NULL, 0);
+    }
+}
+
+/*
+ * GrabTargetAndFocus: the target changes to the new one: the old text
+ * object (or graphics) finishes editing.
+ */
+static void GrabTargetAndFocus(optr doc)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+
+    if (pself->REDI_newTarget != pself->REDI_curTarget) {
+	byte newTarget = pself->REDI_newTarget;
+
+	if (pself->REDI_chunkType & CT_GRAPHICS) {
+	    FinishEditGraphics(doc, FALSE);
+	} else if (pself->REDI_chunkType & (CT_OBJECT | CT_TEXT)) {
+	    FinishEditText(doc);
+	}
+	pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+	pself->REDI_curTarget = newTarget;
+    }
+    ObjMarkDirty(doc);
+}
+
+/* a button press in either view: select the chunk, pass it to the text */
+static void StartSelectCommon(optr doc, sword x, sword y, word state)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    word    chunk;
+    Boolean outside;
+
+    if (pself->REDI_numChunks == 0) {
+	return;
+    }
+    outside = FindChunkInView(doc, y, &chunk);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    if (!outside && chunk == pself->REDI_curChunk) {
+	GrabTargetAndFocus(doc);
+	pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+	if (pself->REDI_chunkType & CT_GRAPHICS) {
+	    InitializeEditGraphics(doc);
+	    return;
+	}
+    } else {
+	if (chunk == pself->REDI_curChunk) {
+	    return;
+	}
+	@send DocDisplayObject(doc, @ChunkList)::
+	    MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(chunk, 0);
+	@send,forceQueue,checkDuplicate,replace doc::
+	    MSG_RESEDIT_DOCUMENT_CHANGE_CHUNK(chunk);
+    }
+    SendToTarget(doc, MSG_META_START_SELECT, x, y, state);
+}
+
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_START_SELECT
+{
+    StartSelectCommon(oself, xPosition, yPosition, inputState);
+}
+
+@extern method ResEditDocumentClass, MSG_META_START_SELECT
+{
+    pself->REDI_newTarget = ST_TRANSLATION;
+    StartSelectCommon(oself, xPosition, yPosition, inputState);
+    retVal->flags = MRF_PROCESSED;
+}
+
+@extern method ResEditDocumentClass, MSG_META_END_SELECT
+{
+    if (pself->REDI_numChunks != 0) {
+	SendToTarget(oself, MSG_META_END_SELECT, xPosition, yPosition,
+		     inputState);
+	SetEditMenuState(oself);
+    }
+    retVal->flags = MRF_PROCESSED;
+}
+
+@extern method ResEditDocumentClass, MSG_META_PTR
+{
+    SendToTarget(oself, MSG_META_PTR, xPosition, yPosition, inputState);
+    retVal->flags = MRF_PROCESSED;
+}
