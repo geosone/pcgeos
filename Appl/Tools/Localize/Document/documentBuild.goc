@@ -1,0 +1,991 @@
+/***********************************************************************
+ * documentBuild.goc -- ResEdit (Document/documentBuild.asm) in C:
+ * a new geode is made from the original 16-bit geode and the
+ * translation file: the header, the import and export tables and the
+ * resource table are copied, each resource is read, the chunks the user
+ * changed are replaced by the translated items, the resource is written
+ * and its entry in the resource table and its relocation table are
+ * brought up to date.  Port32/ABI.md 13et.
+ *
+ * What differs from the asm: the resource is the block of the port
+ * (ResEditLoadResourceLow: the chunk handles SHELL_LMEM_DOS16_DELTA
+ * higher than in the file), which LMemToDOS16 turns into the DOS16
+ * image that is written.  A resource the translation file has no
+ * chunks of (code, a block without handles, an LMem block that is not in
+ * the map) is copied byte by byte.  The relocations are fixed on the
+ * two images (the original and the new one), their offsets are those of
+ * the file.  The block of the original is read again for every build: the
+ * handle table of the document (LoadResource) is not used, so a second
+ * build finds the chunks as the geode has them.
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+
+#define MONIKER_TEXT_OFFSET	4
+#define VM_WIDTH_OFFSET	1
+/* an object: MB_class (4 bytes), then Gen_offset; GenInstance's
+ * GI_kbdAccelerator */
+#define OBJ_GEN_OFFSET_OFFSET	4
+#define GI_KBDACCELERATOR_OFFSET 10
+
+/* the DOS16 LMem image: the header words */
+#define IMG_HANDLE		0
+#define IMG_OFFSET		2
+#define IMG_FLAGS		4
+#define IMG_TYPE		6
+#define IMG_BLOCKSIZE		8
+#define IMG_NHANDLES		10
+#define IMG_OLMBH_RESOURCESIZE	24
+#define IMG_HEADER_SIZE		16
+
+#define GEODE_RELOC_SIZE	4	/* GeodeRelocationEntry */
+#define GRE_OFFSET_OFFSET	2
+
+/* the table of the resources: sizes, positions, relocation sizes, flags */
+#define ResSize(t, n, r)	(((word *) (t))[r])
+#define ResPos(t, n, r)		(((dword *) ((byte *) (t) + 2 * (n)))[r])
+#define ResRelocSize(t, n, r) \
+    (((word *) ((byte *) (t) + 6 * (n)))[r])
+
+#define LMEM_DELTA		SHELL_LMEM_DOS16_DELTA
+
+#define Get16(p)	(*(const word *) (p))
+#define Put16(p, v)	(*(word *) (p) = (word) (v))
+
+/* the result of a step: 0, or RESEDIT_FAILED(ErrorValue) (EV_NO_ERROR:
+ * the user was told already) */
+#define SILENT_FAILURE		RESEDIT_FAILED(EV_NO_ERROR)
+
+typedef struct {
+    TranslationFileFrame CEF_TFF;
+    optr	CEF_document;
+    FileHandle	CEF_newGeode;
+    word	CEF_count;		/* resources remaining to be updated */
+    word	CEF_resNumber;		/* element # of the resource in use */
+    dword	CEF_curPos;		/* the file position in the new geode */
+    dword	CEF_resTablePos;	/* the file position of the resource table */
+    word	CEF_resTableSize;
+    MemHandle	CEF_relocTable;
+    MemHandle	CEF_resourceTable;	/* the copy of the resource table */
+    byte	CEF_updatedTrans;
+} CreateExecutableFrame;
+
+/*---------------------------------------------------------------------
+ *			     items of the file
+ *---------------------------------------------------------------------*/
+
+/* LockItem: the data of a DB item and its size (the caller DBUnlocks) */
+static byte *LockItem(VMFileHandle file, word group, word item, word *size)
+{
+    optr ref;
+    byte *p = (byte *) DBLockGetRef(file, group, item, &ref);
+
+    *size = LMemGetChunkSize(ref);
+    return p;
+}
+
+/*---------------------------------------------------------------------
+ *			     validation
+ *---------------------------------------------------------------------*/
+
+typedef struct {
+    optr	doc;
+    VMFileHandle file;
+    word	resource;	/* element number of the resource */
+    optr	arr;
+    word	group;
+    word	error;
+} CheckFrame;
+
+/* CheckItemForLength: the translation item against the min/max
+ * constraints of the original */
+static word CheckItemForLength(CheckFrame *cf, const ResourceArrayElement *e)
+{
+    word size, len;
+    byte *p;
+
+    if (e->RAE_data.RAD_minSize == 0 && e->RAE_data.RAD_maxSize == 0) {
+	return EV_NO_ERROR;
+    }
+    p = LockItem(cf->file, cf->group, e->RAE_data.RAD_transItem, &size);
+    DBUnlock(p);
+    if (e->RAE_data.RAD_chunkType & CT_MONIKER) {
+	size -= MONIKER_TEXT_OFFSET;
+    }
+    len = size - 1;
+    if (len < e->RAE_data.RAD_minSize) {
+	return EV_TEXT_TOO_SHORT;
+    }
+    if (len > e->RAE_data.RAD_maxSize) {
+	return EV_TEXT_TOO_LONG;
+    }
+    return EV_NO_ERROR;
+}
+
+/* CheckItemForStringArgs: the translation has all the "@1" and "@2"
+ * of the original */
+static Boolean CheckItemForStringArgs(CheckFrame *cf,
+				      const ResourceArrayElement *e)
+{
+    word size, count1, count2, i;
+    byte *p;
+
+    if (e->RAE_data.RAD_chunkType != CT_TEXT ||
+	e->RAE_data.RAD_stringArgs == 0) {
+	return TRUE;
+    }
+    count1 = e->RAE_data.RAD_stringArgs >> 8;
+    count2 = e->RAE_data.RAD_stringArgs & 0xff;
+    p = LockItem(cf->file, cf->group, e->RAE_data.RAD_transItem, &size);
+    for (i = 0; i < size; i++) {
+	if (p[i] != '@') {
+	    continue;
+	}
+	if (i + 1 < size) {
+	    if (p[i + 1] == '1') {
+		count1--;
+	    } else if (p[i + 1] == '2') {
+		count2--;
+	    }
+	}
+    }
+    DBUnlock(p);
+    return count1 == 0 && count2 == 0;
+}
+
+static Boolean CheckChunksCallback(void *element, void *enumData)
+{
+    ResourceArrayElement *e = (ResourceArrayElement *) element;
+    CheckFrame *cf = (CheckFrame *) enumData;
+    word error;
+
+    if (e->RAE_data.RAD_transItem == 0 ||
+	!(e->RAE_data.RAD_chunkType & CT_TEXT)) {
+	return FALSE;
+    }
+    error = EV_NO_ERROR;
+    if (!CheckItemForStringArgs(cf, e)) {
+	error = EV_MISSING_STRING_ARG;
+    } else {
+	error = CheckItemForLength(cf, e);
+    }
+    if (error == EV_NO_ERROR) {
+	return FALSE;
+    }
+    DocumentGoToResourceChunkTarget(cf->doc, ST_TRANSLATION, cf->resource,
+				    ChunkArrayPtrToElement(cf->arr, e));
+    cf->error = error;
+    return TRUE;
+}
+
+static Boolean CheckChunks(void *element, void *enumData)
+{
+    ResourceMapElement *rme = (ResourceMapElement *) element;
+    CheckFrame *cf = (CheckFrame *) enumData;
+    void *p;
+    Boolean aborted;
+    optr map = cf->arr;
+
+    cf->resource = ChunkArrayPtrToElement(map, rme);
+    cf->group = rme->RME_data.RMD_group;
+    p = DBLockGetRef(cf->file, cf->group, rme->RME_data.RMD_item, &cf->arr);
+    aborted = ChunkArrayEnum(cf->arr, cf, CheckChunksCallback);
+    DBUnlock(p);
+    cf->arr = map;
+    return aborted;
+}
+
+/* the strings of the translation have their string arguments and their
+ * lengths; the first offender is shown */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_VALIDATE
+{
+    CheckFrame cf;
+    optr map;
+    void *p;
+
+    cf.doc = oself;
+    cf.file = GetFileHandle(oself);
+    cf.error = EV_NO_ERROR;
+    p = DBLockGetRefUngrouped(cf.file, DBGetMap(cf.file), &map);
+    cf.arr = map;
+    ChunkArrayEnum(map, &cf, CheckChunks);
+    DBUnlock(p);
+    return cf.error == EV_NO_ERROR ? 0 : RESEDIT_FAILED(cf.error);
+}
+
+/*---------------------------------------------------------------------
+ *			     update of a chunk
+ *---------------------------------------------------------------------*/
+
+typedef struct {
+    CreateExecutableFrame *cef;
+    MemHandle	block;		/* the resource (locked) */
+    VMFileHandle file;
+    word	group;
+    optr	arr;
+    Boolean	nullStrings;	/* CET_NULL_GEODE */
+    word	error;		/* the ErrorValue of the failure */
+    word	element;	/* the element that failed */
+} UpdateFrame;
+
+/* VerifyChunkEquality: the chunk of the geode is the original chunk of
+ * the translation file (so the file is not out of sync with the
+ * geode).  *origSize gets the size of the chunk. */
+static Boolean VerifyChunkEquality(UpdateFrame *uf,
+				   const ResourceArrayElement *e,
+				   word *origSize)
+{
+    byte *base = (byte *) MemDeref(uf->block);
+    const LMemBlockHeader *h = (const LMemBlockHeader *) base;
+    word stringArgs = e->RAE_data.RAD_stringArgs;
+    word handle = e->RAE_data.RAD_handle + LMEM_DELTA;
+    word tableEnd = h->LMBH_offset + 2 * h->LMBH_nHandles;
+    word chunkSize = 0, itemSize, expected, slot, i;
+    const byte *item, *chunk = NULL;
+    Boolean match;
+
+    if (handle >= tableEnd || handle < h->LMBH_offset) {
+	return FALSE;
+    }
+    slot = Get16(base + handle);
+    if (slot != 0 && slot != 0xffff) {
+	chunk = base + slot;
+	chunkSize = Get16(base + slot - 2) - 2;
+    }
+    item = LockItem(uf->file, uf->group, e->RAE_data.RAD_origItem, &itemSize);
+    expected = itemSize - (stringArgs >> 8) - (stringArgs & 0xff);
+    if (chunkSize != expected) {
+	DBUnlock((void *) item);
+	return FALSE;
+    }
+    match = TRUE;
+    if (stringArgs == 0) {
+	match = chunkSize == 0 || memcmp(item, chunk, chunkSize) == 0;
+    } else {
+	const byte *s = item;
+
+	for (i = 0; i < chunkSize; i++) {
+	    byte c = *s++;
+
+	    if (c == '@' && chunk[i] <= 2 && chunk[i] != 0) {
+		c = (byte) (*s++ - '0');
+	    }
+	    if (c != chunk[i]) {
+		match = FALSE;
+		break;
+	    }
+	}
+    }
+    DBUnlock((void *) item);
+    *origSize = expected;
+    return match;
+}
+
+/* UpdateChunkFixMonikerWidth: the cached width of a text moniker
+ * (Berkeley 9 and 10 points; 0 if too wide to cache) */
+static void UpdateChunkFixMonikerWidth(byte *chunk, byte type)
+{
+    GStateHandle gs;
+    word w9, w10, cached;
+
+    if (!(type & CT_MONIKER) || !(type & CT_TEXT)) {
+	return;
+    }
+    gs = GrCreateState(0);
+    GrSetFont(gs, FID_BERKELEY, MakeWWFixed(9));
+    w9 = GrTextWidth(gs, (const char *) chunk + MONIKER_TEXT_OFFSET, 0);
+    if (w9 & 0xff80) {
+	cached = 0;
+    } else {
+	w9 &= 0x7f;
+	cached = (word) (w9 << VMCW_BERKELEY_9_OFFSET);
+	GrSetFont(gs, FID_BERKELEY, MakeWWFixed(10));
+	w10 = GrTextWidth(gs, (const char *) chunk + MONIKER_TEXT_OFFSET, 0);
+	cached |= (w10 & 0xff) | VMCW_HINTED;
+    }
+    Put16(chunk + VM_WIDTH_OFFSET, cached);
+    GrDestroyState(gs);
+}
+
+/* UpdateChunkCopyData: copy the translated item to the resized chunk;
+ * "@1" and "@2" become the characters 1 and 2.  Returns the ErrorValue
+ * (EV_MISSING_STRING_ARG if not all arguments were found). */
+static word UpdateChunkCopyData(const byte *src, byte *dst, word count,
+				byte type, word args)
+{
+    word left;
+
+    if (!(type & CT_TEXT) || args == 0) {
+	memcpy(dst, src, count);
+	return EV_NO_ERROR;
+    }
+    left = args;
+    while (count != 0) {
+	byte c = *src++;
+
+	if (c == '@') {
+	    if (*src == '1') {
+		left -= 0x100;
+		c = 1;
+		src++;
+	    } else if (*src == '2') {
+		left -= 1;
+		c = 2;
+		src++;
+	    }
+	}
+	*dst++ = c;
+	count--;
+    }
+    return left == 0 ? EV_NO_ERROR : EV_MISSING_STRING_ARG;
+}
+
+/* UpdateObjectChunk: the keyboard shortcut of the object */
+static void UpdateObjectChunk(UpdateFrame *uf, const ResourceArrayElement *e)
+{
+    byte *chunk = (byte *) LMemDeref(
+	ConstructOptr(uf->block, e->RAE_data.RAD_handle + LMEM_DELTA));
+    byte *gen = chunk + Get16(chunk + OBJ_GEN_OFFSET_OFFSET);
+
+    Put16(gen + GI_KBDACCELERATOR_OFFSET, e->RAE_data.RAD_kbdShortcut);
+}
+
+/* UpdateChunk: the data of the chunk becomes that of the translation
+ * item */
+static Boolean UpdateChunkCallback(void *element, void *enumData)
+{
+    ResourceArrayElement *e = (ResourceArrayElement *) element;
+    UpdateFrame *uf = (UpdateFrame *) enumData;
+    word origSize, newSize, args, itemSize, result;
+    byte type = e->RAE_data.RAD_chunkType;
+    const byte *item;
+    optr chunk;
+
+    if (type & CT_OBJECT) {
+	if (!uf->nullStrings) {
+	    UpdateObjectChunk(uf, e);
+	}
+	return FALSE;
+    }
+    if (uf->nullStrings && !(type & CT_TEXT)) {
+	return FALSE;
+    }
+    if (!VerifyChunkEquality(uf, e, &origSize)) {
+	uf->error = EV_CHUNK_MISMATCH;
+	uf->element = ChunkArrayPtrToElement(uf->arr, e);
+	return TRUE;
+    }
+    chunk = ConstructOptr(uf->block, e->RAE_data.RAD_handle + LMEM_DELTA);
+    if (uf->nullStrings) {
+	/* a null string: all but one byte of the chunk go */
+	if (origSize > 1 &&
+	    (LMemDeleteAt(chunk, 0, origSize - 1), FALSE)) {
+	    return TRUE;
+	}
+	*(byte *) LMemDeref(chunk) = 0;
+	return FALSE;
+    }
+    if (e->RAE_data.RAD_transItem == 0) {
+	return FALSE;
+    }
+    args = e->RAE_data.RAD_stringArgs;
+    item = LockItem(uf->file, uf->group, e->RAE_data.RAD_transItem,
+		    &itemSize);
+    newSize = itemSize;
+    if (type == CT_TEXT && args != 0) {
+	newSize -= (args >> 8) + (args & 0xff);
+    }
+    if (newSize > origSize) {
+	if (LMemInsertAt(chunk, 0, newSize - origSize)) {
+	    DBUnlock((void *) item);
+	    uf->error = EV_UPDATE_CHUNK_RESIZE;
+	    uf->element = ChunkArrayPtrToElement(uf->arr, e);
+	    return TRUE;
+	}
+    } else if (newSize < origSize) {
+	LMemDeleteAt(chunk, 0, origSize - newSize);
+    }
+    result = UpdateChunkCopyData(item, (byte *) LMemDeref(chunk), newSize,
+				 type, args);
+    DBUnlock((void *) item);
+    if (result != EV_NO_ERROR) {
+	uf->error = result;
+	uf->element = ChunkArrayPtrToElement(uf->arr, e);
+	return TRUE;
+    }
+    UpdateChunkFixMonikerWidth((byte *) LMemDeref(chunk), type);
+    return FALSE;
+}
+
+/*---------------------------------------------------------------------
+ *			     the resources
+ *---------------------------------------------------------------------*/
+
+/* an image of the original (a resource of the geode, read as it is,
+ * its size up to a paragraph) */
+static MemHandle ReadOriginalImage(const DocumentHandlesStruct *dhs,
+				   word resource, word *size)
+{
+    dword pos;
+    word  tableSize, bytes;
+    MemHandle mh;
+
+    if (!Geode16FindResource(dhs, resource, &pos, &tableSize) ||
+	tableSize == 0) {
+	return 0;
+    }
+    bytes = (word) ((tableSize + 15) & ~15);
+    mh = MemAlloc(bytes, HF_SWAPABLE, HAF_LOCK);
+    if (!mh) {
+	return 0;
+    }
+    FilePos(dhs->DHS_geode, pos, FILE_POS_START);
+    if (FileRead(dhs->DHS_geode, MemDeref(mh), bytes, TRUE) != bytes) {
+	MemFree(mh);
+	return 0;
+    }
+    *size = bytes;
+    return mh;
+}
+
+
+/* UpdateResource: replace the chunks of the resource that were
+ * translated.  Returns 0 (*image is the DOS16 image to write, a locked
+ * block, *size its size), UR_NOT_IN_MAP (the translation file has no
+ * chunks of it: it is copied as it is), or an ErrorValue (the chunk is
+ * shown in the original). */
+#define UR_NOT_IN_MAP	0xffff
+
+static word UpdateResource(CreateExecutableFrame *cef, optr doc,
+			   MemHandle block, word resource, MemHandle *image,
+			   word *size)
+{
+    UpdateFrame uf;
+    VMFileHandle file = cef->CEF_TFF.TFF_transFile;
+    optr map, arr;
+    void *pm, *pa;
+    ResourceMapElement *rme;
+    word element, isize;
+    byte *img;
+    MemHandle mh;
+    Boolean failed;
+
+    pm = DBLockGetRefUngrouped(file, DBGetMap(file), &map);
+    rme = FindResourceNumber(map, resource, &element);
+    if (rme == NULL) {
+	DBUnlock(pm);
+	return UR_NOT_IN_MAP;
+    }
+    uf.cef = cef;
+    uf.block = block;
+    uf.file = file;
+    uf.group = rme->RME_data.RMD_group;
+    uf.nullStrings = cef->CEF_TFF.TFF_geodeType == CET_NULL_GEODE;
+    uf.error = EV_NO_ERROR;
+    uf.element = 0;
+    pa = DBLockGetRef(file, uf.group, rme->RME_data.RMD_item, &arr);
+    uf.arr = arr;
+    DBUnlock(pm);
+    MemLock(block);
+    failed = ChunkArrayEnum(arr, &uf, UpdateChunkCallback);
+    DBUnlock(pa);
+    if (failed) {
+	MemUnlock(block);
+	DocumentGoToResourceChunkTarget(doc, ST_ORIGINAL, element,
+					uf.element);
+	return uf.error;
+    }
+    LMemContract(block);
+    isize = LMemDOS16Size(block, 0);
+    mh = isize ? MemAlloc((isize + 15) & ~15, HF_SWAPABLE,
+			  HAF_LOCK | HAF_ZERO_INIT) : 0;
+    if (!mh) {
+	MemUnlock(block);
+	return EV_MEMALLOC;
+    }
+    img = (byte *) MemDeref(mh);
+    LMemToDOS16(block, img, 0, 0);
+    MemUnlock(block);
+    *size = (isize + 15) & ~15;
+    Put16(img + IMG_HANDLE, resource);
+    Put16(img + IMG_BLOCKSIZE, *size);
+    if (Get16(img + IMG_TYPE) == LMEM_TYPE_OBJ_BLOCK) {
+	Put16(img + IMG_OLMBH_RESOURCESIZE, *size >> 4);
+    }
+    *image = mh;
+    return 0;
+}
+
+/* FindRelocationHandle: the chunk of the original image that holds the
+ * offset of a relocation.  Returns FALSE if there is none; *handle is
+ * the slot of the chunk in the handle table, *relative the offset
+ * inside the chunk (0 with *handle 0: before the handle table, it does
+ * not change). */
+static Boolean FindRelocationHandle(const byte *orig, word offset,
+				    word *handle, word *relative)
+{
+    word tableStart = Get16(orig + IMG_OFFSET);
+    word tableEnd = tableStart + 2 * Get16(orig + IMG_NHANDLES);
+    word slot;
+
+    *handle = 0;
+    *relative = 0;
+    if (offset == 0 || offset < tableStart) {
+	return TRUE;
+    }
+    for (slot = tableStart; slot < tableEnd; slot += 2) {
+	word chunk = Get16(orig + slot), size;
+
+	if (chunk == 0 || chunk == 0xffff) {
+	    continue;
+	}
+	size = Get16(orig + chunk - 2) - 2;
+	if (offset >= chunk && offset < chunk + size) {
+	    *handle = slot;
+	    *relative = offset - chunk;
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/* UpdateRelocationTable: the offsets of the relocations of an LMem
+ * resource, whose chunks may have moved */
+static word UpdateRelocationTable(const DocumentHandlesStruct *dhs,
+				  word resource, const byte *newImage,
+				  byte *reloc, word relocSize)
+{
+    word flags = GetResourceFlags(dhs->DHS_resourceTable, resource,
+				  dhs->DHS_resourceCount);
+    MemHandle omh;
+    word osize, i, count;
+    const byte *orig;
+    word result = EV_NO_ERROR;
+
+    if (!(flags & HF_LMEM) || relocSize == GEODE_RELOC_SIZE) {
+	return EV_NO_ERROR;
+    }
+    omh = ReadOriginalImage(dhs, resource, &osize);
+    if (!omh) {
+	return EV_LOAD_RESOURCE;
+    }
+    orig = (const byte *) MemDeref(omh);
+    if (osize < IMG_HEADER_SIZE || (Get16(orig + IMG_FLAGS) & LMF_NO_HANDLES)) {
+	MemFree(omh);
+	return EV_NO_ERROR;
+    }
+    count = relocSize / GEODE_RELOC_SIZE;
+    for (i = 0; i < count; i++) {
+	byte *entry = reloc + i * GEODE_RELOC_SIZE;
+	word handle, relative;
+
+	if (!FindRelocationHandle(orig, Get16(entry + GRE_OFFSET_OFFSET),
+				  &handle, &relative)) {
+	    result = EV_RELOCATION_NOT_FOUND;
+	    break;
+	}
+	if (handle != 0) {
+	    Put16(entry + GRE_OFFSET_OFFSET,
+		  Get16(newImage + handle) + relative);
+	}
+    }
+    MemFree(omh);
+    return result;
+}
+
+/*---------------------------------------------------------------------
+ *			     the new geode
+ *---------------------------------------------------------------------*/
+
+/* CopyResourceTable: the table of the new geode, kept apart from the
+ * one that loads the resources of the original */
+static word CopyResourceTable(CreateExecutableFrame *cef)
+{
+    DocumentHandlesStruct *dhs = cef->CEF_TFF.TFF_handles;
+    word size = dhs->DHS_resourceCount * 10;
+    MemHandle mh = MemAlloc(size, HF_SWAPABLE, HAF_LOCK);
+
+    if (!mh) {
+	return EV_MEMALLOC;
+    }
+    memcpy(MemDeref(mh), MemLock(dhs->DHS_resourceTable), size);
+    MemUnlock(dhs->DHS_resourceTable);
+    MemUnlock(mh);
+    cef->CEF_resourceTable = mh;
+    return EV_NO_ERROR;
+}
+
+/* CopyHeaders: the header, the import and the export tables of the
+ * original, then the resource table (which is written again at the
+ * end) */
+static word CopyHeaders(CreateExecutableFrame *cef)
+{
+    DocumentHandlesStruct *dhs = cef->CEF_TFF.TFF_handles;
+    FileHandle src = dhs->DHS_geode, dst = cef->CEF_newGeode;
+    word error, n;
+    dword left;
+    byte buffer[512];
+
+    error = Geode16ReadHeader(src, dhs);
+    if (error != EV_NO_ERROR) {
+	return error;
+    }
+    if (dhs->DHS_resourceCount != cef->CEF_TFF.TFF_numResources) {
+	return EV_NUM_RESOURCES;
+    }
+    dhs->DHS_resourceTable = Geode16ReadResourceTables(src, dhs);
+    if (!dhs->DHS_resourceTable) {
+	return EV_FILE_READ_HEADERS;
+    }
+    FilePos(src, 0, FILE_POS_START);
+    for (left = dhs->DHS_tableBase; left != 0; left -= n) {
+	n = left > sizeof(buffer) ? sizeof(buffer) : (word) left;
+	if (FileRead(src, buffer, n, TRUE) != n) {
+	    return EV_FILE_READ_HEADERS;
+	}
+	if (FileWrite(dst, buffer, n, TRUE) != n) {
+	    return EV_FILE_WRITE;
+	}
+    }
+    cef->CEF_resTablePos = dhs->DHS_tableBase;
+    cef->CEF_resTableSize = dhs->DHS_resourceCount * 10;
+    n = cef->CEF_resTableSize;
+    if (FileWrite(dst, MemLock(dhs->DHS_resourceTable), n, TRUE) != n) {
+	MemUnlock(dhs->DHS_resourceTable);
+	return EV_FILE_WRITE;
+    }
+    MemUnlock(dhs->DHS_resourceTable);
+    cef->CEF_curPos = cef->CEF_resTablePos + n;
+    return EV_NO_ERROR;
+}
+
+/* ChangeNameAndUserNotes: the long name and the user notes of the new
+ * file */
+static void ChangeNameAndUserNotes(CreateExecutableFrame *cef, optr doc)
+{
+    TransMapHeader *tmh = @call doc::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+
+    if (!FileSetHandleExtAttributes(cef->CEF_newGeode, FEA_USER_NOTES,
+				    tmh->TMH_userNotes,
+				    GFH_USER_NOTES_BUFFER_SIZE)) {
+	FileSetHandleExtAttributes(cef->CEF_newGeode, FEA_NAME,
+				   cef->CEF_TFF.TFF_nameType ==
+				   CEN_TRANSLATED_NAME ?
+				   tmh->TMH_destName : tmh->TMH_sourceName,
+				   FILE_LONGNAME_BUFFER_SIZE);
+    }
+    DBUnlock(tmh);
+}
+
+/* ChangeCopyrightInfo: the copyright notice of the new file */
+static void ChangeCopyrightInfo(CreateExecutableFrame *cef, optr doc)
+{
+    VMFileHandle file = GetFileHandle(doc);
+    TransMapHeader *tmh = @call doc::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+
+    if (tmh->TMH_copyrightItem != 0) {
+	void *notice = DBLock(file, tmh->TMH_copyrightGroup,
+			      tmh->TMH_copyrightItem);
+
+	FileSetHandleExtAttributes(cef->CEF_newGeode, FEA_NOTICE, notice,
+				   GFH_NOTICE_SIZE);
+	DBUnlock(notice);
+    }
+    DBUnlock(tmh);
+}
+
+/* OpenBuildFiles: the source geode, and a new file in the destination
+ * path for the new geode.  Returns 0 or RESEDIT_FAILED(ErrorValue). */
+static word OpenBuildFiles(CreateExecutableFrame *cef, optr doc)
+{
+    TransMapHeader *tmh;
+    word result;
+    Boolean failed = FALSE;
+    FileHandle file;
+
+    FilePushDir();
+    result = @call doc::MSG_RESEDIT_DOCUMENT_OPEN_SOURCE_GEODE(&cef->CEF_TFF);
+    if (result != 0) {
+	FilePopDir();
+	return result;
+    }
+    if (cef->CEF_TFF.TFF_destType == CED_SP_WASTE_BASKET) {
+	FileSetStandardPath(SP_WASTE_BASKET);
+    } else {
+	failed = @call doc::MSG_RESEDIT_DOCUMENT_CHANGE_TO_FULL_DESTINATION_PATH()
+	    != 0;
+    }
+    tmh = @call doc::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+    if (!failed) {
+	EC_ERROR_IF(tmh->TMH_dosName[0] == 0, NO_FILE_NAME);
+	file = FileCreate(tmh->TMH_dosName,
+			  FCF_NATIVE_WITH_EXT_ATTRS | FILE_CREATE_TRUNCATE |
+			  FILE_DENY_RW | FILE_ACCESS_W, 0);
+	if (file == 0) {
+	    failed = TRUE;
+	} else {
+	    FileClose(file, FALSE);
+	    if (FileCopyExtAttributes(cef->CEF_TFF.TFF_handles->DHS_geode,
+				      tmh->TMH_dosName) != 0) {
+		failed = TRUE;
+	    } else {
+		cef->CEF_newGeode = FileOpen(tmh->TMH_dosName,
+					     FILE_DENY_RW | FILE_ACCESS_W);
+		failed = cef->CEF_newGeode == 0;
+	    }
+	}
+    }
+    if (failed) {
+	DisplayErrorString(EV_FILE_CREATE, tmh->TMH_sourceName, NULL);
+	DBUnlock(tmh);
+	FilePopDir();
+	return SILENT_FAILURE;
+    }
+    DBUnlock(tmh);
+    ChangeNameAndUserNotes(cef, doc);
+    ChangeCopyrightInfo(cef, doc);
+    FilePopDir();
+    return 0;
+}
+
+/* DeleteNewGeode: the build failed; the new file goes (by its DOS
+ * name; the asm took the long name of the destination, which is not the
+ * name of a geode made with CEN_ORIGINAL_NAME) */
+static void DeleteNewGeode(CreateExecutableFrame *cef, optr doc)
+{
+    FileHandle file = cef->CEF_newGeode;
+
+    cef->CEF_newGeode = 0;
+    if (file == 0) {
+	return;
+    }
+    FilePushDir();
+    FileClose(file, TRUE);
+    if (@call doc::MSG_RESEDIT_DOCUMENT_CHANGE_TO_FULL_DESTINATION_PATH() ==
+	0) {
+	TransMapHeader *tmh = @call doc::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+
+	FileDelete(tmh->TMH_dosName);
+	DBUnlock(tmh);
+    }
+    FilePopDir();
+}
+
+/* CloseBuildFiles: the tables and the geodes are closed */
+static void CloseBuildFiles(CreateExecutableFrame *cef, optr doc)
+{
+    if (cef->CEF_relocTable) {
+	MemFree(cef->CEF_relocTable);
+	cef->CEF_relocTable = 0;
+    }
+    if (cef->CEF_resourceTable) {
+	MemFree(cef->CEF_resourceTable);
+	cef->CEF_resourceTable = 0;
+    }
+    CloseGeodeAndFreeTables(doc, &cef->CEF_TFF);
+    if (cef->CEF_newGeode) {
+	FileClose(cef->CEF_newGeode, TRUE);
+	cef->CEF_newGeode = 0;
+    }
+}
+
+/* the data of the resource goes to the file, the table gets its
+ * position (and the size if the resource changed); the relocation table
+ * follows, with the offsets brought up to date */
+static word WriteResourceAndTables(CreateExecutableFrame *cef,
+				   const DocumentHandlesStruct *dhs,
+				   word resource, const byte *data,
+				   word written, word newSize)
+{
+    word n = dhs->DHS_resourceCount;
+    byte *table;
+    word relocSize;
+    dword relocPos;
+    byte *reloc;
+    MemHandle rmh;
+    word result;
+
+    if (FileWrite(cef->CEF_newGeode, data, written, TRUE) != written) {
+	return EV_FILE_WRITE_RESOURCE;
+    }
+    table = (byte *) MemLock(cef->CEF_resourceTable);
+    if (newSize != 0) {
+	ResSize(table, n, resource) = newSize;
+    }
+    ResPos(table, n, resource) = cef->CEF_curPos;
+    MemUnlock(cef->CEF_resourceTable);
+    cef->CEF_curPos += written;
+    if (!Geode16FindRelocation(dhs, resource, &relocPos, &relocSize) ||
+	relocSize == 0) {
+	return EV_NO_ERROR;
+    }
+    rmh = MemAlloc(relocSize, HF_SWAPABLE, HAF_LOCK);
+    if (!rmh) {
+	return EV_MEMALLOC;
+    }
+    reloc = (byte *) MemDeref(rmh);
+    FilePos(dhs->DHS_geode, relocPos, FILE_POS_START);
+    if (FileRead(dhs->DHS_geode, reloc, relocSize, TRUE) != relocSize) {
+	MemFree(rmh);
+	return EV_FILE_READ_HEADERS;
+    }
+    result = UpdateRelocationTable(dhs, resource, data, reloc, relocSize);
+    if (result == EV_NO_ERROR) {
+	if (FileWrite(cef->CEF_newGeode, reloc, relocSize, TRUE) !=
+	    relocSize) {
+	    result = EV_FILE_WRITE_RELOC_TABLE;
+	} else {
+	    cef->CEF_curPos += relocSize;
+	}
+    }
+    MemFree(rmh);
+    return result;
+}
+
+/* the resources, one after the other; returns 0 or an ErrorValue */
+static word BuildResources(CreateExecutableFrame *cef, optr doc,
+			   Boolean batch)
+{
+    DocumentHandlesStruct *dhs = cef->CEF_TFF.TFF_handles;
+    word n = cef->CEF_TFF.TFF_numResources, res;
+
+    if (batch) {
+	BatchReportSetValue(@ResEditBatchCurrentResourceNumber, 0);
+	BatchReportSetValue(@ResEditBatchTotalResourceNumber, n);
+    }
+    for (res = 0; res < n; res++) {
+	MemHandle block = 0, image = 0;
+	word error, written = 0, newSize = 0, result;
+	byte *data;
+
+	if (batch) {
+	    BatchReportSetValue(@ResEditBatchCurrentResourceNumber, res + 1);
+	}
+	cef->CEF_count = n - res;
+	cef->CEF_resNumber = res;
+	error = ResEditLoadResourceLow(dhs, res, &block);
+	if (error == LRE_ZERO_SIZE) {
+	    continue;
+	}
+	if (error == LRE_MEMALLOC || error == LRE_FILE_READ) {
+	    return EV_LOAD_RESOURCE;
+	}
+	if (error == LRE_NONE) {
+	    error = UpdateResource(cef, doc, block, res, &image, &newSize);
+	    MemFree(block);
+	    if (error != 0 && error != UR_NOT_IN_MAP) {
+		return error;
+	    }
+	    written = newSize;
+	}
+	if (image == 0) {
+	    /* the resource as it is (an LMem block gets its number, the
+	     * table its block size) */
+	    image = ReadOriginalImage(dhs, res, &written);
+	    if (!image) {
+		return EV_LOAD_RESOURCE;
+	    }
+	    data = (byte *) MemDeref(image);
+	    newSize = 0;
+	    if ((GetResourceFlags(dhs->DHS_resourceTable, res, n) & HF_LMEM) &&
+		written >= IMG_HEADER_SIZE) {
+		Put16(data + IMG_HANDLE, res);
+		newSize = Get16(data + IMG_BLOCKSIZE);
+	    }
+	}
+	data = (byte *) MemDeref(image);
+	result = WriteResourceAndTables(cef, dhs, res, data, written, newSize);
+	MemFree(image);
+	if (result != EV_NO_ERROR) {
+	    return result;
+	}
+    }
+    return EV_NO_ERROR;
+}
+
+/*---------------------------------------------------------------------
+ *			     the messages
+ *---------------------------------------------------------------------*/
+
+/* CreateExecutable: a new geode from the translation file and the
+ * original geode (or a null geode).  Returns TRUE (the carry) on error;
+ * the user has been told. */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_CREATE_EXECUTABLE
+{
+    CreateExecutableFrame cef;
+    word result, error;
+    Boolean batch;
+    Boolean failed = FALSE;
+
+    MarkBusyAndHoldUpInput();
+    memset(&cef, 0, sizeof(cef));
+    cef.CEF_TFF.TFF_signature = TRANSLATION_FILE_FRAME_SIG;
+    cef.CEF_TFF.TFF_numResources = pself->REDI_totalResources;
+    cef.CEF_TFF.TFF_geodeType = type;
+    cef.CEF_TFF.TFF_updateType = update;
+    cef.CEF_TFF.TFF_nameType = nameAndDest & 0xff;
+    cef.CEF_TFF.TFF_destType = nameAndDest >> 8;
+    cef.CEF_document = oself;
+    cef.CEF_TFF.TFF_handles = AllocResourceHandleTable(oself);
+    @call oself::MSG_GEN_DOCUMENT_PHYSICAL_SAVE(&error);
+    batch = IsBatchMode();
+
+    result = @call oself::MSG_RESEDIT_DOCUMENT_VALIDATE();
+    if (result == 0) {
+	cef.CEF_TFF.TFF_transFile = GetFileHandle(oself);
+	result = OpenBuildFiles(&cef, oself);
+    }
+    if (result == 0) {
+	result = CopyHeaders(&cef);
+	if (result != EV_NO_ERROR) {
+	    result = RESEDIT_FAILED(result);
+	} else {
+	    result = CopyResourceTable(&cef);
+	    result = result != EV_NO_ERROR ? RESEDIT_FAILED(result) : 0;
+	}
+    }
+    if (result == 0) {
+	result = BuildResources(&cef, oself, batch);
+	result = result != EV_NO_ERROR ? RESEDIT_FAILED(result) : 0;
+    }
+    if (result == 0) {
+	/* the resource table at its place */
+	FilePos(cef.CEF_newGeode, cef.CEF_resTablePos, FILE_POS_START);
+	if (FileWrite(cef.CEF_newGeode, MemLock(cef.CEF_resourceTable),
+		      cef.CEF_resTableSize, TRUE) != cef.CEF_resTableSize) {
+	    result = RESEDIT_FAILED(EV_FILE_WRITE_RESOURCE);
+	}
+	MemUnlock(cef.CEF_resourceTable);
+    }
+    if (result != 0) {
+	failed = TRUE;
+	error = RESEDIT_ERROR_VALUE(result);
+	DeleteNewGeode(&cef, oself);
+	if (error == EV_NUM_RESOURCES || error == EV_CHUNK_MISMATCH) {
+	    if (update == CEU_DO_NOT_ATTEMPT_UPDATE) {
+		DisplayErrorString(EV_UPDATE_UNSUCCESSFUL, NULL, NULL);
+	    } else {
+		/* the translation file is out of date: update it, then
+		 * build again */
+		CloseBuildFiles(&cef, oself);
+		@send,forceQueue oself::MSG_RESEDIT_DOCUMENT_UPDATE_TRANSLATION();
+		@send,forceQueue oself::MSG_RESEDIT_DOCUMENT_CREATE_EXECUTABLE(
+		    type, CEU_DO_NOT_ATTEMPT_UPDATE, nameAndDest);
+		MarkNotBusyAndResumeInput();
+		return FALSE;
+	    }
+	} else if (error != EV_NO_ERROR) {
+	    DisplayErrorString(error, NULL, NULL);
+	}
+    }
+    CloseBuildFiles(&cef, oself);
+    if (failed && batch) {
+	BatchReportTab();
+	BatchReportOptr(@ResEditBatchGeodeCreateError);
+	BatchReportReturn();
+    }
+    MarkNotBusyAndResumeInput();
+    return failed;
+}
