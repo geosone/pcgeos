@@ -266,7 +266,7 @@ int main(int argc, char **argv)
 	 CHECK(st->AMTS_fails == was); Shot(s); } while (0)
 
     /* 1. up */
-    POLL(1, V(0) && V(4) && V(5) && V(7) && V(8));
+    POLL(1, V(0) && V(1) && V(4) && V(5) && V(7) && V(8));
     printf("up: primary %u, geometry %u, blaster %u, clown %u, pictures"
 	   " %u, objects %u, triggers %u, state %u, displays %u, view %ux%u,"
 	   " gap %u\n", V(0), V(1), V(2), V(3), V(4), V(5), V(6), V(7), V(8),
