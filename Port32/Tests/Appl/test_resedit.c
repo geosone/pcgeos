@@ -46,6 +46,17 @@ typedef struct {
     word	RETS_vals[16];
     char	RETS_text[2][96];
 } RETState;
+/* memmem is not in every libc (djgpp has none) */
+static unsigned char *FindBytes(unsigned char *h, unsigned long hn, const char *n, unsigned long nn)
+{
+    unsigned long i;
+
+    for (i = 0; i + nn <= hn; i++)
+	if (memcmp(h + i, n, nn) == 0)
+	    return h + i;
+    return NULL;
+}
+
 static int fails;
 
 static void Check(int ok, int line, const char *what)
@@ -653,7 +664,7 @@ int main(int argc, char **argv)
 
 	CHECK(banner16_geo_size < sizeof(newer));
 	memcpy(newer, banner16_geo, banner16_geo_size);
-	q2 = memmem(newer, banner16_geo_size, "Print my banner.", 16);
+	q2 = FindBytes(newer, banner16_geo_size, "Print my banner.", 16);
 	CHECK(q2 != NULL);
 	if (q2) {
 	    q2[14] = 'z';
