@@ -383,6 +383,17 @@ if(TARGET geode_pyramid AND TARGET geode_cards AND TARGET embed_deck)
                           pyrtest compress berkeley)
   geos_add_test(app.pyramid test_pyramid DISPLAY)
 endif()
+# Uki (Appl/Games/Uki, Othello) the same way, driven by ukitest: the
+# position, moves by the mouse and keys against a model of Othello, the
+# hint, the computer, obstacles and board sizes, the end of the game,
+# passes, two computers
+if(TARGET geode_uki)
+  geos_test_program(test_uki
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic wav sound stream uki ukitest
+                          compress berkeley)
+  geos_add_test(app.uki test_uki DISPLAY)
+endif()
 # Solitaire (Appl/Games/Solitaire) the same way, driven by soltest: the
 # deal, the hand and the talon, the foundations and the undo, the
 # options (user level, draw number, scoring, sound) with the box that asks

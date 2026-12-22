@@ -16128,6 +16128,65 @@ first drive chosen, applied: `[link] name`, `baudRate` and `drives` written.
 The link itself (the remote file system driver of the swat stub, RFSD) is not
 ported (Port-Inventory.md); the module only sets the ini file's keys.
 
+## 13es. Uki (`Appl/Games/Uki`, Othello)
+
+`uki.asm`, `ukiCommon.asm`, `ukiMouse.asm` and `ukiKbd.asm` are the four
+same-named `.goc` files; the UI is `uic -g` of `uki.ui` (prolog
+`ukiUIClasses.goh`, which includes `ukiInt.goh`: the three classes
+`UkiProcessClass`, `UkiPrimaryClass`, `UkiContentClass`, the constants of
+`uki.def`, the structs and the variables). `uki32.gp` is the port's
+`.gp`; the 16-bit `uki.gp` stays. The values of the `.ui`'s quoted
+identifiers (`"UPM_PLAY_WHITE"` and so on) are macros in `ukiInt.goh` with the
+etype values of the asm (`UkiPlayMode` is `word, 0, 2`: 0, 2, 4, 6, 8).
+
+- **Board**: a byte array `[x * cells + y]` (cell flags `GDN_PLAYER1` 0x80,
+  `GDN_PLAYER2` 0x40, `GDN_OBSTACLE` 0x20) in dgroup, not a locked block;
+  the function pointers of the asm are direct calls; the asm's `di` gstate is
+  the global `ukiGS`.
+- **Computer**: the asm's evaluation as it is, with its oddities (the
+  `generalValue2` that is not reset between games, the diagonal directions of
+  the edge capture, the high-edge fall-through, a value that is a signed
+  byte, equal values replaced with a chance of 1 in 8 by `UkiFastRandom`).
+- **Sound**: the three buffers go through `UserStandardSound(SST_CUSTOM_BUFFER)`
+  as Mine's.
+- **State**: `MSG_GEN_PROCESS_CLOSE_APPLICATION` returns a state block (the
+  players as the numbers 0/1/2, the board behind it),
+  `MSG_GEN_PROCESS_OPEN_APPLICATION` restores it.
+- **Pointers**: `Player1Ptr`/`Player2Ptr` are `PointerDef16` chunks of
+  `CursorResource`, set with `MSG_GEN_VIEW_SET_PTR_IMAGE`.
+
+Deviations from the asm, all for a safe C: the mouse and the Enter key check
+that the cell is on the board (the pixel at the end of the board gave a cell
+one too many) and that the cell size is not 0; `GrDestroyState` is called on
+every path of the hint; `uki.ui` has `HINT_DEFAULT_TARGET` and
+`HINT_DEFAULT_FOCUS` on the `VisContent` `MyContent` inside
+`#ifndef UKI_PORT32` (in -g mode they are not valid vardata of a VisContent;
+the 16-bit output is the same); the first `MSG_META_CONTENT_VIEW_WIN_OPENED`
+draws the board itself, as the window can be exposed before the game is set
+up there. `GrGetWinBounds` is TRUE when the bounds fit in words (the asm's
+carry clear).
+
+`app.uki` (`test_uki`, driver `ukitest`): the driver reads the game's
+variables from the exports of `uki32.gp` (the two classes first, then
+`ukiBoard`, `ukiCells`, ...) and keeps a model of Othello of its own (flips,
+passes, the computer's evaluation). Steps: up (8x8, the four pieces, Play First,
+the geometry and the score fields); 40 moves of two players by the mouse
+against the model (a click on a piece, on a cell that turns nothing and beside
+the board change nothing; the board, the counts, the score fields and
+`generalValue2` equal the model's after each move); the keyboard cursor (Tab
+cell by cell and row by row, the arrows with their wrap around, Escape, Enter
+makes the move); the hint (12 hints, each of the model's best value); the
+computer's replies (14, each a move of the best value, board equal to the
+model's); obstacles on the board sizes 6 to 18 (mirror images in all four
+quarters, a multiple of four, as many as `ukiObstacles` says, a move for the
+first player), a few moves with them; a player without a piece (the game is
+over, the dialog is answered); a pass (a dialog) and the end with neither able
+to move; a click after the end; two computers to the end; quit. Dialogs that
+block the game's thread are answered by the driver (`AnswerDialog`).
+Checked on amd64, arm64 and djgpp. There is no 16-bit build of Uki to compare
+with (the asm is the reference: the behavior was read from it line by line and
+the model of the test is independent).
+
 ## 13et. ResEdit (`Appl/Tools/Localize`), stage by stage
 
 ResEdit (`resedit.app`, the localization tool of the 16-bit build) works on a

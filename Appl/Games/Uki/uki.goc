@@ -1,0 +1,406 @@
+/***********************************************************************
+ * uki.goc -- after uki.asm: Uki's rules (Othello): the starting
+ * position and the obstacles, which move is valid and what it turns,
+ * and the computer player.  ukiCommon.goc has the rest of the game.
+ *
+ * The asm hands the game's routines to the common code through
+ * pointers (initGame, validMove, movePiece, ...: other games of the
+ * "practice project" could be plugged in); Uki is the one game, so
+ * the common code calls them directly.  Port32/ABI.md 13es.
+ ***********************************************************************/
+@include "ukiInt.goh"
+@include "ukiObjs.goh"
+
+/***********************************************************************
+ *		UkiChooseUki
+ ***********************************************************************
+ * SYNOPSIS:	MSG_UKI_CHOOSE_UKI: the one game; with start set up its
+ *		board size in the UI and start it.
+ ***********************************************************************/
+void
+UkiChooseUki(Boolean start)
+{
+    if (!start)
+	return;
+    ukiCells = UKI_INIT_BOARD_SIZE;
+    UkiSetUpBoardSizeUI(UKI_INIT_BOARD_SIZE);
+    @call MyContent::MSG_UKI_START();
+}
+
+/***********************************************************************
+ *		UkiDoObstacle
+ ***********************************************************************
+ * SYNOPSIS:	An obstacle (or an empty cell, value 0) in the cell and
+ *		in its three mirror images.
+ ***********************************************************************/
+static void
+UkiDoObstacle(byte x, byte y, byte value)
+{
+    byte mx = (byte) (ukiCells - 1 - x);
+    byte my = (byte) (ukiCells - 1 - y);
+
+    UkiSetNode(x, y, value);
+    UkiSetNode(x, my, value);
+    UkiSetNode(mx, my, value);
+    UkiSetNode(mx, y, value);
+    if (value)
+	ukiObstacles += 4;
+}
+
+/***********************************************************************
+ *		UkiInitObstacles
+ ***********************************************************************
+ * SYNOPSIS:	The obstacles of a new game: the old ones taken away, then
+ *		in the upper left quarter, in every empty cell with a
+ *		chance of 1 in 4 until maxObstacles are there, each
+ *		mirrored to the other three quarters.
+ ***********************************************************************/
+static void
+UkiInitObstacles(void)
+{
+    byte x, y;
+    byte half = ukiCells >> 1;
+    byte node;
+
+    ukiObstacles = 0;
+    for (y = 0; y < half; y++) {
+	for (x = 0; x < half; x++) {
+	    node = UkiGetNode(x, y);
+	    if (node == GDN_OBSTACLE) {
+		/* an obstacle of the last try: taken away, and the cell
+		 * counts as empty (the asm tests the value it wrote) */
+		UkiDoObstacle(x, y, 0);
+		node = 0;
+	    }
+	    if (node)
+		continue;		/* a piece of the starting position */
+	    if ((sword) ukiObstacles >= (sword) ukiMaxObstacles)
+		return;
+	    if ((UkiFastRandom() & UKI_OBSTACLE_FREQUENCY) == 0)
+		UkiDoObstacle(x, y, GDN_OBSTACLE);
+	}
+    }
+}
+
+/***********************************************************************
+ *		UkiInitGame
+ ***********************************************************************
+ * SYNOPSIS:	The starting position: four pieces in the middle, then
+ *		obstacles (if wanted) until the first player has a move.
+ ***********************************************************************/
+void
+UkiInitGame(void)
+{
+    byte h = ukiCells >> 1;
+
+    ukiObstacles = 0;
+    UkiSetNode(h, h, GDN_PLAYER2);
+    UkiSetNode(h - 1, h, GDN_PLAYER1);
+    UkiSetNode(h - 1, h - 1, GDN_PLAYER2);
+    UkiSetNode(h, h - 1, GDN_PLAYER1);
+    for (;;) {
+	UkiInitObstacles();
+	UkiComputerMoveSearch();
+	if (ukiBestMoveCoord.x_pos == BAD_COORD)
+	    continue;
+	if (ukiObstacles)
+	    break;
+	if (!ukiMaxObstacles)
+	    break;
+    }
+}
+
+/***********************************************************************
+ *		UkiAdjustMoveValues
+ ***********************************************************************
+ * SYNOPSIS:	The value of a move on an edge falls as the board fills:
+ *		total is the number of pieces and obstacles (a byte, and
+ *		compared as a signed one, as the asm does).
+ ***********************************************************************/
+void
+UkiAdjustMoveValues(byte total)
+{
+    sbyte t = (sbyte) total;
+
+    if (t < 20)
+	return;
+    ukiGeneralValue2 = UKI_EDGE_MOVE_VALUE_1;
+    if (t < 35)
+	return;
+    ukiGeneralValue2 = UKI_EDGE_MOVE_VALUE_2;
+    if (t < 50)
+	return;
+    ukiGeneralValue2 = UKI_EDGE_MOVE_VALUE_3;
+    if (t < 65)
+	return;
+    ukiGeneralValue2 = UKI_EDGE_MOVE_VALUE_4;
+    if (t < 80)
+	return;
+    ukiGeneralValue2 = UKI_EDGE_MOVE_VALUE_5;
+}
+
+/***********************************************************************
+ *		UkiCheckLine
+ ***********************************************************************
+ * SYNOPSIS:	How many pieces of the opponent a move to (x, y) would
+ *		turn in the direction (dx, dy): the pieces of the opponent
+ *		in a row, ended by a piece of the player on turn.  An
+ *		empty cell, an obstacle or the edge of the board before
+ *		that one gives none.
+ ***********************************************************************/
+byte
+UkiCheckLine(byte x, byte y, sbyte dx, sbyte dy)
+{
+    sword cx = x, cy = y;
+    byte count = 0;
+    byte node;
+
+    if (!dx && !dy)
+	return 0;
+    for (;;) {
+	cx += dx;
+	cy += dy;
+	if (cx < 0 || cy < 0 || cx >= ukiCells || cy >= ukiCells)
+	    return 0;
+	node = UkiGetNode((byte) cx, (byte) cy);
+	if (!node || node == GDN_OBSTACLE)
+	    return 0;
+	if (node == ukiWhoseTurn->SP_player)
+	    return count;
+	count++;
+    }
+}
+
+/***********************************************************************
+ *		UkiIsClickValidMove
+ ***********************************************************************
+ * SYNOPSIS:	The pieces a move to (x, y) would turn in all eight
+ *		directions (the cell is empty); 0 if the move is not valid.
+ ***********************************************************************/
+byte
+UkiIsClickValidMove(byte x, byte y)
+{
+    byte total = 0;
+    sbyte dx, dy;
+
+    for (dy = -1; dy < 2; dy++)
+	for (dx = -1; dx < 2; dx++)
+	    total += UkiCheckLine(x, y, dx, dy);
+    return total;
+}
+
+/***********************************************************************
+ *		UkiMovePiece
+ ***********************************************************************
+ * SYNOPSIS:	The player on turn puts a piece on (x, y) and turns the
+ *		pieces of the opponent it encloses.
+ ***********************************************************************/
+static void
+UkiAffectOpponent(byte x, byte y)
+{
+    sbyte dx, dy;
+    byte count, i;
+    byte cx, cy;
+    UkiPlayer *me = ukiWhoseTurn;
+    UkiPlayer *opp = UKI_OPPONENT(me);
+
+    for (dy = -1; dy < 2; dy++)
+	for (dx = -1; dx < 2; dx++) {
+	    count = UkiCheckLine(x, y, dx, dy);
+	    if (!count)
+		continue;
+	    me->SP_numberOfGuys += count;
+	    opp->SP_numberOfGuys -= count;
+	    cx = x;
+	    cy = y;
+	    for (i = 0; i < count; i++) {
+		cx += dx;
+		cy += dy;
+		UkiSetNode(cx, cy, me->SP_player);
+		UkiDrawCurrentPlayer(cx, cy);
+	    }
+	}
+}
+
+void
+UkiMovePiece(byte x, byte y)
+{
+    UkiPlayer *me = ukiWhoseTurn;
+
+    me->SP_numberOfGuys++;
+    UkiSetNode(x, y, me->SP_player);
+    me->SP_noMoveCount = 0;
+    UkiDrawPlayer(x, y, me->SP_pieceColor);
+    if (x == ukiHintMoveCoord.x_pos && y == ukiHintMoveCoord.y_pos)
+	ukiHintMoveCoord.x_pos = BAD_COORD;
+    UkiAffectOpponent(x, y);
+}
+
+/***********************************************************************
+ *		UkiGetMouseClick
+ ***********************************************************************
+ * SYNOPSIS:	The player clicked (or pressed Enter) in the cell (x, y):
+ *		a move if the cell is empty and the move valid.  The
+ *		computer's answer is asked for.
+ * RETURN:	UKI_MOVE_MADE or UKI_NO_MOVE_MADE
+ ***********************************************************************/
+byte
+UkiGetMouseClick(byte x, byte y)
+{
+    if (UkiGetNode(x, y))
+	return UKI_NO_MOVE_MADE;
+    if (!UkiIsClickValidMove(x, y))
+	return UKI_NO_MOVE_MADE;
+    UkiMovePiece(x, y);
+    UkiCallComputerMove();
+    return UKI_MOVE_MADE;
+}
+
+/***********************************************************************
+ *		The computer player: the value of a move
+ ***********************************************************************
+ * The value of a move: the pieces it turns plus UKI_BASE_MOVE_VALUE,
+ * for each of the two axes of the cell: on the edge, more if the
+ * opponent has no piece at the edge next to it (generalValue2, falling
+ * as the board fills) and less if it has one (a piece of the opponent
+ * next to the cell can take the edge); one cell from an edge, less,
+ * more so near a corner.  A move that captures along the edge gets
+ * UKI_CAPTURE_EDGE_VALUE more.
+ ***********************************************************************/
+
+/* the pieces of the opponent at the neighbors of the edge cell in the
+ * direction of the edge (axis 0: x is at the edge, so up and down) that
+ * are not the player's (an obstacle counts) */
+static byte
+UkiCheckEdgeNeighbors(byte x, byte y, byte axis)
+{
+    UkiPlayer *me = ukiWhoseTurn;
+    byte count = 0;
+    byte node;
+
+    if (axis == 0) {
+	if (y) {
+	    node = UkiGetNode(x, y - 1);
+	    if (node && !(node & me->SP_player & 0xf0))
+		count++;
+	}
+	if (y + 1 != ukiCells) {
+	    node = UkiGetNode(x, y + 1);
+	    if (node && !(node & me->SP_player & 0xf0))
+		count++;
+	}
+    } else {
+	if (x) {
+	    node = UkiGetNode(x - 1, y);
+	    if (node && !(node & me->SP_player & 0xf0))
+		count++;
+	}
+	if (x + 1 != ukiCells) {
+	    node = UkiGetNode(x + 1, y);
+	    if (node && !(node & me->SP_player & 0xf0))
+		count++;
+	}
+    }
+    return count;
+}
+
+/* UKI_CAPTURE_EDGE_VALUE more if the move turns pieces of the opponent
+ * in the two directions the asm checks (the asm's second direction of
+ * each pair is a diagonal: that is how it was written) */
+static byte
+UkiCaptureEdgeNeighbors(byte x, byte y, byte axis, byte value)
+{
+    byte count;
+
+    if (axis == 0) {
+	count = UkiCheckLine(x, y, 0, -1);
+	count += UkiCheckLine(x, y, 1, -1);
+    } else {
+	count = UkiCheckLine(x, y, -1, 0);
+	count += UkiCheckLine(x, y, -1, 1);
+    }
+    if (count)
+	value += UKI_CAPTURE_EDGE_VALUE;
+    return value;
+}
+
+/* the value of the cell for one axis; c is the coordinate of the axis */
+static byte
+UkiFindMoveValueHelp(byte axis, byte c, byte x, byte y, byte value)
+{
+    byte other;
+
+    if (c == 0) {
+	/* on the low edge */
+	value = UkiCaptureEdgeNeighbors(x, y, axis, value);
+	if (UkiCheckEdgeNeighbors(x, y, axis) == 1)
+	    return (byte) (value - UKI_EDGE_NEIGHBORS_VALUE);
+	return (byte) (value + ukiGeneralValue2);
+    }
+    if (c + 1 == ukiCells) {
+	/* on the high edge: with one neighbor the value stays */
+	value = UkiCaptureEdgeNeighbors(x, y, axis, value);
+	if (UkiCheckEdgeNeighbors(x, y, axis) != 1)
+	    return (byte) (value + ukiGeneralValue2);
+	return value;
+    }
+    if (c != 1 && c + 2 != ukiCells)
+	return value;
+    /* one cell from an edge: less, and more so next to a corner */
+    other = axis == 0 ? y : x;
+    if (other == 1 || other + 1 == ukiCells)
+	return (byte) (value - 20);
+    return (byte) (value - UKI_NEXT_TO_EDGE_VALUE);
+}
+
+static byte
+UkiFindMoveValue(byte x, byte y, byte value)
+{
+    value = UkiFindMoveValueHelp(0, x, x, y, value);
+    value = UkiFindMoveValueHelp(1, y, x, y, value);
+    if ((sbyte) value <= 0)
+	value = 1;
+    return value;
+}
+
+/***********************************************************************
+ *		UkiComputerFindBestMove
+ ***********************************************************************
+ * SYNOPSIS:	The best move of the player on turn in bestMoveCoord (x
+ *		BAD_COORD if there is none).  Of moves with the same
+ *		value one of them is taken, each later one with a chance
+ *		of 1 in UKI_EQUAL_BESTMOVE_FACTOR + 1.
+ ***********************************************************************/
+static void
+UkiDoBestMoveFromHere(byte x, byte y)
+{
+    byte value;
+
+    value = UkiIsClickValidMove(x, y);
+    if (!value)
+	return;
+    value += UKI_BASE_MOVE_VALUE;
+    value = UkiFindMoveValue(x, y, value);
+    if ((sbyte) value < (sbyte) ukiBestMoveSoFar)
+	return;
+    if ((sbyte) value == (sbyte) ukiBestMoveSoFar &&
+	ukiBestMoveCoord.x_pos != BAD_COORD &&
+	(UkiFastRandom() & UKI_EQUAL_BESTMOVE_FACTOR) != 0)
+	return;
+    ukiBestMoveSoFar = value;
+    ukiBestMoveCoord.x_pos = x;
+    ukiBestMoveCoord.y_pos = y;
+}
+
+void
+UkiComputerFindBestMove(void)
+{
+    byte x, y;
+
+    ukiBestMoveSoFar = 0;
+    ukiBestMoveCoord.x_pos = BAD_COORD;
+    for (y = 0; y < ukiCells; y++)
+	for (x = 0; x < ukiCells; x++)
+	    if (!UkiGetNode(x, y))
+		UkiDoBestMoveFromHere(x, y);
+}

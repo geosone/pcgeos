@@ -1,0 +1,1243 @@
+/***********************************************************************
+ * ukiCommon.goc -- after ukiCommon.asm: Uki's process (opening with a
+ * saved game, closing), the board and its drawing, the play modes, the
+ * moves of the computer and the end of the game, the score and the
+ * sounds.  uki.goc has the rules, ukiMouse.goc and ukiKbd.goc the
+ * input.  Port32/ABI.md 13es.
+ *
+ * The asm has the gstate of the view's window in di for most of what
+ * it does; here it is ukiGS while a method has one.
+ ***********************************************************************/
+@include "ukiInt.goh"
+@include "ukiObjs.goh"
+
+@classdecl UkiProcessClass, neverSaved;
+@classdecl UkiPrimaryClass;
+@classdecl UkiContentClass;
+
+/* ukiMouse.goc, ukiKbd.goc (goc puts no entry in the class's table for
+ * a method outside the file with @classdecl, else) */
+@extern method UkiContentClass, MSG_META_START_SELECT;
+@extern method UkiContentClass, MSG_META_KBD_CHAR;
+
+static const char ukiCategoryString[] = "Uki";
+static const char ukiLevelString[] = "boardSize";
+
+/***********************************************************************
+ *		The variables (ukiCommon.def)
+ ***********************************************************************/
+UkiPlayer	ukiPlayer1, ukiPlayer2;
+byte		ukiCells = 0;
+word		ukiObstacles = 0, ukiMaxObstacles = 0;
+byte		ukiComputerTwoPlayer = 0, ukiGeneralValue2 = 0;
+PiecePosition	ukiKbdState = { BAD_COORD, BAD_COORD };
+byte		ukiKbdVisible = 0;
+UkiPlayer	*ukiComputerPlayer = NULL;
+byte		ukiPlayMode = 0;
+word		ukiRandomSeed = 0;
+byte		ukiGameOver = 1;
+UkiPlayer	*ukiWhoseTurn = NULL;
+PiecePosition	ukiActivePiece = { BAD_COORD, BAD_COORD };
+byte		ukiSoundState = 1;
+byte		ukiFirstWin = 0;
+
+word		ukiMaxCells = 0;
+word		ukiCellSize = 0;
+word		ukiXStartCoord = 0, ukiYStartCoord = 0;
+word		ukiXEndCoord = 0, ukiYEndCoord = 0;
+byte		ukiCellDepth = 0;
+static word	ukiBorderWidth = 0;
+static byte	ukiBorderColor = 0, ukiBackGroundColor2 = 0;
+static byte	ukiBoardColor = 0, ukiViewColor = 0;
+byte		ukiBestMoveSoFar = 0;
+PiecePosition	ukiBestMoveCoord = { BAD_COORD, BAD_COORD };
+PiecePosition	ukiHintMoveCoord = { BAD_COORD, BAD_COORD };
+static byte	ukiObstacleColor = OBSTACLE_COLOR;
+static byte	ukiObstacleLighterColor = OBSTACLE_LIGHTER_COLOR;
+static byte	ukiObstacleDarkerColor = OBSTACLE_DARKER_COLOR;
+WindowHandle	ukiViewWindow = 0;
+GStateHandle	ukiGS = 0;
+byte		ukiBoard[UKI_MAX_CELLS * UKI_MAX_CELLS];
+
+/* the number of a player for the state: 0 none, 1 or 2 */
+static byte
+UkiPlayerNumber(const UkiPlayer *p)
+{
+    return p == &ukiPlayer1 ? 1 : p == &ukiPlayer2 ? 2 : 0;
+}
+
+static UkiPlayer *
+UkiPlayerOfNumber(byte n)
+{
+    return n == 1 ? &ukiPlayer1 : n == 2 ? &ukiPlayer2 : NULL;
+}
+
+/***********************************************************************
+ *		The board
+ ***********************************************************************
+ * The asm's gameBoard is a block of cells * cells bytes; the cell (x, y)
+ * is at x * cells + y.
+ ***********************************************************************/
+byte
+UkiGetNode(byte x, byte y)
+{
+    return ukiBoard[x * ukiCells + y];
+}
+
+void
+UkiSetNode(byte x, byte y, byte value)
+{
+    ukiBoard[x * ukiCells + y] = value;
+}
+
+/* the board for ukiCells cells */
+static void
+UkiAllocBoard(void)
+{
+    ukiMaxCells = ukiCells * ukiCells;
+}
+
+/***********************************************************************
+ *		UkiFastRandom
+ ***********************************************************************
+ * SYNOPSIS:	The next 10 bit random number (a shift register).
+ ***********************************************************************/
+#define MAGIC16_SEED	0x2b41
+
+word
+UkiFastRandom(void)
+{
+    word r = ukiRandomSeed;
+    Boolean carry = (r & 0x8000) != 0;
+
+    r <<= 1;
+    if (carry || r == 0)
+	r ^= MAGIC16_SEED;
+    ukiRandomSeed = r;
+    return r & 0x3ff;
+}
+
+/***********************************************************************
+ *		The sounds (UkiHappySoundBuffer ...): one voice each
+ ***********************************************************************/
+#define UKI_NOTE(note, ticks, gap) \
+    VoiceOn(0, note, DYNAMIC_F), DeltaTick(ticks), VoiceOff(0), \
+    DeltaTick(gap)
+
+static const word ukiHappySoundBuffer[] = {
+    ChangeEnvelope(0, IP_REED_ORGAN, IT_STANDARD_TABLE),
+    DeltaTick(0),
+    UKI_NOTE(MIDDLE_C, 10, 0),
+    UKI_NOTE(MIDDLE_E, 10, 0),
+    UKI_NOTE(MIDDLE_G, 10, 0),
+    UKI_NOTE(HIGH_C, 15, 0),
+    UKI_NOTE(MIDDLE_G, 8, 0),
+    UKI_NOTE(HIGH_C, 25, 0),
+    General(GE_END_OF_SONG)
+};
+
+static const word ukiSadSoundBuffer[] = {
+    ChangeEnvelope(0, IP_REED_ORGAN, IT_STANDARD_TABLE),
+    DeltaTick(0),
+    UKI_NOTE(LOW_D, 20, 1),
+    UKI_NOTE(LOW_D, 20, 1),
+    UKI_NOTE(LOW_D, 7, 1),
+    UKI_NOTE(LOW_D, 20, 0),
+    UKI_NOTE(LOW_F, 20, 0),
+    UKI_NOTE(LOW_E, 7, 1),
+    UKI_NOTE(LOW_E, 20, 0),
+    UKI_NOTE(LOW_D, 7, 1),
+    UKI_NOTE(LOW_D, 20, 0),
+    UKI_NOTE(LOW_D_b, 7, 0),
+    UKI_NOTE(LOW_D, 20, 0),
+    General(GE_END_OF_SONG)
+};
+
+static const word ukiNeutralSoundBuffer[] = {
+    ChangeEnvelope(0, IP_REED_ORGAN, IT_STANDARD_TABLE),
+    DeltaTick(0),
+    UKI_NOTE(MIDDLE_C, 10, 4),
+    UKI_NOTE(LOW_F, 6, 2),
+    UKI_NOTE(LOW_F, 6, 2),
+    UKI_NOTE(LOW_F_SH, 15, 2),
+    UKI_NOTE(LOW_F, 15, 10),
+    UKI_NOTE(LOW_B, 15, 4),
+    UKI_NOTE(MIDDLE_C, 15, 0),
+    General(GE_END_OF_SONG)
+};
+
+/* the sound of the end of the game: neutral for a tie, sad for the
+ * loss of a human player, happy for his win; none with two computers */
+static void
+UkiEndSound(byte winner)
+{
+    const word *buf = ukiNeutralSoundBuffer;
+    word size = sizeof(ukiNeutralSoundBuffer);
+    UkiPlayer *p;
+
+    if (ukiComputerTwoPlayer || !ukiSoundState)
+	return;
+    if (winner) {
+	buf = ukiSadSoundBuffer;
+	size = sizeof(ukiSadSoundBuffer);
+	p = (winner & GDN_PLAYER1) ? &ukiPlayer1 : &ukiPlayer2;
+	if (p->SP_human) {
+	    buf = ukiHappySoundBuffer;
+	    size = sizeof(ukiHappySoundBuffer);
+	}
+    }
+    UserStandardSound(SST_CUSTOM_BUFFER, buf, size);
+}
+
+static void
+UkiSetSoundFromPreferences(void)
+{
+    Boolean on = TRUE;
+
+    InitFileReadBoolean("ui", "sound", &on);
+    ukiSoundState = on ? 1 : 0;
+}
+
+/***********************************************************************
+ *		The dialogs
+ ***********************************************************************/
+static void
+UkiStandardDialog(optr text)
+{
+    UserStandardDialogOptr(0, 0, 0, 0, text,
+			   ((CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) |
+			    (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET)));
+}
+
+static optr
+UkiNoMoveString(byte which)
+{
+    switch (which) {
+    case NM_PLAYER1:	return @Player1NoMove;
+    case NM_PLAYER2:	return @Player2NoMove;
+    case NM_COMPUTER:	return @ComputerNoMove;
+    default:		return @YouNoMove;
+    }
+}
+
+/***********************************************************************
+ *		The state: what the asm keeps from StateVariableStart to
+ *		StateVariableEnd and the board
+ ***********************************************************************/
+static void
+UkiGetState(UkiState *s)
+{
+    s->player1 = ukiPlayer1;
+    s->player2 = ukiPlayer2;
+    s->cells = ukiCells;
+    s->obstacles = ukiObstacles;
+    s->maxObstacles = ukiMaxObstacles;
+    s->computerTwoPlayer = ukiComputerTwoPlayer;
+    s->generalValue2 = ukiGeneralValue2;
+    s->kbdState = ukiKbdState;
+    s->kbdVisible = ukiKbdVisible;
+    s->computerPlayer = UkiPlayerNumber(ukiComputerPlayer);
+    s->playMode = ukiPlayMode;
+    s->randomSeed = ukiRandomSeed;
+    s->gameOver = ukiGameOver;
+    s->whoseTurn = UkiPlayerNumber(ukiWhoseTurn);
+    s->activePiece = ukiActivePiece;
+    s->soundState = ukiSoundState;
+    s->firstWin = ukiFirstWin;
+}
+
+static void
+UkiSetState(const UkiState *s)
+{
+    ukiPlayer1 = s->player1;
+    ukiPlayer2 = s->player2;
+    ukiCells = s->cells;
+    ukiObstacles = s->obstacles;
+    ukiMaxObstacles = s->maxObstacles;
+    ukiComputerTwoPlayer = s->computerTwoPlayer;
+    ukiGeneralValue2 = s->generalValue2;
+    ukiKbdState = s->kbdState;
+    ukiKbdVisible = s->kbdVisible;
+    ukiComputerPlayer = UkiPlayerOfNumber(s->computerPlayer);
+    ukiPlayMode = s->playMode;
+    ukiRandomSeed = s->randomSeed;
+    ukiGameOver = s->gameOver;
+    ukiWhoseTurn = UkiPlayerOfNumber(s->whoseTurn);
+    ukiActivePiece = s->activePiece;
+    ukiSoundState = s->soundState;
+    ukiFirstWin = s->firstWin;
+}
+
+/***********************************************************************
+ *		UkiAdjustDisplayScheme
+ ***********************************************************************
+ * SYNOPSIS:	The colors of a color display; on a black and white one
+ *		(DC_GRAY_1) the pieces are white and black.
+ ***********************************************************************/
+static void
+UkiAdjustDisplayScheme(void)
+{
+    DisplayScheme ds;
+
+    @call UkiApp::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&ds);
+    if ((ds.DS_displayType & DT_DISP_CLASS) == DC_GRAY_1) {
+	ukiBoardColor = C_BW_GREY;
+	ukiObstacleLighterColor = C_R4_G4_B4;
+	ukiObstacleDarkerColor = C_R4_G4_B4;
+	ukiObstacleColor = C_R4_G4_B4;
+	ukiPlayer2.SP_pieceColor = C_BLACK;
+	ukiPlayer1.SP_pieceColor = C_WHITE;
+	ukiBorderColor = C_BLACK;
+	ukiBackGroundColor2 = C_BLACK;
+	ukiViewColor = C_R2_G2_B4;
+    } else {
+	ukiBorderColor = C_WHITE;
+	ukiViewColor = C_LIGHT_GRAY;
+	ukiBackGroundColor2 = C_DARK_GRAY;
+	ukiPlayer1.SP_pieceColor = PLAYER1_COLOR;
+	ukiPlayer2.SP_pieceColor = PLAYER2_COLOR;
+	ukiBoardColor = C_LIGHT_GRAY;
+    }
+}
+
+/***********************************************************************
+ *		UkiOpenApplication
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GEN_PROCESS_OPEN_APPLICATION: the game of a state
+ *		file if there is one, the colors, the sizes of board the
+ *		display has room for (14 to 18 only on a large one) and
+ *		the one of [Uki] boardSize.
+ ***********************************************************************/
+@method UkiProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    word level;
+    word dt;
+    Boolean usable;
+    TimerDateAndTime now;
+
+    @callsuper();
+    /* UkiLoadSavedState */
+    if (extraState) {
+	UkiState *s = (UkiState *) MemLock(extraState);
+
+	UkiSetState(s);
+	if (ukiCells) {
+	    UkiAllocBoard();
+	    memcpy(ukiBoard, s + 1, ukiMaxCells);
+	    UkiSetPtrImage();
+	}
+	MemUnlock(extraState);
+    } else {
+	UkiSetSoundFromPreferences();
+    }
+    TimerGetDateAndTime(&now);
+    ukiRandomSeed = now.TDAT_minutes | (now.TDAT_seconds << 8);
+    UkiAdjustDisplayScheme();
+
+    if (InitFileReadInteger(ukiCategoryString, ukiLevelString, &level))
+	level = 8;
+    dt = UserGetDisplayType();
+    usable = (byte) dt && (((dt >> 8) & DT_DISP_SIZE) ==
+			   (DS_LARGE << DT_DISP_SIZE_OFFSET));
+    if (!usable && level >= 14)
+	level = 12;
+    if (usable) {
+	@call BoardSize14::MSG_GEN_SET_USABLE(VUM_NOW);
+	@call BoardSize16::MSG_GEN_SET_USABLE(VUM_NOW);
+	@call BoardSize18::MSG_GEN_SET_USABLE(VUM_NOW);
+    } else {
+	@call BoardSize14::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@call BoardSize16::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@call BoardSize18::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    }
+    @call UkiBoardSizeList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(level, 0);
+}
+
+/***********************************************************************
+ *		UkiCloseApplication
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GEN_PROCESS_CLOSE_APPLICATION: the state of the game
+ *		and its board to a block for the next start.
+ ***********************************************************************/
+@method UkiProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    MemHandle block;
+    UkiState *s;
+
+    block = MemAlloc(sizeof(UkiState) + ukiCells * ukiCells,
+		     HF_DYNAMIC | HF_SHARABLE, HAF_LOCK | HAF_NO_ERR);
+    s = (UkiState *) MemDeref(block);
+    UkiGetState(s);
+    memcpy(s + 1, ukiBoard, ukiCells * ukiCells);
+    MemUnlock(block);
+    ukiMaxCells = 0;
+    ukiFirstWin = 0;
+    return block;
+}
+
+/***********************************************************************
+ *		UkiDetach
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_DETACH: the game is over.
+ ***********************************************************************/
+@method UkiProcessClass, MSG_META_DETACH
+{
+    ukiGameOver = 0;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		UkiVisClose
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_CLOSE of the primary: a game of two computers
+ *		goes on when the window opens again (gameOver holds the
+ *		mode meanwhile).
+ ***********************************************************************/
+@method UkiPrimaryClass, MSG_VIS_CLOSE
+{
+    @callsuper();
+    if (ukiComputerTwoPlayer)
+	ukiGameOver = ukiComputerTwoPlayer;
+}
+
+/***********************************************************************
+ *		The drawing
+ ***********************************************************************/
+void
+UkiDrawGetCellCoords(byte x, byte y, sword *left, sword *top,
+		     sword *right, sword *bottom)
+{
+    *left = (word) x * ukiCellSize + ukiXStartCoord;
+    *top = (word) y * ukiCellSize + ukiYStartCoord;
+    *right = *left + ukiCellSize;
+    *bottom = *top + ukiCellSize;
+}
+
+/* the octagon of a piece in the rectangle (a nine point polygon whose
+ * last point is the first) */
+static void
+UkiDrawPlayerShape(sword left, sword top, sword right, sword bottom)
+{
+    Point points[9];
+    sword s = (right - left) >> 2;
+
+    points[0].P_x = left + s;	points[0].P_y = top;
+    points[1].P_x = right - s;	points[1].P_y = top;
+    points[2].P_x = right;	points[2].P_y = top + s;
+    points[3].P_x = right;	points[3].P_y = bottom - s;
+    points[4].P_x = right - s;	points[4].P_y = bottom;
+    points[5].P_x = left + s;	points[5].P_y = bottom;
+    points[6].P_x = left;	points[6].P_y = bottom - s;
+    points[7].P_x = left;	points[7].P_y = top + s;
+    points[8].P_x = left + s;	points[8].P_y = top;
+    GrFillPolygon(ukiGS, ODD_EVEN, points, 9);
+}
+
+/***********************************************************************
+ *		UkiDrawPlayer
+ ***********************************************************************
+ * SYNOPSIS:	A piece of a color in the cell (x, y): the octagon in
+ *		the dark background color, and above it, smaller by the
+ *		depth of the cell, the one of the color.
+ ***********************************************************************/
+void
+UkiDrawPlayer(byte x, byte y, byte color)
+{
+    sword l, t, r, b;
+
+    if (x == BAD_COORD)
+	return;
+    UkiDrawGetCellCoords(x, y, &l, &t, &r, &b);
+    l++;
+    t++;
+    r -= 2;
+    b -= 2;
+    GrSetAreaColor(ukiGS, CF_INDEX, ukiBackGroundColor2, 0, 0);
+    UkiDrawPlayerShape(l, t, r, b);
+    GrSetAreaColor(ukiGS, CF_INDEX, color, 0, 0);
+    r -= ukiCellDepth;
+    b -= ukiCellDepth;
+    l++;
+    t++;
+    UkiDrawPlayerShape(l, t, r, b);
+}
+
+void
+UkiDrawCurrentPlayer(byte x, byte y)
+{
+    UkiDrawPlayer(x, y, ukiWhoseTurn->SP_pieceColor);
+}
+
+static void
+UkiDrawActivePiece(void)
+{
+    UkiDrawPlayer(ukiActivePiece.x_pos, ukiActivePiece.y_pos,
+		  ukiWhoseTurn->SP_activeColor);
+}
+
+static void
+UkiDrawObstacle(byte x, byte y)
+{
+    sword l, t, r, b;
+
+    UkiDrawGetCellCoords(x, y, &l, &t, &r, &b);
+    GrSetAreaColor(ukiGS, CF_INDEX, ukiObstacleLighterColor, 0, 0);
+    GrFillRect(ukiGS, l, t, r, b);
+    GrSetAreaColor(ukiGS, CF_INDEX, ukiObstacleDarkerColor, 0, 0);
+    l += ukiCellDepth;
+    t += ukiCellDepth;
+    GrFillRect(ukiGS, l, t, r, b);
+    GrSetAreaColor(ukiGS, CF_INDEX, ukiObstacleColor, 0, 0);
+    r -= ukiCellDepth;
+    b -= ukiCellDepth;
+    GrFillRect(ukiGS, l, t, r, b);
+}
+
+static void
+UkiDrawPlayers(void)
+{
+    byte x, y, node;
+
+    for (y = 0; y < ukiCells; y++)
+	for (x = 0; x < ukiCells; x++) {
+	    node = UkiGetNode(x, y);
+	    if (!node)
+		continue;
+	    if (node & GDN_OBSTACLE)
+		UkiDrawObstacle(x, y);
+	    else
+		UkiDrawPlayer(x, y, (node & GDN_PLAYER1) ?
+			      ukiPlayer1.SP_pieceColor :
+			      ukiPlayer2.SP_pieceColor);
+	}
+}
+
+static void
+UkiDrawGridBorder(void)
+{
+    sword bp = ukiCellSize >> 1;
+    sword l = ukiXStartCoord - bp, t = ukiYStartCoord - bp;
+    sword r = ukiXEndCoord + bp, b = ukiYEndCoord + bp;
+
+    GrSetLineWidth(ukiGS, (WWFixedAsDWord) 1 << 16);
+    GrSetLineColor(ukiGS, CF_INDEX, ukiBorderColor, 0, 0);
+    GrDrawLine(ukiGS, l, t, r, t);
+    GrDrawLine(ukiGS, l, t, l, b);
+    GrSetLineColor(ukiGS, CF_INDEX, ukiBackGroundColor2, 0, 0);
+    GrDrawLine(ukiGS, r, t, r, b);
+    GrDrawLine(ukiGS, l, b, r, b);
+}
+
+static void
+UkiDrawGrid(void)
+{
+    word i, v;
+
+    if (!ukiCells)
+	return;
+    UkiDrawGridBorder();
+    ukiXEndCoord--;
+    ukiYEndCoord--;
+    GrSetLineWidth(ukiGS, 0);
+    GrSetAreaColor(ukiGS, CF_INDEX, ukiBoardColor, 0, 0);
+    GrFillRect(ukiGS, ukiXStartCoord, ukiYStartCoord, ukiXEndCoord,
+	       ukiYEndCoord);
+    GrSetLineWidth(ukiGS, (WWFixedAsDWord) 1 << 16);
+    GrSetLineColor(ukiGS, CF_INDEX, C_DARK_GRAY, 0, 0);
+    /* the top and left sides of the cells in dark gray ... */
+    for (i = 0, v = ukiYStartCoord; i < ukiCells; i++, v += ukiCellSize)
+	GrDrawLine(ukiGS, ukiXStartCoord, v, ukiXEndCoord, v);
+    for (i = 0, v = ukiXStartCoord; i < ukiCells; i++, v += ukiCellSize)
+	GrDrawLine(ukiGS, v, ukiYStartCoord, v, ukiYEndCoord);
+    /* ... the bottom and right sides in white */
+    GrSetLineColor(ukiGS, CF_INDEX, C_WHITE, 0, 0);
+    for (i = 0, v = ukiYStartCoord + ukiCellSize - 1; i < ukiCells;
+	 i++, v += ukiCellSize)
+	GrDrawLine(ukiGS, ukiXStartCoord, v, ukiXEndCoord, v);
+    for (i = 0, v = ukiXStartCoord + ukiCellSize - 1; i < ukiCells;
+	 i++, v += ukiCellSize)
+	GrDrawLine(ukiGS, v, ukiYStartCoord, v, ukiYEndCoord);
+    ukiXEndCoord++;
+    ukiYEndCoord++;
+}
+
+static void
+UkiClearView(void)
+{
+    Rectangle r;
+
+    GrSetAreaColor(ukiGS, CF_INDEX, ukiViewColor, 0, 0);
+    GrGetWinBounds(ukiGS, &r);
+    GrFillRect(ukiGS, r.R_left, r.R_top, r.R_right, r.R_bottom);
+}
+
+/* the xor mark of a cell with the keyboard cursor */
+static void
+UkiDrawHint(void)
+{
+    if (ukiHintMoveCoord.x_pos == BAD_COORD)
+	return;
+    UkiDrawPlayer(ukiHintMoveCoord.x_pos, ukiHintMoveCoord.y_pos,
+		  HINT_COLOR);
+}
+
+static void
+UkiDrawGame(void)
+{
+    UkiClearView();
+    UkiDrawGrid();
+    UkiDrawPlayers();
+    UkiDrawActivePiece();
+    UkiDrawHint();
+    UkiDrawKbdPosition();
+}
+
+/***********************************************************************
+ *		UkiRescale
+ ***********************************************************************
+ * SYNOPSIS:	The size of a cell and the place of the board in the
+ *		window: the smaller of the window's width and height (but
+ *		UKI_MIN_CELL_SIZE for each of the cells and the border of
+ *		a cell's size) divided by the cells.
+ ***********************************************************************/
+static void
+UkiRescale(void)
+{
+    Rectangle r;
+    word width, height, size, board, x, y;
+
+    if (!ukiCells)
+	return;
+    /* (TRUE when the bounds fit in words: the asm's carry clear) */
+    if (!GrGetWinBounds(ukiGS, &r))
+	return;
+    height = r.R_bottom - r.R_top;
+    width = r.R_right - r.R_left;
+    size = width < height ? width : height;
+    if ((word) (ukiCells + 2) * UKI_MIN_CELL_SIZE >= size)
+	size = (word) (ukiCells + 2) * UKI_MIN_CELL_SIZE;
+    ukiCellSize = size / (ukiCells + 2);
+    ukiBorderWidth = ukiCellSize;
+    ukiCellDepth = (ukiCellSize >> 4) + 1;
+    board = (byte) ukiCellSize * ukiCells;
+    /* (the asm takes the top of the window from the height twice) */
+    y = (word) (height - r.R_top) - board;
+    x = width - board;
+    ukiXStartCoord = x >> 1;
+    ukiYStartCoord = y >> 1;
+    ukiXEndCoord = ukiXStartCoord + board;
+    ukiYEndCoord = ukiYStartCoord + board;
+}
+
+/***********************************************************************
+ *		UkiDoScore
+ ***********************************************************************
+ * SYNOPSIS:	The numbers of pieces in the score fields.
+ ***********************************************************************/
+void
+UkiDoScore(void)
+{
+    char buf[UHTA_NULL_TERM_BUFFER_SIZE];
+
+    UtilHex32ToAscii(buf, ukiPlayer1.SP_numberOfGuys,
+		     UHTAF_NULL_TERMINATE);
+    @call WhiteScore::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+    UtilHex32ToAscii(buf, ukiPlayer2.SP_numberOfGuys,
+		     UHTAF_NULL_TERMINATE);
+    @call BlackScore::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+}
+
+/***********************************************************************
+ *		UkiSetUpBoardSizeUI
+ ***********************************************************************
+ * SYNOPSIS:	The board size list shows the size.
+ ***********************************************************************/
+void
+UkiSetUpBoardSizeUI(byte size)
+{
+    @call UkiBoardSizeList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(size, 0);
+}
+
+/***********************************************************************
+ *		UkiCommonInitGame
+ ***********************************************************************
+ * SYNOPSIS:	A new game: the players (the computer's strings for the
+ *		moves that cannot be made), the empty board with the
+ *		starting position.
+ ***********************************************************************/
+void
+UkiCommonInitGame(void)
+{
+    ukiGameOver = 0;
+    ukiPlayer1.SP_numberOfGuys = NUMBER_OF_INITIAL_PLAYERS;
+    ukiPlayer2.SP_numberOfGuys = NUMBER_OF_INITIAL_PLAYERS;
+    ukiWhoseTurn = &ukiPlayer1;
+    ukiPlayer1.SP_activeColor = PLAYER1_ACTIVE_COLOR;
+    ukiPlayer2.SP_activeColor = PLAYER2_ACTIVE_COLOR;
+    ukiPlayer1.SP_player = GDN_PLAYER1;
+    ukiPlayer2.SP_player = GDN_PLAYER2;
+    ukiPlayer1.SP_noMoveString = NM_PLAYER1;
+    ukiPlayer2.SP_noMoveString = NM_PLAYER2;
+    ukiPlayer1.SP_human = 1;
+    ukiPlayer2.SP_human = 1;
+    ukiActivePiece.x_pos = BAD_COORD;
+    ukiHintMoveCoord.x_pos = BAD_COORD;
+    if (ukiComputerTwoPlayer) {
+	ukiPlayer1.SP_human = 0;
+	ukiPlayer2.SP_human = 0;
+	ukiPlayer1.SP_noMoveString = NM_COMPUTER;
+	ukiPlayer2.SP_noMoveString = NM_COMPUTER;
+	ukiComputerPlayer = &ukiPlayer1;
+    }
+    if (ukiComputerPlayer) {
+	ukiComputerPlayer->SP_noMoveString = NM_COMPUTER;
+	ukiComputerPlayer->SP_human = 0;
+	if (ukiPlayer1.SP_human)
+	    ukiPlayer1.SP_noMoveString = NM_YOU;
+	else
+	    ukiPlayer2.SP_noMoveString = NM_YOU;
+    }
+    memset(ukiBoard, 0, ukiMaxCells);
+    UkiInitGame();
+    ukiKbdState.x_pos = BAD_COORD;
+    UkiDoScore();
+    UkiSetPtrImage();
+}
+
+/***********************************************************************
+ *		UkiViewWinOpened
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_CONTENT_VIEW_WIN_OPENED: remember the window.
+ *		The first time the game is set up from the UI (the list
+ *		of board sizes and of playing modes and the obstacles);
+ *		after the window closed with two computers playing they
+ *		go on with a new game.
+ ***********************************************************************/
+/* the selection of an item group, or the default if it has none */
+static word
+UkiInitItemGroup(optr list, word deflt)
+{
+    word sel = @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+
+    if (sel == GIGS_NONE) {
+	@call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(deflt, 0);
+	return deflt;
+    }
+    return sel;
+}
+
+static void UkiSetBoardSizeCommon(byte cells);
+static void UkiSetPlayModeCommon(byte mode);
+static void UkiSetObstaclesCommon(word booleans);
+
+@method UkiContentClass, MSG_META_CONTENT_VIEW_WIN_OPENED
+{
+    word sel;
+
+    ukiViewWindow = viewWindow;
+    @callsuper();
+    if (!ukiFirstWin) {
+	ukiFirstWin = 1;
+	sel = UkiInitItemGroup(@UkiBoardSizeList, 8);
+	UkiSetBoardSizeCommon(sel);
+	UkiChooseUki(FALSE);
+	sel = UkiInitItemGroup(@UkiPlayingModeList, UPM_PLAY_WHITE);
+	UkiSetPlayModeCommon(sel);
+	UkiCommonInitGame();
+	sel = @call UkiObstaclesList::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+	UkiSetObstaclesCommon(sel);
+	/* (deviation: the window may have been exposed before the game
+	 * was set up here, and nothing drew it then) */
+	ukiGS = GrCreateState(ukiViewWindow);
+	UkiRescale();
+	UkiDrawGame();
+	GrDestroyState(ukiGS);
+	ukiGS = 0;
+	return;
+    }
+    if (ukiGameOver == UPM_COMPUTER ||
+	ukiGameOver == UPM_COMPUTER_CONTINUOUS) {
+	ukiComputerTwoPlayer = ukiGameOver;
+	@call oself::MSG_UKI_START();
+    }
+}
+
+/***********************************************************************
+ *		UkiSetBoardSize, UkiSetObstacles
+ ***********************************************************************
+ * SYNOPSIS:	The board size (the apply message of the board size
+ *		list) and the obstacles (of the Obstacles item): a new game
+ *		is started.
+ ***********************************************************************/
+static void
+UkiSetBoardSizeCommon(byte cells)
+{
+    ukiCells = cells;
+    if (ukiMaxObstacles)
+	ukiMaxObstacles = ((word) cells * cells) >> 1;
+    UkiAllocBoard();
+}
+
+@method UkiContentClass, MSG_UKI_SET_BOARD_SIZE
+{
+    (void) numSelections;
+    (void) stateFlags;
+    UkiSetBoardSizeCommon(selection);
+    ukiGameOver = 1;
+    @send,forceQueue,checkDuplicate oself::MSG_UKI_START();
+}
+
+static void
+UkiSetObstaclesCommon(word booleans)
+{
+    ukiMaxObstacles = booleans;
+    if (booleans)
+	ukiMaxObstacles = ukiMaxCells >> 2;
+}
+
+@method UkiContentClass, MSG_UKI_SET_OBSTACLES
+{
+    (void) indeterminateBooleans;
+    (void) modifiedBooleans;
+    UkiSetObstaclesCommon(selectedBooleans);
+    @send,forceQueue,checkDuplicate oself::MSG_UKI_START();
+}
+
+/***********************************************************************
+ *		UkiExposed
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_EXPOSED: the board is drawn again.
+ ***********************************************************************/
+@method UkiContentClass, MSG_META_EXPOSED
+{
+    (void) win;
+    if (!ukiViewWindow || !ukiMaxCells)
+	return;
+    ukiGS = GrCreateState(ukiViewWindow);
+    GrBeginUpdate(ukiGS);
+    UkiRescale();
+    UkiDrawGame();
+    GrEndUpdate(ukiGS);
+    GrDestroyState(ukiGS);
+    ukiGS = 0;
+}
+
+/***********************************************************************
+ *		UkiStartGame
+ ***********************************************************************
+ * SYNOPSIS:	MSG_UKI_START: a new game, drawn; the computer's first
+ *		move if it plays the first player.  The New Game button
+ *		gives up the focus.
+ ***********************************************************************/
+void
+UkiStartGame(void)
+{
+    if (ukiViewWindow)
+	ukiGS = GrCreateState(ukiViewWindow);
+    UkiCommonInitGame();
+    if (ukiGS) {
+	UkiRescale();
+	UkiDrawGame();
+	GrDestroyState(ukiGS);
+	ukiGS = 0;
+    }
+    if (ukiPlayMode == UPM_COMPUTER) {
+	ukiComputerPlayer = &ukiPlayer1;
+	ukiComputerTwoPlayer = UPM_COMPUTER;
+    }
+    if (ukiComputerPlayer == &ukiPlayer1)
+	UkiCallComputerMove();
+    @send NewGameButton::MSG_META_RELEASE_FOCUS_EXCL();
+}
+
+@method UkiContentClass, MSG_UKI_START
+{
+    UkiStartGame();
+}
+
+/***********************************************************************
+ *		The play modes
+ ***********************************************************************/
+static void
+UkiEraseKbdPosition(void)
+{
+    if (ukiKbdVisible) {
+	ukiGS = GrCreateState(ukiViewWindow);
+	UkiDrawKbdPosition();
+	GrDestroyState(ukiGS);
+	ukiGS = 0;
+	ukiKbdVisible = 0;
+    }
+    ukiKbdState.x_pos = BAD_COORD;
+}
+
+static void
+UkiSetPlayModeCommon(byte mode)
+{
+    ukiPlayMode = mode;
+    switch (mode) {
+    case UPM_TWO_PLAYER:
+	ukiComputerPlayer = NULL;
+	ukiComputerTwoPlayer = 0;
+	ukiPlayer1.SP_human = 1;
+	ukiPlayer2.SP_human = 1;
+	ukiPlayer1.SP_noMoveString = NM_PLAYER1;
+	ukiPlayer2.SP_noMoveString = NM_PLAYER2;
+	break;
+    case UPM_PLAY_WHITE:
+	ukiComputerPlayer = &ukiPlayer2;
+	ukiComputerTwoPlayer = 0;
+	ukiWhoseTurn = &ukiPlayer1;
+	ukiPlayer1.SP_human = 1;
+	ukiPlayer2.SP_human = 0;
+	ukiPlayer1.SP_noMoveString = NM_YOU;
+	ukiPlayer2.SP_noMoveString = NM_COMPUTER;
+	UkiSetPtrImage();
+	break;
+    case UPM_PLAY_BLACK:
+	ukiComputerPlayer = &ukiPlayer1;
+	ukiComputerTwoPlayer = 0;
+	ukiWhoseTurn = &ukiPlayer2;
+	ukiPlayer1.SP_human = 0;
+	ukiPlayer2.SP_human = 1;
+	ukiPlayer1.SP_noMoveString = NM_COMPUTER;
+	ukiPlayer2.SP_noMoveString = NM_YOU;
+	UkiSetPtrImage();
+	break;
+    case UPM_COMPUTER:
+    case UPM_COMPUTER_CONTINUOUS:
+	if (!ukiCells)
+	    break;
+	ukiComputerPlayer = &ukiPlayer1;
+	ukiComputerTwoPlayer = mode;
+	UkiEraseKbdPosition();
+	UkiStartGame();
+	break;
+    }
+}
+
+@method UkiContentClass, MSG_UKI_SET_PLAY_MODE
+{
+    (void) numSelections;
+    (void) stateFlags;
+    UkiSetPlayModeCommon(selection);
+}
+
+@method UkiContentClass, MSG_UKI_SET_SOUND
+{
+    (void) numSelections;
+    (void) stateFlags;
+    ukiSoundState = selection;
+    if (selection == US_PREF)
+	UkiSetSoundFromPreferences();
+}
+
+/***********************************************************************
+ *		The end of the game
+ ***********************************************************************/
+/* the game goes on: a new one (the continuous play of two computers) */
+static void
+UkiCallStart(void)
+{
+    ukiGameOver = 0;
+    @send,forceQueue,checkDuplicate MyContent::MSG_UKI_START();
+}
+
+static void
+UkiEndGameDialog(optr text)
+{
+    if ((sbyte) ukiGameOver > 0)
+	return;
+    ukiGameOver++;
+    if (ukiComputerTwoPlayer) {
+	if (ukiComputerTwoPlayer == UPM_COMPUTER_CONTINUOUS)
+	    return;
+	if (ukiPlayer1.SP_numberOfGuys != ukiPlayer2.SP_numberOfGuys) {
+	    if (ukiPlayer1.SP_numberOfGuys < ukiPlayer2.SP_numberOfGuys)
+		text = @Computer2Wins;
+	    else
+		text = @Computer1Wins;
+	}
+    }
+    UkiStandardDialog(text);
+}
+
+/***********************************************************************
+ *		UkiCheckForEndOfGame
+ ***********************************************************************
+ * SYNOPSIS:	A game ends when a player has no pieces or the board is
+ *		full (pieces and obstacles): the winner has more pieces.
+ *		If it goes on the values of the edges are adjusted.
+ ***********************************************************************/
+void
+UkiCheckForEndOfGame(void)
+{
+    optr text = @TieGame;
+    byte winner;
+    word total;
+
+    if (!ukiPlayer1.SP_numberOfGuys)
+	goto player2win;
+    if (!ukiPlayer2.SP_numberOfGuys)
+	goto player1win;
+    total = ukiPlayer2.SP_numberOfGuys + ukiPlayer1.SP_numberOfGuys +
+	ukiObstacles;
+    if ((sword) total < (sword) ukiMaxCells) {
+	UkiAdjustMoveValues((byte) total);
+	return;
+    }
+    if (ukiPlayer1.SP_numberOfGuys < ukiPlayer2.SP_numberOfGuys)
+	goto player2win;
+    if (ukiPlayer1.SP_numberOfGuys > ukiPlayer2.SP_numberOfGuys)
+	goto player1win;
+    winner = 0;
+    goto doEnd;
+player1win:
+    winner = GDN_PLAYER1;
+    if (!ukiPlayer2.SP_human)
+	text = @YouWin;
+    else if (ukiPlayer1.SP_human)
+	text = @Player1Wins;
+    else
+	text = @ComputerWins;
+    goto doEnd;
+player2win:
+    winner = GDN_PLAYER2;
+    if (!ukiPlayer1.SP_human)
+	text = @YouWin;
+    else if (ukiPlayer2.SP_human)
+	text = @Player2Wins;
+    else
+	text = @ComputerWins;
+doEnd:
+    UkiDoScore();
+    UkiEndSound(winner);
+    UkiEndGameDialog(text);
+    if (ukiComputerTwoPlayer == UPM_COMPUTER_CONTINUOUS) {
+	ukiWhoseTurn = &ukiPlayer1;
+	UkiCallStart();
+    } else
+	ukiComputerTwoPlayer = 0;
+}
+
+/***********************************************************************
+ *		UkiNoMoveDialogBox
+ ***********************************************************************
+ * SYNOPSIS:	The player on turn cannot move: a dialog says so (not for
+ *		the computer after the first time, not with two
+ *		computers); the turn goes to the other.
+ ***********************************************************************/
+static void
+UkiNoMoveDialogBox(void)
+{
+    UkiPlayer *me = ukiWhoseTurn;
+    word total = ukiPlayer1.SP_numberOfGuys + ukiPlayer2.SP_numberOfGuys +
+	ukiObstacles;
+
+    if (total != ukiMaxCells && !ukiGameOver) {
+	me->SP_noMoveCount++;
+	if (!ukiComputerPlayer || (sbyte) me->SP_noMoveCount <= 1) {
+	    if (!ukiComputerTwoPlayer)
+		UkiStandardDialog(UkiNoMoveString(me->SP_noMoveString));
+	}
+    }
+    ukiWhoseTurn = UKI_OPPONENT(me);
+    UkiSetPtrImage();
+}
+
+/***********************************************************************
+ *		UkiUndoHint
+ ***********************************************************************
+ * SYNOPSIS:	The hint is wiped out (the cell in the board's color).
+ ***********************************************************************/
+static void
+UkiUndoHint(void)
+{
+    sword l, t, r, b;
+
+    if (ukiHintMoveCoord.x_pos == BAD_COORD)
+	return;
+    GrSetAreaColor(ukiGS, CF_INDEX, ukiBoardColor, 0, 0);
+    UkiDrawGetCellCoords(ukiHintMoveCoord.x_pos, ukiHintMoveCoord.y_pos,
+			 &l, &t, &r, &b);
+    GrFillRect(ukiGS, l + 1, t + 1, r - 1, b - 1);
+    ukiHintMoveCoord.x_pos = BAD_COORD;
+}
+
+/***********************************************************************
+ *		The moves
+ ***********************************************************************/
+/* the best move of the player on turn (the asm lets the computer be that
+ * player meanwhile) in bestMoveCoord */
+void
+UkiComputerMoveSearch(void)
+{
+    UkiPlayer *saved;
+
+    ukiBestMoveCoord.x_pos = BAD_COORD;
+    if (ukiGameOver)
+	return;
+    saved = ukiComputerPlayer;
+    ukiComputerPlayer = ukiWhoseTurn;
+    UkiComputerFindBestMove();
+    ukiComputerPlayer = saved;
+    ukiActivePiece.x_pos = BAD_COORD;
+}
+
+/* the computer's move after a short pause */
+void
+UkiCallComputerMove(void)
+{
+    TimerSleep(6);
+    @send,forceQueue,checkDuplicate MyContent::MSG_UKI_COMPUTER_MOVE();
+}
+
+static void UkiCheckUpOnNextPlayer(void);
+
+/* after a move: the end of the game, or the turn to the other player
+ * (and the computer's move if he is one) */
+static void
+UkiJustMadeMove(void)
+{
+    UkiCheckForEndOfGame();
+    if (!ukiGameOver) {
+	UkiUndoHint();
+	ukiWhoseTurn = UKI_OPPONENT(ukiWhoseTurn);
+	if (ukiComputerTwoPlayer)
+	    ukiComputerPlayer = ukiWhoseTurn;
+	if (ukiComputerPlayer == ukiWhoseTurn)
+	    UkiCallComputerMove();
+    }
+    UkiSetPtrImage();
+}
+
+void
+UkiCallMovePiece(byte x, byte y)
+{
+    if (ukiKbdVisible)
+	UkiDrawKbdPosition();
+    ukiWhoseTurn->SP_noMoveCount = 0;
+    UkiMovePiece(x, y);
+    UkiDoScore();
+    if (ukiKbdVisible)
+	UkiDrawKbdPosition();
+    UkiJustMadeMove();
+    if (ukiWhoseTurn->SP_human)
+	UkiCheckUpOnNextPlayer();
+}
+
+/* the best move is made; FALSE if there is none */
+static Boolean
+UkiComputerMakeBestMove(void)
+{
+    if (ukiGameOver)
+	return TRUE;
+    if (ukiBestMoveCoord.x_pos == BAD_COORD)
+	return FALSE;
+    (void) UkiIsClickValidMove(ukiBestMoveCoord.x_pos,
+			       ukiBestMoveCoord.y_pos);
+    UkiCallMovePiece(ukiBestMoveCoord.x_pos, ukiBestMoveCoord.y_pos);
+    return TRUE;
+}
+
+/* does the player on turn have a move?  If not, the turn goes on; with
+ * both unable to move the game is over (the board counts as full). */
+static void
+UkiCheckUpOnNextPlayer(void)
+{
+    if (ukiGameOver)
+	return;
+    UkiComputerMoveSearch();
+    if (ukiBestMoveCoord.x_pos == BAD_COORD) {
+	UkiNoMoveDialogBox();
+	if (ukiComputerTwoPlayer)
+	    ukiComputerPlayer = ukiWhoseTurn;
+	if (ukiPlayer1.SP_noMoveCount && ukiPlayer2.SP_noMoveCount)
+	    goto endOfGame;
+	if (!ukiWhoseTurn->SP_human || ukiComputerPlayer)
+	    goto done;
+	UkiComputerMoveSearch();
+	if (ukiBestMoveCoord.x_pos != BAD_COORD)
+	    return;
+endOfGame:
+	ukiObstacles = ukiMaxCells;
+	UkiCheckForEndOfGame();
+	return;
+    }
+done:
+    if (ukiWhoseTurn == ukiComputerPlayer)
+	UkiCallComputerMove();
+}
+
+@method UkiContentClass, MSG_UKI_COMPUTER_MOVE
+{
+    if (!ukiComputerPlayer || ukiWhoseTurn != ukiComputerPlayer ||
+	ukiGameOver)
+	return;
+    ukiGS = GrCreateState(ukiViewWindow);
+    UkiComputerFindBestMove();
+    if (!UkiComputerMakeBestMove())
+	UkiNoMoveDialogBox();
+    UkiCheckUpOnNextPlayer();
+    GrDestroyState(ukiGS);
+    ukiGS = 0;
+}
+
+/***********************************************************************
+ *		UkiComputerSuggestMove
+ ***********************************************************************
+ * SYNOPSIS:	MSG_UKI_COMPUTER_HINT: the computer's best move for the
+ *		player on turn is shown in red.
+ ***********************************************************************/
+@method UkiContentClass, MSG_UKI_COMPUTER_HINT
+{
+    PiecePosition active;
+
+    if (ukiComputerTwoPlayer)
+	return;
+    ukiGS = GrCreateState(ukiViewWindow);
+    active = ukiActivePiece;
+    UkiComputerMoveSearch();
+    ukiActivePiece = active;
+    if (ukiBestMoveCoord.x_pos != BAD_COORD) {
+	UkiDrawKbdPosition();
+	UkiUndoHint();
+	ukiHintMoveCoord = ukiBestMoveCoord;
+	UkiDrawHint();
+	UkiDrawKbdPosition();
+    }
+    GrDestroyState(ukiGS);
+    ukiGS = 0;
+}
+
+/***********************************************************************
+ *		UkiCallKeyboardPressed, UkiCallMouseClick
+ ***********************************************************************
+ * SYNOPSIS:	A move at a cell by a key or by the mouse.  A click turns
+ *		the keyboard cursor off.
+ ***********************************************************************/
+void
+UkiCallKeyboardPressed(byte x, byte y)
+{
+    byte response = UkiGetMouseClick(x, y);
+
+    UkiDoScore();
+    if (response == UKI_MOVE_MADE) {
+	UkiJustMadeMove();
+	if (ukiWhoseTurn->SP_human)
+	    UkiCheckUpOnNextPlayer();
+	return;
+    }
+    if (response == UKI_ACTIVE_MOVE_MADE)
+	return;
+    if (ukiSoundState)
+	UserStandardSound(SST_NO_INPUT);
+}
+
+void
+UkiCallMouseClick(byte x, byte y)
+{
+    if (ukiKbdVisible)
+	UkiKbdEscape();
+    UkiCallKeyboardPressed(x, y);
+}

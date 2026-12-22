@@ -411,6 +411,13 @@ if(TARGET geode_pyramid)
                       ${CMAKE_BINARY_DIR}/Appl/Games/Pyramid/goc/pyramid32)
   add_dependencies(geode_pyrtest geode_pyramid)
 endif()
+# the driver of app.uki, the same way
+if(TARGET geode_uki)
+  geos_geode(ukitest GP ukitest.gp GOC ukitest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/Uki
+                      ${CMAKE_BINARY_DIR}/Appl/Games/Uki/goc/uki32)
+  add_dependencies(geode_ukitest geode_uki)
+endif()
 # the driver of app.solitaire, the same way
 if(TARGET geode_solitaire)
   geos_geode(soltest GP soltest.gp GOC soltest.goc
