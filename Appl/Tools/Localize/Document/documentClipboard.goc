@@ -1,0 +1,730 @@
+/***********************************************************************
+ * documentClipboard.goc -- ResEdit (Document/documentClipboard.asm) in
+ * C: the state of the Edit menu, copy and cut of a graphics item to the
+ * clipboard (a graphics string and a bitmap format) and paste of one
+ * (the pasted item must have the size of the original).  Text is left
+ * to the text object (the message goes on to it).  Port32/ABI.md 13et.
+ *
+ * The items of the translation file hold 16-bit data (a moniker:
+ * type byte, width word, then the height word and the graphics string;
+ * a bitmap: the 6 byte Bitmap and its data): the byte offsets are
+ * named below.
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+
+/* the 16-bit VisMoniker */
+#define VM_TYPE_OFFSET		0
+#define VM_WIDTH_OFFSET		1
+#define VM_DATA_OFFSET		3	/* VMGS_height, then the gstring */
+#define MONIKER_GSTRING_OFFSET	5	/* VM_data + VMGS_gstring */
+#define GetW(p)			(*(const word *) (p))
+#define PutW(p, v)		(*(word *) (p) = (word) (v))
+
+/* the Bitmap (6 bytes) of an item */
+#define BITMAP_SIZE		6
+#define B_TYPE_OFFSET		5
+
+#define CIF_FORMAT(t)	FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS, t)
+
+/*---------------------------------------------------------------------
+ *		   the state of the Edit menu
+ *---------------------------------------------------------------------*/
+
+/* SendToTargetText: the message (without data) goes to the text object
+ * that has the target (the translation or the original) */
+static optr TargetText(ResEditDocumentInstance *pself)
+{
+    if (pself->REDI_curTarget == ST_TRANSLATION) {
+	return pself->REDI_editText;
+    }
+    return ConstructOptr(OptrToHandle(pself->REDI_editText),
+			 OptrToChunk(@OrigText));
+}
+
+static void SendToTargetText(optr doc, Message msg)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+
+    CObjMessageP(0, TargetText(pself), msg, NULL, 0, NULL, 0);
+}
+
+/*
+ * DocumentNotifySelectStateChange: the GCN list of the select state
+ * changes gets the state: paste (al), copy (bl) and cut (bh) enabled
+ * and the type of the selection.
+ */
+void DocumentNotifySelectStateChange(optr doc, word selectType, byte al,
+				     byte bl, byte bh)
+{
+    MemHandle data;
+    NotifySelectStateChange *nssc;
+    EventHandle event;
+
+    (void) doc;
+    data = MemAlloc(sizeof(NotifySelectStateChange), HF_DYNAMIC | HF_SHARABLE,
+		    HAF_STANDARD_NO_ERR);
+    nssc = (NotifySelectStateChange *) MemLock(data);
+    memset(nssc, 0, sizeof(*nssc));
+    nssc->NSSC_selectAllAvailable = FALSE;
+    nssc->NSSC_selectionType = (SelectionDataType) selectType;
+    nssc->NSSC_clipboardableSelection = bl;
+    nssc->NSSC_deleteableSelection = bh;
+    nssc->NSSC_pasteable = al;
+    MemUnlock(data);
+    MemInitRefCount(data, 1);
+    event = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+	MANUFACTURER_ID_GEOWORKS, GWNT_SELECT_STATE_CHANGE, data);
+    @send ResEditApp::MSG_META_GCN_LIST_SEND(
+	GCNLSF_SET_STATUS, event, data,
+	GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE,
+	MANUFACTURER_ID_GEOWORKS);
+}
+
+/*
+ * DocumentIsItemPasteable: the asm's result is the carry: TRUE (set)
+ * when the item is NOT pasteable (nothing to paste into; the original;
+ * no item on the clipboard; the format does not fit the chunk) and
+ * FALSE for a chunk that is not an object, which asks the clipboard
+ * nothing (the asm's "can't paste into object" branch is taken for the
+ * other kind, as it is written).
+ */
+static Boolean ItemNotPasteable(ResEditDocumentInstance *pself)
+{
+    ClipboardQueryArgs query;
+    Boolean	       notPasteable;
+    ClipboardItemFormatID format;
+
+    if (pself->REDI_curChunk == (word) PA_NULL_ELEMENT) {
+	return TRUE;
+    }
+    if (pself->REDI_curTarget == ST_ORIGINAL) {
+	return TRUE;
+    }
+    if (!(pself->REDI_chunkType & CT_OBJECT)) {
+	return FALSE;
+    }
+    ClipboardQueryItem(0, &query);
+    if (query.CQA_numFormats == 0) {
+	return TRUE;
+    }
+    if (pself->REDI_chunkType & CT_TEXT) {
+	format = CIF_FORMAT(CIF_TEXT);
+	notPasteable = !ClipboardTestItemFormat(query.CQA_header, format);
+    } else if (pself->REDI_chunkType & CT_GRAPHICS) {
+	format = CIF_FORMAT(CIF_GRAPHICS_STRING);
+	notPasteable = !ClipboardTestItemFormat(query.CQA_header, format);
+    } else {
+	notPasteable = TRUE;
+    }
+    ClipboardDoneWithItem(query.CQA_header);
+    return notPasteable;
+}
+
+/* DocumentIsSomethingSelected: is a text selected? graphics always are */
+static Boolean IsSomethingSelected(optr doc)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    VisTextRange range;
+    optr text;
+
+    if (pself->REDI_chunkType & CT_GRAPHICS) {
+	return TRUE;
+    }
+    if (!(pself->REDI_chunkType & (CT_TEXT | CT_OBJECT))) {
+	return FALSE;
+    }
+    text = TargetText(pself);
+    @call text::MSG_VIS_TEXT_GET_SELECTION_RANGE(&range);
+    return range.VTR_start != range.VTR_end;
+}
+
+/* the type of the selection and what the Edit menu can do: paste,
+ * copy and cut enabled */
+typedef struct {
+    word    type;
+    byte    paste, copy, cut;
+} EditMenuState;
+
+static void GetEditMenuState(optr doc, EditMenuState *s)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+
+    s->copy = s->cut = FALSE;
+    if (IsSomethingSelected(doc)) {
+	s->copy = TRUE;
+    }
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    if (pself->REDI_curTarget != ST_ORIGINAL &&
+	!(pself->REDI_chunkType & CT_GRAPHICS)) {
+	s->cut = TRUE;
+    }
+    s->paste = FALSE;
+    if (!ItemNotPasteable(pself)) {
+	s->paste = TRUE;
+    }
+    s->type = (pself->REDI_chunkType & CT_GRAPHICS) ? SDT_GRAPHICS : SDT_TEXT;
+}
+
+/* the clipboard changed: the Edit menu follows */
+@extern method ResEditDocumentClass,
+	MSG_META_CLIPBOARD_NOTIFY_NORMAL_TRANSFER_ITEM_CHANGED
+{
+    EditMenuState s;
+
+    GetEditMenuState(oself, &s);
+    DocumentNotifySelectStateChange(oself, s.type, s.paste, s.copy, s.cut);
+}
+
+/* CheckIfShortcutModified: the translated shortcut differs from the
+ * original text of the item */
+static Boolean CheckIfShortcutModified(optr doc)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    VMFileHandle file = GetFileHandle(doc);
+    char	 buffer[SHORTCUT_BUFFER_SIZE];
+    void	*p;
+    Boolean	 modified;
+
+    ShortcutToAscii(buffer, pself->REDI_kbdShortcut);
+    p = DBLock(file, pself->REDI_resourceGroup, pself->REDI_origItem);
+    modified = (LocalCmpStrings(buffer, (const char *) p, 0) != 0);
+    DBUnlock(p);
+    return modified;
+}
+
+/*
+ * SetEditMenuState: the target moved between the original and the
+ * translation or the chunk changed: the Undo trigger and the select
+ * state of the Edit menu follow.
+ */
+void SetEditMenuState(optr doc)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    Boolean enable;
+
+    if (pself->REDI_curChunk == (word) PA_NULL_ELEMENT) {
+	return;
+    }
+    if (pself->REDI_curTarget == ST_ORIGINAL) {
+	enable = FALSE;
+    } else if (pself->REDI_transItem != 0) {
+	enable = TRUE;
+    } else if (pself->REDI_chunkType & CT_OBJECT) {
+	enable = CheckIfShortcutModified(doc);
+    } else {
+	enable = FALSE;
+    }
+    if (enable) {
+	@send EditUndo::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@send EditUndo::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    if (!(pself->REDI_chunkType & CT_OBJECT)) {
+	EditMenuState s;
+
+	GetEditMenuState(doc, &s);
+	DocumentNotifySelectStateChange(doc, s.type, s.paste, s.copy, s.cut);
+    }
+}
+
+/*---------------------------------------------------------------------
+ *			     copy and cut
+ *---------------------------------------------------------------------*/
+
+/* the Rectangle of a graphics string is a word rectangle: width, height */
+static void GStringSize(GStateHandle gs, word *width, word *height)
+{
+    Rectangle r;
+
+    if (!GrGetGStringBounds(gs, 0, 0, &r)) {
+	r.R_left = r.R_top = r.R_right = r.R_bottom = 0;
+    }
+    *width = (word) (r.R_right - r.R_left);
+    *height = (word) (r.R_bottom - r.R_top);
+}
+
+/* LockCurrentItem: the item (translation or original) of the current chunk */
+static void *LockCurrentItem(optr doc)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    word item = pself->REDI_origItem;
+
+    if (pself->REDI_curTarget != ST_ORIGINAL && pself->REDI_transItem != 0) {
+	item = pself->REDI_transItem;
+    }
+    return DBLock(GetFileHandle(doc), pself->REDI_resourceGroup, item);
+}
+
+/* CopyGStringToVMChain: a graphics string of the item (a moniker's
+ * starts after its header) into a new gstring of the clipboard file;
+ * returns its VM block */
+static word CopyGStringToVMChain(const byte *data, byte chunkType)
+{
+    VMFileHandle clip = ClipboardGetClipboardFile();
+    GStateHandle src, dst;
+    word	 block = 0;
+    Rectangle	 r;
+
+    if (chunkType & CT_MONIKER) {
+	data += MONIKER_GSTRING_OFFSET;
+    }
+    src = GrLoadGStringPtr(data);
+    dst = GrCreateGString(clip, GST_VMEM, &block);
+    (void) GrCopyGString(src, dst, 0);
+    if (GrGetGStringBounds(dst, 0, 0, &r)) {
+	GrSetGStringBounds(dst, r.R_left, r.R_top, r.R_right, r.R_bottom);
+    }
+    GrEndGString(dst);
+    GrDestroyGString(src, 0, GSKT_LEAVE_DATA);
+    GrDestroyGString(dst, 0, GSKT_LEAVE_DATA);
+    return block;
+}
+
+/* BuildGStringTransferBlock: the CIF_GRAPHICS_STRING data: the VM block
+ * of the gstring and its size */
+static word BuildGStringTransferBlock(optr doc, byte chunkType, word *width,
+				      word *height)
+{
+    const byte *item = (const byte *) LockCurrentItem(doc);
+    word block;
+
+    if (chunkType & CT_MONIKER) {
+	*width = GetW(item + VM_WIDTH_OFFSET);
+	*height = GetW(item + VM_DATA_OFFSET);
+    } else {
+	GStateHandle gs = GrLoadGStringPtr(item);
+
+	GStringSize(gs, width, height);
+	GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    }
+    block = CopyGStringToVMChain(item, chunkType);
+    DBUnlock((void *) item);
+    return block;
+}
+
+/* BuildBitmapTransferBlock: a gstring that draws the bitmap of the item */
+static word BuildBitmapTransferBlock(optr doc, word *width, word *height)
+{
+    const Bitmap *bm = (const Bitmap *) LockCurrentItem(doc);
+    VMFileHandle clip = ClipboardGetClipboardFile();
+    GStateHandle gs;
+    word	 block = 0;
+
+    *width = bm->B_width;
+    *height = bm->B_height;
+    gs = GrCreateGString(clip, GST_VMEM, &block);
+    GrDrawBitmap(gs, 0, 0, bm, NULL);
+    GrEndGString(gs);
+    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    DBUnlock((void *) bm);
+    return block;
+}
+
+/* BuildTransferBlockGStringFormat: the VM chain, width and height of
+ * the CIF_GRAPHICS_STRING format */
+static VMChain BuildTransferBlockGStringFormat(optr doc, word *width,
+					       word *height)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    byte chunkType = pself->REDI_chunkType;
+    word block;
+
+    if (chunkType & CT_GSTRING) {
+	block = BuildGStringTransferBlock(doc, chunkType, width, height);
+    } else {
+	EC_ERROR_IF(!(chunkType & CT_BITMAP), BAD_CHUNK_TYPE);
+	block = BuildBitmapTransferBlock(doc, width, height);
+    }
+    return VMCHAIN_MAKE_FROM_VM_BLOCK(block);
+}
+
+/* BuildTransferBlockBitmapFormat: the gstring (a VM chain of the
+ * clipboard file) drawn into a VisBitmap of the template resource; the
+ * chain of that bitmap */
+static VMChain BuildTransferBlockBitmapFormat(VMChain gstringChain,
+					      word *width, word *height)
+{
+    VMFileHandle clip = ClipboardGetClipboardFile();
+    GStateHandle gs = GrLoadGString(clip, GST_VMEM,
+				    VMCHAIN_GET_VM_BLOCK(gstringChain));
+    MemHandle	 dup;
+    optr	 bitmap;
+    VMBitmap	 main;
+    VMChain	 chain;
+
+    GStringSize(gs, width, height);
+    dup = ObjDuplicateResource(OptrToHandle(@BitmapForClipboard), 0, 0);
+    bitmap = ConstructOptr(dup, OptrToChunk(@BitmapForClipboard));
+    @call bitmap::MSG_VIS_BITMAP_SET_VM_FILE(clip);
+    @call bitmap::MSG_VIS_BITMAP_CREATE_BITMAP(*width, *height, gs);
+    @call bitmap::MSG_VIS_BITMAP_GET_MAIN_BITMAP(&main);
+    chain = VMCopyVMChain(main.VMB_vmFile,
+			  VMCHAIN_MAKE_FROM_VM_BLOCK(main.VMB_vmBlock),
+			  main.VMB_vmFile);
+    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    ObjFreeDuplicate(dup);
+    return chain;
+}
+
+/*
+ * CreateTransferItemCommon: the graphics item of the document is put on
+ * the clipboard as a bitmap and a graphics string (`flags': 0 normal,
+ * CIF_QUICK for a quick transfer).  TRUE if the item could not be
+ * registered.
+ */
+Boolean CreateTransferItemCommon(optr doc, word flags)
+{
+    VMFileHandle clip;
+    VMChain	 gsChain, bmChain;
+    word	 gsW, gsH, bmW, bmH, block;
+    ClipboardItemHeader *h;
+    MemHandle	 mh;
+
+    gsChain = BuildTransferBlockGStringFormat(doc, &gsW, &gsH);
+    bmChain = BuildTransferBlockBitmapFormat(gsChain, &bmW, &bmH);
+    clip = ClipboardGetClipboardFile();
+    block = VMAlloc(clip, sizeof(ClipboardItemHeader), 1111);
+    h = (ClipboardItemHeader *) VMLock(clip, block, &mh);
+    memset(h, 0, sizeof(*h));
+    h->CIH_flags = flags;
+    h->CIH_sourceID = doc;
+    h->CIH_owner = doc;
+    h->CIH_name[0] = 0;
+    h->CIH_formatCount = 2;
+    h->CIH_formats[0].CIFI_format = CIF_FORMAT(CIF_BITMAP);
+    h->CIH_formats[0].CIFI_extra1 = bmW;
+    h->CIH_formats[0].CIFI_extra2 = bmH;
+    h->CIH_formats[0].CIFI_vmChain = bmChain;
+    h->CIH_formats[1].CIFI_format = CIF_FORMAT(CIF_GRAPHICS_STRING);
+    h->CIH_formats[1].CIFI_extra1 = gsW;
+    h->CIH_formats[1].CIFI_extra2 = gsH;
+    h->CIH_formats[1].CIFI_vmChain = gsChain;
+    VMDirty(mh);
+    VMUnlock(mh);
+    return ClipboardRegisterItem(BlockIDFromFileAndBlock(clip, block), flags);
+}
+
+/* copy and cut: a text is the text object's business, a graphics item
+ * is put on the clipboard (cut is not possible for it) */
+@extern method ResEditDocumentClass, MSG_META_CLIPBOARD_COPY,
+	MSG_META_CLIPBOARD_CUT
+{
+    if (pself->REDI_chunkType & CT_TEXT) {
+	SendToTargetText(oself, message);
+	return;
+    }
+    EC_ERROR_IF(message == MSG_META_CLIPBOARD_CUT, CANNOT_CUT_GRAPHICS);
+    (void) CreateTransferItemCommon(oself, 0);
+}
+
+/*---------------------------------------------------------------------
+ *				paste
+ *---------------------------------------------------------------------*/
+
+/* FilterSetBounds: all elements but GR_SET_GSTRING_BOUNDS pass */
+static Boolean FilterSetBounds(byte op)
+{
+    return op != GR_SET_GSTRING_BOUNDS;
+}
+
+/* FilterAllButDrawBitmap: only GR_DRAW_BITMAP passes */
+static Boolean FilterAllButDrawBitmap(byte op)
+{
+    return op == GR_DRAW_BITMAP;
+}
+
+/*
+ * CopyGStringWithFilter: the elements of the source gstring that pass
+ * the filter are copied to the destination; the destination is ended
+ * and its size is returned.
+ */
+static void CopyGStringWithFilter(GStateHandle src, GStateHandle dst,
+				  Boolean (*pass)(byte op), word *width,
+				  word *height)
+{
+    for (;;) {
+	word	elSize;
+	byte	op = GrGetGStringElement(0, src, 0, NULL, &elSize);
+
+	if (op == GR_END_GSTRING) {
+	    break;
+	}
+	if (!pass(op)) {
+	    GrSetGStringPos(src, GSSPT_SKIP_1, 0);
+	    continue;
+	}
+	if (GrCopyGString(src, dst, GSC_ONE) == GSRT_COMPLETE) {
+	    break;
+	}
+    }
+    GrEndGString(dst);
+    GStringSize(dst, width, height);
+}
+
+/* the original item of the current chunk: its type and a pointer
+ * (DBUnlock it) */
+static void *LockOriginalItem(optr doc, byte *chunkType)
+{
+    VMFileHandle file = GetFileHandle(doc);
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    word	 size;
+    void	*lock;
+    ResourceArrayElement *e = DerefElement(doc, pself->REDI_curChunk, &size,
+					   &lock);
+    word	 item = e->RAE_data.RAD_origItem;
+
+    *chunkType = e->RAE_data.RAD_chunkType;
+    DBUnlock(lock);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    return DBLock(file, pself->REDI_resourceGroup, item);
+}
+
+/*
+ * PasteGString: the pasted graphics string (the clipboard's `block',
+ * `width' x `height') becomes a new item of the document.  A gstring
+ * with the bounds of the grobj around it is filtered once.  Returns 0
+ * and the item, or an ErrorValue with RESEDIT_FAILED.
+ */
+static word PasteGString(optr doc, VMFileHandle transfer, word block,
+			 word width, word height, word *newItem)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    byte	 chunkType = pself->REDI_chunkType, origType;
+    VMFileHandle file = GetFileHandle(doc);
+    word	 group = pself->REDI_resourceGroup;
+    word	 oldWidth = 0, oldHeight = 0;
+    Boolean	 badSize = FALSE;
+    const byte	*orig;
+    GStateHandle src, dst;
+    word	 chunk = 0, size, item;
+    MemHandle	 dummy;
+    byte	*data, *dest, *lockDest;
+    word	 itemType;
+
+    /* the size of the original (a moniker has it in its header) */
+    orig = (const byte *) LockOriginalItem(doc, &origType);
+    if (origType & CT_MONIKER) {
+	oldWidth = GetW(orig + VM_WIDTH_OFFSET);
+	oldHeight = GetW(orig + VM_DATA_OFFSET);
+	if (oldHeight != height || oldWidth != width) {
+	    badSize = TRUE;
+	}
+    }
+    itemType = (origType & CT_MONIKER) ? orig[VM_TYPE_OFFSET] : 0;
+    DBUnlock((void *) orig);
+
+    src = GrLoadGString(transfer, GST_VMEM, block);
+    dummy = OptrToHandle(@DummyChunk);
+    dst = GrCreateGString(dummy, GST_CHUNK, &chunk);
+    if (badSize) {
+	/* the filtered copy must have the original's size */
+	word w, h;
+
+	CopyGStringWithFilter(src, dst, FilterSetBounds, &w, &h);
+	if (w != oldWidth || h != oldHeight) {
+	    GrDestroyGString(src, 0, GSKT_LEAVE_DATA);
+	    GrDestroyGString(dst, 0, GSKT_KILL_DATA);
+	    return RESEDIT_FAILED(EV_GSTRING_WRONG_SIZE);
+	}
+    } else {
+	(void) GrCopyGString(src, dst, 0);
+	GrEndGString(dst);
+    }
+    GrDestroyGString(src, 0, GSKT_LEAVE_DATA);
+
+    MemLock(dummy);
+    data = (byte *) LMemDerefHandles(dummy, chunk);
+    size = LMemGetChunkSizeHandles(dummy, chunk);
+    if (chunkType & CT_MONIKER) {
+	size = (word) (size + MONIKER_GSTRING_OFFSET);
+    }
+    item = DBAlloc(file, group, size);
+    lockDest = (byte *) DBLock(file, group, item);
+    dest = lockDest;
+    if (chunkType & CT_MONIKER) {
+	PutW(dest + VM_WIDTH_OFFSET, oldWidth);
+	PutW(dest + VM_DATA_OFFSET, oldHeight);
+	dest[VM_TYPE_OFFSET] = (byte) itemType;
+	memcpy(dest + MONIKER_GSTRING_OFFSET, data,
+	       size - MONIKER_GSTRING_OFFSET);
+    } else {
+	memcpy(dest, data, size);
+    }
+    DBDirty(lockDest);
+    DBUnlock(lockDest);
+    MemUnlock(dummy);
+    GrDestroyGString(dst, 0, GSKT_KILL_DATA);
+    *newItem = item;
+    return 0;
+}
+
+/* HugeBitmapToSimpleBitmap: a huge bitmap of less than 64k bytes (the
+ * data of its elements after a Bitmap header taken from the directory)
+ * becomes an item.  0 if it is too big. */
+static word HugeBitmapToSimpleBitmap(optr doc, VMFileHandle file,
+				     VMBlockHandle block)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    VMFileHandle docFile = GetFileHandle(doc);
+    word	 group = pself->REDI_resourceGroup;
+    void	*elem;
+    word	 elemSize;
+    dword	 count, total;
+    byte	*item, *p, *dir;
+    word	 itemNo;
+
+    HugeArrayLock(file, block, 0, &elem, &elemSize);
+    HugeArrayUnlock(elem);
+    count = HugeArrayGetCount(file, block);
+    total = count * elemSize;
+    if (total > 0xffffL - BITMAP_SIZE) {
+	return 0;
+    }
+    itemNo = DBAlloc(docFile, group, (word) (total + BITMAP_SIZE));
+    item = (byte *) DBLock(docFile, group, itemNo);
+    p = item + BITMAP_SIZE;
+    HugeArrayLock(file, block, 0, &elem, &elemSize);
+    do {
+	memcpy(p, elem, elemSize);
+	p += elemSize;
+    } while (HugeArrayNext(&elem, &elemSize) != 0);
+    HugeArrayUnlock(elem);
+    HugeArrayLockDir(file, block, (void **) &dir);
+    memcpy(item, dir + sizeof(HugeArrayDirectory), BITMAP_SIZE);
+    HugeArrayUnlockDir(dir);
+    item[B_TYPE_OFFSET] &= (byte) ~(BMT_HUGE | BMT_COMPLEX);
+    DBDirty(item);
+    DBUnlock(item);
+    return itemNo;
+}
+
+/*
+ * PasteBitmap: the pasted graphics (a gstring) is drawn into a bitmap
+ * of the original's format and size, which becomes the item.  The
+ * gstring's elements other than GR_DRAW_BITMAP are dropped first.
+ */
+static word PasteBitmap(optr doc, VMFileHandle transfer, word block,
+			word *newItem)
+{
+    byte	 chunkType;
+    const Bitmap *orig;
+    word	 width, height, w, h, item;
+    byte	 format;
+    GStateHandle src, dst, bmGs;
+    VMBlockHandle bm;
+    word	 chunk = 0, last;
+
+    orig = (const Bitmap *) LockOriginalItem(doc, &chunkType);
+    width = orig->B_width;
+    height = orig->B_height;
+    format = (byte) (orig->B_type & BMT_FORMAT);
+    DBUnlock((void *) orig);
+
+    src = GrLoadGString(transfer, GST_VMEM, block);
+    dst = GrCreateGString(OptrToHandle(@DummyChunk), GST_CHUNK, &chunk);
+    CopyGStringWithFilter(src, dst, FilterAllButDrawBitmap, &w, &h);
+    GrDestroyGString(src, 0, GSKT_LEAVE_DATA);
+    if (w != width || h != height) {
+	GrDestroyGString(dst, 0, GSKT_KILL_DATA);
+	return RESEDIT_FAILED(EV_GSTRING_WRONG_SIZE);
+    }
+    bm = GrCreateBitmap(format, width, height, transfer, 0, &bmGs);
+    GrSetBitmapRes(bmGs, 72, 72);
+    GrSetAreaColorMap(bmGs, CMT_DITHER);
+    GrSetLineColorMap(bmGs, CMT_DITHER);
+    GrSetTextColorMap(bmGs, CMT_DITHER);
+    (void) GrDrawGString(bmGs, dst, 0, 0, 0, &last);
+    GrDestroyGString(dst, 0, GSKT_KILL_DATA);
+    item = HugeBitmapToSimpleBitmap(doc, transfer, bm);
+    GrDestroyBitmap(bmGs, BMD_KILL_DATA);
+    if (item == 0) {
+	return RESEDIT_FAILED(EV_GSTRING_WRONG_SIZE);
+    }
+    *newItem = item;
+    return 0;
+}
+
+/* the user pasted: a text goes to the text object, a graphics item
+ * replaces the translation item (the old one is freed) */
+@extern method ResEditDocumentClass, MSG_META_CLIPBOARD_PASTE
+{
+    ClipboardQueryArgs query;
+    ClipboardRequestArgs request;
+    VMFileHandle transfer;
+    optr	 doc = oself;
+    word	 error = 0, newItem = 0, rc;
+    VMFileHandle file;
+
+    EC_ERROR_IF(pself->REDI_curTarget == ST_ORIGINAL,
+		ORIGINAL_ITEM_NOT_EDITABLE);
+    ClipboardQueryItem(0, &query);
+    if (query.CQA_numFormats != 0) {
+	if (pself->REDI_chunkType & CT_TEXT) {
+	    if (!ClipboardTestItemFormat(query.CQA_header, CIF_FORMAT(CIF_TEXT))) {
+		error = EV_PASTE_TEXT_WRONG_FORMAT;
+	    } else {
+		SendToTargetText(doc, MSG_META_CLIPBOARD_PASTE);
+	    }
+	} else {
+	    byte chunkType = pself->REDI_chunkType;
+
+	    EC_ERROR_IF(!(chunkType & (CT_GSTRING | CT_BITMAP)), BAD_CHUNK_TYPE);
+	    ClipboardRequestItemFormat(CIF_FORMAT(CIF_GRAPHICS_STRING),
+				       query.CQA_header, &request);
+	    if (request.CRA_data == 0) {
+		error = EV_PASTE_GRAPHICS_WRONG_FORMAT;
+	    } else {
+		transfer = request.CRA_file;
+		if (chunkType & CT_GSTRING) {
+		    rc = PasteGString(doc, transfer,
+				      VMCHAIN_GET_VM_BLOCK(request.CRA_data),
+				      request.CRA_extra1, request.CRA_extra2,
+				      &newItem);
+		} else {
+		    rc = PasteBitmap(doc, transfer,
+				     VMCHAIN_GET_VM_BLOCK(request.CRA_data),
+				     &newItem);
+		}
+		if (rc != 0) {
+		    error = RESEDIT_ERROR_VALUE(rc);
+		} else {
+		    word old, size;
+		    void *lock;
+		    ResourceArrayElement *e;
+
+		    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+		    pself->REDI_transItem = newItem;
+		    file = GetFileHandle(doc);
+		    e = DerefElement(doc, pself->REDI_curChunk, &size, &lock);
+		    old = e->RAE_data.RAD_transItem;
+		    e->RAE_data.RAD_transItem = newItem;
+		    DBDirty(lock);
+		    DBUnlock(lock);
+		    if (old != 0) {
+			DBFree(file, pself->REDI_resourceGroup, old);
+		    }
+		    @call doc::MSG_RESEDIT_DOCUMENT_REDRAW_CURRENT_CHUNK();
+		    @send EditUndo::MSG_GEN_SET_ENABLED(VUM_NOW);
+		}
+	    }
+	}
+    }
+    if (error != 0) {
+	@call doc::MSG_RESEDIT_DOCUMENT_DISPLAY_MESSAGE(error, NULL, NULL);
+    }
+    ClipboardDoneWithItem(query.CQA_header);
+}

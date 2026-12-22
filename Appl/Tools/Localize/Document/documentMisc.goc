@@ -1,0 +1,280 @@
+/***********************************************************************
+ * documentMisc.goc -- ResEdit (Document/documentMisc.asm) in C: the
+ * copyright, name and notes of the translation file, reverting an
+ * item, redrawing the current chunk, the chunk filters, the document
+ * state, messages to the user and the clipboard notification list.
+ * Port32/ABI.md 13et.
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+
+/* the 16-bit VisMoniker: the mnemonic offset byte (VMT_mnemonicOffset)
+ * follows the width, then the text */
+#define VM_DATA_OFFSET		3
+#define MONIKER_TEXT_OFFSET	4
+#define VMO_CANCEL		0xfd
+#define VMO_MNEMONIC_NOT_IN_MKR_TEXT	0xfe
+#define VMO_NO_MNEMONIC		0xff
+
+/* GetTextField: the text of a GenText into a buffer of the map header
+ * (at most `length' characters), the map and the document made dirty */
+static void GetTextField(optr doc, optr text, char *buffer, word length)
+{
+    char temp[GFH_USER_NOTES_BUFFER_SIZE + 64];
+    word n;
+
+    n = @call text::MSG_VIS_TEXT_GET_ALL_PTR(temp);
+    EC_ERROR_IF(n > length, RESEDIT_INTERNAL_LOGIC_ERROR);
+    memcpy(buffer, temp, n + 1);
+    DBDirty(buffer);
+    @call doc::MSG_GEN_DOCUMENT_MARK_DIRTY();
+}
+
+/* the copyright notice of the geode is the text of the copyright box */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_SET_COPYRIGHT
+{
+    VMFileHandle file = GetFileHandle(oself);
+    TransMapHeader *tmh = @call oself::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+    FileCopyrightNotice notice;
+    DBGroupAndItem gi;
+    void *item;
+
+    if (tmh->TMH_copyrightItem == 0) {
+	gi = DBAllocUngrouped(file, GFH_NOTICE_SIZE);
+	tmh->TMH_copyrightGroup = DBGroupFromGroupAndItem(gi);
+	tmh->TMH_copyrightItem = DBItemFromGroupAndItem(gi);
+	DBDirty(tmh);
+    }
+    item = DBLock(file, tmh->TMH_copyrightGroup, tmh->TMH_copyrightItem);
+    DBUnlock(tmh);
+    DBDirty(item);
+    memset(notice, 0, sizeof(notice));
+    @call NewCopyrightText::MSG_VIS_TEXT_GET_ALL_PTR(notice);
+    memcpy(item, notice, GFH_NOTICE_SIZE);
+    DBUnlock(item);
+}
+
+/* the user changed the name and the notes of the geode */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_SET_NAME_AND_NOTES
+{
+    TransMapHeader *tmh = @call oself::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+
+    GetTextField(oself, @ResEditFileName, tmh->TMH_destName,
+		 FILE_LONGNAME_LENGTH);
+    GetTextField(oself, @ResEditUserNotes, tmh->TMH_userNotes,
+		 GFH_USER_NOTES_LENGTH);
+    DBUnlock(tmh);
+}
+
+/* the name of the source geode changed between builds */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_UPDATE_GEODE_NAME
+{
+    TransMapHeader *tmh = @call oself::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+
+    GetTextField(oself, @UpdateNameTextEntry, tmh->TMH_sourceName,
+		 FILE_LONGNAME_LENGTH);
+    DBUnlock(tmh);
+    @send UpdateNameTextEntry::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+/* the translation item of the current chunk is deleted: the original
+ * is shown again (a text or moniker gets the mnemonic of the original
+ * back, an object its shortcut) */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_REVERT_TO_ORIGINAL_ITEM
+{
+    optr doc = oself;
+    VMFileHandle file = GetFileHandle(doc);
+    word group = pself->REDI_resourceGroup, trans, size;
+    void *lock;
+    ResourceArrayElement *e;
+    byte chunkType;
+    word kbd = 0;
+    byte mnemonicType = 0, mnemonicChar = 0;
+
+    trans = pself->REDI_transItem;
+    pself->REDI_transItem = 0;
+    if (trans != 0) {
+	DBFree(file, group, trans);
+    }
+    e = DerefElement(doc, pself->REDI_curChunk, &size, &lock);
+    DBDirty(lock);
+    e->RAE_data.RAD_transItem = 0;
+    chunkType = e->RAE_data.RAD_chunkType;
+    mnemonicType = e->RAE_data.RAD_mnemonicType;
+    mnemonicChar = e->RAE_data.RAD_mnemonicChar;
+    if ((chunkType & (CT_OBJECT | CT_TEXT | CT_MONIKER)) != 0) {
+	optr  ref;
+	byte *orig = (byte *) DBLockGetRef(file, group,
+					   e->RAE_data.RAD_origItem, &ref);
+	word  osize = LMemGetChunkSize(ref);
+
+	if (chunkType & CT_OBJECT) {
+	    /* the shortcut is the word at the end of the item */
+	    kbd = *(word *) (orig + osize - 2);
+	    e->RAE_data.RAD_kbdShortcut = kbd;
+	} else if (chunkType & CT_MONIKER) {
+	    /* the mnemonic of the original: VMT_mnemonicOffset follows the
+	     * moniker's width (the asm reads that byte of a text without a
+	     * moniker header as well, which is not defined: those keep the
+	     * mnemonic of the parse) */
+	    mnemonicType = orig[VM_DATA_OFFSET];
+	    mnemonicChar = 0;
+	    if (mnemonicType != VMO_CANCEL && mnemonicType != VMO_NO_MNEMONIC) {
+		word pos = (mnemonicType == VMO_MNEMONIC_NOT_IN_MKR_TEXT)
+		    ? (word) (osize - 1) : (word) (MONIKER_TEXT_OFFSET +
+						   mnemonicType);
+		mnemonicChar = orig[pos];
+	    }
+	    e->RAE_data.RAD_mnemonicType = mnemonicType;
+	    e->RAE_data.RAD_mnemonicChar = mnemonicChar;
+	}
+	DBUnlock(orig);
+    }
+    DBUnlock(lock);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    if (!(chunkType & CT_OBJECT) && (chunkType & (CT_TEXT | CT_MONIKER))) {
+	pself->REDI_mnemonicType = mnemonicType;
+	pself->REDI_mnemonicChar = mnemonicChar;
+    }
+    if (chunkType & CT_OBJECT) {
+	pself->REDI_kbdShortcut = kbd;
+	InitializeKbdShortcut(doc);
+    }
+    ObjMarkDirty(doc);
+    @call doc::MSG_RESEDIT_DOCUMENT_REDRAW_CURRENT_CHUNK();
+    @send EditUndo::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/* the current chunk changed by undo, cut or paste: it is invalidated,
+ * and the chunks below it if its height changed */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_REDRAW_CURRENT_CHUNK
+{
+    optr doc = oself;
+    word top, bottom, height, newHeight;
+
+    GetChunkBounds(doc, pself->REDI_curChunk, &top, &bottom);
+    height = (word) (bottom - top - 2 * SELECT_LINE_WIDTH);
+    newHeight = GetChunkHeight(doc, FALSE);
+    if (newHeight != height) {
+	word origHeight = GetChunkHeight(doc, TRUE);
+
+	/* the old height is more than the original's, or the original is
+	 * shorter than the new height: the chunks below move */
+	if (height > origHeight || origHeight < newHeight) {
+	    @call doc::MSG_RESEDIT_DOCUMENT_HEIGHT_NOTIFY(newHeight);
+	    return;
+	}
+    }
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    @call doc::MSG_VIS_ADD_RECT_TO_UPDATE_REGION(0, 0, bottom,
+						 pself->REDI_viewWidth, top, 0);
+}
+
+/* the type filters of the document are shown in the filter list */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_SET_TYPE_FILTER_LIST_STATE
+{
+    pself->REDI_typeFilter = (byte) state;
+    ObjMarkDirty(oself);
+    @call ChunkTypeFilterList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(
+	state & 0xff, 0);
+}
+
+/* the state filter of the document is shown in the filter list */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_SET_STATE_FILTER_LIST_STATE
+{
+    pself->REDI_stateFilter = (byte) state;
+    ObjMarkDirty(oself);
+    @call ChunkStateFilterList::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(
+	state & 0xff, 0);
+}
+
+/* the display shows the chunks of the new filters: the resource again,
+ * the first chunk */
+static void SetFiltersCommon(optr doc)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+
+    ObjMarkDirty(doc);
+    @call doc::MSG_RESEDIT_DOCUMENT_CHANGE_RESOURCE(pself->REDI_curResource);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    if (pself->REDI_numChunks != 0) {
+	@call doc::MSG_RESEDIT_DOCUMENT_CHANGE_CHUNK(0);
+    }
+}
+
+/* the ChunkTypeFilterList changed */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_SET_CHUNK_TYPE_FILTERS
+{
+    if (modified == 0) {
+	return;
+    }
+    pself->REDI_typeFilter = (byte) selected;
+    SetFiltersCommon(oself);
+}
+
+/* the ChunkStateFilterList changed */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_SET_CHUNK_STATE_FILTERS
+{
+    switch (item) {
+    case CSE_CHANGED:
+	pself->REDI_stateFilter = CS_CHANGED;
+	break;
+    case CSE_ADDED:
+	pself->REDI_stateFilter = CS_ADDED;
+	break;
+    case CSE_DELETED:
+	pself->REDI_stateFilter = CS_DELETED;
+	break;
+    default:
+	pself->REDI_stateFilter = 0;
+	break;
+    }
+    SetFiltersCommon(oself);
+}
+
+/* the DocumentState flags in `clear' are cleared, those in `set' set */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_SET_STATE
+{
+    pself->REDI_state &= (byte) ~clear;
+    pself->REDI_state |= set;
+}
+
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_GET_STATE
+{
+    return pself->REDI_state;
+}
+
+/* a message of an ErrorValue for the user (nothing in autorun mode) */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_DISPLAY_MESSAGE
+{
+    if (autorunMode == TRUE) {
+	return;
+    }
+    DisplayErrorString(error, arg1, arg2);
+}
+
+/* the type of the source that has the target */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_SET_NEW_TARGET
+{
+    pself->REDI_newTarget = target;
+    ObjMarkDirty(oself);
+}
+
+/* the document is the current one: it joins the clipboard notification
+ * list and shows its state */
+@extern method ResEditDocumentClass, MSG_META_GAINED_MODEL_EXCL
+{
+    @callsuper();
+    ClipboardAddToNotificationList(oself);
+    SetUIState(oself);
+}
+
+/* the document is no longer the current one */
+@extern method ResEditDocumentClass, MSG_META_LOST_MODEL_EXCL
+{
+    @callsuper();
+    ClipboardRemoveFromNotificationList(oself);
+}
