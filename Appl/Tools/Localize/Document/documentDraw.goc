@@ -1,4 +1,632 @@
+/***********************************************************************
+ * documentDraw.goc -- ResEdit (Document/documentDraw.asm) in C: drawing
+ * the chunks of the document in its views (the exposed chunks, the
+ * highlight of the current one), the positions and heights of the chunks
+ * (the PosArray), saving the current chunk, and the batch mode's
+ * suppression of geometry and window updates.  Port32/ABI.md 13et.
+ ***********************************************************************/
 @include "localizeInt.goh"
 @include "localizeObjs.goh"
 
+#include <string.h>
+
 @classdecl ResEditViewClass;
+
+/* a message with a VisUpdateMode goes to the document and then to the
+ * content of the SourceView (SendToContentObjects takes none) */
+static optr OrigContentOf(optr doc)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+
+    return ConstructOptr(OptrToHandle(pself->REDI_editText),
+			 OptrToChunk(@OrigContent));
+}
+
+static void ContentsSetSize(optr doc, word width, word height)
+{
+    optr content = OrigContentOf(doc);
+
+    @send doc::MSG_VIS_SET_SIZE(width, height);
+    @send content::MSG_VIS_SET_SIZE(width, height);
+}
+
+static void ContentsMarkInvalid(optr doc, byte flags, byte mode)
+{
+    optr content = OrigContentOf(doc);
+
+    @send doc::MSG_VIS_MARK_INVALID(flags, mode);
+    @send content::MSG_VIS_MARK_INVALID(flags, mode);
+}
+
+static void ContentsUpdateWinGroup(optr doc, byte mode)
+{
+    optr content = OrigContentOf(doc);
+
+    @send doc::MSG_VIS_VUP_UPDATE_WIN_GROUP(mode);
+    @send content::MSG_VIS_VUP_UPDATE_WIN_GROUP(mode);
+}
+
+/* GenViewSetSimpleBounds: the document of the view is the size */
+static void ViewSetSimpleBounds(optr view, word width, word height)
+{
+    @send view::MSG_GEN_VIEW_SET_DOC_BOUNDS((sdword) height, (sdword) width,
+					    0, 0);
+}
+
+/*
+ * GetVisibleRange: which elements are in the exposed region (top ... the
+ * top of the next region): their number, and the element the first one
+ * is (the number of the elements before the range).
+ */
+static void GetVisibleRange(optr doc, word top, word bottom, word *count,
+			    word *start)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    word	n = pself->REDI_numChunks, i, visible = 0;
+    const PosElement *pos;
+
+    *count = 0;
+    *start = 0;
+    if (pself->REDI_posArray == 0) {
+	return;
+    }
+    pos = (const PosElement *) MemLock(pself->REDI_posArray);
+    bottom--;
+    for (i = 0; i < n; i++) {
+	word t = pos[i].PE_top;
+
+	if (t < top) {
+	    word end = (word) (t + pos[i].PE_height + SELECT_LINE_WIDTH * 2);
+
+	    if (end > top) {
+		visible++;
+	    }
+	} else if (t >= bottom) {
+	    break;
+	} else {
+	    visible++;
+	}
+    }
+    MemUnlock(pself->REDI_posArray);
+    *count = visible;
+    *start = (word) (i - visible);
+}
+
+/*
+ * GetMnemonicFromOriginalItem: the mnemonic of the original item is
+ * needed to underline it: its type (the offset in the moniker), and the
+ * character (the one after the text if it is not in it).  Only a text
+ * moniker has one.
+ */
+void GetMnemonicFromOriginalItem(const SetDataParams *sdp, word origItem,
+				 byte *type, byte *character)
+{
+    byte *p;
+
+    *type = 0;
+    *character = 0;
+    EC_ERROR_IF(origItem == 0, INVALID_ITEM);
+    if (sdp->SDP_chunkType != (CT_MONIKER | CT_TEXT)) {
+	return;
+    }
+    p = (byte *) DBLock(sdp->SDP_file, sdp->SDP_group, origItem);
+    *type = *character = p[VM_DATA_OFFSET];	/* VMT_mnemonicOffset */
+    if (*type == VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+	*character = p[LMemGetChunkSizePtr(p) - 1];
+    }
+    DBUnlock(p);
+}
+
+/*
+ * DrawGraphics: the graphics (a bitmap, or a graphics string with the
+ * moniker's header) of the chunk's item are drawn at the position of the
+ * chunk, in the gstate.
+ */
+void DrawGraphics(const VisDrawParams *vdp)
+{
+    const SetDataParams *sdp = &vdp->VDP_data;
+    const byte *p = (const byte *) DBLock(sdp->SDP_file, sdp->SDP_group,
+					  sdp->SDP_item);
+
+    if (sdp->SDP_chunkType & CT_BITMAP) {
+	GrDrawBitmap(vdp->VDP_gstate, sdp->SDP_left,
+		     sdp->SDP_top + sdp->SDP_border, (const Bitmap *) p, NULL);
+    } else {
+	GStateHandle gstring;
+	Rectangle    bounds;
+	word	     last;
+
+	if (sdp->SDP_chunkType & CT_MONIKER) {
+	    p += MONIKER_GSTRING_OFFSET;
+	}
+	gstring = GrLoadGStringPtr(p);
+	memset(&bounds, 0, sizeof(bounds));
+	GrGetGStringBounds(gstring, 0, 0, &bounds);
+	GrSetGStringPos(gstring, GSSPT_BEGINNING, 0);
+	/* the origin of the graphics is the position of the chunk */
+	EC_ERROR_IF(GrDrawGString(vdp->VDP_gstate, gstring,
+				  sdp->SDP_left - bounds.R_left,
+				  sdp->SDP_top + sdp->SDP_border -
+				  bounds.R_top, 0, &last) == GSRT_FAULT,
+		    DRAW_GRAPHICS_ERROR);
+	GrDestroyGString(gstring, 0, GSKT_LEAVE_DATA);
+    }
+    DBUnlock((void *) p);
+}
+
+/* what a chunk has to draw: the element, with the data of the callback */
+typedef struct {
+    VisDrawParams *vdp;
+    word	   count;		/* the number of the elements to draw */
+    word	   start;		/* the first one */
+} VisDrawData;
+
+/*
+ * VisDrawCallback: the element is in the exposed region and draws itself:
+ * a text object draws a text and an object's name; graphics are drawn.
+ */
+static Boolean VisDrawCallback(void *element, void *enumData)
+{
+    ResourceArrayElement *e = (ResourceArrayElement *) element;
+    VisDrawData	   *d = (VisDrawData *) enumData;
+    VisDrawParams  *vdp = d->vdp;
+    SetDataParams  *sdp = &vdp->VDP_data;
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(vdp->VDP_document);
+    byte	    chunkType;
+    word	    item;
+    const PosElement *pos;
+    optr	    text;
+
+    if (!FilterElement(e, pself->REDI_stateFilter, pself->REDI_typeFilter)) {
+	return FALSE;
+    }
+    vdp->VDP_chunkNum++;
+    if ((sword) vdp->VDP_chunkNum < (sword) d->start) {
+	return FALSE;
+    }
+    chunkType = e->RAE_data.RAD_chunkType;
+    sdp->SDP_chunkType = chunkType;
+    item = e->RAE_data.RAD_origItem;
+    if (sdp->SDP_sourceType != ST_ORIGINAL && e->RAE_data.RAD_transItem) {
+	item = e->RAE_data.RAD_transItem;
+    }
+    if (chunkType & CT_TEXT) {
+	sdp->SDP_maxLength = e->RAE_data.RAD_maxSize;
+	if (chunkType & CT_MONIKER) {
+	    byte mnemonicType = e->RAE_data.RAD_mnemonicType;
+	    byte mnemonicChar = e->RAE_data.RAD_mnemonicChar;
+
+	    if (item != e->RAE_data.RAD_transItem) {
+		GetMnemonicFromOriginalItem(sdp, item, &mnemonicType,
+					    &mnemonicChar);
+	    }
+	    sdp->SDP_mnemonicCount = 0;
+	    sdp->SDP_mnemonicPos = 0;
+	    sdp->SDP_mnemonicType = mnemonicType;
+	    sdp->SDP_mnemonicChar = mnemonicChar;
+	}
+    }
+    sdp->SDP_item = item;
+    pos = (const PosElement *) MemLock(pself->REDI_posArray) +
+	vdp->VDP_chunkNum;
+    sdp->SDP_left = SINGLE_BORDER_SIZE;
+    sdp->SDP_border = SINGLE_BORDER_SIZE;
+    sdp->SDP_top = pos->PE_top;
+    sdp->SDP_height = pos->PE_height;
+    sdp->SDP_width = pself->REDI_viewWidth - TOTAL_BORDER_SIZE;
+    MemUnlock(pself->REDI_posArray);
+    if (chunkType & (CT_TEXT | CT_OBJECT)) {
+	text = ConstructOptr(OptrToHandle(pself->REDI_editText),
+			     (sdp->SDP_sourceType == ST_TRANSLATION)
+			     ? OptrToChunk(@TransDrawText)
+			     : OptrToChunk(@OrigDrawText));
+	@call text::MSG_RESEDIT_TEXT_DRAW(vdp);
+    } else if (chunkType & (CT_BITMAP | CT_GSTRING)) {
+	DrawGraphics(vdp);
+    }
+    return vdp->VDP_chunkNum == (word) (d->start + d->count - 1);
+}
+
+/*
+ * DrawHighlight: the rectangle around a chunk is drawn black (the chunk
+ * is current) or white (it is not).
+ */
+static void DrawHighlight(GStateHandle gstate, byte state, const Rectangle *r)
+{
+    GrSaveState(gstate);
+    GrSetLineColor(gstate, CF_INDEX, (state == HS_SET) ? C_BLACK : C_WHITE,
+		   0, 0);
+    GrSetMixMode(gstate, MM_COPY);
+    GrSetLineWidth(gstate, MakeWWFixed(SELECT_LINE_WIDTH));
+    GrSetLineJoin(gstate, LJ_BEVELED);
+    GrDrawRect(gstate, r->R_left, r->R_top, r->R_right, r->R_bottom);
+    GrRestoreState(gstate);
+}
+
+/*
+ * HighlightCurChunk: the highlight of the element `unhighlight' is
+ * removed (if it is in the view), the element `highlight' gets one.
+ */
+static void HighlightCurChunk(optr doc, word highlight, word unhighlight,
+			      GStateHandle gstate)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    Rectangle r;
+    word      top, bottom;
+
+    r.R_left = 0;
+    r.R_right = pself->REDI_viewWidth - SELECT_LINE_WIDTH;
+    if (unhighlight != (word) PA_NULL_ELEMENT &&
+	IsChunkVisible(doc, unhighlight) != VT_NOT_VISIBLE) {
+	GetChunkBounds(doc, unhighlight, &top, &bottom);
+	r.R_top = top;
+	r.R_bottom = bottom - SELECT_LINE_WIDTH;
+	DrawHighlight(gstate, HS_CLEAR, &r);
+    }
+    if (highlight != (word) PA_NULL_ELEMENT) {
+	GetChunkBounds(doc, highlight, &top, &bottom);
+	r.R_top = top;
+	r.R_bottom = bottom - SELECT_LINE_WIDTH;
+	DrawHighlight(gstate, HS_SET, &r);
+    }
+}
+
+/*
+ * The highlight of the current chunk is to be changed in both views
+ * (the chunks are exposed, or the current chunk changes, or its height).
+ */
+void DocumentChangeHighlight(optr doc, word highlight, word unhighlight)
+{
+    optr	 content = OrigContentOf(doc);
+    GStateHandle gstate = @call doc::MSG_VIS_VUP_CREATE_GSTATE();
+
+    HighlightCurChunk(doc, highlight, unhighlight, gstate);
+    GrDestroyState(gstate);
+    gstate = @call content::MSG_VIS_VUP_CREATE_GSTATE();
+    HighlightCurChunk(doc, highlight, unhighlight, gstate);
+    GrDestroyState(gstate);
+}
+
+/*
+ * MSG_RESEDIT_DOCUMENT_DRAW: the views draw the exposed chunks (the
+ * `sourceType's: the translation's view, or the original's), then the
+ * current chunk is initialized for editing, and highlighted.
+ */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_DRAW
+{
+    optr	  doc = oself;
+    VisDrawParams vdp;
+    VisDrawData	  d;
+    Rectangle	  bounds;
+    optr	  array;
+    void	 *p;
+    word	  count, start;
+
+    if (IsBatchMode() || pself->REDI_curResource == (word) PA_NULL_ELEMENT ||
+	pself->REDI_numChunks == 0) {
+	return;
+    }
+    pself->REDI_state |= DS_IGNORE_HEIGHT_CHANGES;
+    memset(&vdp, 0, sizeof(vdp));
+    vdp.VDP_gstate = gstate;
+    vdp.VDP_data.SDP_sourceType = sourceType;
+    vdp.VDP_drawFlags = drawFlags;
+    vdp.VDP_document = doc;
+    GrGetMaskBounds(gstate, &bounds);
+    GetVisibleRange(doc, bounds.R_top, bounds.R_bottom, &count, &start);
+    if (count != 0) {
+	pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+	vdp.VDP_data.SDP_group = pself->REDI_resourceGroup;
+	vdp.VDP_curChunk = pself->REDI_curChunk;
+	vdp.VDP_data.SDP_file = GetFileHandle(doc);
+	vdp.VDP_chunkNum = (word) -1;
+	d.vdp = &vdp;
+	d.count = count;
+	d.start = start;
+	p = DBLockGetRef(vdp.VDP_data.SDP_file, pself->REDI_resourceGroup,
+			 pself->REDI_resArrayItem, &array);
+	ChunkArrayEnum(array, &d, VisDrawCallback);
+	DBUnlock(p);
+	InitializeEdit(doc, vdp.VDP_data.SDP_sourceType);
+	InitializeMnemonicList(doc);
+	HighlightCurChunk(doc, vdp.VDP_curChunk, PA_NULL_ELEMENT, gstate);
+    }
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    pself->REDI_state &= ~DS_IGNORE_HEIGHT_CHANGES;
+}
+
+/*
+ * RecalcChunkHeight: the height of an item of a chunk (the text of the
+ * object, or the graphics of the glyph measure it) at the width,
+ * with the border.
+ */
+static word RecalcChunkHeight(optr doc, word item, word width, byte chunkType)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    SetDataParams sdp;
+    word	  height;
+
+    EC_ERROR_IF(item == 0, INVALID_ITEM);
+    memset(&sdp, 0, sizeof(sdp));
+    sdp.SDP_width = width - TOTAL_BORDER_SIZE;
+    sdp.SDP_group = pself->REDI_resourceGroup;
+    sdp.SDP_item = item;
+    sdp.SDP_chunkType = chunkType;
+    sdp.SDP_file = GetFileHandle(doc);
+    if (chunkType & (CT_TEXT | CT_OBJECT)) {
+	height = @call HeightText::MSG_RESEDIT_TEXT_RECALC_HEIGHT(&sdp);
+    } else if (chunkType & (CT_BITMAP | CT_GSTRING)) {
+	height = @call HeightGlyph::MSG_RESEDIT_GLYPH_RECALC_HEIGHT(&sdp);
+    } else {
+	height = 0;
+    }
+    return height + SELECT_LINE_WIDTH;
+}
+
+/*
+ * GetChunkHeight: the height of the current chunk: the translation item's
+ * (the original's if there is none), or with `original' the original's.
+ */
+word GetChunkHeight(optr doc, Boolean original)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    word item = pself->REDI_origItem;
+
+    if (!original && pself->REDI_transItem) {
+	item = pself->REDI_transItem;
+    }
+    return RecalcChunkHeight(doc, item, pself->REDI_viewWidth,
+			     pself->REDI_chunkType);
+}
+
+/*
+ * GetOldChunkHeight: the height of the original item is smaller than the
+ * height the chunk had: TRUE, the view needs to be redrawn.
+ */
+static Boolean GetOldChunkHeight(optr doc, word origHeight)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    const PosElement *pos = (const PosElement *) MemLock(pself->REDI_posArray);
+    word old = pos[pself->REDI_curChunk].PE_height;
+
+    MemUnlock(pself->REDI_posArray);
+    return origHeight < old;
+}
+
+/* the state of RecalcChunkPositions (for its callback) */
+typedef struct {
+    RecalcPosParams rpp;
+    word	    width;
+    word	    top;		/* the top of the next element */
+    PosElement	   *pos;
+} RecalcData;
+
+/*
+ * RecalcChunkPosCallback: the new height of a chunk, given the new width:
+ * the greater of the translation item's and the original item's.
+ */
+static Boolean RecalcChunkPosCallback(void *element, void *enumData)
+{
+    ResourceArrayElement *e = (ResourceArrayElement *) element;
+    RecalcData *d = (RecalcData *) enumData;
+    byte	chunkType = e->RAE_data.RAD_chunkType;
+    word	transHeight = 0, origHeight, height;
+
+    if (!FilterElement(e, (byte) d->rpp.RPP_filters,
+		       (byte) (d->rpp.RPP_filters >> 8))) {
+	return FALSE;
+    }
+    d->rpp.RPP_element++;
+    if (e->RAE_data.RAD_transItem) {
+	transHeight = RecalcChunkHeight(d->rpp.RPP_document,
+					e->RAE_data.RAD_transItem, d->width,
+					chunkType);
+    }
+    origHeight = RecalcChunkHeight(d->rpp.RPP_document,
+				   e->RAE_data.RAD_origItem, d->width,
+				   chunkType);
+    height = (transHeight >= origHeight) ? transHeight : origHeight;
+    d->pos[d->rpp.RPP_element].PE_height = height;
+    d->pos[d->rpp.RPP_element].PE_top = d->top;
+    d->top += height + SELECT_LINE_WIDTH * 2;
+    return (sword) (d->rpp.RPP_element + 1) >= (sword) d->rpp.RPP_count;
+}
+
+/*
+ * RecalcChunkPositions: the positions and heights of the chunks, at the new
+ * view width.  The contents get the new size and the views the bounds of
+ * the document.  Returns the height of all chunks.
+ */
+word RecalcChunkPositions(optr doc, word width)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    RecalcData d;
+    word       height = 0;
+
+    if (IsBatchMode()) {
+	return 0;
+    }
+    if (pself->REDI_numChunks == 0) {
+	ContentsSetSize(doc, 0, 0);
+    } else {
+	optr  array;
+	void *p;
+
+	memset(&d, 0, sizeof(d));
+	d.rpp.RPP_document = doc;
+	d.rpp.RPP_count = pself->REDI_numChunks;
+	d.rpp.RPP_element = (word) -1;
+	d.rpp.RPP_filters = pself->REDI_stateFilter |
+	    ((word) pself->REDI_typeFilter << 8);
+	d.rpp.RPP_posArray = pself->REDI_posArray;
+	d.width = width;
+	d.pos = (PosElement *) MemLock(pself->REDI_posArray);
+	p = DBLockGetRef(GetFileHandle(doc), pself->REDI_resourceGroup,
+			 pself->REDI_resArrayItem, &array);
+	ChunkArrayEnum(array, &d, RecalcChunkPosCallback);
+	DBUnlock(p);
+	MemUnlock(d.rpp.RPP_posArray);
+	height = d.top;
+	ContentsSetSize(doc, width, height);
+    }
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    pself->REDI_docHeight = height;
+    ViewSetSimpleBounds(DocDisplayObject(doc, @RightView),
+			pself->REDI_viewWidth, height);
+    ViewSetSimpleBounds(DocDisplayObject(doc, @LeftView),
+			pself->REDI_viewWidth, height);
+    return height;
+}
+
+/*
+ * UpdatePosArray: the height of the current chunk has changed: the chunks
+ * below move.  *total is the height of all chunks; TRUE if the height
+ * did not change.
+ */
+static Boolean UpdatePosArray(optr doc, word height, word *total)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    PosElement *pos = (PosElement *) MemLock(pself->REDI_posArray);
+    word	cur = pself->REDI_curChunk;
+    word	remaining = pself->REDI_numChunks - cur - 1;
+    word	top;
+    Boolean	unchanged = FALSE;
+
+    *total = height;
+    if (pos[cur].PE_height == height) {
+	unchanged = TRUE;
+    } else {
+	pos[cur].PE_height = height;
+	top = (word) (height + pos[cur].PE_top + SELECT_LINE_WIDTH * 2);
+	*total = top;
+	for (cur++; remaining != 0; remaining--, cur++) {
+	    pos[cur].PE_top = top;
+	    top = (word) (top + pos[cur].PE_height + SELECT_LINE_WIDTH * 2);
+	    *total = top;
+	}
+    }
+    MemUnlock(pself->REDI_posArray);
+    return unchanged;
+}
+
+/*
+ * The height of a translation item has changed (the new height): the
+ * PosArray is updated and the views are redrawn, if the chunk is higher
+ * than the original, or the original is lower than the chunk was.
+ */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_HEIGHT_NOTIFY
+{
+    optr    doc = oself;
+    word    origHeight, useHeight = height, total;
+    word    chunk;
+    Boolean unchanged;
+
+    if (pself->REDI_state & DS_IGNORE_HEIGHT_CHANGES) {
+	return;
+    }
+    origHeight = GetChunkHeight(doc, TRUE);
+    if (origHeight >= height) {
+	useHeight = origHeight;
+	if (!GetOldChunkHeight(doc, origHeight)) {
+	    return;
+	}
+    }
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    chunk = pself->REDI_curChunk;
+    @call doc::MSG_META_MUP_ALTER_FTVMC_EXCL(
+	    pself->REDI_editText,
+	MAEF_FOCUS);
+    DocumentChangeHighlight(doc, PA_NULL_ELEMENT, chunk);
+    ContentsMarkInvalid(doc, VOF_IMAGE_INVALID, VUM_NOW);
+    unchanged = UpdatePosArray(doc, useHeight, &total);
+    if (!unchanged) {
+	pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+	ContentsSetSize(doc, pself->REDI_viewWidth, total);
+	ViewSetSimpleBounds(((GenContentInstance *) ObjDerefGen(doc))->
+			    GCI_genView, pself->REDI_viewWidth, total);
+	ContentsMarkInvalid(doc, VOF_IMAGE_INVALID, VUM_MANUAL);
+	@call doc::MSG_RESEDIT_DOCUMENT_MAKE_CHUNK_VISIBLE(chunk);
+    }
+    ContentsUpdateWinGroup(doc, VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/*
+ * The current chunk has been modified: the changes of the text object are
+ * saved to the translation item, and the document and the
+ * ResourceArrayElement are updated.
+ */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_SAVE_CHUNK
+{
+    optr	doc = oself;
+    SetDataParams sdp;
+    dword	result;
+    word	size;
+    void       *lock;
+    ResourceArrayElement *e;
+
+    if (pself->REDI_curChunk == (word) PA_NULL_ELEMENT ||
+	(pself->REDI_chunkType & CT_OBJECT) ||
+	!(pself->REDI_chunkType & CT_TEXT)) {
+	return;
+    }
+    ObjMarkDirty(doc);
+    memset(&sdp, 0, sizeof(sdp));
+    sdp.SDP_group = pself->REDI_resourceGroup;
+    sdp.SDP_file = GetFileHandle(doc);
+    sdp.SDP_chunkType = pself->REDI_chunkType;
+    sdp.SDP_state = pself->REDI_state;
+    sdp.SDP_item = pself->REDI_transItem;
+    sdp.SDP_mnemonicType = pself->REDI_mnemonicType;
+    sdp.SDP_mnemonicPos = pself->REDI_mnemonicPos;
+    sdp.SDP_mnemonicCount = pself->REDI_mnemonicCount;
+    sdp.SDP_mnemonicChar = pself->REDI_mnemonicChar;
+    result = @call pself->REDI_editText::MSG_RESEDIT_TEXT_SAVE_TEXT(
+	&sdp, pself->REDI_origItem);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    pself->REDI_transItem = RESEDIT_SAVE_ITEM(result);
+    e = DerefElement(doc, pself->REDI_curChunk, &size, &lock);
+    e->RAE_data.RAD_transItem = RESEDIT_SAVE_ITEM(result);
+    e->RAE_data.RAD_mnemonicType = RESEDIT_SAVE_MNEMONIC_TYPE(result);
+    e->RAE_data.RAD_mnemonicChar = RESEDIT_SAVE_MNEMONIC_CHAR(result);
+    DBDirty(lock);
+    DBUnlock(lock);
+}
+
+/* in batch mode the geometry is not updated (it is valid) */
+@extern method ResEditDocumentClass, MSG_VIS_UPDATE_GEOMETRY
+{
+    if (IsBatchMode()) {
+	VisInstance *vself = ObjDerefVis(oself);
+
+	vself->VI_optFlags &= ~VOF_GEOMETRY_INVALID;
+	return;
+    }
+    @callsuper();
+}
+
+/* in batch mode the document bounds of the views are not set */
+@method ResEditViewClass, MSG_GEN_VIEW_SET_DOC_BOUNDS
+{
+    if (IsBatchMode()) {
+	return;
+    }
+    @callsuper();
+}
+
+/* in batch mode the windows of the display are not updated */
+@extern method ResEditDisplayClass, MSG_META_UPDATE_WINDOW
+{
+    if (IsBatchMode()) {
+	return;
+    }
+    @callsuper();
+}

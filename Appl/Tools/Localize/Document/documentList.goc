@@ -291,6 +291,7 @@ static void SetCurrentChunkInfo(optr doc, word element)
 @extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_CHANGE_CHUNK
 {
     optr doc = oself;
+    word oldChunk;
 
     if (IsBatchMode()) {
 	pself->REDI_curChunk = PA_NULL_ELEMENT;
@@ -302,9 +303,10 @@ static void SetCurrentChunkInfo(optr doc, word element)
 	pself->REDI_curChunk = PA_NULL_ELEMENT;
 	return;
     }
+    oldChunk = pself->REDI_curChunk;
     SetCurrentChunkInfo(doc, chunk);
     @call doc::MSG_RESEDIT_DOCUMENT_MAKE_CHUNK_VISIBLE(chunk);
-    DocumentChangeHighlight(doc);
+    DocumentChangeHighlight(doc, chunk, oldChunk);
     pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
     @send DocDisplayObject(doc, @ChunkList)::
 	MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(pself->REDI_curChunk, 0);
@@ -382,8 +384,7 @@ void FinishEditText(optr doc)
     }
     if (pself->REDI_curTarget == ST_TRANSLATION) {
 	@call doc::MSG_META_MUP_ALTER_FTVMC_EXCL(
-	    OptrToHandle(pself->REDI_editText),
-	    OptrToChunk(pself->REDI_editText),
+	    pself->REDI_editText,
 	    MAEF_FOCUS | MAEF_TARGET);
     } else {
 	@call text::MSG_META_RELEASE_FT_EXCL();
@@ -417,4 +418,247 @@ void FinishEditText(optr doc)
 	0, MRVM_50_PERCENT, 0, MRVM_50_PERCENT,
 	(sdword) bottom, (sdword) pself->REDI_viewWidth, (sdword) top, 0L);
     return TRUE;
+}
+
+/*
+ * The second half of documentList.asm: what is done when a chunk becomes
+ * the current one: the text objects get its text and position, the lists
+ * of the mnemonic and the shortcut are set; a graphics chunk is drawn in
+ * inverse as the selected one.
+ */
+
+/*
+ * InitializeVisDrawParams: the VisDrawParams are filled with the data of
+ * the document: the file, the group, the type and the position of the
+ * current chunk.
+ */
+static void InitializeVisDrawParams(optr doc, VisDrawParams *vdp)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    SetDataParams *sdp = &vdp->VDP_data;
+    PosElement *pos;
+
+    memset(vdp, 0, sizeof(*vdp));
+    sdp->SDP_file = GetFileHandle(doc);
+    sdp->SDP_group = pself->REDI_resourceGroup;
+    sdp->SDP_chunkType = pself->REDI_chunkType;
+    sdp->SDP_sourceType = pself->REDI_curTarget;
+    pos = (PosElement *) MemLock(pself->REDI_posArray) + pself->REDI_curChunk;
+    sdp->SDP_left = SINGLE_BORDER_SIZE;
+    sdp->SDP_border = SINGLE_BORDER_SIZE;
+    sdp->SDP_top = pos->PE_top;
+    sdp->SDP_height = pos->PE_height;
+    sdp->SDP_width = pself->REDI_viewWidth - TOTAL_BORDER_SIZE;
+    MemUnlock(pself->REDI_posArray);
+}
+
+/*
+ * EditGraphicsCommon: a graphics chunk is the current chunk: it is drawn
+ * in inverse (the mix mode MM_INVERT, it is selected), or, with MM_COPY, in
+ * the normal way, after the area was cleared in white (it is deselected).
+ */
+static void EditGraphicsCommon(optr doc, VisDrawParams *vdp, byte mixMode)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    SetDataParams *sdp = &vdp->VDP_data;
+    word	   item = pself->REDI_transItem ? pself->REDI_transItem
+					: pself->REDI_origItem;
+    optr	   target = doc;
+    GStateHandle   gstate;
+
+    if (sdp->SDP_sourceType != ST_TRANSLATION) {
+	item = pself->REDI_origItem;
+	target = ConstructOptr(OptrToHandle(pself->REDI_editText),
+			       OptrToChunk(@OrigContent));
+    }
+    sdp->SDP_item = item;
+    gstate = @call target::MSG_VIS_VUP_CREATE_GSTATE();
+    vdp->VDP_gstate = gstate;
+    GrSetMixMode(gstate, mixMode);
+    if (mixMode == MM_COPY) {
+	GrSetAreaColor(gstate, CF_INDEX, C_WHITE, 0, 0);
+    }
+    GrFillRect(gstate, sdp->SDP_left, sdp->SDP_top + SELECT_LINE_WIDTH,
+	       sdp->SDP_left + sdp->SDP_width - SELECT_LINE_WIDTH,
+	       sdp->SDP_top + sdp->SDP_height + 1);
+    GrSetAreaColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+    if (mixMode != MM_INVERT) {
+	DrawGraphics(vdp);
+    }
+    GrDestroyState(gstate);
+}
+
+/* a new graphics chunk has become the target: it is drawn in inverse */
+void InitializeEditGraphics(optr doc)
+{
+    VisDrawParams vdp;
+
+    InitializeVisDrawParams(doc, &vdp);
+    EditGraphicsCommon(doc, &vdp, MM_INVERT);
+}
+
+/* the graphics chunk is given up: it is drawn normally again */
+void FinishEditGraphics(optr doc, word groupInvalid)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    VisDrawParams vdp;
+
+    if (groupInvalid ||
+	IsChunkVisible(doc, pself->REDI_curChunk) == VT_NOT_VISIBLE) {
+	return;
+    }
+    InitializeVisDrawParams(doc, &vdp);
+    EditGraphicsCommon(doc, &vdp, MM_COPY);
+}
+
+/*
+ * InitializeTextCommon: a text object is set for editing: it is not
+ * drawable while it is set to the position and text of the chunk and
+ * its mnemonic underline, and it recalculates and draws if it is the
+ * object of the current target.
+ */
+void InitializeTextCommon(optr doc, optr text, VisDrawParams *vdp)
+{
+    ResEditDocumentInstance *pself;
+
+    @call text::MSG_RESEDIT_TEXT_SET_ATTRS(0, VA_DRAWABLE);
+    @call text::MSG_RESEDIT_TEXT_SET_TEXT(&vdp->VDP_data);
+    @call text::MSG_RESEDIT_TEXT_SET_MNEMONIC_UNDERLINE(&vdp->VDP_data);
+    @call text::MSG_RESEDIT_TEXT_SET_ATTRS(VA_DRAWABLE, 0);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    if (vdp->VDP_data.SDP_sourceType == pself->REDI_curTarget) {
+	@call text::MSG_VIS_TEXT_RECALC_AND_DRAW();
+    }
+}
+
+/* the EditText object is initialized for editing the new chunk */
+static void InitializeEditText(optr doc, VisDrawParams *vdp)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+
+    vdp->VDP_data.SDP_item = pself->REDI_transItem ? pself->REDI_transItem
+						   : pself->REDI_origItem;
+    InitializeTextCommon(doc, pself->REDI_editText, vdp);
+}
+
+/*
+ * The OrigText object of the SourceView is initialized with the original
+ * item (and its mnemonic, if there is a translation).
+ */
+static void InitializeOrigText(optr doc, VisDrawParams *vdp)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    SetDataParams *sdp = &vdp->VDP_data;
+    optr	   text;
+
+    if (pself->REDI_transItem != 0) {
+	optr	arr;
+	word	size;
+	void   *p = DBLockGetRef(sdp->SDP_file, pself->REDI_resourceGroup,
+				 pself->REDI_resArrayItem, &arr);
+	ResourceArrayElement *e = ResArrayElementToPtr(
+	    arr, pself->REDI_curChunk, pself->REDI_stateFilter,
+	    pself->REDI_typeFilter, &size);
+	byte	mnemonicType, mnemonicChar;
+
+	EC_ERROR_IF(e == NULL, CHUNK_ARRAY_ELEMENT_NOT_FOUND);
+	sdp->SDP_item = e->RAE_data.RAD_origItem;
+	GetMnemonicFromOriginalItem(sdp, sdp->SDP_item, &mnemonicType,
+				    &mnemonicChar);
+	DBUnlock(p);
+	sdp->SDP_mnemonicType = mnemonicType;
+	sdp->SDP_mnemonicChar = mnemonicChar;
+	pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    }
+    text = ConstructOptr(OptrToHandle(pself->REDI_editText),
+			 OptrToChunk(@OrigText));
+    InitializeTextCommon(doc, text, vdp);
+}
+
+/*
+ * InitializeEdit: the current chunk has changed: the text objects are put
+ * in position and get the text, and prepare for being edited (the object
+ * of `target', the view that is the target now, gets focus and target).
+ */
+void InitializeEdit(optr doc, byte target)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    VisDrawParams vdp;
+    word	  min, max;
+    optr	  text;
+
+    if (pself->REDI_curChunk != (word) PA_NULL_ELEMENT &&
+	!(pself->REDI_chunkType & CT_OBJECT) &&
+	IsChunkVisible(doc, pself->REDI_curChunk) != VT_NOT_VISIBLE) {
+	InitializeVisDrawParams(doc, &vdp);
+	vdp.VDP_data.SDP_sourceType = target;
+	if (pself->REDI_chunkType & CT_GRAPHICS) {
+	    if (target == pself->REDI_curTarget) {
+		EditGraphicsCommon(doc, &vdp, MM_INVERT);
+	    }
+	} else {
+	    GetMinMaxValues(doc, &min, &max);
+	    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+	    vdp.VDP_data.SDP_maxLength = max;
+	    vdp.VDP_data.SDP_mnemonicType = pself->REDI_mnemonicType;
+	    vdp.VDP_data.SDP_mnemonicChar = pself->REDI_mnemonicChar;
+	    pself->REDI_state |= DS_IGNORE_HEIGHT_CHANGES;
+	    InitializeEditText(doc, &vdp);
+	    InitializeOrigText(doc, &vdp);
+	    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+	    pself->REDI_state &= ~DS_IGNORE_HEIGHT_CHANGES;
+	    if (target == pself->REDI_curTarget) {
+		text = (target == ST_TRANSLATION)
+		    ? pself->REDI_editText
+		    : ConstructOptr(OptrToHandle(pself->REDI_editText),
+				    OptrToChunk(@OrigText));
+		@send text::MSG_META_GRAB_FOCUS_EXCL();
+		@send text::MSG_META_GRAB_TARGET_EXCL();
+	    }
+	}
+    }
+    SetEditMenuState(doc);
+}
+
+/*
+ * The current chunk has changed: a new text moniker has a new list of
+ * possible mnemonic characters (REDI_mnemonicCount) and the position of its
+ * mnemonic in it.
+ */
+void InitializeMnemonicList(optr doc)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    byte count;
+
+    if (pself->REDI_curChunk == (word) PA_NULL_ELEMENT ||
+	pself->REDI_numChunks == 0 ||
+	pself->REDI_chunkType != (CT_MONIKER | CT_TEXT)) {
+	return;
+    }
+    count = GetMnemonicCount(doc);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    pself->REDI_mnemonicCount = count;
+    pself->REDI_mnemonicPos = GetMnemonicPosition(pself->REDI_mnemonicType,
+						  count);
+    @call doc::MSG_RESEDIT_DOCUMENT_ENABLE_MNEMONIC_LIST();
+}
+
+/* the current chunk has changed: an object has a keyboard shortcut */
+void InitializeKbdShortcut(optr doc)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+
+    if (pself->REDI_curChunk == (word) PA_NULL_ELEMENT ||
+	pself->REDI_numChunks == 0 || !(pself->REDI_chunkType & CT_OBJECT)) {
+	return;
+    }
+    @call doc::MSG_RESEDIT_DOCUMENT_ENABLE_KBD_SHORTCUT();
 }
