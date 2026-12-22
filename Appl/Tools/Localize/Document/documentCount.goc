@@ -1,0 +1,288 @@
+/***********************************************************************
+ * documentCount.goc -- ResEdit (Document/documentCount.asm) in C: the
+ * word count dialog.  Every word of the text chunks of the original is
+ * put into a sorted array (WordCountArray) of its own LMem block; the
+ * dialog shows the number of different words and of all words, and the
+ * array is freed when the dialog is closed.
+ *
+ * The asm has the total word count (COUNT_ALL_WORDS, DocumentDisplayCount
+ * and CountAllWordsCallback), the print-words-to-file routine and the sort
+ * by count under `if 0'; they are not assembled and not ported.
+ * Port32/ABI.md 13et.
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+#include <ctype.h>
+
+typedef struct {
+    word    WCE_count;		/* how often the word occurs */
+    ChunkHandle WCE_wordChunk;	/* its characters, no null */
+} WordCountElement;
+
+typedef struct {
+    word    WCS_count;		/* different words */
+    word    WCS_totalCount;	/* all words */
+    optr    WCS_array;		/* the WordCountArray */
+    const char *WCS_endWord;	/* after the word found last */
+    word    WCS_wordLength;
+    word    WCS_charsLeft;
+    Boolean WCS_failed;
+} WordCountStruct;
+
+/* CheckIsWhiteSpace: C_GRAPHIC counts as white space, null bytes do not */
+static Boolean IsWhiteSpace(byte c)
+{
+    if (c == C_GRAPHIC) {
+	return TRUE;
+    }
+    return c != 0 && isspace(c);
+}
+
+/* GetStringLength: the characters of the text of a chunk: a moniker has
+ * its header in front (and, if the mnemonic is not in the text, one
+ * character more at the end); the null is not counted */
+static const char *GetStringLength(const byte *p, byte chunkType,
+				   byte mnemonicType, word *length)
+{
+    word size = LMemGetChunkSizePtr(p);
+    word cx = size;
+
+    if (chunkType & CT_MONIKER) {
+	p += MONIKER_TEXT_OFFSET;
+	cx -= MONIKER_TEXT_OFFSET;
+	if (mnemonicType == VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+	    cx--;
+	}
+    }
+    cx--;
+    *length = cx;
+    return (const char *) p;
+}
+
+/*
+ * FindNextWord: the next word of the text after WCS_endWord.  The
+ * character after the word (white space) is used up with the word.
+ * Returns the start of the word or NULL; WCS_wordLength is its length
+ * and WCS_endWord the position behind it (and behind the white space).
+ */
+static const char *FindNextWord(WordCountStruct *wcs)
+{
+    const char *p = wcs->WCS_endWord;
+    word left = wcs->WCS_charsLeft;
+    const char *start;
+    word length;
+
+    wcs->WCS_wordLength = 0;
+    /* white space in front of the word */
+    while (left != 0 && IsWhiteSpace((byte) *p)) {
+	p++;
+	left--;
+    }
+    if (left == 0) {
+	return NULL;
+    }
+    start = p;
+    length = 0;
+    while (left != 0 && !IsWhiteSpace((byte) *p)) {
+	p++;
+	left--;
+	length++;
+    }
+    if (left != 0) {
+	/* the white space behind the word belongs to it */
+	p++;
+	left--;
+    }
+    wcs->WCS_wordLength = length;
+    wcs->WCS_charsLeft = left;
+    wcs->WCS_endWord = p;
+    return start;
+}
+
+/*
+ * CompareWords: the new word against the word of an element, as the asm
+ * does it: the characters compared are the shorter one of the length
+ * from the start of the new word to WCS_endWord (the white space behind
+ * the word included) and the length of the word of the element.
+ * Returns < 0, 0, > 0 for the new word less than, equal to, greater than
+ * the element's word.
+ */
+static int CompareWords(const WordCountElement *e, const char *wp,
+			const WordCountStruct *wcs)
+{
+    const char *stored = (const char *) LMemDeref(
+				ConstructOptr(OptrToHandle(wcs->WCS_array),
+					      e->WCE_wordChunk));
+    word storedSize = LMemGetChunkSizePtr(stored);
+    word n = (word) (wcs->WCS_endWord - wp);
+
+    if (n > storedSize) {
+	n = storedSize;
+    }
+    return LocalCmpStringsNoCase(wp, stored, n);
+}
+
+/*
+ * FindInsertionPoint: binary search of the word in the elements first to
+ * last.  Found: returns TRUE and *element is the element of the word,
+ * else FALSE and *element is the element before which it goes.
+ */
+static Boolean FindInsertionPoint(WordCountStruct *wcs, const char *wp,
+				  word first, word last, word *element)
+{
+    for (;;) {
+	word mid = (first == last) ? last : first + (last - first) / 2;
+	word size;
+	WordCountElement *e = ChunkArrayElementToPtr(wcs->WCS_array, mid, &size);
+	int cmp;
+
+	EC_ERROR_IF(e == NULL, CHUNK_ARRAY_ELEMENT_NOT_FOUND);
+	cmp = CompareWords(e, wp, wcs);
+	if (cmp == 0) {
+	    *element = mid;
+	    return TRUE;
+	}
+	if (cmp < 0) {
+	    /* the word is less than the one of the element: left */
+	    *element = mid;
+	    if (last == first || mid == first) {
+		return FALSE;
+	    }
+	    last = mid - 1;
+	} else {
+	    /* right */
+	    *element = mid + 1;
+	    if (first == last) {
+		return FALSE;
+	    }
+	    first = mid + 1;
+	}
+    }
+}
+
+/* AddNewWord: a new element before `element' (or at the end) with a chunk
+ * for the word, count 1 */
+static void AddNewWord(WordCountStruct *wcs, const char *wp, word element)
+{
+    MemHandle mh = OptrToHandle(wcs->WCS_array);
+    WordCountElement *e;
+    ChunkHandle chunk;
+    char *dest;
+    word index, size;
+
+    if (element >= ChunkArrayGetCount(wcs->WCS_array)) {
+	e = ChunkArrayAppend(wcs->WCS_array, 0);
+    } else {
+	e = ChunkArrayElementToPtr(wcs->WCS_array, element, &size);
+	e = ChunkArrayInsertAt(wcs->WCS_array, e, 0);
+    }
+    /* the chunk of the word is made after the element: the allocation may
+     * move the array */
+    index = element;
+    chunk = LMemAlloc(mh, wcs->WCS_wordLength);
+    e = ChunkArrayElementToPtr(wcs->WCS_array, index, &size);
+    e->WCE_wordChunk = chunk;
+    e->WCE_count = 1;
+    dest = (char *) LMemDeref(ConstructOptr(mh, chunk));
+    memcpy(dest, wp, wcs->WCS_wordLength);
+    wcs->WCS_count++;
+    EC_ERROR_IF(wcs->WCS_count == 0, WORD_COUNT_OVERFLOW);
+}
+
+/* CreateWordTreeCallback: add the words of this element to the array */
+static Boolean CreateWordTreeCallback(optr resArray,
+				      ResourceArrayElement *element,
+				      VMFileHandle file, word group,
+				      void *data)
+{
+    WordCountStruct *wcs = (WordCountStruct *) data;
+    byte *item;
+    const char *text;
+    const char *w;
+    word length;
+
+    if (!(element->RAE_data.RAD_chunkType & CT_TEXT)) {
+	return FALSE;
+    }
+    item = (byte *) DBLock(file, group, element->RAE_data.RAD_origItem);
+    text = GetStringLength(item, element->RAE_data.RAD_chunkType,
+			   element->RAE_data.RAD_mnemonicType, &length);
+    wcs->WCS_endWord = text;
+    wcs->WCS_charsLeft = length;
+    while (wcs->WCS_charsLeft != 0) {
+	word at;
+
+	w = FindNextWord(wcs);
+	if (w == NULL) {
+	    break;
+	}
+	wcs->WCS_totalCount++;
+	if (wcs->WCS_count != 0 &&
+	    FindInsertionPoint(wcs, w, 0, wcs->WCS_count - 1, &at)) {
+	    word size;
+	    WordCountElement *e = ChunkArrayElementToPtr(wcs->WCS_array, at,
+							 &size);
+
+	    e->WCE_count++;
+	} else {
+	    AddNewWord(wcs, w, (wcs->WCS_count == 0) ? 0 : at);
+	}
+    }
+    DBUnlock(item);
+    return FALSE;
+}
+
+/* ReplaceCountText: the number in the text object */
+static void ReplaceCountText(optr text, word count)
+{
+    char buffer[12];
+
+    UtilHex32ToAscii(buffer, (dword) count, UHTAF_NULL_TERMINATE);
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(buffer, 0);
+}
+
+/* The Word Count dialog opens: count the words of the original chunks,
+ * keep the array until the dialog is closed, show both numbers */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_COUNT_UNIQUE_WORDS
+{
+    WordCountStruct wcs;
+    MemHandle mh;
+    optr *var;
+
+    MarkBusyAndHoldUpInput();
+    memset(&wcs, 0, sizeof(wcs));
+    mh = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+    if (mh != 0) {
+	ChunkHandle ch;
+
+	MemLock(mh);
+	ch = ChunkArrayCreate(mh, sizeof(WordCountElement), 0, OCF_DIRTY);
+	wcs.WCS_array = ConstructOptr(mh, ch);
+	EnumAllChunks(oself, CreateWordTreeCallback, &wcs);
+	MemUnlock(mh);
+    }
+    var = (optr *) ObjVarAddData(oself, TEMP_RESEDIT_DOCUMENT_WORD_COUNT_ARRAY,
+				 sizeof(optr));
+    *var = wcs.WCS_array;
+    ReplaceCountText(@UniqueWords, wcs.WCS_count);
+    ReplaceCountText(@TotalWords, wcs.WCS_totalCount);
+    MarkNotBusyAndResumeInput();
+    @send WordCount::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* The Word Count dialog was closed: the array is freed */
+@extern method ResEditDocumentClass,
+	MSG_RESEDIT_DOCUMENT_DESTROY_WORD_COUNT_ARRAY
+{
+    optr *var = (optr *) ObjVarFindData(oself,
+				TEMP_RESEDIT_DOCUMENT_WORD_COUNT_ARRAY);
+
+    if (var != NULL) {
+	MemHandle mh = OptrToHandle(*var);
+
+	ObjVarDeleteData(oself, TEMP_RESEDIT_DOCUMENT_WORD_COUNT_ARRAY);
+	MemFree(mh);
+    }
+}
