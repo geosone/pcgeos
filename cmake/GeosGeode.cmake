@@ -205,3 +205,14 @@ function(geos_geode name)
   endif()
   set(${name}_GEO ${geo} CACHE INTERNAL "the geode ${name}")
 endfunction()
+
+# geos_geode_depends(<geode> <target>): the geode is built after <target>
+# (a driver's sources include the generated headers of the geode it
+# drives).  Where the geode is an object library and a dxe3gen step (dos32,
+# djgpp) the objects are what includes the headers, so they wait too.
+function(geos_geode_depends name dep)
+  add_dependencies(geode_${name} ${dep})
+  if(TARGET geode_${name}_obj)
+    add_dependencies(geode_${name}_obj ${dep})
+  endif()
+endfunction()

@@ -96,52 +96,53 @@ if(TARGET geode_geocalc)
   geos_geode(gctest GP gctest.gp GOC gctest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/GeoCalc
                       ${CMAKE_BINARY_DIR}/Appl/GeoCalc/goc/geocalc32)
-  add_dependencies(geode_gctest geode_geocalc)
+  geos_geode_depends(gctest geode_geocalc)
 endif()
 # the driver of app.geodraw, as gctest GeoCalc's
 if(TARGET geode_draw)
   geos_geode(gdtest GP gdtest.gp GOC gdtest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/GeoDraw
                       ${CMAKE_BINARY_DIR}/Appl/GeoDraw/goc/draw32)
-  add_dependencies(geode_gdtest geode_draw)
+  geos_geode_depends(gdtest geode_draw)
 endif()
 # the driver of app.geowrite, as gdtest GeoDraw's
 if(TARGET geode_write)
   geos_geode(gwtest GP gwtest.gp GOC gwtest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/GeoWrite
                       ${CMAKE_BINARY_DIR}/Appl/GeoWrite/goc/write32)
-  add_dependencies(geode_gwtest geode_write)
+  geos_geode_depends(gwtest geode_write)
 endif()
 # the driver of app.tlounge (with the IRC server it talks to)
 if(TARGET geode_tlounge)
   geos_geode(irctest GP irctest.gp GOC irctest.goc
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/EduApps/TLounge/goc/TLOUNGE)
-  add_dependencies(geode_irctest geode_tlounge)
+  geos_geode_depends(irctest geode_tlounge)
 endif()
 # the driver of app.bbxbrow.http (with the HTTP server it talks to)
 if(TARGET geode_bbxbrow)
   geos_geode(bbxtest GP bbxtest.gp GOC bbxtest.goc
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/Breadbox/BbxBrow/goc/bbxbrow)
-  add_dependencies(geode_bbxtest geode_bbxbrow)
+  geos_geode_depends(bbxtest geode_bbxbrow)
 endif()
 # the driver of app.graphvwr (opens picture files through the document group)
 if(TARGET geode_graphvwr)
   geos_geode(gvtest GP gvtest.gp GOC gvtest.goc
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/Breadbox/Graphvwr/goc/graphvwr)
-  add_dependencies(geode_gvtest geode_graphvwr)
+  geos_geode_depends(gvtest geode_graphvwr)
 endif()
 # the driver of app.wordmat (the Word Matcher)
 if(TARGET geode_wordmat)
   geos_geode(wmtest GP wmtest.gp GOC wmtest.goc
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/WordMat/goc/wordmat)
-  add_dependencies(geode_wmtest geode_wordmat)
+  geos_geode_depends(wmtest geode_wordmat)
 endif()
 # the driver of app.ftpc.server (with the FTP server it talks to)
 if(TARGET geode_ftpc AND TARGET geode_sitelist)
   geos_geode(ftpctest GP ftpctest.gp GOC ftpctest.goc
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/Breadbox/ftpc/goc/ftpc
                       ${CMAKE_BINARY_DIR}/Library/Breadbox/sitelist/goc/sitelist)
-  add_dependencies(geode_ftpctest geode_ftpc geode_sitelist)
+  geos_geode_depends(ftpctest geode_ftpc)
+  geos_geode_depends(ftpctest geode_sitelist)
 endif()
 # the driver of app.newsread.nntp (with the NNTP server it talks to)
 if(TARGET geode_newsread)
@@ -155,98 +156,98 @@ if(TARGET geode_newsread)
                       ${PROJECT_SOURCE_DIR}/Appl/Breadbox/NewsRead/Sockets
                       ${PROJECT_SOURCE_DIR}/Appl/Breadbox/NewsRead/UIClass
                       ${CMAKE_BINARY_DIR}/Appl/Breadbox/NewsRead/goc/newsread)
-  add_dependencies(geode_newstest geode_newsread)
+  geos_geode_depends(newstest geode_newsread)
 endif()
 # the driver of app.scrapbook, as gwtest GeoWrite's
 if(TARGET geode_scrapbk)
   geos_geode(sbtest GP sbtest.gp GOC sbtest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/ScrapBk
                       ${CMAKE_BINARY_DIR}/Appl/ScrapBk/goc/scrapbk32)
-  add_dependencies(geode_sbtest geode_scrapbk)
+  geos_geode_depends(sbtest geode_scrapbk)
 endif()
 # the driver of app.geodex, as sbtest the Scrapbook's
 if(TARGET geode_geodex)
   geos_geode(dextest GP dextest.gp GOC dextest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/GeoDex
                       ${CMAKE_BINARY_DIR}/Appl/GeoDex/goc/geodex32)
-  add_dependencies(geode_dextest geode_geodex)
+  geos_geode_depends(dextest geode_geodex)
 endif()
 # the driver of app.cdex, a copy of dextest for the CAddress Book
 if(TARGET geode_cdex)
   geos_geode(cdextest GP cdextest.gp GOC cdextest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/CDex
                       ${CMAKE_BINARY_DIR}/Appl/CDex/goc/cdex32)
-  add_dependencies(geode_cdextest geode_cdex)
+  geos_geode_depends(cdextest geode_cdex)
 endif()
 # the driver of app.calendar, as dextest GeoDex's
 if(TARGET geode_geoplan)
   geos_geode(caltest GP caltest.gp GOC caltest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Calendar
                       ${CMAKE_BINARY_DIR}/Appl/Calendar/goc/calendar32)
-  add_dependencies(geode_caltest geode_geoplan)
+  geos_geode_depends(caltest geode_geoplan)
 endif()
 # the driver of app.tedit, as caltest Calendar's
 if(TARGET geode_tedit)
   geos_geode(tetest GP tetest.gp GOC tetest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/TEdit
                       ${CMAKE_BINARY_DIR}/Appl/TEdit/goc/tedit32)
-  add_dependencies(geode_tetest geode_tedit)
+  geos_geode_depends(tetest geode_tedit)
 endif()
 # the driver of app.clock, as tetest the Text File Editor's
 if(TARGET geode_clock)
   geos_geode(clktest GP clktest.gp GOC clktest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Clock
                       ${CMAKE_BINARY_DIR}/Appl/Clock/goc/clock32)
-  add_dependencies(geode_clktest geode_clock)
+  geos_geode_depends(clktest geode_clock)
 endif()
 # the driver of app.term, as clktest the Clock's
 if(TARGET geode_term)
   geos_geode(termtest GP termtest.gp GOC termtest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Term
                       ${CMAKE_BINARY_DIR}/Appl/Term/goc/term32)
-  add_dependencies(geode_termtest geode_term)
+  geos_geode_depends(termtest geode_term)
 endif()
 # the driver of app.bigcalc, as tetest the Text File Editor's
 if(TARGET geode_bigcalc)
   geos_geode(bctest GP bctest.gp GOC bctest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/BigCalc
                       ${CMAKE_BINARY_DIR}/Appl/BigCalc/goc/bigcalc32)
-  add_dependencies(geode_bctest geode_bigcalc)
+  geos_geode_depends(bctest geode_bigcalc)
 endif()
 # the driver of app.charm, as tetest the Text File Editor's
 if(TARGET geode_charm)
   geos_geode(chtest GP chtest.gp GOC chtest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Charm
                       ${CMAKE_BINARY_DIR}/Appl/Charm/goc/charm32)
-  add_dependencies(geode_chtest geode_charm)
+  geos_geode_depends(chtest geode_charm)
 endif()
 # the driver of app.banner, as tetest the Text File Editor's
 if(TARGET geode_banner)
   geos_geode(bntest GP bntest.gp GOC bntest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Banner
                       ${CMAKE_BINARY_DIR}/Appl/Banner/goc/banner32)
-  add_dependencies(geode_bntest geode_banner)
+  geos_geode_depends(bntest geode_banner)
 endif()
 # the driver of app.perf, as tetest the Text File Editor's
 if(TARGET geode_perf)
   geos_geode(pftest GP pftest.gp GOC pftest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Perf
                       ${CMAKE_BINARY_DIR}/Appl/Perf/goc/perf32)
-  add_dependencies(geode_pftest geode_perf)
+  geos_geode_depends(pftest geode_perf)
 endif()
 # the driver of app.dump, as tetest the Text File Editor's
 if(TARGET geode_dump)
   geos_geode(dmptest GP dmptest.gp GOC dmptest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Dump
                       ${CMAKE_BINARY_DIR}/Appl/Dump/goc/dump32)
-  add_dependencies(geode_dmptest geode_dump)
+  geos_geode_depends(dmptest geode_dump)
 endif()
 # the driver of app.geomanager, as gdtest GeoDraw's
 if(TARGET geode_manager)
   geos_geode(gmtest GP gmtest.gp GOC gmtest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/FileMgrs2/CommonDesktop
                       ${CMAKE_BINARY_DIR}/Appl/FileMgrs2/GeoManager/goc/manager32)
-  add_dependencies(geode_gmtest geode_manager)
+  geos_geode_depends(gmtest geode_manager)
 endif()
 # the application of runtree.boot, started beside GeoCalc from the run tree
 geos_geode(rtcheck GP rtcheck.gp GOC rtcheck.goc)
@@ -292,7 +293,7 @@ geos_geode(uiboot GP uiboot.gp GOC uiboot.goc
                     ${PROJECT_SOURCE_DIR}/Library/Spool
                     ${CMAKE_BINARY_DIR}/Library/Spool/goc/spool32)
 if(TARGET geode_spool)
-  add_dependencies(geode_uiboot geode_spool)
+  geos_geode_depends(uiboot geode_spool)
 endif()
 # the application of library.impex: an import and an export controller
 # (the impex library's private classes: Library/Impex)
@@ -314,37 +315,38 @@ geos_geode(cgtest GP cgtest.gp GOC cgtest.goc)
 # the application of app.wwtest: the Word 8 translation library
 geos_geode(wwtest GP wwtest.gp GOC wwtest.goc)
 if(TARGET geode_winword8)
-  add_dependencies(geode_wwtest geode_winword8)
+  geos_geode_depends(wwtest geode_winword8)
 endif()
 # the application of app.hstest: the HotSpot library with its grobj/spline/text
 geos_geode(hstest GP hstest.gp GOC hstest.goc)
 # the application of app.sbutest: the Startbar utilities
 geos_geode(sbutest GP sbutest.gp GOC sbutest.goc)
 if(TARGET geode_sbarutil)
-  add_dependencies(geode_sbutest geode_sbarutil)
+  geos_geode_depends(sbutest geode_sbarutil)
 endif()
 # the application of app.mktest: easyarr and plugcol (Meyer K.)
 geos_geode(mktest GP mktest.gp GOC mktest.goc)
 if(TARGET geode_plugcol AND TARGET geode_easyarr)
-  add_dependencies(geode_mktest geode_plugcol geode_easyarr)
+  geos_geode_depends(mktest geode_plugcol)
+  geos_geode_depends(mktest geode_easyarr)
 endif()
 if(TARGET geode_hotspot)
-  add_dependencies(geode_hstest geode_hotspot)
+  geos_geode_depends(hstest geode_hotspot)
 endif()
 if(TARGET geode_cgadget)
-  add_dependencies(geode_cgtest geode_cgadget)
+  geos_geode_depends(cgtest geode_cgadget)
 endif()
 # the application of app.h4ptest: a small HTML document through the HTML 4
 # parse library (Library/Breadbox/Html4Par)
 if(TARGET geode_html4par)
   geos_geode(h4ptest GP h4ptest.gp GOC h4ptest.goc)
-  add_dependencies(geode_h4ptest geode_html4par)
+  geos_geode_depends(h4ptest geode_html4par)
 endif()
 # the application of app.gadgtest: the Interface Gadgets (Library/Gadgets)
 geos_geode(gadgtest GP gadgtest.gp GOC gadgtest.goc
            INCLUDES ${PROJECT_SOURCE_DIR}/Library/Gadgets)
 if(TARGET geode_gadgets)
-  add_dependencies(geode_gadgtest geode_gadgets)
+  geos_geode_depends(gadgtest geode_gadgets)
 endif()
 # the application of library.parentc and library.pref.prefpntc: the
 # parental control library's routines and dialogs, the KidGuard module of
@@ -360,77 +362,78 @@ if(TARGET geode_prefmgr AND TARGET geode_prefkbd)
                       ${CMAKE_BINARY_DIR}/Appl/Preferences/PrefMgr/uic
                       ${CMAKE_BINARY_DIR}/Appl/Preferences/PrefMgr/goc/prefmgr32
                       ${CMAKE_BINARY_DIR}/Library/Pref/Prefkbd/goc/prefkbd32)
-  add_dependencies(geode_pmtest geode_prefmgr geode_prefkbd)
+  geos_geode_depends(pmtest geode_prefmgr)
+  geos_geode_depends(pmtest geode_prefkbd)
 endif()
 # the driver of app.setup: reads the Graphical Setup's screens
 # (setup32) while the test presses the keys
 if(TARGET geode_setup)
   geos_geode(sutest GP sutest.gp GOC sutest.goc
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/Preferences/Setup/goc/setup32)
-  add_dependencies(geode_sutest geode_setup)
+  geos_geode_depends(sutest geode_setup)
 endif()
 # the driver of app.ladder, as clktest the Clock's
 if(TARGET geode_ladder)
   geos_geode(ladtest GP ladtest.gp GOC ladtest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/GeoLadder
                       ${CMAKE_BINARY_DIR}/Appl/Games/GeoLadder/goc/geoladder32)
-  add_dependencies(geode_ladtest geode_ladder)
+  geos_geode_depends(ladtest geode_ladder)
 endif()
 # the driver of app.msweep, as clktest the Clock's
 if(TARGET geode_msweep)
   geos_geode(mntest GP mntest.gp GOC mntest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/Mine
                       ${CMAKE_BINARY_DIR}/Appl/Games/Mine/goc/mine32)
-  add_dependencies(geode_mntest geode_msweep)
+  geos_geode_depends(mntest geode_msweep)
 endif()
 # the driver of app.taipei: it plays Taipei Mahjongg
 if(TARGET geode_taipei)
   geos_geode(taitest GP taitest.gp GOC taitest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/Taipei
                       ${CMAKE_BINARY_DIR}/Appl/Games/Taipei/goc/taipei32)
-  add_dependencies(geode_taitest geode_taipei)
+  geos_geode_depends(taitest geode_taipei)
 endif()
 # the driver of app.cword.board: it works Crossword
 if(TARGET geode_cword)
   geos_geode(cwordtest GP cwordtest.gp GOC cwordtest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/CWord
                       ${CMAKE_BINARY_DIR}/Appl/Games/CWord/goc/cword32)
-  add_dependencies(geode_cwordtest geode_cword)
+  geos_geode_depends(cwordtest geode_cword)
 endif()
 # the driver of app.sokoban: it plays Sokoban
 if(TARGET geode_sokoban)
   geos_geode(sokotest GP sokotest.gp GOC sokotest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/Sokoban
                       ${CMAKE_BINARY_DIR}/Appl/Games/Sokoban/goc/sokoban32)
-  add_dependencies(geode_sokotest geode_sokoban)
+  geos_geode_depends(sokotest geode_sokoban)
 endif()
 # the driver of app.pyramid, the same way
 if(TARGET geode_pyramid)
   geos_geode(pyrtest GP pyrtest.gp GOC pyrtest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/Pyramid
                       ${CMAKE_BINARY_DIR}/Appl/Games/Pyramid/goc/pyramid32)
-  add_dependencies(geode_pyrtest geode_pyramid)
+  geos_geode_depends(pyrtest geode_pyramid)
 endif()
 # the driver of app.amateur, the same way
 if(TARGET geode_amateur)
   geos_geode(amatest GP amatest.gp GOC amatest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/Amateur
                       ${CMAKE_BINARY_DIR}/Appl/Games/Amateur/goc/amateur32)
-  add_dependencies(geode_amatest geode_amateur)
+  geos_geode_depends(amatest geode_amateur)
 endif()
 # the driver of app.uki, the same way
 if(TARGET geode_uki)
   geos_geode(ukitest GP ukitest.gp GOC ukitest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/Uki
                       ${CMAKE_BINARY_DIR}/Appl/Games/Uki/goc/uki32)
-  add_dependencies(geode_ukitest geode_uki)
+  geos_geode_depends(ukitest geode_uki)
 endif()
 # the driver of app.solitaire, the same way
 if(TARGET geode_solitaire)
   geos_geode(soltest GP soltest.gp GOC soltest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/Solitaire
                       ${CMAKE_BINARY_DIR}/Appl/Games/Solitaire/goc/solitaire32)
-  add_dependencies(geode_soltest geode_solitaire)
+  geos_geode_depends(soltest geode_solitaire)
 endif()
 # the generic driver of the app.<name> smoke tests of the small applications
 # (Appl/test_apps.c)
@@ -443,40 +446,40 @@ if(TARGET geode_cdplay)
   geos_geode(cdptest GP cdptest.gp GOC cdptest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Calendar/CDPlayer
                       ${CMAKE_BINARY_DIR}/Appl/Calendar/CDPlayer/goc/cdplayer32)
-  add_dependencies(geode_cdptest geode_cdplay)
+  geos_geode_depends(cdptest geode_cdplay)
 endif()
 # the driver of app.bbxcd (the Breadbox CD Player on the mock drive)
 if(TARGET geode_bbxcd)
   geos_geode(bcdtest GP bcdtest.gp GOC bcdtest.goc
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/Breadbox/bbxcd/goc/bbxcd)
-  add_dependencies(geode_bcdtest geode_bbxcd)
+  geos_geode_depends(bcdtest geode_bbxcd)
 endif()
 # the driver of app.macror (the Breadbox Macro Recorder)
 if(TARGET geode_macror)
   geos_geode(mcrtest GP mcrtest.gp GOC mcrtest.goc
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/Breadbox/MacroR/goc/macror32)
-  add_dependencies(geode_mcrtest geode_macror)
+  geos_geode_depends(mcrtest geode_macror)
 endif()
 # the driver of app.bjack (Black Jack), the same way
 if(TARGET geode_bjack)
   geos_geode(bjatest GP bjatest.gp GOC bjatest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/BJack
                       ${CMAKE_BINARY_DIR}/Appl/Games/BJack/goc/bjack32)
-  add_dependencies(geode_bjatest geode_bjack)
+  geos_geode_depends(bjatest geode_bjack)
 endif()
 # the driver of app.gwpoker (Poker), the same way
 if(TARGET geode_gwpoker)
   geos_geode(gwptest GP gwptest.gp GOC gwptest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/GWPoker
                       ${CMAKE_BINARY_DIR}/Appl/Games/GWPoker/goc/gwpoker32)
-  add_dependencies(geode_gwptest geode_gwpoker)
+  geos_geode_depends(gwptest geode_gwpoker)
 endif()
 # the driver of app.hearts, the same way
 if(TARGET geode_hearts)
   geos_geode(heartest GP heartest.gp GOC heartest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/Hearts
                       ${CMAKE_BINARY_DIR}/Appl/Games/Hearts/goc/hearts32)
-  add_dependencies(geode_heartest geode_hearts)
+  geos_geode_depends(heartest geode_hearts)
 endif()
 # the application of app.ipactest: the TCP/IP driver's address controller
 # (Driver/Socket/TCPIP), with the address controller of the test link
@@ -500,7 +503,8 @@ geos_geode(mhtest GP mhtest.gp GOC mhtest.goc)
 if(TARGET geode_vconvert AND TARGET geode_meta)
   geos_geode(vctest GP vctest.gp GOC vctest.goc
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/Breadbox/VConvert/goc/vconvert)
-  add_dependencies(geode_vctest geode_vconvert geode_meta)
+  geos_geode_depends(vctest geode_vconvert)
+  geos_geode_depends(vctest geode_meta)
 endif()
 # the driver of app.prntscrn (Print to Screen), as caltest Calendar's
 if(TARGET geode_prntscrn)
@@ -508,12 +512,12 @@ if(TARGET geode_prntscrn)
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Tools/PrntScrn
                       ${CMAKE_BINARY_DIR}/Appl/Tools/PrntScrn/goc/prntscrn32
                       ${PROJECT_SOURCE_DIR}/CInclude/Internal)
-  add_dependencies(geode_prsctest geode_prntscrn)
+  geos_geode_depends(prsctest geode_prntscrn)
 endif()
 # the driver of app.resedit.build, as tetest the Text File Editor's
 if(TARGET geode_resedit)
   geos_geode(restest GP restest.gp GOC restest.goc
              INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Tools/Localize
                       ${CMAKE_BINARY_DIR}/Appl/Tools/Localize/goc/localize32)
-  add_dependencies(geode_restest geode_resedit)
+  geos_geode_depends(restest geode_resedit)
 endif()
