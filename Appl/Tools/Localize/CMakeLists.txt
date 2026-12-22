@@ -23,7 +23,8 @@ set(LOCALIZE_GOC
     Document/documentManager.goc
 		Document/documentUtilities.goc Document/documentInitfile.goc Document/documentPath.goc Document/documentDB.goc Document/documentOpenClose.goc Document/documentResource.goc Document/documentParse.goc Document/documentDraw.goc
     Document/documentKeyboard.goc Document/documentList.goc
-    Document/documentClipboard.goc Document/documentMisc.goc)
+    Document/documentClipboard.goc Document/documentMisc.goc
+    Document/documentMnemonic.goc)
 list(TRANSFORM LOCALIZE_GOC PREPEND ${L}/)
 
 geos_geode(resedit TREE "WORLD/Extras" GP localize32.gp REV localize.rev

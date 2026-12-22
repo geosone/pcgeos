@@ -1,0 +1,453 @@
+/***********************************************************************
+ * documentMnemonic.goc -- ResEdit (Document/documentMnemonic.asm) in
+ * C: detecting, showing and editing the mnemonic of a text moniker (the
+ * MnemonicList and MnemonicText of the display, the underline in the
+ * edit text) and the keyboard shortcut of an object (ShortcutGroup).
+ * Port32/ABI.md 13et.
+ *
+ * The mnemonic position is the item of the MnemonicList: MP_NIL, MP_ESC,
+ * then the characters of the text (MP_FIRST_TEXT_CHAR + offset); the
+ * mnemonic type is the VMT_mnemonicOffset of the moniker (the offset in
+ * the text, or VMO_CANCEL, VMO_NO_MNEMONIC, VMO_MNEMONIC_NOT_IN_MKR_TEXT,
+ * the character then standing after the text).
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+
+#define VMO_CANCEL			0xfd
+#define VMO_MNEMONIC_NOT_IN_MKR_TEXT	0xfe
+#define VMO_NO_MNEMONIC			0xff
+
+static const char NilText[] = "NIL";
+static const char EscText[] = "ESC";
+
+/*---------------------------------------------------------------------
+ *			  the mnemonic list
+ *---------------------------------------------------------------------*/
+
+/* the mnemonic has changed: its text is put in the MnemonicText */
+static void ReplaceMnemonicText(optr doc)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    char  buffer[8];
+    const char *text = buffer;
+    optr  mnemonicText = DocDisplayObject(doc, @MnemonicText);
+
+    if (pself->REDI_mnemonicPos == MP_NIL) {
+	text = NilText;
+    } else if (pself->REDI_mnemonicPos == MP_ESC) {
+	text = EscText;
+    } else if (pself->REDI_mnemonicType == VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+	buffer[0] = '(';
+	buffer[1] = (char) pself->REDI_mnemonicChar;
+	buffer[2] = ')';
+	buffer[3] = '\0';
+    } else {
+	buffer[0] = (char) pself->REDI_mnemonicChar;
+	buffer[1] = '\0';
+    }
+    @call mnemonicText::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+}
+
+/* a new text moniker is edited: the mnemonic list is set up and enabled */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_ENABLE_MNEMONIC_LIST
+{
+    optr doc = oself;
+
+    @send DocDisplayObject(doc, @MnemonicList)::
+	MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    @send DocDisplayObject(doc, @MnemonicText)::
+	MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    ReplaceMnemonicText(doc);
+}
+
+/* the chunk is changing: the list is disabled, the text shows NIL */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_DISABLE_MNEMONIC_LIST
+{
+    optr doc = oself;
+
+    @send DocDisplayObject(doc, @MnemonicText)::
+	MSG_VIS_TEXT_REPLACE_ALL_PTR(NilText, 0);
+    @send DocDisplayObject(doc, @MnemonicText)::
+	MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    @send DocDisplayObject(doc, @MnemonicList)::
+	MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/*
+ * ChangeMnemonicLow: the underline in the text is moved to the new
+ * mnemonic position, the MnemonicText is updated and the chunk saved
+ * (REDI_mnemonicCount and REDI_mnemonicType are updated already).
+ */
+static void ChangeMnemonicLow(optr doc, byte newPos)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    byte oldPos = pself->REDI_mnemonicPos, type;
+    optr editText = pself->REDI_editText;
+
+    pself->REDI_mnemonicPos = newPos;
+    ReplaceMnemonicText(doc);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    type = pself->REDI_mnemonicType;
+    if (oldPos >= MP_FIRST_TEXT_CHAR) {
+	@call editText::MSG_RESEDIT_TEXT_CLEAR_UNDERLINE();
+    }
+    if (newPos >= MP_FIRST_TEXT_CHAR &&
+	!(type == VMO_MNEMONIC_NOT_IN_MKR_TEXT &&
+	  newPos == (byte) (pself->REDI_mnemonicCount - 1))) {
+	@send editText::MSG_RESEDIT_TEXT_SET_UNDERLINE(
+	    (byte) (newPos - MP_FIRST_TEXT_CHAR));
+    }
+    @send EditUndo::MSG_GEN_SET_ENABLED(VUM_NOW);
+    @call doc::MSG_RESEDIT_DOCUMENT_SAVE_CHUNK();
+}
+
+/* delete or backspace in the MnemonicText: the mnemonic is NIL */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_DELETE_MNEMONIC
+{
+    pself->REDI_mnemonicChar = 0;
+    if (pself->REDI_mnemonicType == VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+	pself->REDI_mnemonicCount--;
+    }
+    pself->REDI_mnemonicType = VMO_NO_MNEMONIC;
+    ChangeMnemonicLow(oself, MP_NIL);
+}
+
+/*
+ * The user edited the MnemonicText: the character is found in the
+ * text and underlined; "(c)" or a character that is not in the text is
+ * a mnemonic after the text.
+ */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_MNEMONIC_TEXT_CHANGED
+{
+    optr  doc = oself;
+    char  buffer[8];
+    word  length;
+    byte  type, position;
+    Boolean afterText = FALSE;
+
+    length = @call DocDisplayObject(doc, @MnemonicText)::
+	MSG_VIS_TEXT_GET_ALL_PTR(buffer);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    if (length == 3 && buffer[0] == '(' && buffer[2] == ')') {
+	pself->REDI_mnemonicChar = (byte) buffer[1];
+	afterText = TRUE;
+    } else if (length == 0) {
+	type = VMO_NO_MNEMONIC;
+	position = MP_NIL;
+	goto haveOffset;
+    } else {
+	word offset;
+	optr editText = pself->REDI_editText;
+
+	pself->REDI_mnemonicChar = (byte) buffer[0];
+	offset = @call editText::
+	    MSG_RESEDIT_TEXT_FIND_CHARACTER((byte) buffer[0]);
+	pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+	if (offset == 0xffff) {
+	    afterText = TRUE;
+	} else {
+	    type = (byte) offset;
+	    position = (byte) (offset + MP_FIRST_TEXT_CHAR);
+	    goto haveOffset;
+	}
+    }
+    if (afterText) {
+	type = VMO_MNEMONIC_NOT_IN_MKR_TEXT;
+	position = pself->REDI_mnemonicPos;
+	if (pself->REDI_mnemonicType != VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+	    position = pself->REDI_mnemonicCount;
+	    pself->REDI_mnemonicCount++;
+	}
+    }
+haveOffset:
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    pself->REDI_mnemonicType = type;
+    ChangeMnemonicLow(doc, position);
+}
+
+/* the ResEditValue changed: the mnemonic moves in the text */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_CHANGE_MNEMONIC
+{
+    optr doc = oself;
+    byte cl = pself->REDI_mnemonicPos, bl = cl, type, newPos;
+
+    if (cl == 0) {
+	if (direction == MC_BACKWARD) {
+	    return;
+	}
+	bl++;
+    } else {
+	cl++;
+	if (cl == pself->REDI_mnemonicCount) {
+	    cl--;
+	    if (direction == MC_FORWARD) {
+		return;
+	    }
+	    if (pself->REDI_mnemonicType == VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+		bl--;
+		pself->REDI_mnemonicCount--;
+		goto haveNewPos;
+	    }
+	}
+	cl--;
+	bl++;
+	if (direction != MC_FORWARD) {
+	    bl -= 2;
+	}
+    }
+haveNewPos:
+    newPos = bl;
+    type = (byte) (bl - MP_FIRST_TEXT_CHAR);
+    if (bl >= MP_FIRST_TEXT_CHAR) {
+	optr editText = pself->REDI_editText;
+	word c = @call editText::
+	    MSG_RESEDIT_TEXT_GET_CHARACTER(type);
+
+	pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+	pself->REDI_mnemonicChar = (byte) c;
+    } else if (bl == MP_NIL) {
+	type = VMO_NO_MNEMONIC;
+    } else {
+	type = VMO_CANCEL;
+    }
+    pself->REDI_mnemonicType = type;
+    ChangeMnemonicLow(doc, newPos);
+}
+
+/* the user modified a text: the MnemonicText is the one that matters */
+@extern method ResEditDocumentClass, MSG_META_TEXT_USER_MODIFIED
+{
+    if (obj == DocDisplayObject(oself, @MnemonicText)) {
+	@call oself::MSG_RESEDIT_DOCUMENT_MNEMONIC_TEXT_CHANGED();
+    }
+}
+
+/*
+ * The EditText was modified by the user and the mnemonic character
+ * changed: `offset' is the offset of the new mnemonic character in the
+ * text (VMO_NO_MNEMONIC for none), `mnemonicChar' the character.
+ */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_USER_MODIFIED_TEXT
+{
+    optr doc = oself;
+    byte position, type = offset;
+    Boolean replace = TRUE;
+
+    if (pself->REDI_chunkType == (CT_TEXT | CT_MONIKER)) {
+	position = (byte) (offset + MP_FIRST_TEXT_CHAR);
+	if (type == VMO_NO_MNEMONIC) {
+	    position = MP_NIL;
+	}
+	pself->REDI_mnemonicPos = position;
+	pself->REDI_mnemonicType = type;
+	pself->REDI_mnemonicCount = GetMnemonicCount(doc);
+	pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+	if (type != VMO_NO_MNEMONIC) {
+	    if (mnemonicChar == pself->REDI_mnemonicChar) {
+		replace = FALSE;
+	    } else {
+		pself->REDI_mnemonicChar = mnemonicChar;
+	    }
+	}
+	if (replace) {
+	    ReplaceMnemonicText(doc);
+	}
+    }
+    @call doc::MSG_RESEDIT_DOCUMENT_SAVE_CHUNK();
+    @send EditUndo::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/*
+ * GetMnemonicCount: the chunk has been edited, so there is a new number
+ * of characters for the mnemonic list: those of the text, NIL and ESC (a
+ * byte at most), and one more for a mnemonic after the text.
+ */
+byte GetMnemonicCount(optr doc)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    word count;
+    byte cl;
+
+    optr editText = pself->REDI_editText;
+
+    count = @call editText::MSG_RESEDIT_TEXT_GET_SIZE();
+    count = (word) (count + 2);
+    if (count > 0xff) {
+	count = VMO_CANCEL + 1;
+    }
+    cl = (byte) count;
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    if (pself->REDI_mnemonicType == VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+	cl++;
+    }
+    return cl;
+}
+
+/*
+ * GetMnemonicPosition: the position in the MnemonicList of the mnemonic
+ * of a moniker (`mnemonicOffset' is its VMT_mnemonicOffset, `count' the
+ * number of mnemonic characters).
+ */
+byte GetMnemonicPosition(byte mnemonicOffset, byte count)
+{
+    if (mnemonicOffset == VMO_NO_MNEMONIC) {
+	return MP_NIL;
+    }
+    if (mnemonicOffset == VMO_CANCEL) {
+	return MP_ESC;
+    }
+    if (mnemonicOffset == VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+	return (byte) (count - 1);
+    }
+    return (byte) (mnemonicOffset + MP_FIRST_TEXT_CHAR);
+}
+
+/*---------------------------------------------------------------------
+ *			   keyboard shortcut
+ *---------------------------------------------------------------------*/
+
+/* DocumentSetNoShortcut: the shortcut UI shows no shortcut */
+static void SetNoShortcut(optr doc)
+{
+    @send DocDisplayObject(doc, @ShortcutModifiers)::
+	MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(0, 0);
+    @send DocDisplayObject(doc, @ShortcutText)::MSG_VIS_TEXT_DELETE_ALL();
+}
+
+/* the modifiers and the key of the shortcut are enabled or not */
+static void SetShortcutState(optr doc, Boolean enable)
+{
+    if (enable) {
+	@send DocDisplayObject(doc, @ShortcutModifiers)::
+	    MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+	@send DocDisplayObject(doc, @ShortcutText)::
+	    MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    } else {
+	@send DocDisplayObject(doc, @ShortcutModifiers)::
+	    MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+	@send DocDisplayObject(doc, @ShortcutText)::
+	    MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    }
+}
+
+/* ReplaceKbdShortcut: the shortcut UI is updated with the shortcut */
+static void ReplaceKbdShortcut(optr doc, word shortcut)
+{
+    optr group = DocDisplayObject(doc, @ShortcutItemGroup);
+
+    if (shortcut != 0) {
+	char buffer[4];
+	word modifiers = shortcut & 0xf000;
+
+	buffer[0] = (char) (shortcut & 0xff);
+	buffer[1] = '\0';
+	@call DocDisplayObject(doc, @ShortcutText)::
+	    MSG_VIS_TEXT_REPLACE_ALL_PTR(buffer, 1);
+	@send DocDisplayObject(doc, @ShortcutModifiers)::
+	    MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(modifiers,
+						  (word) (~modifiers & 0xf000));
+	SetShortcutState(doc, TRUE);
+	@send group::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(0);
+    } else {
+	SetNoShortcut(doc);
+	SetShortcutState(doc, FALSE);
+	@send group::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, 0);
+    }
+}
+
+/* a text moniker or an object with a shortcut is edited */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_ENABLE_KBD_SHORTCUT
+{
+    ReplaceKbdShortcut(oself, pself->REDI_kbdShortcut);
+    @send DocDisplayObject(oself, @ShortcutGroup)::
+	MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* the new chunk has no shortcut */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_DISABLE_KBD_SHORTCUT
+{
+    @send DocDisplayObject(oself, @ShortcutGroup)::
+	MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* DocumentGetKbdShortcut: the shortcut of the modifier booleans and the
+ * key (no key is no shortcut and clears the modifiers) */
+static word GetKbdShortcut(optr doc)
+{
+    char buffer[SHORTCUT_BUFFER_SIZE];
+    word booleans, length, shortcut;
+
+    booleans = @call DocDisplayObject(doc, @ShortcutModifiers)::
+	MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    length = @call DocDisplayObject(doc, @ShortcutText)::
+	MSG_VIS_TEXT_GET_ALL_PTR(buffer);
+    EC_ERROR_IF(length > 1, RESEDIT_INTERNAL_LOGIC_ERROR);
+    shortcut = (word) ((booleans & 0xff00) | (byte) buffer[0]);
+    if ((shortcut & 0xff) == 0) {
+	@send DocDisplayObject(doc, @ShortcutModifiers)::
+	    MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(0, 0);
+	shortcut = 0;
+    }
+    return shortcut;
+}
+
+/* the user changed the shortcut: the translation element and item follow */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_APPLY_NEW_SHORTCUT
+{
+    optr  doc = oself;
+    word  shortcut = GetKbdShortcut(doc), length, newItem, size;
+    VMFileHandle file;
+    char  buffer[SHORTCUT_BUFFER_SIZE];
+    ResourceArrayElement *e;
+    void *lock, *item;
+
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    pself->REDI_kbdShortcut = shortcut;
+    if (shortcut != 0) {
+	@send DocDisplayObject(doc, @ShortcutItemGroup)::
+	    MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(0);
+    } else {
+	SetShortcutState(doc, FALSE);
+	@send DocDisplayObject(doc, @ShortcutItemGroup)::
+	    MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, 0);
+    }
+    length = ShortcutToAscii(buffer, shortcut);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    file = GetFileHandle(doc);
+    AllocNewTransItem(file, pself->REDI_resourceGroup, pself->REDI_transItem,
+		      pself->REDI_origItem, length, &newItem);
+    e = DerefElement(doc, pself->REDI_curChunk, &size, &lock);
+    e->RAE_data.RAD_transItem = newItem;
+    e->RAE_data.RAD_kbdShortcut = shortcut;
+    DBDirty(lock);
+    DBUnlock(lock);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    item = DBLock(file, pself->REDI_resourceGroup, newItem);
+    memcpy(item, buffer, length);
+    DBDirty(item);
+    DBUnlock(item);
+    DocumentInvalidateChunk(doc, pself->REDI_curChunk);
+}
+
+/* the "has shortcut" item group changed */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_TOGGLE_SHORTCUT
+{
+    optr doc = oself;
+
+    if (!(stateFlags & GIGSF_MODIFIED)) {
+	return;
+    }
+    if (item == 0) {
+	SetNoShortcut(doc);
+	SetShortcutState(doc, FALSE);
+	@call doc::MSG_RESEDIT_DOCUMENT_APPLY_NEW_SHORTCUT();
+    } else {
+	SetShortcutState(doc, TRUE);
+    }
+}
