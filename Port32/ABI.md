@@ -16112,3 +16112,18 @@ Not ported: **Localize** (49k lines of asm, the translation tool of the
 (it rewrites the imported-library protocol numbers in the
 `ExecutableFileHeader` of 16-bit geodes; the geodes of the port have no such
 table, the kernel reads the ELF or DXE3 module).
+
+**HPrefCN** (`Library/Pref/HPrefCN`, `hprefcn.geo`, in `SYSTEM/PREF`): the
+Connect module of Preferences (the serial line that offers the drives, the
+port, the baud rate and the interrupt levels of the serial ports).
+`hprefcn.asm` and `prefDriveList.asm` are `hprefcn.goc`, the serial value
+(the Computer module's, with the maximum set at `MSG_SPEC_BUILD`) is
+`hprefcnSerialValue.goc`; `hprefcn32.gp` loads the serial driver at the
+library entry as `prefcomp32.gp` does. The classes of `hprefcn.def` are in
+`hprefcnInt.goh`. `library.pref.hprefcn` (`test_pref_mod`, steps 61 and 62
+of `pfmbtest.goc`): the module loaded as PrefMgr does, an item for every
+drive of the system named by its drive, 9600 baud and COM1 from an ini file
+without `[link]`, the serial ports Off; a name typed, 19200 baud and the
+first drive chosen, applied: `[link] name`, `baudRate` and `drives` written.
+The link itself (the remote file system driver of the swat stub, RFSD) is not
+ported (Port-Inventory.md); the module only sets the ini file's keys.

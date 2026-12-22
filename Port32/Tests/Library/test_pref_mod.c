@@ -31,7 +31,7 @@
 #define PM_FILES(X) \
     X(stream) X(serial) X(parallel) X(prefcomp) X(prefvid) X(prefmous) \
     X(prefbg) X(preflo) X(saver) X(svtest) X(sand) X(sandpref) X(hostmse) \
-    X(msser) X(prefsndn) X(sound) X(prefbrow) X(prefint) X(prefpag)
+    X(msser) X(prefsndn) X(sound) X(prefbrow) X(prefint) X(prefpag) X(hprefcn)
 #define PM_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 PM_EMBEDDED(PM_DECL)
@@ -210,7 +210,8 @@ int main(int argc, char **argv)
     Put("SYSTEM/VIDEO/hostvid.geo", hostvid_geode, hostvid_geode_size);
     Put("SYSTEM/MOUSE", NULL, 0);
     Put("SYSTEM/SAVERS", NULL, 0);
-#define PM_PUT(n) Put(!strncmp(#n, "pref", 4) ? "SYSTEM/PREF/" #n ".geo" : \
+#define PM_PUT(n) Put(!strncmp(#n, "pref", 4) || !strcmp(#n, "hprefcn") ? \
+		      "SYSTEM/PREF/" #n ".geo" : \
 		      !strcmp(#n, "hostmse") || !strcmp(#n, "msser") ? \
 		      "SYSTEM/MOUSE/" #n ".geo" : \
 		      !strcmp(#n, "svtest") || !strncmp(#n, "sand", 4) ? \
@@ -304,6 +305,14 @@ int main(int argc, char **argv)
 	       "%u\n", st->PMS_text, V(0));
     }
 
+    if (!strcmp(m, "hprefcn")) {
+	step(61);
+	printf("load: %u drive items of %u drives, baud %u, port %u, COM1 \"%s\"\n",
+	       V(0), V(1), V(2), V(3), st->PMS_text);
+	step(62);
+	printf("applied: ini name \"%s\", baudRate %u, drives written %u\n",
+	       st->PMS_text, V(0), V(1));
+    }
     if (!strcmp(m, "preflo")) {
 	step(51);
 	printf("load: screen saving %u, %u savers listed, selected %u, "
