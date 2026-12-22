@@ -982,6 +982,15 @@ EspData(const char *in, int *count, int bytes)
 	while (alen > 0 && isspace((unsigned char)args[alen - 1])) {
 	    alen--;
 	}
+	if (bytes && wlen > 0 && alen > 0 && *args == '=' &&
+	    (isalpha((unsigned char)*word) || *word == '_')) {
+	    /* an equate in the data (CHAR_ATTR_NORMAL = 0, the number of the
+	     * element after it): no bytes */
+	    for (p = eol; *p != '\0' && *p != '\n'; p++) {
+	    }
+	    lastWord = NULL;
+	    continue;
+	}
 	if (wlen > 0 && (WordIs(word, wlen, "word") ||
 			 WordIs(word, wlen, "dw"))) {
 	    /* word SpecWidth <...>: the record (a word) is the type */
@@ -2354,6 +2363,18 @@ static const CompMap compMaps[] = {
 			     "eraseMethod", "colorSelection", "pauseTime",
 			     "", "", "", "", "", "", "", "", "", "",
 			     NULL } },
+    /* (VBI_gStateStuff: the four colors and width, one structure; VBI_visText only with BITMAP_TEXT, which the .uih has too) */
+    { "VisBitmap", { "undoFlags", "vmFile", "mainKit", "backupKit",
+		     "editingKit", "areaColor lineColor backColor lineWidth",
+		     "screenGStateHandle", "transferGString",
+		     "transferGStringPos", "transferBitmap",
+		     "transferBitmapPos", "lastEdit", "backupThreadHandle",
+		     "tool", "mouseGrab", "antTimer",
+		     "antMaskOffset", "bitmapToVisHOffset",
+		     "bitmapToVisVOffset", "bmFormat", "xResolution",
+		     "yResolution", "finishEditingOD", "finishEditingMsg",
+		     "fatbits", "fatbitsWindow", "undoDepth", "nUndoActions",
+		     NULL } },
     { "GrObjBody", { "boundsLeft boundsTop boundsRight boundsBottom", "",
 		     "", "", "", "", "", "", "", "defaultOptions", "", "",
 		     "bodyFlags", "drawFlags", "fileStatus", "", "head", "oam",

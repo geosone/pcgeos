@@ -1,0 +1,29 @@
+# ResEdit (resedit.app), the Localize directory, in C beside the asm: one
+# .goc per asm file (Main/mainProcess.goc for Main/mainProcess.asm and so
+# on).  localize32.gp has the parameters; the 16-bit build keeps
+# localize.gp.  localizeInt.goh has the constants, structures and classes
+# of the .def files.  The UI is UI/uiManager.ui (uic -g).
+# Port32/ABI.md 13et.
+if(NOT GEOS_BUILD_GEODES)
+  return()
+endif()
+
+set(L ${CMAKE_CURRENT_SOURCE_DIR})
+geos_uic(localizeObjs ${L}/UI/uiManager.ui
+         PROLOG ${L}/localizeUIClasses.goh
+         INCLUDES ${L} ${L}/UI ${L}/Art)
+
+set(LOCALIZE_GOC
+    Main/mainProcess.goc Main/mainList.goc
+    Text/textManager.goc
+    Document/documentManager.goc Document/documentDraw.goc
+    Document/documentKeyboard.goc)
+list(TRANSFORM LOCALIZE_GOC PREPEND ${L}/)
+
+geos_geode(resedit TREE "WORLD/Extras" GP localize32.gp REV localize.rev
+           GOC ${LOCALIZE_GOC} ${localizeObjs_UI_GOC}
+           GOC_DEPENDS ${localizeObjs_UI_GOH} ${L}/localizeInt.goh
+                       ${L}/localizeUIClasses.goh
+           OPTIONS ${GEOS_OLD_GOC_OPTIONS}
+           INCLUDES ${L} ${localizeObjs_UI_DIR}
+                    ${PROJECT_SOURCE_DIR}/CInclude/Internal)
