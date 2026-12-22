@@ -324,17 +324,17 @@ build". Per group (asm and C lines, from the table above):
 | Group | Dirs | Size | Rating and remark |
 |---|---|---|---|
 | `Appl/Breadbox` | 44 | 52k asm, 189k C | Mostly C: build + 32-bit fixes. `ArabicWP` (52k asm) last. Games and tools first (`Arcade/noid, paddle`, `FunPak/{Follow,Mine,Treas}`, `EntPak/*`, `Cards/spider`, `frotz`, `DirList`, `radio`, `GeoCon3`, `Dose`, `Webbox`). Banking apps `GPCBase`, `GPCBnkr`, `BBGrmt`, `BIM` and `babase` are data apps with C only. Needs `cards` for `Cards/*`. |
-| `Appl/EduApps` | 13 | 70k C | All C; `Flash`, `mflash`, `hangman`, `numbers`, `Thinker`, `wsm`, `WSPlay`, `XWPlay`, `pvault` first (small); `TAide` (20k) later |
-| `Appl/Installers` | 26 | 325k C | They are installers of the Breadbox products (`fntinst` 56k, `gpinst` 44k, `gpoldm` 47k, `ttoolins` 38k). Only useful with their product; port each when the product is ported. |
-| `Appl/Saver` | 13 | 11k asm | mostly the `*Pref` directories (counted as ported by name elsewhere) and `Album`, `Letter` |
-| `Library/Pref` | 10 | 13k asm | `Prefbrow`, `Prefpag`, `Prefint`, `PrefPM`, `HPrefCN`, fax; need their libraries first |
+| `Appl/EduApps` | 13 | 70k C | **Ported** (all have a CMakeLists and `app.<name>` smoke tests, ABI.md 13dt and later; `Oliner-OLD` too) |
+| `Appl/Installers` | 26 | 325k C | **Ported**: every installer has a CMakeLists and a smoke test (`app.<name>inst`) |
+| `Appl/Saver` | 13 | 11k asm | **Ported** except `Album`, `Template`, `Hop.bak`, `old_LastWords` (no CMakeLists; backups and the unfinished Album) |
+| `Library/Pref` | 10 | 13k asm | **Ported** except `HPrefCN` and the fax modules (need fax) |
 | `Library/Breadbox` | 9 | 2k asm, 7k C | `Impex/Xjpeg`, `NViewLib`, `X10DRVR`, HTML/JPEG pieces |
 | `Driver/Keyboard` | 5 | – | only the 5 Toshiba DBCS maps (`Toshiba101J`, `101M`, `101US`, `106J`, `84J`) |
 | `Appl/Tools` | 5 | 55k asm | not yet looked at one by one |
 | `Driver/Video` | 4 | 7.7k asm | `Cyber16` (D), `Simp2Bit`, `Simp4Bit`, `Simp2or4` (small, but no device uses them) |
 | `Driver/IFS` | 4 | 35k asm | IFS/DOS family: decided not to port |
-| `Appl/Test` | 4 | 3k | small test apps, port with `Port32/Tests` in mind |
-| `Appl/Games` | 4 | 14k asm, 10k C | Solitaire, Mine, Taipei, GeoLadder (needs `game`, `cards` which are built now) |
+| `Appl/Test` | 6 | 3k | `DocUI`, `Talk`, `TestTextDir`, `WatcomCFloat` ported (13em, `app.docui`, `app.talk`, `app.ttextdir`, `app.wccfloat`); `KernelErrorTest` (asm that forces kernel errors on purpose) and `WebServ` (650 lines asm web server sample) not ported |
+| `Appl/Games` | 4 | 14k asm, 10k C | Solitaire, Mine, Taipei, GeoLadder ported. **Open, pure asm with .ui** (about 25k lines, a full C rewrite each, none started): `Amateur` (shooting gallery, 9.3k), `GWPoker` (8.4k, cards, wav), `BJack` (7.1k, cards, wav), `Uki` (6.5k) |
 | `Driver/Sound` | 3 | 18k asm | not yet looked at one by one (Tandy is D) |
 | `Driver/Socket` | 3 | 36k asm | `socket`, `tcpip`, `ppp`: see networking below |
 | `Driver/Printer` | 3 | 14k asm | not yet looked at one by one |

@@ -16063,3 +16063,21 @@ is not tested (the HTTP server of `bbxtest.goc` has no TLS).  Not done: the
 certificate is not verified (the library's default, `SSL_VERIFY_NONE`), and
 a host TLS service (GAPI: the host's TLS stack, modern protocols) would be
 the way to reach today's servers.
+
+## 13em. The small test applications (`app.docui`, `app.talk`, `app.ttextdir`, `app.wccfloat`)
+
+`Appl/Test/{DocUI,Talk,TestTextDir,WatcomCFloat}` are plain goc (no asm, no
+.ui) and build as they are through `goc -cg` of their `.gp`
+(`Appl/Test/CMakeLists.txt`, `GEOS_OLD_GOC_OPTIONS`), like the SDK_C samples.
+Each has the generic smoke test of `test_apps.c` (application attached,
+primary on the screen with a window, quit).  `talk` instantiates the
+socket address controller of its domain in `GetAddressControl` and calls
+`FatalError(0)` when there is none, so its test embeds the TCP/IP stack
+(`ansic socket netutils tcpip lnkdrv resolver accpnt config`, `sockini`
+as the other socket tests); without a domain driver the fatal error is the
+program's own, not a port bug.  amd64 and arm64 pass.
+
+Not ported: `KernelErrorTest` (asm; it exists to provoke kernel errors for
+Swat) and `WebServ` (asm sample).  The games `Amateur`, `BJack`, `GWPoker`
+and `Uki` (25k lines of asm with .ui) are still open: each needs a full
+C rewrite of the game logic and its UI, as Hearts and Solitaire got.
