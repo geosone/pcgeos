@@ -69,8 +69,8 @@ if(TARGET geode_manager)
 endif()
 # ResEdit (Appl/Tools/Localize) builds a geode from a translation file: a
 # translation file is made of the 16-bit banner.geo and the banner.vm of
-# loc (Data/banner16.geo, banner16.vm), the geode built from it (as it is:
-# byte for byte the original; a string changed) is checked, driven by restest
+# loc (Data/banner16.geo, banner16.vm), the geode built from it (unchanged, then
+# with a string changed) is checked, driven by restest
 if(TARGET geode_resedit AND TARGET geode_restest)
   geos_test_embed(banner16geo ${CMAKE_CURRENT_SOURCE_DIR}/Data/banner16.geo
                   banner16_geo)
