@@ -9,8 +9,12 @@ if(NOT GEOS_BUILD_GEODES)
 endif()
 
 set(L ${CMAKE_CURRENT_SOURCE_DIR})
+# OMIT_VARDATA: the batch directory selector (a file selector) has the item
+# group hint HINT_ITEM_GROUP_SCROLLABLE in uiDocument.ui, which goc does not
+# take on a GenFileSelector (the selector forwards no hints to its list).
 geos_uic(localizeObjs ${L}/UI/uiManager.ui
          PROLOG ${L}/localizeUIClasses.goh
+         OMIT_VARDATA ResEditBatchDirSelector:HINT_ITEM_GROUP_SCROLLABLE
          INCLUDES ${L} ${L}/UI ${L}/Art)
 
 set(LOCALIZE_GOC

@@ -1,5 +1,363 @@
+/***********************************************************************
+ * mainProcess.goc -- ResEdit (Main/mainProcess.asm) in C: the process
+ * class (opening and closing the application, the paths of the project
+ * menu) and the application class (the batch mode), and the routines
+ * the other modules call (DisplayErrorString, SetBatchMode,
+ * IsBatchMode, IsBatchModeCancelled).  Port32/ABI.md 13et.
+ ***********************************************************************/
 @include "localizeInt.goh"
 @include "localizeObjs.goh"
 
-@classdecl ResEditProcessClass;
+@classdecl ResEditProcessClass, neverSaved;
 @classdecl ResEditApplicationClass;
+
+/* idata and udata of mainProcess.asm */
+byte autorunMode = FALSE;
+static byte restoringFromState;
+word batchLogFile = 0;
+
+static const char categoryString[] = "resedit";
+static const char patchFeatureKey[] = "patchFiles";
+static const char kernelName[] = "GEOS.GEO";
+static const char kernelPath[] = "SYSTEM";
+static char defaultSelection[] = ".";
+
+/* the string of a chunk of StringsUI (the block is locked while ours) */
+static const char *StringsChunk(optr chunk)
+{
+    MemLock(OptrToHandle(chunk));
+    return LMemDeref(chunk);
+}
+
+/*
+ * GCNCommon: add or remove the application object from the list of
+ * select state changes of the target
+ */
+static void GCNCommon(Boolean add)
+{
+    optr app = GeodeGetAppObject(0);
+
+    if (add) {
+	GCNListAdd(app, MANUFACTURER_ID_GEOWORKS,
+		   GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE);
+    } else {
+	GCNListRemove(app, MANUFACTURER_ID_GEOWORKS,
+		      GAGCNLT_APP_TARGET_NOTIFY_SELECT_STATE_CHANGE);
+    }
+}
+
+/*
+ * DisplayUserFriendlyPath: show the full path of the file selector's
+ * selection in the glyph (and the source path also in the New dialog)
+ */
+void DisplayUserFriendlyPath(optr selector, optr glyph)
+{
+    char    sel[PATH_BUFFER_SIZE], full[PATH_BUFFER_SIZE];
+    dword   r;
+    char   *p = full;
+
+    r = @call selector::MSG_GEN_FILE_SELECTOR_GET_FULL_SELECTION_PATH(sel);
+    FileConstructFullPath(&p, PATH_BUFFER_SIZE,
+			  GFS_GET_FULL_SELECTION_PATH_DISK_HANDLE(r), sel,
+			  TRUE);
+    @call glyph::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(full, VUM_NOW);
+    if (glyph == @SourceFileCurrentPath) {
+	@call NewFileCurrentSourcePath::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(
+	    full, VUM_NOW);
+    }
+}
+
+/*
+ * SetupFileSelector: set the default directory of the file selector
+ * (the path of the .ini key, else the standard path)
+ */
+void SetupFileSelector(StandardPath sp, optr key, optr selector,
+		       optr glyph)
+{
+    MemHandle	pathBlock = 0;
+    word	size;
+    const char *category, *iniKey;
+
+    iniKey = StringsChunk(key);
+    category = LMemDeref(@CategoryString);
+    if (InitFileReadStringBlock(category, iniKey, &pathBlock, 0, &size)) {
+	pathBlock = 0;
+    }
+    if (pathBlock) {
+	char *path = MemLock(pathBlock);
+	@call selector::MSG_GEN_PATH_SET(path, 0);
+    } else {
+	@call selector::MSG_GEN_PATH_SET(LMemDeref(@NullPath), sp);
+    }
+    @call selector::MSG_GEN_FILE_SELECTOR_SET_SELECTION(defaultSelection);
+    if (pathBlock) {
+	if (glyph != NullOptr) {
+	    DisplayUserFriendlyPath(selector, glyph);
+	}
+	MemFree(pathBlock);
+    }
+    MemUnlock(OptrToHandle(key));
+}
+
+/* EnableDisableAdvancedFeatures: the patch file features need
+ * "patchFiles = true" in the [resedit] category */
+static void EnableDisableAdvancedFeatures(void)
+{
+    Boolean on = TRUE;
+
+    InitFileReadBoolean(categoryString, patchFeatureKey, &on);
+    if (on != TRUE) {
+	@call CreatePatchTrigger::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@call CreateNullPatchTrigger::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@call ResEditBatchOptionPatchFiles::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@call ResEditBatchOptionPatchAndNull::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    }
+}
+
+@method ResEditProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    MemHandle	block;
+    word	size;
+    const char *category, *key;
+
+    @callsuper();
+    batchLogFile = 0;
+    SetBatchMode(BM_OFF);
+    GCNCommon(TRUE);
+    restoringFromState = TRUE;
+    if (!(attachFlags & AAF_RESTORING_FROM_STATE)) {
+	restoringFromState = FALSE;
+	FilePushDir();
+	SetupFileSelector(SP_TOP, @NewFileKey, @NewFileSelector, NullOptr);
+	SetupFileSelector(SP_DOCUMENT, @DestinationKey, @DestFileSelector,
+			  @DestFileCurrentPath);
+	SetupFileSelector(SP_TOP, @SourceKey, @SourceFileSelector,
+			  @SourceFileCurrentPath);
+	SetupFileSelector(SP_TOP, @SourceKey, @ResetSourcePathSelector,
+			  NullOptr);
+	EnableDisableAdvancedFeatures();
+	FilePopDir();
+    }
+    /* an .ini key to run a batch job at once */
+    key = StringsChunk(@AutorunBatchKey);
+    category = LMemDeref(@CategoryString);
+    if (!InitFileReadStringBlock(category, key, &block, 0, &size)) {
+	MemFree(block);
+	autorunMode = TRUE;
+	@call process::MSG_RESEDIT_RUN_BATCH_JOB();
+    }
+    MemUnlock(OptrToHandle(@AutorunBatchKey));
+}
+
+/* Do not pass the dirty notification up in batch mode: the changes are
+ * not to be "committed" when the document closes */
+@method ResEditProcessClass, MSG_META_VM_FILE_DIRTY
+{
+    if (!IsBatchMode()) {
+	@callsuper();
+    }
+}
+
+@method ResEditProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    GCNCommon(FALSE);
+    return 0;
+}
+
+@method ResEditProcessClass, MSG_RESEDIT_GET_RESTORING_FROM_STATE
+{
+    byte r = restoringFromState;
+
+    restoringFromState = FALSE;
+    return r;
+}
+
+/* Pass clipboard events on to the app target */
+@method ResEditProcessClass, MSG_META_CLIPBOARD_NOTIFY_NORMAL_TRANSFER_ITEM_CHANGED
+{
+    EventHandle ev;
+
+    ev = @record ResEditDocumentClass::
+	MSG_META_CLIPBOARD_NOTIFY_NORMAL_TRANSFER_ITEM_CHANGED();
+    @call process::MSG_META_SEND_CLASSED_EVENT(ev, TO_APP_MODEL);
+}
+
+/*
+ * ValidatePath: the selector's directory must be a GEOS tree
+ * (SYSTEM\GEOS.GEO is there).  Returns 0 or an ErrorValue.
+ */
+static word ValidatePath(optr selector)
+{
+    char	thePath[PATH_BUFFER_SIZE];
+    DiskHandle	disk;
+    FileHandle	f;
+    word	result;
+
+    FilePushDir();
+    @call selector::MSG_GEN_PATH_GET(thePath, PATH_BUFFER_SIZE);
+    disk = @call selector::MSG_GEN_PATH_GET_DISK_HANDLE();
+    if (!FileSetCurrentPath(disk, thePath) ||
+	!FileSetCurrentPath(0, kernelPath)) {
+	result = EV_PATH_NOT_VALID_FOR_GEODES;
+    } else {
+	f = FileOpen(kernelName, FILE_ACCESS_RW | FILE_DENY_RW);
+	if (f != NullHandle) {
+	    FileClose(f, FALSE);
+	    result = 0;
+	} else if (ThreadGetError() == ERROR_FILE_NOT_FOUND) {
+	    result = EV_PATH_NOT_VALID_FOR_GEODES;
+	} else {
+	    result = 0;
+	}
+    }
+    FilePopDir();
+    return result;
+}
+
+/*
+ * SaveFileSelectorPath: validate the selector's path, show it in the
+ * glyph and write it to the .ini key.  Returns 0 or an ErrorValue.
+ */
+static word SaveFileSelectorPath(optr selector, optr glyph, optr key)
+{
+    char	sel[PATH_BUFFER_SIZE], full[PATH_BUFFER_SIZE];
+    char       *p = full;
+    word	err;
+    dword	r;
+
+    err = ValidatePath(selector);
+    if (err) {
+	return err;
+    }
+    DisplayUserFriendlyPath(selector, glyph);
+    r = @call selector::MSG_GEN_FILE_SELECTOR_GET_FULL_SELECTION_PATH(sel);
+    if (!FileConstructFullPath(&p, PATH_BUFFER_SIZE,
+			       GFS_GET_FULL_SELECTION_PATH_DISK_HANDLE(r), sel,
+			       TRUE)) {
+	return EV_PATH_GET;
+    }
+    InitFileWriteString(StringsChunk(@CategoryString),
+			StringsChunk(key), full);
+    InitFileCommit();
+    MemUnlock(OptrToHandle(key));
+    return 0;
+}
+
+@method ResEditProcessClass, MSG_RESEDIT_SET_SOURCE_PATH
+{
+    word err = SaveFileSelectorPath(@SourceFileSelector,
+				    @SourceFileCurrentPath, @SourceKey);
+
+    if (err) {
+	DisplayErrorString(err, NULL, NULL);
+    } else {
+	@call SourceFileInteraction::MSG_GEN_GUP_INTERACTION_COMMAND(
+	    IC_DISMISS);
+    }
+}
+
+@method ResEditProcessClass, MSG_RESEDIT_RESET_SOURCE_PATH
+{
+    SetupFileSelector(SP_TOP, @SourceKey, @SourceFileSelector,
+		      @SourceFileCurrentPath);
+}
+
+@method ResEditProcessClass, MSG_RESEDIT_SET_DESTINATION_PATH
+{
+    word err = SaveFileSelectorPath(@DestFileSelector, @DestFileCurrentPath,
+				    @DestinationKey);
+
+    if (err) {
+	DisplayErrorString(err, NULL, NULL);
+    } else {
+	@call DestFileInteraction::MSG_GEN_GUP_INTERACTION_COMMAND(
+	    IC_DISMISS);
+    }
+}
+
+@method ResEditProcessClass, MSG_RESEDIT_RESET_DESTINATION_PATH
+{
+    SetupFileSelector(SP_DOCUMENT, @DestinationKey, @DestFileSelector,
+		      @DestFileCurrentPath);
+}
+
+/*
+ * DisplayErrorString: show the message of an ErrorValue (the first and
+ * second string arguments are for the \1 and \2 of the message)
+ */
+void DisplayErrorString(word error, const char *arg1, const char *arg2)
+{
+    MemHandle	block = OptrToHandle(@ErrorArray);
+    const word *array;
+    const char *msg;
+
+    EC_ERROR_IF(error >= EV_PATH_NOT_VALID_FOR_GEODES + 2 ||
+		error == EV_NO_ERROR, DISPLAY_ERROR_BAD_ERROR_VALUE);
+    MemLock(block);
+    array = (const word *) LMemDeref(@ErrorArray);
+    msg = LMemDeref(ConstructOptr(block, array[error / 2]));
+    UserStandardDialog(0, 0, (char *) arg2, (char *) arg1, (char *) msg,
+		       (CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+		       (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(block);
+}
+
+@method ResEditApplicationClass, MSG_RESEDIT_APPLICATION_NOTIFY_VISIBILITY
+{
+    EventHandle ev;
+
+    ev = @record ResEditDocumentClass::
+	MSG_RESEDIT_DOCUMENT_UPDATE_PRINT_UI();
+    @call oself::MSG_META_SEND_CLASSED_EVENT(ev, TO_APP_MODEL);
+}
+
+@method ResEditApplicationClass, MSG_RESEDIT_APPLICATION_SET_BATCH_MODE
+{
+    pself->REA_batchMode = mode;
+}
+
+@method ResEditApplicationClass, MSG_RESEDIT_APPLICATION_GET_BATCH_MODE
+{
+    return pself->REA_batchMode;
+}
+
+/* Turn off batch mode and put up the New/Open dialog */
+@method ResEditApplicationClass, MSG_RESEDIT_APPLICATION_END_BATCH
+{
+    SetBatchMode(BM_OFF);
+    @send ResEditDocumentControl::MSG_RESEDIT_GEN_DOCUMENT_CONTROL_DISPLAY_DIALOG();
+}
+
+/* Cancel an in-progress batch job */
+@method ResEditApplicationClass, MSG_RESEDIT_APPLICATION_CANCEL_BATCH
+{
+    @send ResEditApp::MSG_RESEDIT_APPLICATION_END_BATCH();
+}
+
+/* SetBatchMode: turn batch mode on or off (screen updates are
+ * suppressed) */
+void SetBatchMode(byte mode)
+{
+    @call ResEditApp::MSG_RESEDIT_APPLICATION_SET_BATCH_MODE(mode);
+}
+
+/* IsBatchMode: TRUE if a batch job runs */
+Boolean IsBatchMode(void)
+{
+    return @call ResEditApp::MSG_RESEDIT_APPLICATION_GET_BATCH_MODE() !=
+	BM_OFF;
+}
+
+/* IsBatchModeCancelled: TRUE if the user cancelled the batch job */
+Boolean IsBatchModeCancelled(void)
+{
+    return @call ResEditApp::MSG_RESEDIT_APPLICATION_GET_BATCH_MODE() ==
+	BM_CANCELLED;
+}
+
+/* A bigger stack for the UI thread */
+@method ResEditProcessClass, MSG_PROCESS_CREATE_UI_THREAD
+{
+    stackSize = INTERFACE_THREAD_DEF_STACK_SIZE + 500;
+    return @callsuper();
+}
