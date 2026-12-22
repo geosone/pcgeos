@@ -1,0 +1,1291 @@
+/***********************************************************************
+ * pokerGame.goc -- after pokerGame.asm: the Poker game object (Jon
+ * Witort 1990, Bryan Chow 1993): the layout of the table for the five
+ * display sizes, the wager and the cash, the deal, the cards the player
+ * discards and the new ones, the analysis of the five cards (what the
+ * hand is), the payoffs, the flashing of the payoff chart, cashing out,
+ * borrowing, the high scores and the text lines.  The words of the asm's
+ * comments are those of the functions here.  Port32/ABI.md 13er.
+ ***********************************************************************/
+@include "gwpokerInt.goh"
+@include "gwpokerObjs.goh"
+#include <chunkarr.h>
+#include <lmem.h>
+#include <system.h>
+
+#define PG(g)	PokerGameInstOf(g)
+
+#define LABEL_MAX	100
+
+/* the face up bit of the top card of a deck's comparison kit */
+#define KIT_TOP_FACE_UP	(CA_FACE_UP << CK_TOP_CARD_OFFSET)
+
+/*----------------------------------------------------------------------
+ *			the text lines
+ *--------------------------------------------------------------------*/
+/* copy the chunk's text into buf (at most max chars with the null) */
+static word PokerCopyChunk(char *buf, word max, optr chunk)
+{
+    MemHandle mh = OptrToHandle(chunk);
+    const char *s;
+    word n = 0;
+
+    MemLock(mh);
+    s = (const char *) LMemDeref(chunk);
+    while (n < max - 1 && s[n]) {
+	buf[n] = s[n];
+	n++;
+    }
+    buf[n] = 0;
+    MemUnlock(mh);
+    return n;
+}
+
+/* SetInstructionString: the line over the cards */
+static void SetInstructionString(optr chunk)
+{
+    char buf[30];
+
+    PokerCopyChunk(buf, sizeof(buf), chunk);
+    @call InstructionDisplay::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+}
+
+/* SetInstruction2String: the line under the cards */
+static void SetInstruction2String(optr chunk)
+{
+    char buf[30];
+
+    PokerCopyChunk(buf, sizeof(buf), chunk);
+    @call Instruction2Display::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+}
+
+/* NumberToCashString: the number as decimal digits */
+static void NumberToCashString(char *buf, dword n)
+{
+    UtilHex32ToAscii(buf, n, UHTAF_NULL_TERMINATE);
+}
+
+/* label and number into a text object: DisplayCash, DisplayBet and
+ * DisplayYouWon/LostInInstruction2 */
+static void PokerDisplayNumber(optr text, optr label, dword n)
+{
+    char buf[LABEL_MAX];
+    word len = PokerCopyChunk(buf, sizeof(buf) - 12, label);
+
+    NumberToCashString(buf + len, n);
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+}
+
+static void DisplayCash(dword cash)
+{
+    PokerDisplayNumber(@CashTextDisplay, @CashText, cash);
+}
+
+static void DisplayBet(dword bet)
+{
+    PokerDisplayNumber(@BetTextDisplay, @BetText, bet);
+}
+
+static void DisplayYouWonInInstruction2(dword n)
+{
+    PokerDisplayNumber(@Instruction2Display, @YouWonText, n);
+}
+
+static void DisplayYouLostInInstruction2(dword n)
+{
+    PokerDisplayNumber(@Instruction2Display, @YouLostText, n);
+}
+
+/*----------------------------------------------------------------------
+ *			small helpers
+ *--------------------------------------------------------------------*/
+/* the payoff schema of the game: in the game's block */
+static PayoffSchema *Schema(optr game)
+{
+    return (PayoffSchema *) LMemDeref(
+		ConstructOptr(OptrToHandle(game), PG(game)->PGI_payoffSchema));
+}
+
+/* the rank (CR_*) of the card attributes */
+#define RANK_OF(attrs)	(((attrs) & CA_RANK) >> CA_RANK_OFFSET)
+
+/* the asm's PokerCheckHaveLoanName / PokerSetHaveLoanName */
+static word PokerCheckHaveLoanName(void)
+{
+    return @call PokerSummonsGroup::MSG_POKER_CHECK_HAVE_NAME();
+}
+
+static void PokerSetHaveLoanName(word have)
+{
+    @send PokerSummonsGroup::MSG_POKER_SET_HAVE_NAME(have);
+}
+
+/* the cards still fading in (the game's fade array) */
+static word PokerFadingCards(optr game)
+{
+    return ChunkArrayGetCount(
+		ConstructOptr(OptrToHandle(game), PG(game)->GI_fadeArray));
+}
+
+/* the five decks, in the order of the asm */
+static optr PokerDeck(word n)
+{
+    switch (n) {
+    case 0:	return @Deck1;
+    case 1:	return @Deck2;
+    case 2:	return @Deck3;
+    case 3:	return @Deck4;
+    default:	return @Deck5;
+    }
+}
+
+/*----------------------------------------------------------------------
+ *			the table
+ *--------------------------------------------------------------------*/
+/* PokerGetFieldSize: the size of the field the application is on (the
+ * asm asks the field through the application's parent); the height says
+ * which display the game is on */
+static void PokerGetFieldSize(word *width, word *height)
+{
+    optr field = @call PokerApp::MSG_GEN_FIND_PARENT();
+    SizeAsDWord size;
+
+    *width = 640;
+    *height = 480;
+    if (field) {
+	size = @call field::MSG_VIS_GET_SIZE();
+	*width = DWORD_WIDTH(size);
+	*height = DWORD_HEIGHT(size);
+    }
+}
+
+/* PokerPositionDeck: the deck, hand or text to its position */
+static void PokerPositionDeck(optr obj, word x, word y)
+{
+    @send obj::MSG_VIS_SET_POSITION(x, y);
+}
+
+/* PokerVGAGameSetupGeometry, PokerEGAGameSetupGeometry,
+ * PokerHercGameSetupGeometry, PokerCGAGameSetupGeometry,
+ * PokerZoomerGameSetupGeometry: the asm's five routines are the same
+ * but for the positions and the multiples of the deck spacing (the
+ * lines under the cards and the decks move down with them).
+ * i2Spacings: the spacings under the instruction text of the cards,
+ * deckSpacings: the same for the decks */
+static void PokerLayout(word spacingX, word spacingY, word cardWidth,
+			word cardHeight,
+			word instrLeft, word instrTop,
+			word instr2Left, word instr2Top, word i2Spacings,
+			word handLeft, word handTop,
+			word deckLeft, word deckSpacings,
+			word chartLeft, word chartTop, Boolean wrapChart)
+{
+    word x, y, i;
+
+    PokerPositionDeck(@InstructionDisplay, instrLeft, instrTop);
+    @send InstructionDisplay::MSG_VIS_SET_SIZE(INSTRUCTION_WIDTH,
+					       INSTRUCTION_HEIGHT);
+
+    y = instr2Top + cardHeight + i2Spacings * spacingY;
+    PokerPositionDeck(@Instruction2Display, instr2Left, y);
+    @send Instruction2Display::MSG_VIS_SET_SIZE(INSTRUCTION2_WIDTH,
+						INSTRUCTION_HEIGHT);
+
+    PokerPositionDeck(@MyHand, handLeft, handTop);
+
+    x = deckLeft;
+    y = handTop + cardHeight + deckSpacings * spacingY;
+    for (i = 0; i < 5; i++) {
+	PokerPositionDeck(PokerDeck(i), x, y);
+	x += cardWidth + spacingX;
+    }
+
+    if (wrapChart) {
+	/* CGA: the chart's lines wrap after five of them */
+	GeoAndDimensionAttrs set, clear;
+
+	GEO_ATTRS(set) = VCGA_ALLOW_CHILDREN_TO_WRAP |
+			 VCGA_WRAP_AFTER_CHILD_COUNT;
+	GEO_DIMENSION_ATTRS(set) = 0;
+	GEO_ATTRS(clear) = 0;
+	GEO_DIMENSION_ATTRS(clear) = 0;
+	@send ThePayoffChart::MSG_VIS_COMP_SET_GEO_ATTRS(set, clear);
+	@send ThePayoffChart::MSG_VIS_RECALC_SIZE(RSA_CHOOSE_OWN_SIZE,
+						  RSA_CHOOSE_OWN_SIZE);
+    }
+    @send ThePayoffChart::MSG_VIS_POSITION_BRANCH(chartLeft, chartTop);
+
+    @call MyPlayingTable::MSG_GAME_SET_UP_SPREADS(0, 0);
+    @call MyPlayingTable::MSG_GAME_SET_DOWN_SPREADS(0, 0);
+}
+
+/* MSG_GAME_SETUP_GEOMETRY: the table for the height of the field: 480
+ * VGA, 350 EGA, 348 Hercules, 200 CGA, a field 256 wide the Zoomer;
+ * else VGA.  cardWidth, cardHeight are the deck spacing here */
+@extern method PokerGameClass, MSG_GAME_SETUP_GEOMETRY
+{
+    word spacingX = cardWidth, spacingY = cardHeight;
+    word width, height, cw, ch;
+
+    @callsuper();
+    pself = PG(oself);
+    cw = pself->GI_cardWidth;
+    ch = pself->GI_cardHeight;
+
+    PokerGetFieldSize(&width, &height);
+    if (height == 350) {
+	PokerLayout(spacingX, spacingY, cw, ch,
+		    EGA_INSTRUCTION_LEFT, EGA_INSTRUCTION_TOP,
+		    EGA_INSTRUCTION2_LEFT, EGA_INSTRUCTION2_TOP, 3,
+		    EGA_HAND_LEFT, EGA_HAND_TOP, EGA_DECK_LEFT, 5,
+		    EGA_CHART_LEFT, EGA_CHART_TOP, FALSE);
+    } else if (height == 348) {
+	/* EGA should work for Hercules */
+	PokerLayout(spacingX, spacingY, cw, ch,
+		    HERC_INSTRUCTION_LEFT, HERC_INSTRUCTION_TOP,
+		    HERC_INSTRUCTION2_LEFT, HERC_INSTRUCTION2_TOP, 3,
+		    HERC_HAND_LEFT, HERC_HAND_TOP, HERC_DECK_LEFT, 4,
+		    HERC_CHART_LEFT, HERC_CHART_TOP, FALSE);
+    } else if (height == 200) {
+	PokerLayout(spacingX, spacingY, cw, ch,
+		    CGA_INSTRUCTION_LEFT, CGA_INSTRUCTION_TOP,
+		    CGA_INSTRUCTION2_LEFT, CGA_INSTRUCTION2_TOP, 7,
+		    CGA_HAND_LEFT, CGA_HAND_TOP, CGA_DECK_LEFT, 12,
+		    CGA_CHART_LEFT, CGA_CHART_TOP, TRUE);
+    } else if (height != 480 && width == 256) {
+	PokerLayout(spacingX, spacingY, cw, ch,
+		    ZOOMER_INSTRUCTION_LEFT, ZOOMER_INSTRUCTION_TOP,
+		    ZOOMER_INSTRUCTION2_LEFT, ZOOMER_INSTRUCTION2_TOP, 1,
+		    ZOOMER_HAND_LEFT, ZOOMER_HAND_TOP, ZOOMER_DECK_LEFT, 4,
+		    ZOOMER_CHART_LEFT, ZOOMER_CHART_TOP, FALSE);
+    } else {
+	PokerLayout(spacingX, spacingY, cw, ch,
+		    VGA_INSTRUCTION_LEFT, VGA_INSTRUCTION_TOP,
+		    VGA_INSTRUCTION2_LEFT, VGA_INSTRUCTION2_TOP, 1,
+		    VGA_HAND_LEFT, VGA_HAND_TOP, VGA_DECK_LEFT, 2,
+		    VGA_CHART_LEFT, VGA_CHART_TOP, FALSE);
+    }
+}
+
+/* PayoffVisCompGetWrapCount: the number of children to wrap after in the
+ * payoff chart (CGA only) */
+@extern method PayoffVisCompClass, MSG_VIS_COMP_GET_WRAP_COUNT
+{
+    return 5;
+}
+
+/* AdjustDisplay: the payoff displays to the chart's size, the lines over
+ * and under the cards (2 higher) to theirs */
+static void AdjustDisplay(word width, word height)
+{
+    @send FiveOfAKindDisplay::MSG_RESIZE_AND_VALIDATE(width, height);
+    @send StraightFlushDisplay::MSG_RESIZE_AND_VALIDATE(width, height);
+    @send FourOfAKindDisplay::MSG_RESIZE_AND_VALIDATE(width, height);
+    @send FullHouseDisplay::MSG_RESIZE_AND_VALIDATE(width, height);
+    @send FlushDisplay::MSG_RESIZE_AND_VALIDATE(width, height);
+    @send StraightDisplay::MSG_RESIZE_AND_VALIDATE(width, height);
+    @send ThreeOfAKindDisplay::MSG_RESIZE_AND_VALIDATE(width, height);
+    @send TwoPairDisplay::MSG_RESIZE_AND_VALIDATE(width, height);
+    @send PairDisplay::MSG_RESIZE_AND_VALIDATE(width, height);
+    @send LostDisplay::MSG_RESIZE_AND_VALIDATE(width, height);
+    height += 2;
+    @send InstructionDisplay::MSG_RESIZE_AND_VALIDATE(INSTRUCTION_WIDTH,
+						      height);
+    @send Instruction2Display::MSG_RESIZE_AND_VALIDATE(INSTRUCTION2_WIDTH,
+						       height);
+}
+
+/* MSG_GAME_SET_FONT_SIZE: the displays to the size of the chart's lines,
+ * the geometry of the chart and the lines updated */
+@extern method PokerGameClass, MSG_GAME_SET_FONT_SIZE
+{
+    (void) pointSize;
+    AdjustDisplay(CHART_WIDTH, CHART_HEIGHT);
+    @send ThePayoffChart::MSG_VIS_UPDATE_GEOMETRY();
+    @send InstructionDisplay::MSG_VIS_UPDATE_GEOMETRY();
+    @send Instruction2Display::MSG_VIS_UPDATE_GEOMETRY();
+    @send ThePayoffChart::MSG_VIS_VUP_UPDATE_WIN_GROUP(
+					VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/*----------------------------------------------------------------------
+ *			the wager and the cash
+ *--------------------------------------------------------------------*/
+/* MSG_ADJUST_WAGER_AND_CASH_FROM_TRIGGERS: the wager and cash triggers
+ * count only between the games */
+@extern method PokerGameClass, MSG_ADJUST_WAGER_AND_CASH_FROM_TRIGGERS
+{
+    if (pself->PGI_status == WAITING_FOR_NEW_GAME)
+	@call oself::MSG_ADJUST_WAGER_AND_CASH(change);
+}
+
+/* MSG_ADJUST_WAGER_AND_CASH: the wager is added to the cash, the change
+ * is added to the wager (at least 1, at most the cash and the maximum
+ * bet; a wager of 0 or less is 1 whatever the cash), and the new wager is
+ * taken from the cash again */
+@extern method PokerGameClass, MSG_ADJUST_WAGER_AND_CASH
+{
+    word cx;
+    PayoffSchema *ps;
+
+    /* reset cash to total money player has */
+    pself->PGI_cash += pself->PGI_wager;
+    cx = (word) (change + pself->PGI_wager);
+    if (cx == 0 || (sword) cx < 0) {
+	cx = 1;
+    } else {
+	if ((word) (pself->PGI_cash >> 16) == 0 &&
+	    cx > (word) pself->PGI_cash)
+	    cx = (word) pself->PGI_cash;
+	ps = Schema(oself);
+	if (cx > ps->PS_maximumBet)
+	    cx = ps->PS_maximumBet;
+    }
+    pself = PG(oself);
+    pself->PGI_wager = cx;
+    DisplayBet(cx);
+    /* reset cash to total - bet */
+    pself = PG(oself);
+    pself->PGI_cash -= pself->PGI_wager;
+    DisplayCash(pself->PGI_cash);
+}
+
+/* MSG_GAME_UPDATE_SCORE: the cash (score) set to cx, or when cx and dx
+ * are zero too; else changed by dx */
+@extern method PokerGameClass, MSG_GAME_UPDATE_SCORE
+{
+    if (score != 0 || change == 0) {
+	pself->PGI_cash = score;
+    } else if ((sword) change > 0) {
+	pself->PGI_cash += (word) change;
+    } else {
+	pself->PGI_cash -= (word) -(sword) change;
+    }
+    DisplayCash(pself->PGI_cash);
+}
+
+/* MSG_UPDATE_WAGER: the wager set to cx, or (cx = 0) changed by dx
+ * (both 0: no wager) */
+@extern method PokerGameClass, MSG_UPDATE_WAGER
+{
+    word cx = wager;
+
+    if (cx == 0 && change != 0)
+	cx = pself->PGI_wager + change;
+    pself->PGI_wager = cx;
+    DisplayBet(cx);
+}
+
+/* MSG_CHECK_MAXIMUM_BET: dx is at most the maximum payoff */
+@extern method PokerGameClass, MSG_CHECK_MAXIMUM_BET
+{
+    PayoffSchema *ps = Schema(oself);
+
+    return amount > ps->PS_maximumBet ? ps->PS_maximumBet : amount;
+}
+
+/* MSG_CHECK_FUNDS: what the cash (without the wager) covers of dx */
+@extern method PokerGameClass, MSG_CHECK_FUNDS
+{
+    word ax;
+
+    if ((word) (pself->PGI_cash >> 16) != 0)
+	return amount;
+    ax = (word) pself->PGI_cash - pself->PGI_wager;
+    return amount > ax ? ax : amount;
+}
+
+/* MSG_DISPLAY_CASH */
+@extern method PokerGameClass, MSG_DISPLAY_CASH
+{
+    DisplayCash(pself->PGI_cash);
+}
+
+/*----------------------------------------------------------------------
+ *			the deck of cards
+ *--------------------------------------------------------------------*/
+/* MSG_ADD_JOKER: a new card (a joker: the wild rank, spades) in the
+ * game's hand */
+@extern method PokerGameClass, MSG_ADD_JOKER
+{
+    optr card;
+
+    card = ObjInstantiate(OptrToHandle(oself), &CardClass);
+    @send card::MSG_CARD_SET_ATTRIBUTES((CR_WILD << CA_RANK_OFFSET) |
+					(CS_SPADES << CA_SUIT_OFFSET));
+    @send MyHand::MSG_DECK_PUSH_CARD(card);
+    return card;
+}
+
+/* MSG_GET_NEXT_CARD: the top card of the game's hand */
+@extern method PokerGameClass, MSG_GET_NEXT_CARD
+{
+    return @call MyHand::MSG_DECK_POP_CARD();
+}
+
+/* MSG_GET_NEXT_NON_WILD_CARD: the top card of the hand when it is not
+ * wild (a joker); else it is exchanged with one of the others (the 6th
+ * to the 35th) and the next one is looked at */
+@extern method PokerGameClass, MSG_GET_NEXT_NON_WILD_CARD
+{
+    for (;;) {
+	word attrs = @call MyHand::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(0);
+	word r;
+
+	if (RANK_OF(attrs) != CR_WILD)
+	    break;
+	r = @call oself::MSG_GAME_RANDOM(30);
+	@send MyHand::MSG_HAND_EXCHANGE_CHILDREN(0, r + 5);
+    }
+    return @call oself::MSG_GET_NEXT_CARD();
+}
+
+/* the card for the deal and the replacements: wild cards (jokers) are in
+ * the game of jokers wild only */
+static optr PokerNextCard(optr game)
+{
+    if (Schema(game)->PS_whatsWild == JOKERS_WILD)
+	return @call game::MSG_GET_NEXT_CARD();
+    return @call game::MSG_GET_NEXT_NON_WILD_CARD();
+}
+
+/* MSG_SOLITAIRE_DEAL: five cards, one to each deck, then the decks turn
+ * the cards over */
+@extern method PokerGameClass, MSG_SOLITAIRE_DEAL
+{
+    word i;
+
+    for (i = 0; i < 5; i++) {
+	optr card = PokerNextCard(oself);
+
+	{ optr d = PokerDeck(i); @send d::MSG_DECK_GET_DEALT(card); }
+    }
+    for (i = 0; i < 5; i++) {
+	optr d = PokerDeck(i);
+
+	@send d::MSG_CARD_FLIP_CARD();
+    }
+}
+
+/* MSG_GAME_COLLECT_ALL_CARDS: all decks give their cards back to the
+ * hand (no invalidate: that's PokerGameClearCardsFromScreen's) */
+@extern method PokerGameClass, MSG_GAME_COLLECT_ALL_CARDS
+{
+    optr hand = pself->GI_hand;
+    word i;
+
+    for (i = 0;; i++) {
+	optr c = @call oself::MSG_VIS_FIND_CHILD_AT_POSITION(i);
+
+	if (!OptrToHandle(c))
+	    break;
+	@send c::MSG_DECK_GET_RID_OF_CARDS(hand);
+    }
+}
+
+/* PokerGameClearCardsFromScreen: the hand and the decks redrawn (empty),
+ * the cards back in the hand */
+static void PokerGameClearCardsFromScreen(optr game)
+{
+    word i;
+
+    @send MyHand::MSG_VIS_INVALIDATE();
+    for (i = 0; i < 5; i++) {
+	optr d = PokerDeck(i);
+
+	@send d::MSG_VIS_INVALIDATE();
+    }
+    @call game::MSG_GAME_COLLECT_ALL_CARDS();
+}
+
+/*----------------------------------------------------------------------
+ *			the game
+ *--------------------------------------------------------------------*/
+/* MSG_SOLITAIRE_NEW_GAME: no flashing, the gadgets that let the user add
+ * money, change the wild cards, cash out and borrow disabled, the cards
+ * back in the hand, shuffled; the deal and the preparation of the second
+ * half of the game queued */
+@extern method PokerGameClass, MSG_SOLITAIRE_NEW_GAME
+{
+    @call oself::MSG_REGISTER_FLASHER(0);
+    @send WildInteraction::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    @send CashOutTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    @send BorrowTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    @send FreeMillionTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+
+    @call oself::MSG_GAME_COLLECT_ALL_CARDS();
+    @send MyHand::MSG_HAND_SHUFFLE();
+
+    @send,forceQueue oself::MSG_SOLITAIRE_DEAL();
+    @send,forceQueue oself::MSG_PREPARE_TO_HIT();
+}
+
+/* MSG_PREPARE_TO_HIT: ready to flip and replace cards */
+@extern method PokerGameClass, MSG_PREPARE_TO_HIT
+{
+    pself->PGI_status = WAITING_TO_REPLACE_CARDS;
+    SetInstructionString(@KeepEmAllText);
+    SetInstruction2String(@DiscardText);
+}
+
+/* MSG_GAME_NOTIFY_CARD_FLIPPED: the asm asks the decks (as long as their
+ * top cards are face up) and does no more */
+@extern method PokerGameClass, MSG_GAME_NOTIFY_CARD_FLIPPED
+{
+    word i;
+
+    for (i = 0; i < 5; i++) {
+	optr d = PokerDeck(i);
+	ComparisonKit kit = @call d::MSG_DECK_GET_COMPARISON_KIT();
+
+	if (!(kit & KIT_TOP_FACE_UP))
+	    break;
+    }
+}
+
+/* MSG_GAME_HAND_SELECTED: between the games a click on the hand starts
+ * one (when there is a wager); in the second half it replaces the face
+ * down cards and settles the bets */
+@extern method PokerGameClass, MSG_GAME_HAND_SELECTED
+{
+    if (pself->PGI_status == WAITING_TO_REPLACE_CARDS) {
+	/* replace any face down cards in the user's hand and pay him off if
+	 * need be */
+	pself->PGI_status = BUSY;
+	@call oself::MSG_VIS_TEXT_REPLACE_DISCARDED();
+	@send,forceQueue oself::MSG_SETTLE_BETS();
+	@send,forceQueue oself::MSG_TIDY_UP();
+	/* enable some UI for the next game */
+	@send WildInteraction::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send MoneyTriggers::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send CashOutTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send BorrowTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@send FreeMillionTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+	return;
+    }
+    if (pself->PGI_status != WAITING_FOR_NEW_GAME)
+	return;
+    /* without a wager there is no game */
+    if (pself->PGI_wager == 0)
+	return;
+    pself->PGI_status = BUSY;
+    /* a hilighted payoff display of the last game goes */
+    @call oself::MSG_REGISTER_FLASHER(0);
+    @call oself::MSG_SOLITAIRE_NEW_GAME();
+}
+
+/* MSG_TIDY_UP: ready for a new game; with no cash and no wager the
+ * player is busted */
+@extern method PokerGameClass, MSG_TIDY_UP
+{
+    pself->PGI_status = WAITING_FOR_NEW_GAME;
+    if ((word) (pself->PGI_cash >> 16) != 0 ||
+	(word) pself->PGI_cash != 0 || pself->PGI_wager != 0) {
+	SetInstructionString(@DealText);
+    } else {
+	@send,forceQueue oself::MSG_BUST();
+	SetInstructionString(@InsertText);
+    }
+}
+
+/* MSG_VIS_TEXT_REPLACE_DISCARDED: a new card to each deck with its top
+ * card face down */
+@extern method PokerGameClass, MSG_VIS_TEXT_REPLACE_DISCARDED
+{
+    word i;
+
+    for (i = 0; i < 5; i++) {
+	optr deck = PokerDeck(i);
+	word attrs = @call deck::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(0);
+
+	if (!(attrs & CA_FACE_UP)) {
+	    optr card = PokerNextCard(oself);
+
+	    @send card::MSG_CARD_TURN_FACE_UP();
+	    @send deck::MSG_DECK_GET_DEALT(card);
+	}
+    }
+}
+
+/* PokerGetNumberOfCardFaceDown: how many of the decks have their top card
+ * face down */
+static word PokerGetNumberOfCardFaceDown(void)
+{
+    word i, n = 0;
+
+    for (i = 0; i < 5; i++) {
+	optr d = PokerDeck(i);
+	ComparisonKit kit = @call d::MSG_DECK_GET_COMPARISON_KIT();
+
+	if (!(kit & KIT_TOP_FACE_UP))
+	    n++;
+    }
+    return n;
+}
+
+/* MSG_GAME_DECK_SELECTED: in the second half the card is flipped and the
+ * line over the cards says how many will be dealt */
+@extern method PokerGameClass, MSG_GAME_DECK_SELECTED
+{
+    word n;
+
+    if (pself->PGI_status != WAITING_TO_REPLACE_CARDS)
+	return;
+    @send deck::MSG_CARD_FLIP_CARD();
+    n = PokerGetNumberOfCardFaceDown();
+    switch (n) {
+    case 0:	SetInstructionString(@KeepEmAllText); break;
+    case 1:	SetInstructionString(@DealMe1Text); break;
+    case 2:	SetInstructionString(@DealMe2Text); break;
+    case 3:	SetInstructionString(@DealMe3Text); break;
+    case 4:	SetInstructionString(@DealMe4Text); break;
+    default:	SetInstructionString(@DealMe5Text); break;
+    }
+}
+
+/*----------------------------------------------------------------------
+ *			what the hand is
+ *--------------------------------------------------------------------*/
+/* MSG_CLEAN_ANALYSIS: the analysis of the hand zeroed (the lowest cards
+ * at the top) */
+@extern method PokerGameClass, MSG_CLEAN_ANALYSIS
+{
+    HandAnalysis *ha = &pself->PGI_handAnalysis;
+
+    memset(ha, 0, sizeof(*ha));
+    ha->HA_lowestIfAceHigh = CR_KING + CR_KING;
+    ha->HA_lowestIfAceLow = CR_KING + CR_KING;
+}
+
+/* CountSuit: one more card of the suit */
+static void CountSuit(HandAnalysis *ha, word attrs)
+{
+    switch ((attrs & CA_SUIT) >> CA_SUIT_OFFSET) {
+    case CS_SPADES:	ha->HA_nSpades++; break;
+    case CS_CLUBS:	ha->HA_nClubs++; break;
+    case CS_HEARTS:	ha->HA_nHearts++; break;
+    default:		ha->HA_nDiamonds++; break;
+    }
+}
+
+/* CountRank: one more card of the rank, and the highest and lowest cards
+ * (an ace low and high); TRUE when the card is wild (a joker, or a two in
+ * the game of deuces wild): it is counted as a wildcard only */
+static Boolean CountRank(HandAnalysis *ha, byte whatsWild, word attrs)
+{
+    sbyte dl = (sbyte) RANK_OF(attrs);
+
+    switch (dl) {
+    case CR_ACE:	ha->HA_nAces++; break;
+    case CR_TWO:
+	if (whatsWild == DEUCES_WILD) {
+	    ha->HA_nWildcards++;
+	    return TRUE;
+	}
+	ha->HA_nTwos++;
+	break;
+    case CR_THREE:	ha->HA_nThrees++; break;
+    case CR_FOUR:	ha->HA_nFours++; break;
+    case CR_FIVE:	ha->HA_nFives++; break;
+    case CR_SIX:	ha->HA_nSixes++; break;
+    case CR_SEVEN:	ha->HA_nSevens++; break;
+    case CR_EIGHT:	ha->HA_nEights++; break;
+    case CR_NINE:	ha->HA_nNines++; break;
+    case CR_TEN:	ha->HA_nTens++; break;
+    case CR_JACK:	ha->HA_nJacks++; break;
+    case CR_QUEEN:	ha->HA_nQueens++; break;
+    case CR_KING:	ha->HA_nKings++; break;
+    default:
+	ha->HA_nWildcards++;
+	return TRUE;
+    }
+
+    /* the highest/lowest card so far */
+    if (dl < (sbyte) ha->HA_lowestIfAceLow)
+	ha->HA_lowestIfAceLow = dl;
+    if (dl > (sbyte) ha->HA_highestIfAceLow)
+	ha->HA_highestIfAceLow = dl;
+    if (dl == CR_ACE)
+	dl += CR_KING;
+    if (dl < (sbyte) ha->HA_lowestIfAceHigh)
+	ha->HA_lowestIfAceHigh = dl;
+    if (dl > (sbyte) ha->HA_highestIfAceHigh)
+	ha->HA_highestIfAceHigh = dl;
+    return FALSE;
+}
+
+/* CheckRank: the rank of the count counted (variety), the most of a kind
+ * (a later rank wins a tie, so the highest) */
+static void CheckRank(HandAnalysis *ha, byte count, byte rank)
+{
+    if (count == 0)
+	return;
+    ha->HA_variety++;
+    if ((sbyte) count < (sbyte) ha->HA_mostOfAKind)
+	return;
+    ha->HA_mostOfAKind = count;
+    ha->HA_rankOfMostOfAKind = rank;
+}
+
+/* MSG_CHECK_DISTRIBUTION: fills in the most of a kind, its rank and the
+ * variety (how many ranks) once the counts are filled in */
+@extern method PokerGameClass, MSG_CHECK_DISTRIBUTION
+{
+    HandAnalysis *ha = &pself->PGI_handAnalysis;
+
+    ha->HA_mostOfAKind = 0;
+    ha->HA_rankOfMostOfAKind = 0;
+    ha->HA_variety = 0;
+
+    CheckRank(ha, ha->HA_nTwos, CR_TWO);
+    CheckRank(ha, ha->HA_nThrees, CR_THREE);
+    CheckRank(ha, ha->HA_nFours, CR_FOUR);
+    CheckRank(ha, ha->HA_nFives, CR_FIVE);
+    CheckRank(ha, ha->HA_nSixes, CR_SIX);
+    CheckRank(ha, ha->HA_nSevens, CR_SEVEN);
+    CheckRank(ha, ha->HA_nEights, CR_EIGHT);
+    CheckRank(ha, ha->HA_nNines, CR_NINE);
+    CheckRank(ha, ha->HA_nTens, CR_TEN);
+    CheckRank(ha, ha->HA_nJacks, CR_JACK);
+    CheckRank(ha, ha->HA_nQueens, CR_QUEEN);
+    CheckRank(ha, ha->HA_nKings, CR_KING);
+    /* aces are always high when talking about pairs, etc. */
+    CheckRank(ha, ha->HA_nAces, CR_ACE + CR_KING);
+}
+
+/* CheckFlush: wild cards are suit wild, so the number of cards in the
+ * suit is 5 - (the wildcards) */
+static Boolean CheckFlush(HandAnalysis *ha)
+{
+    byte cl = 5 - ha->HA_nWildcards;
+
+    return ha->HA_nSpades == cl || ha->HA_nHearts == cl ||
+	   ha->HA_nClubs == cl || ha->HA_nDiamonds == cl;
+}
+
+/* CheckStraight: no natural pair (the variety and the wildcards are 5);
+ * the span of the cards with the aces high, or with them low, is 4 */
+static Boolean CheckStraight(HandAnalysis *ha)
+{
+    byte cl = ha->HA_variety + ha->HA_nWildcards;
+
+    if ((sbyte) cl < 5)
+	return FALSE;
+    cl = ha->HA_highestIfAceHigh - ha->HA_lowestIfAceHigh;
+    if ((sbyte) cl < 5)
+	return cl < 5;
+    cl = ha->HA_highestIfAceLow - ha->HA_lowestIfAceLow;
+    return cl < 5;
+}
+
+/* MSG_DETERMINE_HAND: the best poker hand of the analysed cards */
+@extern method PokerGameClass, MSG_DETERMINE_HAND
+{
+    HandAnalysis *ha = &pself->PGI_handAnalysis;
+    PayoffSchema *ps;
+    byte cl;
+    word hand = SHIT_HIGH;
+
+    /* five of a kind is the best hand */
+    cl = ha->HA_mostOfAKind + ha->HA_nWildcards;
+    if ((sbyte) cl >= 5)
+	return FIVE_OF_A_KIND;
+
+    /* a straight is mutually exclusive with all hands better than it
+     * (excepting 5-of-a-kind, and with < 3 wildcards); likewise a flush */
+    if (CheckStraight(ha))
+	hand = STRAIGHT;
+    if (CheckFlush(ha)) {
+	/* STRAIGHT_FLUSH = STRAIGHT + FLUSH */
+	hand += FLUSH;
+	goto done;
+    }
+    if (hand == STRAIGHT)
+	goto done;
+
+    if ((sbyte) cl >= 4) {
+	hand = FOUR_OF_A_KIND;
+	goto done;
+    }
+    if ((sbyte) cl >= 3) {
+	/* THREE_OF_A_KIND or, with two ranks, FULL_HOUSE */
+	hand = THREE_OF_A_KIND;
+	if ((sbyte) ha->HA_variety <= 2)
+	    hand = FULL_HOUSE;
+	goto done;
+    }
+    /* variety 3 is two pair, 4 one pair, 5 nothing */
+    if ((sbyte) ha->HA_variety < 4) {
+	hand = TWO_PAIR;
+	goto done;
+    }
+    if ((sbyte) ha->HA_variety > 4)
+	goto done;
+    /* one pair: it must be at least the minimum pair */
+    hand = LOW_PAIR;
+    ps = Schema(oself);
+    if (ha->HA_nWildcards == 0) {
+	if ((sbyte) ha->HA_rankOfMostOfAKind >= (sbyte) ps->PS_minimumPair)
+	    hand = HIGH_PAIR;
+    } else {
+	if ((sbyte) ha->HA_highestIfAceHigh >= (sbyte) ps->PS_minimumPair)
+	    hand = HIGH_PAIR;
+    }
+done:
+    /* three or more wildcards pay at least four of a kind (the check
+     * above was written for two) */
+    if (hand >= FOUR_OF_A_KIND)
+	return hand;
+    if ((sbyte) cl < 4)
+	return hand;
+    return FOUR_OF_A_KIND;
+}
+
+/* MSG_ANALYZE_HAND: the five cards counted and the hand determined */
+@extern method PokerGameClass, MSG_ANALYZE_HAND
+{
+    HandAnalysis *ha;
+    byte wild;
+    word cards[5], i;
+
+    cards[0] = c1;
+    cards[1] = c2;
+    cards[2] = c3;
+    cards[3] = c4;
+    cards[4] = c5;
+    @call oself::MSG_CLEAN_ANALYSIS();
+    wild = Schema(oself)->PS_whatsWild;
+    ha = &PG(oself)->PGI_handAnalysis;
+    for (i = 0; i < 5; i++)
+	if (!CountRank(ha, wild, cards[i]))
+	    CountSuit(ha, cards[i]);
+    @call oself::MSG_CHECK_DISTRIBUTION();
+    return @call oself::MSG_DETERMINE_HAND();
+}
+
+/*----------------------------------------------------------------------
+ *			the payoffs
+ *--------------------------------------------------------------------*/
+/* MSG_CALCULATE_WINNINGS: what the player wins (the wager times the
+ * payoff less the wager) or loses (minus the wager).  The payoff display
+ * of the hand is flashed; busted players get no tune of the lost hand */
+@extern method PokerGameClass, MSG_CALCULATE_WINNINGS
+{
+    PayoffSchema *ps = Schema(oself);
+    word odds;
+    optr display;
+    Boolean bust = FALSE;
+
+    switch (hand) {
+    case SHIT_HIGH:
+	odds = 0;
+	display = @LostDisplay;
+	bust = TRUE;
+	break;
+    case LOW_PAIR:
+	odds = ps->PS_lowPair;
+	display = @LostDisplay;
+	bust = TRUE;
+	break;
+    case HIGH_PAIR:
+	odds = ps->PS_highPair;
+	display = @PairDisplay;
+	break;
+    case TWO_PAIR:
+	odds = ps->PS_twoPair;
+	display = @TwoPairDisplay;
+	break;
+    case THREE_OF_A_KIND:
+	odds = ps->PS_threeOfAKind;
+	display = @ThreeOfAKindDisplay;
+	break;
+    case STRAIGHT:
+	odds = ps->PS_straight;
+	display = @StraightDisplay;
+	break;
+    case FLUSH:
+	odds = ps->PS_flush;
+	display = @FlushDisplay;
+	break;
+    case FULL_HOUSE:
+	odds = ps->PS_fullHouse;
+	display = @FullHouseDisplay;
+	break;
+    case FOUR_OF_A_KIND:
+	odds = ps->PS_fourOfAKind;
+	display = @FourOfAKindDisplay;
+	break;
+    case STRAIGHT_FLUSH:
+	odds = ps->PS_straightFlush;
+	display = @StraightFlushDisplay;
+	break;
+    default:
+	odds = ps->PS_fiveOfAKind;
+	display = @FiveOfAKindDisplay;
+	break;
+    }
+
+    if (odds == 0 || bust) {
+	/* we lost; if we are busted then don't play any tunes (the busted
+	 * tune is about to play anyway) */
+	if (odds == 0 &&
+	    (word) (pself->PGI_cash >> 16) == 0 &&
+	    (word) pself->PGI_cash == 0)
+	    goto lost;
+    }
+    @call oself::MSG_REGISTER_FLASHER(display);
+    if (odds == 0)
+	goto lost;
+    pself = PG(oself);
+    /* the wager times the odds, not including the original wager */
+    return (dword) pself->PGI_wager * (word) (odds - 1);
+
+lost:
+    pself = PG(oself);
+    return (dword) (sdword) (sword) -(sword) pself->PGI_wager;
+}
+
+/* MSG_SETTLE_BETS: the hand of the five decks' cards, what it wins (the
+ * cash and the line under the cards) or loses (the wager is bet again if
+ * the cash covers it) */
+@extern method PokerGameClass, MSG_SETTLE_BETS
+{
+    word attrs[5], hand, i;
+    sdword won;
+
+    for (i = 0; i < 5; i++)
+	{
+	optr d = PokerDeck(i);
+
+	attrs[i] = @call d::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(0);
+    }
+    /* what poker hand have we ended up with? */
+    hand = @call oself::MSG_ANALYZE_HAND(attrs[0], attrs[1], attrs[2],
+					 attrs[3], attrs[4]);
+    won = (sdword) @call oself::MSG_CALCULATE_WINNINGS(hand);
+    pself = PG(oself);
+    if (won < 0) {
+	word wager;
+
+	DisplayYouLostInInstruction2((dword) -won);
+	/* zero out the wager that was lost and attempt to bet the same
+	 * amount again */
+	wager = pself->PGI_wager;
+	pself->PGI_wager = 0;
+	@call oself::MSG_ADJUST_WAGER_AND_CASH(wager);
+    } else if (won != 0) {
+	DisplayYouWonInInstruction2((dword) won);
+	/* add winnings to cash */
+	pself = PG(oself);
+	pself->PGI_cash += (dword) won;
+	DisplayCash(pself->PGI_cash);
+    } else {
+	SetInstruction2String(@KeptYourBetText);
+    }
+}
+
+/* MSG_SET_WILD: the payoffs of the game the player chose (no wild cards,
+ * jokers wild or deuces wild); the chart shows the payoffs; five of a
+ * kind is possible with wild cards only, the pair that pays (jacks or
+ * better) in the game without */
+@extern method PokerGameClass, MSG_SET_WILD
+{
+    word sel = @call WildList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    PayoffSchema *ps;
+
+    @call oself::MSG_REGISTER_FLASHER(0);
+    pself = PG(oself);
+    if (sel != NO_WILD) {
+	pself->PGI_payoffSchema = (sel == JOKERS_WILD) ?
+		OptrToChunk(@JokersWildPayoffSchema) :
+		OptrToChunk(@DeucesWildPayoffSchema);
+	@send FiveOfAKindDisplay::MSG_VIS_SET_ATTRS(
+			VA_MANAGED | VA_DRAWABLE, 0, VUM_NOW);
+	/* we don't pay off pairs in the wild card game */
+	@send PairDisplay::MSG_VIS_SET_ATTRS(
+			0, VA_MANAGED | VA_DRAWABLE, VUM_NOW);
+    } else {
+	pself->PGI_payoffSchema = OptrToChunk(@NoWildPayoffSchema);
+	/* five of a kind is unattainable without wild cards */
+	@send FiveOfAKindDisplay::MSG_VIS_SET_ATTRS(
+			0, VA_MANAGED | VA_DRAWABLE, VUM_NOW);
+	/* we do pay jacks-or-better */
+	@send PairDisplay::MSG_VIS_SET_ATTRS(
+			VA_MANAGED | VA_DRAWABLE, 0, VUM_NOW);
+    }
+    /* the chart rethinks its geometry */
+    @send ThePayoffChart::MSG_VIS_UPDATE_GEOMETRY();
+    @send ThePayoffChart::MSG_VIS_VUP_UPDATE_WIN_GROUP(VUM_NOW);
+
+    /* the figure of the payoff displays: "Full House: 10 for 1" */
+    ps = Schema(oself);
+    @send FiveOfAKindDisplay::MSG_SET_ODDS(ps->PS_fiveOfAKind, 1);
+    ps = Schema(oself);
+    @send StraightFlushDisplay::MSG_SET_ODDS(ps->PS_straightFlush, 1);
+    ps = Schema(oself);
+    @send FourOfAKindDisplay::MSG_SET_ODDS(ps->PS_fourOfAKind, 1);
+    ps = Schema(oself);
+    @send FullHouseDisplay::MSG_SET_ODDS(ps->PS_fullHouse, 1);
+    ps = Schema(oself);
+    @send FlushDisplay::MSG_SET_ODDS(ps->PS_flush, 1);
+    ps = Schema(oself);
+    @send StraightDisplay::MSG_SET_ODDS(ps->PS_straight, 1);
+    ps = Schema(oself);
+    @send ThreeOfAKindDisplay::MSG_SET_ODDS(ps->PS_threeOfAKind, 1);
+    ps = Schema(oself);
+    @send TwoPairDisplay::MSG_SET_ODDS(ps->PS_twoPair, 1);
+    ps = Schema(oself);
+    @send PairDisplay::MSG_SET_ODDS(ps->PS_highPair, 1);
+    @send LostDisplay::MSG_SET_ODDS(0, 1);
+}
+
+/*----------------------------------------------------------------------
+ *			the flashing of the payoff chart
+ *--------------------------------------------------------------------*/
+/* PokerStopFlashTimer */
+static void PokerStopFlashTimer(optr game)
+{
+    PokerGameInstance *p = PG(game);
+    TimerHandle timer = p->PGI_flasherTimer;
+    word id = p->PGI_flasherTimerID;
+
+    p->PGI_flasherTimer = 0;
+    if (timer) {
+	p->PGI_flasherTimerID = 0;
+	TimerStop(timer, id);
+    }
+}
+
+/* PokerStartAnotherFlashTimer: a timer of 40 ticks to the next flash */
+static void PokerStartAnotherFlashTimer(optr game)
+{
+    word id;
+    TimerHandle timer;
+
+    PokerStopFlashTimer(game);
+    timer = TimerStart(TIMER_EVENT_ONE_SHOT, game, 40, MSG_POKER_FLASH, 0,
+		       &id);
+    PG(game)->PGI_flasherTimer = timer;
+    PG(game)->PGI_flasherTimerID = id;
+}
+
+/* MSG_REGISTER_FLASHER: records the display that wants to hilight itself;
+ * a former one is restored; the new one plays its tune and flashes */
+@extern method PokerGameClass, MSG_REGISTER_FLASHER
+{
+    @call oself::MSG_POKER_STOP_FLASHING();
+    pself = PG(oself);
+    pself->PGI_flasher = display;
+    if (!OptrToHandle(display))
+	return;
+    @send display::MSG_PLAY_TUNE();
+    PokerStartAnotherFlashTimer(oself);
+}
+
+/* MSG_POKER_FLASH: the display flashes and the timer is started again */
+@extern method PokerGameClass, MSG_POKER_FLASH
+{
+    optr flasher = pself->PGI_flasher;
+
+    if (OptrToHandle(flasher))
+	@send flasher::MSG_FLASH();
+    /* if the timer has been killed already don't start a new one */
+    if (PG(oself)->PGI_flasherTimer)
+	PokerStartAnotherFlashTimer(oself);
+}
+
+/* MSG_POKER_STOP_FLASHING: the timer is stopped; the display that
+ * flashed is restored (queued) */
+@extern method PokerGameClass, MSG_POKER_STOP_FLASHING
+{
+    optr flasher;
+
+    PokerStopFlashTimer(oself);
+    pself = PG(oself);
+    flasher = pself->PGI_flasher;
+    pself->PGI_flasher = 0;
+    if (OptrToHandle(flasher))
+	@send,forceQueue flasher::MSG_STOP_FLASHING();
+}
+
+/*----------------------------------------------------------------------
+ *			cashing out, borrowing
+ *--------------------------------------------------------------------*/
+/* MSG_BUST: the wager is 0; the box that says the player is broke (after
+ * the fading) */
+@extern method PokerGameClass, MSG_BUST
+{
+    @call oself::MSG_UPDATE_WAGER(0, 0);
+    if (PokerFadingCards(oself) != 0) {
+	@send,forceQueue oself::MSG_BUST();
+	return;
+    }
+    PokerGameStandardSound(PS_BUST);
+    @send PokerBustedBox::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* StartFresh: the score, a first wager (when there is none), the deal
+ * text and the blank line under the cards */
+static void StartFresh(optr game, word score, word change)
+{
+    @call game::MSG_GAME_UPDATE_SCORE(score, change);
+    if (PG(game)->PGI_wager == 0)
+	@call game::MSG_ADJUST_WAGER_AND_CASH(INITIAL_WAGER);
+    SetInstructionString(@DealText);
+    SetInstruction2String(@BlankText);
+}
+
+/* AddHighScore, AddLowScore: the score into the hall of fame (shame);
+ * when it didn't get in the name is cleared for the next game (not when
+ * it did: the name is not yet taken out of the loan box) */
+static void AddHighScore(dword score)
+{
+    if (!@call HallOfFame::MSG_HIGH_SCORE_ADD_SCORE(score, 0))
+	PokerSetHaveLoanName(0);
+}
+
+static void AddLowScore(dword score)
+{
+    if (!@call HallOfShame::MSG_HIGH_SCORE_ADD_SCORE(score, 0))
+	PokerSetHaveLoanName(0);
+}
+
+/* MSG_SOLITAIRE_CASH_OUT: the markers (each a loan of 100) are paid, the
+ * rest is the score: a box tells how it went and the score may go into
+ * the hall of fame (or the shame); a new game starts with the initial
+ * cash, the cards are cleared from the screen */
+@extern method PokerGameClass, MSG_SOLITAIRE_CASH_OUT
+{
+    char cashString[CURRENCY_SYMBOL_LENGTH + 11];
+    CustomDialogBoxFlags flags;
+    MemHandle mh;
+    optr text;
+    dword net;
+    dword abs;
+    word markers;
+    word hi;
+    word lo;
+    word sound = (word) -1;
+    char *arg1 = NULL;
+
+    @call oself::MSG_REGISTER_FLASHER(0);
+    @send PokerBustedBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+
+    /* the score: cash and wager less the markers */
+    pself = PG(oself);
+    markers = pself->PGI_markers;
+    pself->PGI_markers = 1;
+    net = pself->PGI_cash + pself->PGI_wager - (dword) markers * 100;
+    pself->PGI_wager = 0;
+    StartFresh(oself, INITIAL_CASH, 0);
+
+    hi = (word) (net >> 16);
+    lo = (word) net;
+    abs = net;
+    if ((sword) hi < 0) {
+	text = @LostMoneyText;
+	sound = PS_LOST_MONEY_ON_CASH_OUT;
+	abs = 0 - net;
+    } else if ((sword) hi > 0 || lo != 0) {
+	text = @WonMoneyText;
+	sound = PS_WON_MONEY_ON_CASH_OUT;
+    } else {
+	text = @EvenMoneyText;
+    }
+    if (sound != (word) -1) {
+	PokerGameStandardSound(sound);
+	NumberToCashString(cashString, abs);
+	arg1 = cashString;
+    }
+
+    flags = (CDT_NOTIFICATION << CDBF_DIALOG_TYPE_OFFSET) |
+	    (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET);
+    mh = OptrToHandle(text);
+    MemLock(mh);
+    UserStandardDialog(0, 0, 0, arg1, (char *) LMemDeref(text), flags);
+    MemUnlock(mh);
+
+    /* the hall: the sign of the 32 bit score is tested word by word, high
+     * first, as the asm does */
+    if ((sword) hi > 0) {
+	AddHighScore(net);
+    } else if ((sword) hi < 0) {
+	AddLowScore(0 - net);
+    } else if ((sword) lo > 0) {
+	AddHighScore(net);
+    } else if ((sword) lo < 0) {
+	AddLowScore(0 - net);
+    } else {
+	/* in the case of a tie, clear the name for the next game */
+	PokerSetHaveLoanName(0);
+    }
+    /* clean up the screen */
+    PokerGameClearCardsFromScreen(oself);
+}
+
+/* MSG_BORROW_ONE_HUNDRED_DOLLARS: the player signs for a loan once a
+ * game, gets 100, and one more marker is on the books */
+@extern method PokerGameClass, MSG_BORROW_ONE_HUNDRED_DOLLARS
+{
+    @call oself::MSG_REGISTER_FLASHER(0);
+    @send PokerBustedBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+
+    /* the name is asked once per game */
+    if (PokerCheckHaveLoanName() == 0) {
+	@send GetLoanText::MSG_VIS_TEXT_SELECT_ALL();
+	UserDoDialog(@GetLoanBox);
+    }
+    /* (the asm's dx is the first tune's number here) */
+    PokerGameStandardSound(PS_FIVEOFAKIND);
+    PokerSetHaveLoanName(TRUE);
+
+    StartFresh(oself, 0, INITIAL_CASH);
+    PG(oself)->PGI_markers++;
+}
+
+/* MSG_FREE_MILLION: 32000 dollars (a cheat of the programmers) */
+@extern method PokerGameClass, MSG_FREE_MILLION
+{
+    @call oself::MSG_REGISTER_FLASHER(0);
+    pself = PG(oself);
+    pself->PGI_cash += 32000;
+    StartFresh(oself, 0, 1);
+}
+
+/* MSG_GAME_SHUTDOWN: the timer is stopped, no payoff flashes, the sounds
+ * are stopped, freed */
+@extern method PokerGameClass, MSG_GAME_SHUTDOWN
+{
+    PokerStopFlashTimer(oself);
+    @call oself::MSG_REGISTER_FLASHER(0);
+    PokerSoundShutOffSounds();
+    @callsuper();
+}
+
+/*----------------------------------------------------------------------
+ *			the loan name, the high score
+ *--------------------------------------------------------------------*/
+@extern method PokerInteractionClass, MSG_POKER_CHECK_HAVE_NAME
+{
+    return pself->PI_askedForLoanNameThisGame;
+}
+
+@extern method PokerInteractionClass, MSG_POKER_SET_HAVE_NAME
+{
+    pself->PI_askedForLoanNameThisGame = have;
+}
+
+/* MSG_HIGH_SCORE_GET_NAME: if the loan box gave a name this game it is
+ * the name of the score; else the dialog of the super class asks */
+@extern method PokerHighScoreClass, MSG_HIGH_SCORE_GET_NAME
+{
+    word len;
+
+    if (PokerCheckHaveLoanName() == 0 ||
+	(len = @call GetLoanText::MSG_VIS_TEXT_GET_ALL_PTR(buffer)) == 0)
+	len = @callsuper();
+    /* clear it so that we ask the player for the name next game if he
+     * requests a loan */
+    PokerSetHaveLoanName(0);
+    return len;
+}
