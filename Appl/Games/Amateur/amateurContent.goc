@@ -1,0 +1,1195 @@
+/***********************************************************************
+ * amateurContent.goc -- after amateurContent.asm: Amateur Night's
+ * content (Chris Boyke, 1992): the game.  The player shoots veggie
+ * pellets at the peanuts the audience throws at the six clowns; a
+ * pellet ends where the player clicked, in a cloud, and a peanut in a
+ * cloud dies.  A peanut that gets to a clown kills it.  An act ends
+ * when nothing moves; the game when all clowns are dead.  Port32/ABI.md
+ * 13ep.
+ *
+ * The asm's near procedures that are called with the content in ds:di
+ * take the content's optr here; the registers they pass the position
+ * in (cx, dx) are the (x, y) of the functions.  The loop over the
+ * arrays of objects (TimerTickLoop) takes the kind of the object
+ * instead of the addresses of the callbacks.
+ *
+ * Left out: ContentRelocate (it relocated the handles of the moniker
+ * lists of the object block by hand, see amateurBitmap.goc).
+ ***********************************************************************/
+@include "amateurInt.goh"
+@include "amateurObjs.goh"
+
+#define INT_PART(v)	((sword) ((sdword) (v) >> 16))
+
+/* the kinds of the objects of TimerTickLoop */
+#define KIND_PELLET	0
+#define KIND_PEANUT	1
+#define KIND_TOMATO	2
+#define KIND_CLOUD	3
+
+/***********************************************************************
+ *		The tables of objects (bitmapTable, clownTable)
+ ***********************************************************************/
+optr
+AmateurClownOptr(word i)
+{
+    switch (i) {
+    case 0:	return @Clown0;
+    case 1:	return @Clown1;
+    case 2:	return @Clown2;
+    case 3:	return @Clown3;
+    case 4:	return @Clown4;
+    default:	return @Clown5;
+    }
+}
+
+/* LeftBlaster, the six clowns, RightBlaster (left to right) */
+optr
+AmateurBitmapOptr(word i)
+{
+    if (i == 0)
+	return @LeftBlaster;
+    if (i == NUM_BITMAPS - 1)
+	return @RightBlaster;
+    return AmateurClownOptr(i - 1);
+}
+
+/***********************************************************************
+ *		CallAllClowns, CallAllBitmaps (by message)
+ ***********************************************************************
+ * The asm's CallObjects stops at the first object that returns carry;
+ * of these messages only MSG_BITMAP_CHECK_PEANUT and
+ * MSG_BITMAP_CHECK_CLOUD do.
+ ***********************************************************************/
+static void
+ClownsSetStatus(byte status)
+{
+    word i;
+
+    for (i = 0; i < NUM_CLOWNS; i++) {
+	optr o = AmateurClownOptr(i);
+
+	@call o::MSG_CLOWN_SET_STATUS(status);
+    }
+}
+
+static void
+ClownsDraw(void)
+{
+    word i;
+
+    for (i = 0; i < NUM_CLOWNS; i++) {
+	optr o = AmateurClownOptr(i);
+
+	@call o::MSG_VIS_DRAW(0, 0);
+    }
+}
+
+static void
+ClownsTally(ClownScoreParams *cp)
+{
+    word i;
+
+    for (i = 0; i < NUM_CLOWNS; i++) {
+	optr o = AmateurClownOptr(i);
+
+	@call o::MSG_CLOWN_TALLY_SCORE(cp);
+    }
+}
+
+static void
+BitmapsDraw(void)
+{
+    word i;
+
+    for (i = 0; i < NUM_BITMAPS; i++) {
+	optr o = AmateurBitmapOptr(i);
+
+	@call o::MSG_VIS_DRAW(0, 0);
+    }
+}
+
+static void
+BitmapsDrawIfNeeded(void)
+{
+    word i;
+
+    for (i = 0; i < NUM_BITMAPS; i++) {
+	optr o = AmateurBitmapOptr(i);
+
+	@call o::MSG_BITMAP_DRAW_IF_NEEDED();
+    }
+}
+
+static word
+BitmapsResize(void)
+{
+    word i, sum = 0;
+
+    for (i = 0; i < NUM_BITMAPS; i++) {
+	optr o = AmateurBitmapOptr(i);
+
+	sum = @call o::MSG_BITMAP_RESIZE(sum);
+    }
+    return sum;
+}
+
+static void
+BitmapsSetPosition(BitmapPositionParams *bp)
+{
+    word i;
+
+    for (i = 0; i < NUM_BITMAPS; i++) {
+	optr o = AmateurBitmapOptr(i);
+
+	@call o::MSG_BITMAP_SET_POSITION(bp);
+    }
+}
+
+/* the cloud (center x, y): until a bitmap answers with carry */
+static void
+BitmapsCheckCloud(sword x, sword y)
+{
+    word i;
+
+    for (i = 0; i < NUM_BITMAPS; i++) {
+	optr o = AmateurBitmapOptr(i);
+
+	if (@call o::MSG_BITMAP_CHECK_CLOUD(x, y))
+	    break;
+    }
+}
+
+/* a peanut at (x, y): TRUE if a clown is hit */
+static Boolean
+BitmapsCheckPeanut(sword x, sword y)
+{
+    word i;
+
+    for (i = 0; i < NUM_BITMAPS; i++) {
+	optr o = AmateurBitmapOptr(i);
+
+	if (@call o::MSG_BITMAP_CHECK_PEANUT(x, y))
+	    return TRUE;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		EnableTriggers
+ ***********************************************************************
+ * SYNOPSIS:	Enable the triggers of the Game menu (Abort, Pause,
+ *		Continue) by the TF_* bits; the others are disabled.
+ ***********************************************************************/
+static void
+EnableTriggers(byte flags)
+{
+    if (flags & TF_ABORT)
+	@send AbortTrigger::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    else
+	@send AbortTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    if (flags & TF_PAUSE)
+	@send PauseTrigger::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    else
+	@send PauseTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    if (flags & TF_CONTINUE)
+	@send ContinueTrigger::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    else
+	@send ContinueTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/***********************************************************************
+ *		SetColorInfo
+ ***********************************************************************
+ * SYNOPSIS:	Set the color information based on the display type.
+ ***********************************************************************/
+static void
+SetColorInfo(optr content)
+{
+    if ((amDisplayType & DT_DISP_CLASS) == (DC_GRAY_1 << DT_DISP_CLASS_OFFSET))
+	ContentInstOf(content)->ACI_colorInfo = amBWColorTable;
+    else
+	ContentInstOf(content)->ACI_colorInfo = amColorColorTable;
+}
+
+/***********************************************************************
+ *		ContentSetClownMonikers
+ ***********************************************************************
+ * SYNOPSIS:	Assign one moniker to each clown, making sure that all
+ *		six are assigned: the monikers 6 down to 1 each to a
+ *		clown picked at random that has none yet.
+ ***********************************************************************/
+static void
+ContentSetClownMonikers(void)
+{
+    word n;
+
+    for (n = NUM_CLOWNS; n >= 1; n--) {
+	Boolean already;
+
+	do {
+	    optr o = AmateurClownOptr(GameRandom(NUM_CLOWNS));
+
+	    already = @call o::MSG_CLOWN_SET_MONIKER(n);
+	} while (already);
+    }
+}
+
+/***********************************************************************
+ *		CreateObjects
+ ***********************************************************************
+ * SYNOPSIS:	Create all the pellet, peanut, cloud objects needed by
+ *		the program (in the content's block).
+ ***********************************************************************/
+static void
+CreateObjectsOfClass(optr content, ClassStruct *class, word base, word n)
+{
+    word i;
+
+    for (i = 0; i < n; i++) {
+	optr o = ObjInstantiate(OptrToHandle(content), class);
+	AmateurContentInstance *p = ContentInstOf(content);
+
+	p->ACI_objects[base + i].HS_status = 0;
+	p->ACI_objects[base + i].HS_object = o;
+    }
+}
+
+static void
+CreateObjects(optr content)
+{
+    CreateObjectsOfClass(content, &AmateurPelletClass, OBJ_PELLETS,
+			 MAX_PELLETS);
+    CreateObjectsOfClass(content, &AmateurPeanutClass, OBJ_PEANUTS,
+			 MAX_PEANUTS);
+    CreateObjectsOfClass(content, &TomatoClass, OBJ_TOMATOES, MAX_TOMATOES);
+    CreateObjectsOfClass(content, &AmateurCloudClass, OBJ_CLOUDS,
+			 MAX_CLOUDS);
+}
+
+/***********************************************************************
+ *		ContentInitialize
+ ***********************************************************************
+ * SYNOPSIS:	MSG_CONTENT_INITIALIZE: set up the content object and
+ *		the GameObjects block with proper data, set the mouse
+ *		pointer (sent by the process when the application opens).
+ ***********************************************************************/
+@extern method AmateurContentClass, MSG_CONTENT_INITIALIZE
+{
+    DisplayScheme ds;
+
+    /* the defaults of the instance data (the asm class declaration's; the
+     * object that uic -g writes has zeros) */
+    pself->ACI_status = AGS_STOPPED;
+    pself->ACI_act = 1;
+    pself->ACI_startAct = 1;
+    pself->ACI_gameAttrs = GCA_JOKES | GCA_SOUND;
+    CalcClownSize(0, 0);
+    ContentSetClownMonikers();
+    ContentReadJokeFile(oself);
+    CreateObjects(oself);
+    AmateurSetPtrImage();
+    ContentInstOf(oself)->ACI_startAct = 1;
+    DisplayAct(oself);
+    ContentDisplayScore(oself);
+    ContentDisplayPelletsLeft(oself);
+    EnableTriggers(0);
+    @call application::MSG_GEN_APPLICATION_GET_DISPLAY_SCHEME(&ds);
+    amDisplayType = ds.DS_displayType;
+    ClownsSetStatus(CS_ALIVE);
+    SetColorInfo(oself);
+    BlastersSetMonikers();
+    FindMonikers();
+}
+
+/***********************************************************************
+ *		ContentSetStartAct
+ ***********************************************************************
+ * SYNOPSIS:	MSG_CONTENT_SET_START_ACT: the apply message of the
+ *		"Starting Act" range.
+ ***********************************************************************/
+@extern method AmateurContentClass, MSG_CONTENT_SET_START_ACT
+{
+    (void) stateFlags;
+    pself->ACI_startAct = (word) (value >> 16);
+}
+
+/***********************************************************************
+ *		ContentCancelSetStartAct
+ ***********************************************************************
+ * SYNOPSIS:	MSG_CONTENT_CANCEL_SET_START_ACT: the range goes back to
+ *		the act that is set, and the box has nothing to apply.
+ ***********************************************************************/
+@extern method AmateurContentClass, MSG_CONTENT_CANCEL_SET_START_ACT
+{
+    @send SetLevelRange::MSG_GEN_VALUE_SET_INTEGER_VALUE(pself->ACI_startAct,
+							 0);
+    @send SetLevelRange::MSG_GEN_VALUE_SET_MODIFIED_STATE(0);
+    @send SetLevelInteraction::MSG_GEN_MAKE_NOT_APPLYABLE();
+}
+
+/***********************************************************************
+ *		The timer
+ ***********************************************************************/
+static void
+ContentSetupTimer(optr content, word ticks, Message msg)
+{
+    word id;
+    TimerHandle th;
+
+    th = TimerStart(TIMER_EVENT_ONE_SHOT, content, ticks, msg, 0, &id);
+    ContentInstOf(content)->ACI_timerID = id;
+    ContentInstOf(content)->ACI_timerHandle = th;
+}
+
+void
+ContentStopTimer(optr content)
+{
+    AmateurContentInstance *p = ContentInstOf(content);
+    TimerHandle th = p->ACI_timerHandle;
+
+    p->ACI_timerHandle = 0;
+    if (th)
+	TimerStop(th, p->ACI_timerID);
+    p->ACI_status = AGS_STOPPED;
+}
+
+static void
+ContentStartTimer(optr content)
+{
+    if (ContentInstOf(content)->ACI_status == AGS_RUNNING)
+	ContentStopTimer(content);
+    ContentInstOf(content)->ACI_status = AGS_RUNNING;
+    ContentSetupTimer(content, INTERVAL_START_ACT, MSG_TIMER_TICK);
+}
+
+/***********************************************************************
+ *		ContentPauseGame
+ ***********************************************************************/
+static void
+PauseGame(optr content)
+{
+    ContentInstOf(content)->ACI_status = AGS_PAUSED;
+    EnableTriggers(TF_CONTINUE | TF_ABORT);
+    DisplayPauseText(content);
+}
+
+@extern method AmateurContentClass, MSG_CONTENT_PAUSE_GAME
+{
+    PauseGame(oself);
+}
+
+/***********************************************************************
+ *		ContentAbortGame
+ ***********************************************************************
+ * SYNOPSIS:	MSG_CONTENT_ABORT_GAME: stop the timer, take everything
+ *		off, show the view again; the game is over.
+ ***********************************************************************/
+@extern method AmateurContentClass, MSG_CONTENT_ABORT_GAME
+{
+    word i;
+
+    ContentStopTimer(oself);
+    pself = ContentInstOf(oself);
+    for (i = 0; i < MAX_MOVABLE_OBJECTS; i++)
+	pself->ACI_objects[i].HS_status = 0;
+    @call oself::MSG_VIS_INVALIDATE();
+    ContentInstOf(oself)->ACI_status = AGS_OVER;
+    EnableTriggers(0);
+}
+
+/***********************************************************************
+ *		ContentContinueGame
+ ***********************************************************************/
+@extern method AmateurContentClass, MSG_CONTENT_CONTINUE_GAME
+{
+    if (pself->ACI_status == AGS_RUNNING)
+	return;
+    if (pself->ACI_status == AGS_OVER || pself->ACI_status == AGS_STOPPED) {
+	@call oself::MSG_CONTENT_START_GAME();
+	return;
+    }
+    EnableTriggers(TF_PAUSE | TF_ABORT);
+    ContentInstOf(oself)->ACI_status = AGS_RUNNING;
+    @call oself::MSG_VIS_INVALIDATE();
+    ContentStartTimer(oself);
+}
+
+/***********************************************************************
+ *		ContentCalcMaxScoreForAct
+ ***********************************************************************
+ * SYNOPSIS:	The maximum score a player can get from a level if he
+ *		destroyed all peanuts and tomatoes, saved all the clowns
+ *		and used half of the pellets (16 bits, as the asm).  Only
+ *		for levels in the ActTable.
+ ***********************************************************************/
+static word
+ContentCalcMaxScoreForAct(word level)
+{
+    const ActInfo *a = &amActTable[level - 1];
+    word score = 0;
+
+    score += (word) (a->AI_peanuts * SCORE_PEANUT_HIT);
+    score += (word) (a->AI_tomatoes * SCORE_TOMATO);
+    score += (word) ((a->AI_pellets >> 1) * SCORE_PELLET_LEFT);
+    score += (SCORE_CLOWN * 6) + (SCORE_CLOWN_ADDER * 15);
+    return score;
+}
+
+/***********************************************************************
+ *		ContentSetActInfo
+ ***********************************************************************
+ * SYNOPSIS:	Set the act data for the content for the current act.
+ ***********************************************************************/
+static void
+ContentSetActInfo(optr content)
+{
+    sword idx = (sword) ContentInstOf(content)->ACI_act - 1;
+
+    if (idx > MAX_ACT - 1)
+	idx = MAX_ACT - 1;
+    ContentInstOf(content)->ACI_actInfo = amActTable[idx];
+}
+
+/***********************************************************************
+ *		ContentDraw
+ ***********************************************************************
+ * SYNOPSIS:	The view in the background color, the blasters and the
+ *		clowns, the sign if the game is over or paused.  The
+ *		gstate is the one to draw with (the asm swaps it with
+ *		its own meanwhile).
+ ***********************************************************************/
+static void
+ContentDrawCommon(optr content, GStateHandle gs)
+{
+    GStateHandle saved = amGState;
+    AmateurContentInstance *p = ContentInstOf(content);
+
+    amGState = gs;
+    GrSetAreaColor(amGState, CF_INDEX, p->ACI_colorInfo.CI_background, 0, 0);
+    GrFillRect(amGState, 0, 0, p->VCNI_viewWidth, p->VCNI_viewHeight);
+    BitmapsDraw();
+    p = ContentInstOf(content);
+    if (p->ACI_status == AGS_OVER)
+	DisplayGameOverText(content);
+    if (ContentInstOf(content)->ACI_status == AGS_PAUSED)
+	DisplayPauseText(content);
+    amGState = saved;
+}
+
+@extern method AmateurContentClass, MSG_VIS_DRAW
+{
+    (void) drawFlags;
+    ContentDrawCommon(oself, gstate);
+}
+
+/***********************************************************************
+ *		ContentPrepareNextAct
+ ***********************************************************************
+ * SYNOPSIS:	Start an act: the counters and the screen, a joke, then
+ *		a timer that starts the act.
+ ***********************************************************************/
+static void
+ContentPrepareNextAct(optr content)
+{
+    AmateurContentInstance *p = ContentInstOf(content);
+    word i;
+
+    p->ACI_status = AGS_BETWEEN_ACTS;
+    p->ACI_screenPeanuts = 0;
+    p->ACI_screenTomatoes = 0;
+    p->ACI_scoreLastAct = p->ACI_score;
+    DisplayAct(content);
+    ContentSetActInfo(content);
+    p = ContentInstOf(content);
+    for (i = 0; i < MAX_MOVABLE_OBJECTS; i++)
+	p->ACI_objects[i].HS_status = 0;
+    ContentDrawCommon(content, amGState);
+    ContentChooseJoke(content);
+    ContentSetupTimer(content, START_ACT_INTERVAL, MSG_CONTENT_START_ACT);
+}
+
+/***********************************************************************
+ *		ContentStartGame
+ ***********************************************************************
+ * SYNOPSIS:	MSG_CONTENT_START_GAME: all clowns alive, the score of
+ *		the acts before the starting act (a bonus), the first
+ *		act.
+ ***********************************************************************/
+void
+ContentStartGame(optr content)
+{
+    AmateurContentInstance *p;
+    dword score = 0;
+    word act;
+
+    EnableTriggers(TF_ABORT | TF_PAUSE);
+    ContentStopTimer(content);
+    p = ContentInstOf(content);
+    p->ACI_clownsLeft = NUM_CLOWNS;
+    p->ACI_sound = ST_EXTRA_CLOWN;
+    act = p->ACI_startAct;
+    p->ACI_act = act;
+    if (act != 1) {
+	word level;
+
+	for (level = act - 1; level != 0; level--)
+	    score += ContentCalcMaxScoreForAct(level);
+    }
+    p->ACI_score = score;
+    p->ACI_scoreLastAct = score;
+    ClownsSetStatus(CS_ALIVE);
+    ContentPrepareNextAct(content);
+}
+
+@extern method AmateurContentClass, MSG_CONTENT_START_GAME
+{
+    ContentStartGame(oself);
+}
+
+/***********************************************************************
+ *		ContentViewSizeChanged
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_CONTENT_VIEW_SIZE_CHANGED: reposition all the
+ *		clowns and veggie blasters when the size changes.
+ ***********************************************************************/
+@extern method AmateurContentClass, MSG_META_CONTENT_VIEW_SIZE_CHANGED
+{
+    @callsuper();
+    @call oself::MSG_VIS_SET_POSITION(0, 0);
+}
+
+/***********************************************************************
+ *		ContentSetPosition
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_SET_POSITION: position the bitmaps along the
+ *		bottom of the view: the space left over by their widths
+ *		is divided into seven.
+ ***********************************************************************/
+@extern method AmateurContentClass, MSG_VIS_SET_POSITION
+{
+    BitmapPositionParams bp;
+    word sum;
+    SizeAsDWord sz;
+
+    @callsuper();
+    sum = BitmapsResize();
+    pself = ContentInstOf(oself);
+    bp.BPP_distBetween = (word) (pself->VCNI_viewWidth - sum) /
+	(NUM_CLOWNS + 1);
+    bp.BPP_viewWidth = pself->VCNI_viewWidth;
+    bp.BPP_viewHeight = pself->VCNI_viewHeight;
+    bp.BPP_curPos = 0;
+    BitmapsSetPosition(&bp);
+    @call oself::MSG_VIS_INVALIDATE();
+    sz = @call LeftBlaster::MSG_VIS_GET_SIZE();
+    ContentInstOf(oself)->ACI_blasterHeight = DWORD_HEIGHT(sz);
+}
+
+/***********************************************************************
+ *		ContentVisOpen
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_OPEN: open the view, make the gstate, position
+ *		the objects.
+ ***********************************************************************/
+@extern method AmateurContentClass, MSG_VIS_OPEN
+{
+    @callsuper();
+    amGState = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    @call oself::MSG_VIS_SET_POSITION(0, 0);
+}
+
+/***********************************************************************
+ *		ContentVisClose
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_CLOSE: a running game is paused, the gstate
+ *		destroyed.
+ ***********************************************************************/
+@extern method AmateurContentClass, MSG_VIS_CLOSE
+{
+    GStateHandle gs;
+
+    @callsuper();
+    if (ContentInstOf(oself)->ACI_status == AGS_RUNNING)
+	PauseGame(oself);
+    gs = amGState;
+    amGState = 0;
+    if (gs)
+	GrDestroyState(gs);
+}
+
+/***********************************************************************
+ *		FindFreeObject
+ ***********************************************************************
+ * SYNOPSIS:	Starting at an array of the objects, find a free one.
+ * RETURN:	its index in ACI_objects, or -1
+ ***********************************************************************/
+static sword
+FindFreeObject(optr content, word base, word n)
+{
+    AmateurContentInstance *p = ContentInstOf(content);
+    word i;
+
+    for (i = base; i < base + n; i++)
+	if (!p->ACI_objects[i].HS_status)
+	    return i;
+    return -1;
+}
+
+/***********************************************************************
+ *		DrawPelletMark
+ ***********************************************************************
+ * SYNOPSIS:	Draw a circle (the asm's "cross") where the user
+ *		pressed the button.
+ ***********************************************************************/
+static void
+DrawPelletMark(optr content, const PelletParams *pp)
+{
+    GrSetLineColor(amGState, CF_INDEX,
+		   ContentInstOf(content)->ACI_colorInfo.CI_pellets, 0, 0);
+    GrSetLineWidth(amGState, 0);
+    GrDrawEllipse(amGState, pp->BP_endX - PELLET_MARK_SIZE / 2,
+		  pp->BP_endY - PELLET_MARK_SIZE / 2,
+		  pp->BP_endX + PELLET_MARK_SIZE / 2,
+		  pp->BP_endY + PELLET_MARK_SIZE / 2);
+}
+
+/***********************************************************************
+ *		ContentButtonCommon
+ ***********************************************************************
+ * SYNOPSIS:	Common code to handle a button or key press: a pellet
+ *		from the blaster at the left edge (leftEdge) to the end
+ *		position, if the game runs and there is a pellet left
+ *		and room for one on the screen.
+ * RETURN:	TRUE if a bullet was fired
+ ***********************************************************************/
+static Boolean
+ContentButtonCommon(optr content, word leftEdge, sword endX, sword endY)
+{
+    AmateurContentInstance *p = ContentInstOf(content);
+    PelletParams pp;
+    sword idx;
+
+    pp.BP_color = p->ACI_colorInfo.CI_pellets;
+    pp.BP_endY = endY;
+    pp.BP_endX = endX;
+    pp.BP_startY = (sword) (p->VCNI_viewHeight - p->ACI_blasterHeight +
+			    BLASTER_HOT_Y);
+    pp.BP_startX = (sword) (leftEdge + BLASTER_HOT_X);
+    if (p->ACI_status != AGS_RUNNING || !amGState)
+	return FALSE;
+    if (!p->ACI_actInfo.AI_pellets) {
+	p->ACI_sound = ST_NO_PELLETS;
+	return FALSE;
+    }
+    idx = FindFreeObject(content, OBJ_PELLETS, MAX_PELLETS);
+    if (idx < 0) {
+	p->ACI_sound = ST_MAX_PELLETS_ON_SCREEN;
+	return FALSE;
+    }
+    DrawPelletMark(content, &pp);
+    p->ACI_display |= DF_PELLETS_LEFT;
+    p->ACI_actInfo.AI_pellets--;
+    if ((sword) p->ACI_actInfo.AI_pellets < 5)
+	p->ACI_sound = ST_FEW_PELLETS;
+    p->ACI_objects[idx].HS_status = 1;
+    {
+	optr o = p->ACI_objects[idx].HS_object;
+
+	@call o::MSG_MOVE_START(0, 0, &pp);
+    }
+    return TRUE;
+}
+
+/***********************************************************************
+ *		ShootRightPellet, ShootLeftPellet
+ ***********************************************************************/
+static void
+ShootRightPellet(optr content, sword x, sword y)
+{
+    word left = ContentInstOf(content)->VCNI_viewWidth - BLASTER_WIDTH;
+
+    if (ContentButtonCommon(content, left, x, y))
+	@call RightBlaster::MSG_BLASTER_DRAW_ALT_NEXT_TIME();
+}
+
+static void
+ShootLeftPellet(optr content, sword x, sword y)
+{
+    if (ContentButtonCommon(content, 0, x, y))
+	@call LeftBlaster::MSG_BLASTER_DRAW_ALT_NEXT_TIME();
+}
+
+/***********************************************************************
+ *		ContentKBDChar
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_KBD_CHAR: the keys that shoot from the left and
+ *		the right blaster, on the first press only.  Other keys
+ *		are not passed on (as the asm).
+ ***********************************************************************/
+@extern method AmateurContentClass, MSG_META_KBD_CHAR
+{
+    byte c = (byte) character;
+    word i;
+
+    (void) state;
+    if (!(flags & CF_FIRST_PRESS))
+	return;
+    if (flags & (CF_RELEASE | CF_REPEAT_PRESS))
+	return;
+    for (i = 0; i < AM_LEFT_PELLET_LIST_LEN; i++) {
+	if (amLeftPelletList[i] == c) {
+	    ShootLeftPellet(oself, pself->ACI_mouseX, pself->ACI_mouseY);
+	    return;
+	}
+    }
+    for (i = 0; i < AM_RIGHT_PELLET_LIST_LEN; i++) {
+	if (amRightPelletList[i] == c) {
+	    ShootRightPellet(oself, pself->ACI_mouseX, pself->ACI_mouseY);
+	    return;
+	}
+    }
+}
+
+/***********************************************************************
+ *		ContentPtr
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_PTR: note where the mouse is (the keys shoot
+ *		there).
+ ***********************************************************************/
+@extern method AmateurContentClass, MSG_META_PTR
+{
+    (void) inputState;
+    pself->ACI_mouseX = xPosition;
+    pself->ACI_mouseY = yPosition;
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		ContentStartSelect, ContentStartMoveCopy
+ ***********************************************************************
+ * SYNOPSIS:	A press of the select button shoots from the left
+ *		blaster, of the move/copy button from the right one, to
+ *		the place of the pointer.
+ ***********************************************************************/
+@extern method AmateurContentClass, MSG_META_START_SELECT
+{
+    (void) inputState;
+    ShootLeftPellet(oself, xPosition, yPosition);
+    retVal->flags = MRF_PROCESSED;
+}
+
+@extern method AmateurContentClass, MSG_META_START_MOVE_COPY
+{
+    (void) inputState;
+    ShootRightPellet(oself, xPosition, yPosition);
+    retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		ContentDisplay
+ ***********************************************************************
+ * SYNOPSIS:	Update the display: the sound noted, the bitmaps that
+ *		need to be drawn, the score and the pellets left when
+ *		they changed.
+ ***********************************************************************/
+static void
+ContentDisplay(optr content)
+{
+    ContentPlaySound(content);
+    BitmapsDrawIfNeeded();
+    if (ContentInstOf(content)->ACI_display & DF_SCORE) {
+	ContentDisplayScore(content);
+	ContentInstOf(content)->ACI_display &= ~DF_SCORE;
+    }
+    if (ContentInstOf(content)->ACI_display & DF_PELLETS_LEFT) {
+	ContentDisplayPelletsLeft(content);
+	ContentInstOf(content)->ACI_display &= ~DF_PELLETS_LEFT;
+    }
+}
+
+/***********************************************************************
+ *		ContentStartCloud
+ ***********************************************************************
+ * SYNOPSIS:	Set things up on the content side to start a cloud at
+ *		(x, y), if there is a free one.
+ ***********************************************************************/
+static void
+ContentStartCloud(optr content, sword x, sword y)
+{
+    sword idx = FindFreeObject(content, OBJ_CLOUDS, MAX_CLOUDS);
+    optr o;
+
+    if (idx < 0)
+	return;
+    ContentInstOf(content)->ACI_objects[idx].HS_status = 1;
+    o = ContentInstOf(content)->ACI_objects[idx].HS_object;
+    @call o::MSG_MOVE_START(x, y, 0);
+}
+
+/***********************************************************************
+ *		ContentEndPeanutCommon
+ ***********************************************************************
+ * SYNOPSIS:	A peanut ended at (x, y): above the clowns it makes a
+ *		cloud; at the clowns, if a clown or blaster is hit, it
+ *		makes a cloud too, and the clown is dead; else nothing.
+ ***********************************************************************/
+static void
+ContentEndPeanutCommon(optr content, sword x, sword y)
+{
+    sword limit = (sword) (ContentInstOf(content)->VCNI_viewHeight -
+			   (amClownHeight >> 1));
+
+    if (limit > y) {
+	ContentStartCloud(content, x, y);
+	return;
+    }
+    if (BitmapsCheckPeanut(x, y)) {
+	ContentStartCloud(content, x, y);
+	ContentInstOf(content)->ACI_sound = ST_CLOWN_HIT;
+	ContentInstOf(content)->ACI_clownsLeft--;
+    }
+}
+
+static void
+ContentEndPeanut(optr content, sword x, sword y)
+{
+    ContentInstOf(content)->ACI_screenPeanuts--;
+    ContentEndPeanutCommon(content, x, y);
+}
+
+static void
+ContentEndTomato(optr content, sword x, sword y)
+{
+    ContentInstOf(content)->ACI_screenTomatoes--;
+    ContentEndPeanutCommon(content, x, y);
+}
+
+/***********************************************************************
+ *		ContentSendCloudToPeanuts
+ ***********************************************************************
+ * SYNOPSIS:	Tell all peanuts and tomatoes about the cloud; each
+ *		that dies of it adds to the score.
+ ***********************************************************************/
+static void
+SendCloudLoop(optr content, word base, word n, word points,
+	      sword x, sword y, word size)
+{
+    word i;
+
+    for (i = base; i < base + n; i++) {
+	AmateurContentInstance *p = ContentInstOf(content);
+	optr o;
+
+	if (!p->ACI_objects[i].HS_status)
+	    continue;
+	o = p->ACI_objects[i].HS_object;
+	if (PeanutNotifyCloud(o, x, y, size)) {
+	    p = ContentInstOf(content);
+	    p->ACI_score += points;
+	    p->ACI_display |= DF_SCORE;
+	}
+    }
+}
+
+static void
+ContentSendCloudToPeanuts(optr content, sword x, sword y, word size)
+{
+    SendCloudLoop(content, OBJ_PEANUTS, MAX_PEANUTS, SCORE_PEANUT_HIT,
+		  x, y, size);
+    SendCloudLoop(content, OBJ_TOMATOES, MAX_TOMATOES, SCORE_TOMATO,
+		  x, y, size);
+}
+
+/***********************************************************************
+ *		TimerTickLoop
+ ***********************************************************************
+ * SYNOPSIS:	Send each active movable object of an array the move
+ *		(by the kind of the object); when it is done, free it
+ *		and tell the content (the asm's callOnEnd), else, for a
+ *		cloud, the peanuts (callOnNotEnd).
+ ***********************************************************************/
+static void
+TimerTickLoop(optr content, word base, word n, word kind)
+{
+    word i;
+
+    for (i = base; i < base + n; i++) {
+	AmateurContentInstance *p = ContentInstOf(content);
+	optr o;
+	sword x, y;
+	word size = 0;
+	Boolean ended;
+
+	if (!p->ACI_objects[i].HS_status)
+	    continue;
+	o = p->ACI_objects[i].HS_object;
+	switch (kind) {
+	case KIND_PELLET:	ended = PelletMove(o, &x, &y); break;
+	case KIND_PEANUT:	ended = PeanutMove(o, &x, &y); break;
+	case KIND_TOMATO:	ended = TomatoMove(o, &x, &y); break;
+	default:		ended = CloudMove(o, &x, &y, &size); break;
+	}
+	if (ended) {
+	    ContentInstOf(content)->ACI_objects[i].HS_status = 0;
+	    switch (kind) {
+	    case KIND_PELLET:	ContentStartCloud(content, x, y); break;
+	    case KIND_PEANUT:	ContentEndPeanut(content, x, y); break;
+	    case KIND_TOMATO:	ContentEndTomato(content, x, y); break;
+	    default:		BitmapsCheckCloud(x, y); break;
+	    }
+	} else if (kind == KIND_CLOUD) {
+	    ContentSendCloudToPeanuts(content, x, y, size);
+	}
+    }
+}
+
+/***********************************************************************
+ *		ContentSendPeanut, ContentSendTomato
+ ***********************************************************************
+ * SYNOPSIS:	Send a new peanut or a smart peanut (if the act has
+ *		more and the screen has room).
+ ***********************************************************************/
+static void
+SendPeanutCommon(optr content, PeanutParams *pp, word base, word n)
+{
+    sword idx;
+    optr o;
+
+    pp->MP_viewHeight = (word) (ContentInstOf(content)->VCNI_viewHeight -
+				(amClownHeight >> 1));
+    idx = FindFreeObject(content, base, n);
+    if (idx < 0)
+	return;
+    if (!pp->MP_actPeanuts)
+	return;
+    if (pp->MP_screenPeanuts == pp->MP_maxScreenPeanuts)
+	return;
+    pp->MP_screenPeanuts++;
+    pp->MP_actPeanuts--;
+    ContentInstOf(content)->ACI_objects[idx].HS_status = 1;
+    o = ContentInstOf(content)->ACI_objects[idx].HS_object;
+    @call o::MSG_MOVE_START(0, 0, pp);
+}
+
+static void
+ContentSendPeanut(optr content)
+{
+    AmateurContentInstance *p = ContentInstOf(content);
+    PeanutParams pp;
+
+    pp.MP_actPeanuts = p->ACI_actInfo.AI_peanuts;
+    pp.MP_screenPeanuts = p->ACI_screenPeanuts;
+    pp.MP_maxScreenPeanuts = p->ACI_actInfo.AI_maxScreenPeanuts;
+    pp.MP_speed = p->ACI_actInfo.AI_speed;
+    pp.MP_color = p->ACI_colorInfo.CI_peanut;
+    pp.MP_trailColor = p->ACI_colorInfo.CI_trail;
+    pp.MP_viewWidth = p->VCNI_viewWidth;
+    SendPeanutCommon(content, &pp, OBJ_PEANUTS, MAX_PEANUTS);
+    p = ContentInstOf(content);
+    p->ACI_actInfo.AI_peanuts = pp.MP_actPeanuts;
+    p->ACI_screenPeanuts = pp.MP_screenPeanuts;
+}
+
+static void
+ContentSendTomato(optr content)
+{
+    AmateurContentInstance *p = ContentInstOf(content);
+    PeanutParams pp;
+
+    pp.MP_actPeanuts = p->ACI_actInfo.AI_tomatoes;
+    pp.MP_screenPeanuts = p->ACI_screenTomatoes;
+    pp.MP_maxScreenPeanuts = p->ACI_actInfo.AI_maxScreenTomatoes;
+    pp.MP_speed = p->ACI_actInfo.AI_speed;
+    pp.MP_color = p->ACI_colorInfo.CI_Tomato;
+    pp.MP_trailColor = p->ACI_colorInfo.CI_trail;
+    pp.MP_viewWidth = p->VCNI_viewWidth;
+    SendPeanutCommon(content, &pp, OBJ_TOMATOES, MAX_TOMATOES);
+    p = ContentInstOf(content);
+    p->ACI_actInfo.AI_tomatoes = pp.MP_actPeanuts;
+    p->ACI_screenTomatoes = pp.MP_screenPeanuts;
+}
+
+/***********************************************************************
+ *		MakeClownsAlive
+ ***********************************************************************
+ * SYNOPSIS:	Bring a number of clowns back to life (a dead one, by
+ *		chance each time), as long as one is dead.
+ ***********************************************************************/
+static void
+MakeClownsAlive(optr content, word n)
+{
+    while (n) {
+	AmateurContentInstance *p = ContentInstOf(content);
+	byte status;
+
+	if (p->ACI_clownsLeft == NUM_CLOWNS)
+	    break;
+	p->ACI_sound = ST_EXTRA_CLOWN;
+	p->ACI_clownsLeft++;
+	n--;
+	do {
+	    optr o = AmateurClownOptr(GameRandom(NUM_CLOWNS));
+
+	    status = @call o::MSG_CLOWN_GET_STATUS();
+	    if (status != CS_ALIVE)
+		@call o::MSG_CLOWN_SET_STATUS(CS_ALIVE);
+	} while (status == CS_ALIVE);
+    }
+    ClownsDraw();
+}
+
+/***********************************************************************
+ *		ContentEndAct
+ ***********************************************************************
+ * SYNOPSIS:	Give the player bonus points for each unused pellet and
+ *		each clown left; every 20,000 points give a clown back;
+ *		when no clown is left the game is over, else the next
+ *		act.
+ ***********************************************************************/
+static void
+ContentGameOver(optr content)
+{
+    dword score;
+
+    ContentInstOf(content)->ACI_sound = ST_GAME_OVER;
+    ContentPlaySound(content);
+    ContentInstOf(content)->ACI_status = AGS_OVER;
+    DisplayGameOverText(content);
+    TimerSleep(INTERVAL_GAME_OVER);
+    score = ContentInstOf(content)->ACI_score;
+    @send AmateurHighScore::MSG_HIGH_SCORE_ADD_SCORE(score, 0);
+    EnableTriggers(0);
+}
+
+static void
+ContentTallyClowns(optr content)
+{
+    ClownScoreParams cp;
+
+    cp.CSP_color = ContentInstOf(content)->ACI_colorInfo.CI_Tomato;
+    cp.CSP_score = SCORE_CLOWN;
+    cp.CSP_scoreAdder = SCORE_CLOWN_ADDER;
+    cp.CSP_textHeight = STD_TEXT_HEIGHT;
+    cp.CSP_scoreTally = 0;
+    ClownsTally(&cp);
+    ContentInstOf(content)->ACI_score += cp.CSP_scoreTally;
+}
+
+static void
+ContentEndAct(optr content)
+{
+    AmateurContentInstance *p;
+    word lastClowns, nowClowns;
+
+    ContentInstOf(content)->ACI_status = AGS_BETWEEN_ACTS;
+    ContentStopTimer(content);
+    BitmapsDrawIfNeeded();
+    ContentTallyClowns(content);
+    while (ContentInstOf(content)->ACI_actInfo.AI_pellets) {
+	p = ContentInstOf(content);
+	p->ACI_score += SCORE_PELLET_LEFT;
+	p->ACI_actInfo.AI_pellets--;
+	ContentDisplayScore(content);
+	ContentDisplayPelletsLeft(content);
+    }
+    p = ContentInstOf(content);
+    lastClowns = (word) (p->ACI_scoreLastAct / SCORE_EXTRA_CLOWN);
+    nowClowns = (word) (p->ACI_score / SCORE_EXTRA_CLOWN);
+    MakeClownsAlive(content, (word) (nowClowns - lastClowns));
+    if (!ContentInstOf(content)->ACI_clownsLeft) {
+	ContentGameOver(content);
+    } else {
+	ContentInstOf(content)->ACI_act++;
+	ContentPrepareNextAct(content);
+    }
+}
+
+/***********************************************************************
+ *		ContentCheckActEnd
+ ***********************************************************************
+ * SYNOPSIS:	Run through all data structures, see if everything is
+ *		done: then the act ends.
+ ***********************************************************************/
+static void
+ContentCheckActEnd(optr content)
+{
+    AmateurContentInstance *p = ContentInstOf(content);
+    word i;
+
+    for (i = 0; i < MAX_MOVABLE_OBJECTS; i++)
+	if (p->ACI_objects[i].HS_status)
+	    return;
+    ContentEndAct(content);
+}
+
+/***********************************************************************
+ *		ContentTimerTick
+ ***********************************************************************
+ * SYNOPSIS:	MSG_TIMER_TICK: each time the timer ticks, everything
+ *		moves itself; then a new peanut and tomato, then the
+ *		end of the act if nothing is left.
+ ***********************************************************************/
+@extern method AmateurContentClass, MSG_TIMER_TICK
+{
+    if (pself->ACI_status != AGS_RUNNING || !amGState)
+	return;
+    ContentSetupTimer(oself, INTERVAL_STD_TIMER, MSG_TIMER_TICK);
+    ContentDisplay(oself);
+    TimerTickLoop(oself, OBJ_PELLETS, MAX_PELLETS, KIND_PELLET);
+    TimerTickLoop(oself, OBJ_PEANUTS, MAX_PEANUTS, KIND_PEANUT);
+    TimerTickLoop(oself, OBJ_TOMATOES, MAX_TOMATOES, KIND_TOMATO);
+    TimerTickLoop(oself, OBJ_CLOUDS, MAX_CLOUDS, KIND_CLOUD);
+    ContentSendPeanut(oself);
+    ContentSendTomato(oself);
+    ContentCheckActEnd(oself);
+}
+
+/***********************************************************************
+ *		ContentGameOver (the message)
+ ***********************************************************************/
+/* MSG_CONTENT_GAME_OVER is in amateurDisplay.goc */
+
+/***********************************************************************
+ *		ContentStartAct
+ ***********************************************************************
+ * SYNOPSIS:	MSG_CONTENT_START_ACT: the act starts: the joke box comes
+ *		down, the timer runs.
+ ***********************************************************************/
+@extern method AmateurContentClass, MSG_CONTENT_START_ACT
+{
+    if (pself->ACI_status != AGS_BETWEEN_ACTS)
+	return;
+    pself->ACI_status = AGS_RUNNING;
+    @call JokeSummons::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    ContentStartTimer(oself);
+    ContentInstOf(oself)->ACI_display |= (DF_PELLETS_LEFT | DF_SCORE);
+}
+
+/***********************************************************************
+ *		ContentLostKbd, ContentGainedKbd
+ ***********************************************************************
+ * SYNOPSIS:	Losing the keyboard, the target or the focus stops the
+ *		game temporarily, getting it back starts it again.
+ ***********************************************************************/
+@extern method AmateurContentClass, MSG_META_LOST_SYS_FOCUS_EXCL
+{
+    @call oself::MSG_CONTENT_TEMP_PAUSE();
+}
+
+@extern method AmateurContentClass, MSG_META_GAINED_SYS_FOCUS_EXCL
+{
+    @call oself::MSG_CONTENT_END_TEMP_PAUSE();
+}
+
+@extern method AmateurContentClass, MSG_CONTENT_TEMP_PAUSE
+{
+    if (pself->ACI_status == AGS_RUNNING)
+	pself->ACI_status = AGS_TEMP_PAUSED;
+}
+
+@extern method AmateurContentClass, MSG_CONTENT_END_TEMP_PAUSE
+{
+    if (pself->ACI_status == AGS_TEMP_PAUSED)
+	ContentStartTimer(oself);
+}

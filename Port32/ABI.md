@@ -16327,6 +16327,69 @@ hall of shame with the loan's name) and at even money; quit. Checked on amd64,
 arm64 and djgpp. There is no 16-bit build of Poker to compare with (the asm is
 the reference: read line by line, the model of the test independent).
 
+## 13ep. Amateur Night (`Appl/Games/Amateur`, the shooting gallery)
+
+One `.goc` per asm file (`amateurMain`, `Process`, `Common`, `Sound`,
+`Display`, `Pellet`, `Peanut`, `Tomato`, `Cloud`, `Clown`, `Blaster`,
+`Bitmap`, `Joke`, `Content`; `amateurRandom.asm` and `amateurHiScore.asm`
+have no code). `amateurInt.goh` has the classes of `amateurObjects.def` and
+the constants; `amateurCircles.goh` is `circles.def` (the twelve circle
+regions and the one that erases) and only the cloud includes it. The UI is
+`uic -g` of `amateur.ui` (`AMATEUR_PORT32`); `amateur32.gp` is the port's
+`.gp`, `amateur.gp` stays.
+
+- **Methods in other files than the `@classdecl`**: all `@classdecl`s and
+  the `@extern method` list are in `amateurMain.goc`, the methods are
+  `@extern method` in their files.
+- **`.ui` changes under `AMATEUR_PORT32`**: the instance fields of `Bitmap`
+  and `Clown` carry the names of the goh (`BI_moniker`, `CI_status`, ...; goc
+  has `moniker` as a keyword); `AmateurContent` is empty (its fields are the
+  goh's, and the object's initial values are zeros: the defaults of the asm
+  class declaration (`act` 1, `startAct` 1, `attrs` jokes + sound) are set in
+  `MSG_CONTENT_INITIALIZE`); the blasters' monikers are set by
+  `BlastersSetMonikers` (goc cannot take a moniker chunk in an object's
+  initializer); the `listOfMonikerLists` chunk is the names in
+  `FindMonikers`, and `HackApp_RelocOrUnReloc` (the hand relocation of the
+  lists) is not needed; the pointer image (`mousePtr`) is a `PointerDef16`
+  chunk of `CursorResource`; `creator = {<'AMAT'>, ..;}` without the `;`.
+- **Movable objects**: positions are 16.16 `sdword`s; `Divide` is the asm's
+  floor of `|a| * 65536 / |b|` with the sign put on after; the `MSG_*`
+  parameters the asm passed in registers are the `PelletParams`,
+  `PeanutParams`, `BitmapPositionParams` and `ClownScoreParams` structs or
+  `cx`/`dx`; the loops over the arrays of objects (`CallObjects`,
+  `TimerTickLoop`) take the kind of the object instead of callback addresses.
+  The asm's `CallObjects` stops at the first object that returns carry, and
+  `BitmapCheckCloud` returns the carry of its last compare, as the asm.
+- **Original behaviours kept**: the "Display Jokes" option has no effect
+  (the boolean query's result is ignored, `GCA_JOKES` is constant);
+  `CalcClownSize` runs before the display type is known, so the first sizes
+  are standard; the sound default is off; `MSG_CONTENT_SET_SOUND`,
+  `SET_JOKES` and `SHOW_HIGH_SCORES` have no methods.
+- **Sound**: the eight tunes are `SoundAllocMusic` buffers, played by
+  `SoundPlayMusic` (sound on) or `UserStandardSound` (the system setting).
+- **Jokes**: `USERDATA/GAME/JOKES.TXT` (up to 32000 bytes) is read into a
+  block, counted and cut apart as the asm does (`repne scasb` with `cx`).
+- **Framework fix found here**: `OLMenuedWin` handled `MSG_META_QUIT` with
+  `@callsuper()`, which drops the optr to acknowledge (C's `MSG_META_QUIT`
+  has no parameters), so an application whose `GenPrimary` is on the active
+  list (as Amateur's) never quit. The method is now `MSG_META_QUIT_OBJECT`
+  (the same message with `cx:dx`).
+- **Test** (`app.amateur`, `Port32/Tests/Geode/amatest.goc`, the host
+  `test_amateur.c`, JOKES.TXT written by the host with a comment line and
+  three jokes): places of the blasters and clowns (the widths and gaps),
+  six different clown pictures, objects made, triggers; a game's start (act 1,
+  the table row, the joke of the file in the box, the displays, triggers);
+  the flight of a pellet (increments, steps, end, from both blasters)
+  against a model; five pellets at most on the screen; the mouse and the
+  keys (`z x . ,` only on the first press); pause and no shot paused; a cloud
+  that kills a peanut (100) and a tomato (200) once, the tomato above the
+  cloud that gets away, the peanut that ends on a clown; the end of an act
+  (the tally 100+200+..., 10 for each pellet, the next row, a clown for each
+  20000 points); the game over and the abort; the starting act (the score
+  of the acts before it). A sentinel tomato keeps the act from ending while
+  the test has an empty field. The name box of the high scores is answered
+  through the controller's child block (as Mine's test).
+
 ## 13es. Uki (`Appl/Games/Uki`, Othello)
 
 `uki.asm`, `ukiCommon.asm`, `ukiMouse.asm` and `ukiKbd.asm` are the four

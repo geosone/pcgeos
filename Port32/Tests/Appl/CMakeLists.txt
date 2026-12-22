@@ -67,21 +67,6 @@ if(TARGET geode_manager)
                     INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
   geos_add_test(app.geomanager test_geomanager DISPLAY)
 endif()
-# ResEdit (Appl/Tools/Localize) builds a geode from a translation file: a
-# translation file is made of the 16-bit banner.geo and the banner.vm of
-# loc (Data/banner16.geo, banner16.vm), the geode built from it (unchanged, then
-# with a string changed) is checked, driven by restest
-if(TARGET geode_resedit AND TARGET geode_restest)
-  geos_test_embed(banner16geo ${CMAKE_CURRENT_SOURCE_DIR}/Data/banner16.geo
-                  banner16_geo)
-  geos_test_embed(banner16vm ${CMAKE_CURRENT_SOURCE_DIR}/Data/banner16.vm
-                  banner16_vm)
-  geos_test_program(test_resedit
-                    EMBED ui motif hostvid vidmem styles text ruler color
-                          spool math ansic bitmap resedit restest compress
-                          berkeley banner16geo banner16vm)
-  geos_add_test(app.resedit.build test_resedit DISPLAY)
-endif()
 
 # The run tree (Loader/CMakeLists.txt) as a user starts it: installed
 # into RTTOP (runtree.install), then booted by the program geos in it
@@ -408,6 +393,17 @@ if(TARGET geode_uki)
                           spool math ansic wav sound stream uki ukitest
                           compress berkeley)
   geos_add_test(app.uki test_uki DISPLAY)
+endif()
+# Amateur Night (Appl/Games/Amateur) the same way, driven by amatest: the
+# places of the clowns and blasters, the joke file, the flight of a pellet,
+# the shooting by mouse and keys, the clouds that kill a peanut or a tomato,
+# the end of an act, the game over, the abort and the starting act
+if(TARGET geode_amateur)
+  geos_test_program(test_amateur
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic game wav sound stream amateur
+                          amatest compress berkeley)
+  geos_add_test(app.amateur test_amateur DISPLAY)
 endif()
 # Solitaire (Appl/Games/Solitaire) the same way, driven by soltest: the
 # deal, the hand and the talon, the foundations and the undo, the
@@ -816,4 +812,19 @@ if(TARGET geode_prntscrn AND TARGET geode_prsctest)
                           spool math ansic compress prntscrn prsctest
                           berkeley)
   geos_add_test(app.prntscrn.view test_prntscrn DISPLAY)
+endif()
+# ResEdit (Appl/Tools/Localize) builds a geode from a translation file: a
+# translation file is made of the 16-bit banner.geo and the banner.vm of
+# loc (Data/banner16.geo, banner16.vm), the geode built from it (unchanged, then
+# with a string changed) is checked, driven by restest
+if(TARGET geode_resedit AND TARGET geode_restest)
+  geos_test_embed(banner16geo ${CMAKE_CURRENT_SOURCE_DIR}/Data/banner16.geo
+                  banner16_geo)
+  geos_test_embed(banner16vm ${CMAKE_CURRENT_SOURCE_DIR}/Data/banner16.vm
+                  banner16_vm)
+  geos_test_program(test_resedit
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic bitmap resedit restest compress
+                          berkeley banner16geo banner16vm)
+  geos_add_test(app.resedit.build test_resedit DISPLAY)
 endif()

@@ -64,13 +64,6 @@ endif()
 # for the resolver's test: a socket data driver with an openable medium
 geos_geode(dnsdrv dnsdrv.c GP dnsdrv.gp PROTOCOL 7.2
            INCLUDES ${PROJECT_SOURCE_DIR}/Library/NetUtils)
-# the driver of app.resedit.build, as tetest the Text File Editor's
-if(TARGET geode_resedit)
-  geos_geode(restest GP restest.gp GOC restest.goc
-             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Tools/Localize
-                      ${CMAKE_BINARY_DIR}/Appl/Tools/Localize/goc/localize32)
-  add_dependencies(geode_restest geode_resedit)
-endif()
 
 # for the tests of the libraries (../Library)
 # the visual classes in a window
@@ -418,6 +411,13 @@ if(TARGET geode_pyramid)
                       ${CMAKE_BINARY_DIR}/Appl/Games/Pyramid/goc/pyramid32)
   add_dependencies(geode_pyrtest geode_pyramid)
 endif()
+# the driver of app.amateur, the same way
+if(TARGET geode_amateur)
+  geos_geode(amatest GP amatest.gp GOC amatest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Games/Amateur
+                      ${CMAKE_BINARY_DIR}/Appl/Games/Amateur/goc/amateur32)
+  add_dependencies(geode_amatest geode_amateur)
+endif()
 # the driver of app.uki, the same way
 if(TARGET geode_uki)
   geos_geode(ukitest GP ukitest.gp GOC ukitest.goc
@@ -509,4 +509,11 @@ if(TARGET geode_prntscrn)
                       ${CMAKE_BINARY_DIR}/Appl/Tools/PrntScrn/goc/prntscrn32
                       ${PROJECT_SOURCE_DIR}/CInclude/Internal)
   add_dependencies(geode_prsctest geode_prntscrn)
+endif()
+# the driver of app.resedit.build, as tetest the Text File Editor's
+if(TARGET geode_resedit)
+  geos_geode(restest GP restest.gp GOC restest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Tools/Localize
+                      ${CMAKE_BINARY_DIR}/Appl/Tools/Localize/goc/localize32)
+  add_dependencies(geode_restest geode_resedit)
 endif()

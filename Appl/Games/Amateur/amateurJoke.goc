@@ -1,0 +1,243 @@
+/***********************************************************************
+ * amateurJoke.goc -- after amateurJoke.asm: the jokes between the acts.
+ * The file USERDATA\GAME\JOKES.TXT is read into a buffer, the jokes in
+ * it (separated by blank lines; lines that start with # are comments)
+ * counted and cut apart by a null, and a joke chosen by chance is shown
+ * in a dialog box.  Port32/ABI.md 13ep.
+ *
+ * The scanning keeps the asm's registers as variables (di, cx):
+ * GotoNextLine is "repne scasb" for the line feed and fails when cx
+ * runs out; IsLineBlank is a "loop".
+ ***********************************************************************/
+@include "amateurInt.goh"
+@include "amateurObjs.goh"
+
+#define AMATEUR_MAX_JOKE_FILE_SIZE	32000
+#define DATA_DIR_NAME			"GAME"
+#define JOKE_FILE_NAME			"JOKES.TXT"
+
+typedef struct {
+    const char	*buf;		/* es */
+    word	di;
+    word	cx;
+} JokeScan;
+
+/***********************************************************************
+ *		IsLineBlank
+ ***********************************************************************
+ * SYNOPSIS:	Whether the current line is blank: it starts with a
+ *		carriage return or a comment character, or has only
+ *		white space until the end of the buffer (carry set).
+ ***********************************************************************/
+static Boolean
+IsLineBlank(const JokeScan *s)
+{
+    word di = s->di;
+    word cx = s->cx;
+
+    for (;;) {
+	char c = s->buf[di];
+
+	if (c == VC_CTRL_M || c == JOKE_COMMENT)
+	    return TRUE;
+	if (c != ' ' && c != '\t')
+	    return FALSE;
+	di++;
+	if (--cx == 0)
+	    return TRUE;
+    }
+}
+
+/***********************************************************************
+ *		GotoNextLine
+ ***********************************************************************
+ * SYNOPSIS:	Go past the next line feed.
+ * RETURN:	TRUE (carry) if the buffer is overrun (cx is 0)
+ ***********************************************************************/
+static Boolean
+GotoNextLine(JokeScan *s)
+{
+    while (s->cx) {
+	char c = s->buf[s->di];
+
+	s->di++;
+	s->cx--;
+	if (c == VC_LF)
+	    break;
+    }
+    return s->cx == 0;
+}
+
+/***********************************************************************
+ *		GotoNextNonBlankLine
+ ***********************************************************************
+ * RETURN:	TRUE (carry) if the end of the buffer is reached
+ ***********************************************************************/
+static Boolean
+GotoNextNonBlankLine(JokeScan *s)
+{
+    for (;;) {
+	if (!IsLineBlank(s))
+	    return FALSE;
+	if (GotoNextLine(s))
+	    return TRUE;
+    }
+}
+
+/***********************************************************************
+ *		GotoNextBlankLine
+ ***********************************************************************
+ * RETURN:	TRUE (carry) if arrived at the end of the file
+ ***********************************************************************/
+static Boolean
+GotoNextBlankLine(JokeScan *s)
+{
+    for (;;) {
+	if (IsLineBlank(s))
+	    return FALSE;
+	if (GotoNextLine(s))
+	    return TRUE;
+    }
+}
+
+/***********************************************************************
+ *		ContentCountJokes
+ ***********************************************************************
+ * SYNOPSIS:	Separate each joke by a null character, count them.
+ ***********************************************************************/
+static word
+ContentCountJokes(char *buf, word size)
+{
+    JokeScan s;
+    word count = 0;
+
+    s.buf = buf;
+    s.di = 0;
+    s.cx = size;
+    if (GotoNextNonBlankLine(&s))
+	return 0;
+    for (;;) {
+	count++;
+	if (GotoNextBlankLine(&s))
+	    break;
+	buf[(word) (s.di - 2)] = 0;
+	if (GotoNextNonBlankLine(&s))
+	    break;
+    }
+    return count;
+}
+
+/***********************************************************************
+ *		ContentReadJokeFile
+ ***********************************************************************
+ * SYNOPSIS:	Open the text file and read it into a buffer (a block
+ *		of the heap; not a file over 32000 bytes).  Without it
+ *		there are no jokes.
+ ***********************************************************************/
+void
+ContentReadJokeFile(optr content)
+{
+    FileHandle fh;
+    dword size;
+    MemHandle mh;
+    char *buf;
+
+    if (!FileSetCurrentPath(SP_USER_DATA, DATA_DIR_NAME))
+	return;
+    fh = FileOpen(JOKE_FILE_NAME, FILE_ACCESS_R | FILE_DENY_NONE);
+    if (!fh)
+	return;
+    size = FileSize(fh);
+    if (size >> 16 || (word) size > AMATEUR_MAX_JOKE_FILE_SIZE) {
+	FileClose(fh, FALSE);
+	return;
+    }
+    mh = MemAlloc((word) size + 1, HF_DYNAMIC, HAF_LOCK);
+    if (!mh) {
+	FileClose(fh, FALSE);
+	return;
+    }
+    buf = (char *) MemDeref(mh);
+    buf[(word) size] = 0;
+    if (size) {
+	if (FileRead(fh, buf, (word) size, FALSE) != (word) size) {
+	    MemFree(mh);
+	    FileClose(fh, FALSE);
+	    return;
+	}
+    }
+    FileClose(fh, FALSE);
+    ContentInstOf(content)->ACI_jokeHandle = mh;
+    ContentInstOf(content)->ACI_bufferSize = (word) size;
+    ContentInstOf(content)->ACI_jokeCount =
+	ContentCountJokes(buf, (word) size);
+    MemUnlock(mh);
+}
+
+/***********************************************************************
+ *		SetJokeText
+ ***********************************************************************
+ * SYNOPSIS:	Fix up the joke text (line feeds go, the characters are
+ *		converted from the DOS to the GEOS character set) and
+ *		stick it in the text object.
+ ***********************************************************************/
+static void
+SetJokeText(const char *joke, word avail)
+{
+    char text[MAX_JOKE_TEXT_LENGTH];
+    word n = 0, i = 0;
+
+    while (i < MAX_JOKE_TEXT_LENGTH - 1 && i < avail) {
+	char c = joke[i++];
+
+	if (c == VC_LF)
+	    continue;
+	text[n++] = c;
+	if (!c)
+	    break;
+    }
+    text[n] = 0;
+    LocalDosToGeos(text, 0, ' ');
+    @call JokeTextDisplay::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+}
+
+/***********************************************************************
+ *		ContentChooseJoke
+ ***********************************************************************
+ * SYNOPSIS:	Pick a joke at random, set the joke text object with it
+ *		and put the dialog box up (it comes down when the player
+ *		answers it, or when the act starts).  The asm asks the
+ *		JokesList for its booleans but does not use them: only
+ *		ACI_gameAttrs counts (always on), so the "Display Jokes"
+ *		option does not turn the jokes off there either.
+ * RETURN:	TRUE if a joke was shown
+ ***********************************************************************/
+Boolean
+ContentChooseJoke(optr content)
+{
+    AmateurContentInstance *p = ContentInstOf(content);
+    MemHandle mh = p->ACI_jokeHandle;
+    word count = p->ACI_jokeCount;
+    word size = p->ACI_bufferSize;
+    JokeScan s;
+    word n;
+    const char *buf;
+
+    if (!(p->ACI_gameAttrs & GCA_JOKES) || !mh || !count)
+	return FALSE;
+    n = GameRandom(count) + 1;
+    buf = (const char *) MemLock(mh);
+    s.buf = buf;
+    s.di = 0;
+    s.cx = size;
+    for (;;) {
+	(void) GotoNextNonBlankLine(&s);
+	if (--n == 0)
+	    break;
+	(void) GotoNextBlankLine(&s);
+    }
+    SetJokeText(buf + s.di, (word) (size + 1 - s.di));
+    MemUnlock(mh);
+    UserDoDialog(@JokeSummons);
+    return TRUE;
+}
