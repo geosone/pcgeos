@@ -20,7 +20,8 @@ geos_uic(localizeObjs ${L}/UI/uiManager.ui
 set(LOCALIZE_GOC
     Main/mainProcess.goc Main/mainList.goc
     Text/textManager.goc
-    Document/documentManager.goc Document/documentDraw.goc
+    Document/documentManager.goc
+		Document/documentUtilities.goc Document/documentDraw.goc
     Document/documentKeyboard.goc)
 list(TRANSFORM LOCALIZE_GOC PREPEND ${L}/)
 

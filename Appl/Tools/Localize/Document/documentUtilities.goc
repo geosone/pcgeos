@@ -1,0 +1,523 @@
+/***********************************************************************
+ * documentUtilities.goc -- ResEdit (Document/documentUtilities.asm) in
+ * C: the routines the document code shares: the file and display of the
+ * document, the enumeration of resources and chunks (with the filters
+ * of the Project menu), the target of the two views, the bounds of a
+ * chunk, the keyboard shortcut as text.  Port32/ABI.md 13et.
+ *
+ * A routine that gave "ds:di = the element" in the asm gives a pointer
+ * into the DB item it has locked (DBLockGetRef), which the caller
+ * unlocks (DBUnlock) when it is done.
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+/* GetFileHandle: the VM file of the document (the translation file) */
+VMFileHandle GetFileHandle(optr doc)
+{
+    return (VMFileHandle) @call doc::MSG_GEN_DOCUMENT_GET_FILE_HANDLE();
+}
+
+/* GetDisplayHandle: the block of the document's display */
+MemHandle GetDisplayHandle(optr doc)
+{
+    return ((GenDocumentInstance *) ObjDerefGen(doc))->GDI_display;
+}
+
+/* DocDisplayObject: an object of the display's block */
+optr DocDisplayObject(optr doc, optr templateObject)
+{
+    return ConstructOptr(GetDisplayHandle(doc),
+			 OptrToChunk(templateObject));
+}
+
+/*
+ * FilterElement: does the element meet the filter criteria?  The state
+ * filter is one chunk state (0: all), the type filter are the types not
+ * wanted.
+ */
+Boolean FilterElement(const ResourceArrayElement *e, byte stateFilter,
+		      byte typeFilter)
+{
+    if (stateFilter && e->RAE_data.RAD_chunkState != stateFilter) {
+	return FALSE;
+    }
+    if (typeFilter && (e->RAE_data.RAD_chunkType & typeFilter)) {
+	return FALSE;
+    }
+    return TRUE;
+}
+
+/*
+ * ResArrayElementToPtr: the nth element of the ResourceArray (item
+ * locked by the caller, its chunk is arr) that meets the filters.
+ * Returns NULL if there is none.  The size is returned in *size.
+ */
+ResourceArrayElement *ResArrayElementToPtr(optr arr, word element,
+					   byte stateFilter, byte typeFilter,
+					   word *size)
+{
+    word count = ChunkArrayGetCount(arr), i, matches = 0;
+
+    for (i = 0; i < count; i++) {
+	ResourceArrayElement *e =
+	    (ResourceArrayElement *) ChunkArrayElementToPtr(arr, i, size);
+
+	if (FilterElement(e, stateFilter, typeFilter)) {
+	    if (matches == element) {
+		return e;
+	    }
+	    matches++;
+	}
+    }
+    return NULL;
+}
+
+/*
+ * ResArrayPtrToElement: the relative number of an element, given the
+ * filters (the number among those that meet them), or -1 if it does not
+ * meet the filter criteria.  An element is found by its chunk number.
+ */
+word ResArrayPtrToElement(optr arr, const ResourceArrayElement *element,
+			  byte stateFilter, byte typeFilter)
+{
+    word count = ChunkArrayGetCount(arr), i, matches = 0;
+    word number = element->RAE_data.RAD_number;
+
+    for (i = 0; i < count; i++) {
+	word size;
+	ResourceArrayElement *e =
+	    (ResourceArrayElement *) ChunkArrayElementToPtr(arr, i, &size);
+
+	if (FilterElement(e, stateFilter, typeFilter)) {
+	    if (e->RAE_data.RAD_number == number) {
+		return matches;
+	    }
+	    matches++;
+	}
+    }
+    return (word) -1;
+}
+
+/* ResArrayGetCount: the number of the chunks that meet the filters */
+word ResArrayGetCount(optr arr, byte stateFilter, byte typeFilter)
+{
+    word count = ChunkArrayGetCount(arr), i, matches = 0;
+
+    for (i = 0; i < count; i++) {
+	word size;
+	ResourceArrayElement *e =
+	    (ResourceArrayElement *) ChunkArrayElementToPtr(arr, i, &size);
+
+	if (FilterElement(e, stateFilter, typeFilter)) {
+	    matches++;
+	}
+    }
+    return matches;
+}
+
+/* ResMapGetArrayCount: the same, for the ResourceArray of a map element */
+word ResMapGetArrayCount(VMFileHandle file, const ResourceMapElement *map,
+			 byte stateFilter, byte typeFilter)
+{
+    optr	arr;
+    void       *p;
+    word	count;
+
+    p = DBLockGetRef(file, map->RME_data.RMD_group, map->RME_data.RMD_item,
+		     &arr);
+    count = ResArrayGetCount(arr, stateFilter, typeFilter);
+    DBUnlock(p);
+    return count;
+}
+
+/*
+ * ResMapElementToPtr: the nth element of the ResourceMap whose resource
+ * type has a bit of the filter.  NULL if none.
+ */
+ResourceMapElement *ResMapElementToPtr(optr map, word element, byte filters)
+{
+    word count = ChunkArrayGetCount(map), i, matches = 0;
+
+    for (i = 0; i < count; i++) {
+	word size;
+	ResourceMapElement *e =
+	    (ResourceMapElement *) ChunkArrayElementToPtr(map, i, &size);
+
+	if (e->RME_data.RMD_resourceType & filters) {
+	    if (matches == element) {
+		return e;
+	    }
+	    matches++;
+	}
+    }
+    return NULL;
+}
+
+/* FindResourceNumber: the element of the ResourceMap with this resource
+ * number (NULL if there is none; *element gets its element number) */
+ResourceMapElement *FindResourceNumber(optr map, word number, word *element)
+{
+    word count = ChunkArrayGetCount(map), i;
+
+    for (i = 0; i < count; i++) {
+	word size;
+	ResourceMapElement *e =
+	    (ResourceMapElement *) ChunkArrayElementToPtr(map, i, &size);
+
+	if (e->RME_data.RMD_number == number) {
+	    if (element) {
+		*element = i;
+	    }
+	    return e;
+	}
+    }
+    return NULL;
+}
+
+/* FindChunkNumber: the same for the chunks of a ResourceArray */
+ResourceArrayElement *FindChunkNumber(optr arr, word number, word *element)
+{
+    word count = ChunkArrayGetCount(arr), i;
+
+    for (i = 0; i < count; i++) {
+	word size;
+	ResourceArrayElement *e =
+	    (ResourceArrayElement *) ChunkArrayElementToPtr(arr, i, &size);
+
+	if (e->RAE_data.RAD_number == number) {
+	    if (element) {
+		*element = i;
+	    }
+	    return e;
+	}
+    }
+    return NULL;
+}
+
+/*
+ * DerefElement: lock the ResourceArray of the current resource and give
+ * the element (filters of the document applied).  The caller unlocks
+ * with DBUnlock(*lock).
+ */
+ResourceArrayElement *DerefElement(optr doc, word element, word *size,
+				   void **lock)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    optr arr;
+    ResourceArrayElement *e;
+
+    *lock = DBLockGetRef(GetFileHandle(doc), pself->REDI_resourceGroup,
+			 pself->REDI_resArrayItem, &arr);
+    e = ResArrayElementToPtr(arr, element, pself->REDI_stateFilter,
+			     pself->REDI_typeFilter, size);
+    EC_ERROR_IF(e == NULL, CHUNK_ARRAY_ELEMENT_NOT_FOUND);
+    return e;
+}
+
+/*
+ * EnumAllChunks: for each resource enumerate all its chunks.  The
+ * callback gets (element of the ResourceArray, the resource's group,
+ * the file, the data) and returns TRUE to abort.  Returns TRUE if the
+ * enumeration was aborted.
+ */
+typedef struct {
+    EnumAllChunksCallback   callback;
+    VMFileHandle	    file;
+    void		   *data;
+} EnumAllChunksFrame;
+
+static Boolean EnumAllChunksCallbackFn(void *element, void *enumData)
+{
+    EnumAllChunksFrame	*f = (EnumAllChunksFrame *) enumData;
+    ResourceMapElement	*map = (ResourceMapElement *) element;
+    word		group = map->RME_data.RMD_group;
+    word		item = map->RME_data.RMD_item;
+    optr		arr;
+    void	       *p;
+    word		count, i;
+    Boolean		abort = FALSE;
+
+    p = DBLockGetRef(f->file, group, item, &arr);
+    count = ChunkArrayGetCount(arr);
+    for (i = 0; i < count && !abort; i++) {
+	word size;
+	void *e = ChunkArrayElementToPtr(arr, i, &size);
+
+	abort = f->callback(arr, (ResourceArrayElement *) e, f->file, group,
+			    f->data);
+    }
+    DBUnlock(p);
+    return abort;
+}
+
+Boolean EnumAllChunks(optr doc, EnumAllChunksCallback callback, void *data)
+{
+    EnumAllChunksFrame	f;
+    optr		map;
+    void	       *p;
+    Boolean		aborted;
+
+    f.callback = callback;
+    f.file = GetFileHandle(doc);
+    f.data = data;
+    p = DBLockGetRefUngrouped(f.file, DBGetMap(f.file), &map);
+    aborted = ChunkArrayEnum(map, &f, EnumAllChunksCallbackFn);
+    DBUnlock(p);
+    return aborted;
+}
+
+/* DocumentChangeResourceList: the user selected a resource of the list:
+ * go to it, chunk 0 */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_CHANGE_RESOURCE_LIST
+{
+    @call oself::MSG_RESEDIT_DOCUMENT_CHANGE_RESOURCE_AND_CHUNK(resource, 0);
+}
+
+/*
+ * Change to a given resource and chunk (element numbers) without
+ * checking the filters.  Returns TRUE if the resource or chunk changed.
+ */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_CHANGE_RESOURCE_AND_CHUNK
+{
+    if (resource == pself->REDI_curResource) {
+	if (chunk == pself->REDI_curChunk) {
+	    return FALSE;
+	}
+    } else {
+	@call oself::MSG_RESEDIT_DOCUMENT_CHANGE_RESOURCE(resource);
+    }
+    @call oself::MSG_RESEDIT_DOCUMENT_CHANGE_CHUNK(chunk);
+    return TRUE;
+}
+
+/* DocumentTransferTarget: only the source type changes: give the new
+ * view the target and focus, and make the edit text select its end */
+static void DocumentTransferTarget(optr doc, byte newTarget)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    optr view;
+
+    if (newTarget == pself->REDI_curTarget) {
+	return;
+    }
+    if (pself->REDI_chunkType & CT_TEXT) {
+	optr text = pself->REDI_curTarget == ST_TRANSLATION ?
+	    pself->REDI_editText :
+	    DocDisplayObject(doc, @OrigText);
+
+	@send text::MSG_VIS_TEXT_SELECT_END();
+    }
+    view = DocDisplayObject(doc, newTarget == ST_TRANSLATION ?
+			    @RightView : @LeftView);
+    @send view::MSG_META_GRAB_TARGET_EXCL();
+    @send view::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/* DocumentSetCurTarget: only the source type has changed: give the
+ * target and focus to the correct text object */
+static void DocumentSetCurTarget(optr doc, byte newTarget)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    optr text;
+
+    if (newTarget == pself->REDI_curTarget) {
+	return;
+    }
+    pself->REDI_curTarget = newTarget;
+    ObjMarkDirty(doc);
+    if (!(pself->REDI_chunkType & CT_TEXT)) {
+	return;
+    }
+    text = newTarget == ST_TRANSLATION ? pself->REDI_editText :
+	DocDisplayObject(doc, @OrigText);
+    @send text::MSG_META_GRAB_TARGET_EXCL();
+    @send text::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+/*
+ * DocumentGoToResourceChunkTarget: change to a specific resource,
+ * chunk and target.  The chunk number is absolute: the number in the
+ * ResourceArray, without the filters.  If the chunk does not pass the
+ * filters, they are cleared.
+ */
+void DocumentGoToResourceChunkTarget(optr doc, byte target, word resource,
+				     word chunk)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    VMFileHandle file = GetFileHandle(doc);
+    optr	map, arr;
+    void       *p1, *p2;
+    word	size, group, item, relative;
+    ResourceMapElement   *rme;
+    ResourceArrayElement *rae;
+    byte	typeFilter = pself->REDI_typeFilter;
+    byte	stateFilter = pself->REDI_stateFilter;
+
+    p1 = DBLockGetRefUngrouped(file, DBGetMap(file), &map);
+    rme = (ResourceMapElement *) ChunkArrayElementToPtr(map, resource, &size);
+    group = rme->RME_data.RMD_group;
+    item = rme->RME_data.RMD_item;
+    DBUnlock(p1);
+    p2 = DBLockGetRef(file, group, item, &arr);
+    rae = (ResourceArrayElement *) ChunkArrayElementToPtr(arr, chunk, &size);
+    relative = ResArrayPtrToElement(arr, rae, stateFilter, typeFilter);
+    DBUnlock(p2);
+    if (relative == (word) -1) {
+	/* the chunk does not pass the filters: clear them */
+	@call doc::MSG_RESEDIT_DOCUMENT_SET_STATE_FILTER_LIST_STATE(0);
+	@call doc::MSG_RESEDIT_DOCUMENT_SET_TYPE_FILTER_LIST_STATE(0);
+	relative = chunk;
+    }
+    DocumentTransferTarget(doc, target);
+    pself->REDI_newTarget = target;
+    ObjMarkDirty(doc);
+    if (!@call doc::MSG_RESEDIT_DOCUMENT_CHANGE_RESOURCE_AND_CHUNK(resource,
+								   relative)) {
+	DocumentSetCurTarget(doc, target);
+    }
+    SetEditMenuState(doc);
+}
+
+/*
+ * GetChunkBounds: the top and bottom coordinates of the chunk (from the
+ * position array the heights are in)
+ */
+void GetChunkBounds(optr doc, word chunk, word *top, word *bottom)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    PosElement *pos;
+
+    EC_ERROR_IF(chunk >= pself->REDI_numChunks, INVALID_CHUNK_NUMBER);
+    pos = (PosElement *) MemLock(pself->REDI_posArray);
+    EC_ERROR_IF(pos == NULL, RESEDIT_POSARRAY_CORRUPT);
+    *top = pos[chunk].PE_top;
+    *bottom = pos[chunk].PE_top + pos[chunk].PE_height +
+	(SELECT_LINE_WIDTH * 2);
+    MemUnlock(pself->REDI_posArray);
+}
+
+/* GetMinMaxValues: the localization min and max of the current chunk */
+void GetMinMaxValues(optr doc, word *min, word *max)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+
+    *min = *max = 0;
+    if (pself->REDI_curChunk != (word) PA_NULL_ELEMENT) {
+	word size;
+	void *lock;
+	ResourceArrayElement *e = DerefElement(doc, pself->REDI_curChunk,
+					       &size, &lock);
+
+	*min = e->RAE_data.RAD_minSize;
+	*max = e->RAE_data.RAD_maxSize;
+	DBUnlock(lock);
+    }
+}
+
+/* IsChunkVisible: is the chunk in the current view window? */
+byte IsChunkVisible(optr doc, word chunk)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    PointDWord	origin;
+    word	top, bottom, viewHeight = pself->REDI_viewHeight, y;
+
+    EC_ERROR_IF(chunk >= pself->REDI_numChunks, INVALID_CHUNK_NUMBER);
+    @call DocDisplayObject(doc, @RightView)::MSG_GEN_VIEW_GET_ORIGIN(&origin);
+    GetChunkBounds(doc, chunk, &top, &bottom);
+    y = (word) origin.PD_y;
+    if (bottom < y || top > y + viewHeight) {
+	return VT_NOT_VISIBLE;
+    }
+    if (top < y || bottom > y + viewHeight) {
+	return VT_PART_VISIBLE;
+    }
+    return VT_ALL_VISIBLE;
+}
+
+/* DocumentInvalidateChunk: invalidate a chunk so that it is redrawn */
+void DocumentInvalidateChunk(optr doc, word chunk)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    word top, bottom;
+
+    GetChunkBounds(doc, chunk, &top, &bottom);
+    @call doc::MSG_VIS_ADD_RECT_TO_UPDATE_REGION(0, 0, bottom,
+						  pself->REDI_viewWidth, top, 0);
+}
+
+/* MarkBusyAndHoldUpInput: a lengthy operation is about to commence */
+void MarkBusyAndHoldUpInput(void)
+{
+    @send ResEditApp::MSG_GEN_APPLICATION_MARK_BUSY();
+    @send ResEditApp::MSG_GEN_APPLICATION_HOLD_UP_INPUT();
+}
+
+/* MarkNotBusyAndResumeInput: it has completed */
+void MarkNotBusyAndResumeInput(void)
+{
+    @send ResEditApp::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+    @send ResEditApp::MSG_GEN_APPLICATION_RESUME_INPUT();
+}
+
+/*
+ * ShortcutToAscii: a KeyboardShortcut as text: (Physical Alt Ctrl g) or
+ * (Physical Ctrl >), " " for none.  Returns the length with the null.
+ */
+word ShortcutToAscii(char *buffer, word shortcut)
+{
+    MemHandle	block = OptrToHandle(@physicalString);
+    char       *p = buffer;
+    const char *s;
+
+    MemLock(block);
+    if (shortcut == 0) {
+	*p++ = ' ';
+    } else {
+	*p++ = '(';
+	if (shortcut & KS_PHYSICAL) {
+	    s = LMemDeref(@physicalString);
+	    strcpy(p, s);
+	    p += strlen(s);
+	    *p++ = ' ';
+	}
+	if (shortcut & KS_ALT) {
+	    s = LMemDeref(@altString);
+	    strcpy(p, s);
+	    p += strlen(s);
+	    *p++ = ' ';
+	}
+	if (shortcut & KS_CTRL) {
+	    s = LMemDeref(@ctrlString);
+	    strcpy(p, s);
+	    p += strlen(s);
+	    *p++ = ' ';
+	}
+	if (shortcut & KS_SHIFT) {
+	    s = LMemDeref(@shiftString);
+	    strcpy(p, s);
+	    p += strlen(s);
+	    *p++ = ' ';
+	}
+	*p++ = (char) (shortcut & 0xff);
+	*p++ = ')';
+    }
+    *p = '\0';
+    MemUnlock(block);
+    return (word) (p - buffer) + 1;
+}
+
+/* CheckIfEditableShortcut: is the shortcut an ASCII character?  Returns
+ * TRUE if it is NOT editable */
+Boolean CheckIfEditableShortcut(word shortcut)
+{
+    return (shortcut & 0x0f00) != 0;
+}
