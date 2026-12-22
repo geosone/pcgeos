@@ -15,5 +15,7 @@ library geos
 library ui
 library text
 library ansic
+library spool
 export retState
 export RETStep
+resource PrintStubResource ui-object

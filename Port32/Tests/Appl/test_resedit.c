@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define RE_EMBEDDED(X) \
     X(ui) X(motif) X(hostvid) X(vidmem) X(styles) X(text) X(ruler) \
@@ -698,6 +699,25 @@ int main(int argc, char **argv)
 	    CHECK(zl > 0);
 	    VerifyPatch("null geode", nullGeo, zl, newGeo, nl);
 	}
+    }
+    /* the print job into a gstring (no printer): the resources of the
+     * dialog's list, their chunks with names, the page numbers */
+    step(28);
+    {
+	int tries;
+
+	for (tries = 0; tries < 100; tries++) {
+	    step(29);
+	    if (V(0) || V(1))
+		break;
+	    usleep(100000);
+	}
+	printf("print: done %u, cancelled %u, progress reports %u (\"%s\"), "
+	       "texts %u, new pages %u, elements %u\n", V(0), V(1), V(2),
+	       st->RETS_text[0], V(3), V(4), V(5));
+	printf("print: set fonts %u\n", V(6));
+	CHECK(V(0) == 1 && V(1) == 0);
+	CHECK(V(2) >= 1 && V(3) >= 10 && V(4) >= 1);
     }
     step(20);
     Shot(21);

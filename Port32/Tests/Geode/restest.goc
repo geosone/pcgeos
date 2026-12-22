@@ -41,6 +41,85 @@ RETState retState;
 
 static GeodeHandle re;
 
+/*
+ * The print job is not made by a print control: this process answers what
+ * ResEdit asks of it (headless; nothing reaches a printer).  The page is
+ * 8.5 x 11 inches less one inch of margin, as for the PDF printer.
+ */
+@class RETPrintStubClass, PrintControlClass;
+@endc
+@classdecl RETPrintStubClass, neverSaved;
+
+@start PrintStubResource;
+@object RETPrintStubClass RETPrintStub = {
+}
+@end PrintStubResource;
+
+static word printDone, printCancelled, printProgress;
+static char printProgressText[64];
+
+@method RETPrintStubClass, MSG_PRINT_CONTROL_GET_PRINT_MODE
+{
+    return PM_GRAPHICS_LOW_RES;
+}
+
+@method RETPrintStubClass, MSG_PRINT_CONTROL_CALC_DOC_DIMENSIONS
+{
+    memset(ptr, 0, sizeof(PageSizeReport));
+    ptr->PSR_width = 8 * 72 + 36;
+    ptr->PSR_height = 11 * 72;
+    ptr->PSR_margins.PCMP_left = 36;
+    ptr->PSR_margins.PCMP_top = 36;
+    ptr->PSR_margins.PCMP_right = 36;
+    ptr->PSR_margins.PCMP_bottom = 36;
+}
+
+@method RETPrintStubClass, MSG_PRINT_CONTROL_REPORT_STRING
+{
+    printProgress++;
+    strncpy(printProgressText, progressString, sizeof(printProgressText) - 1);
+    return FALSE;
+}
+
+@method RETPrintStubClass, MSG_PRINT_CONTROL_PRINTING_COMPLETED
+{
+    printDone++;
+}
+
+@method RETPrintStubClass, MSG_PRINT_CONTROL_PRINTING_CANCELLED
+{
+    printCancelled++;
+}
+
+
+/* the elements of a gstring, by kind (the callback of GrParseGString) */
+static word gsTotal, gsTexts, gsPages, gsFonts;
+static Boolean CountElement(void *element)
+{
+    byte op = *(byte *) element;
+
+    gsTotal++;
+    if (op == GR_DRAW_TEXT)
+	gsTexts++;
+    else if (op == GR_NEW_PAGE)
+	gsPages++;
+    else if (op == GR_SET_FONT)
+	gsFonts++;
+    return FALSE;
+}
+
+static void CountGString(GStateHandle gs)
+{
+    GStateHandle gstate = GrCreateState(0);
+
+    gsTotal = gsTexts = gsPages = gsFonts = 0;
+    GrParseGString(gstate, gs, GSC_NEW_PAGE | GSC_OUTPUT | GSC_ATTR, CountElement);
+    GrDestroyState(gstate);
+}
+static MemHandle printBlock;
+static word	 printChunk;
+static GStateHandle printGS;
+
 #define RE(name) \
     ConstructOptr(GeodeGetGeodeResourceHandle(re, __goc_xrs_##name), \
 		  __goc_xch_##name)
@@ -917,6 +996,39 @@ static optr LastDoc(void)
 	doc = firstDoc;
 	VAL(0, !@call doc::MSG_RESEDIT_DOCUMENT_CREATE_NULL_PATCH_FILE());
 	Sync();
+	break;
+    case 28:
+	/* print the resources into a gstring: the dialog's list filled, the
+	 * job started (queued, the document asks this process meanwhile) */
+	doc = firstDoc;
+	@call doc::MSG_RESEDIT_DOCUMENT_UPDATE_PRINT_UI(
+	    RE(PrintResourcesDialog), TRUE);
+	printDone = printCancelled = printProgress = 0;
+	printBlock = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+	printGS = GrCreateGString(printBlock, GST_CHUNK, &printChunk);
+	@send,forceQueue doc::MSG_PRINT_START_PRINTING(
+	    @RETPrintStub, printGS);
+	break;
+    case 29:
+	/* the job's end: the elements of the gstring counted */
+	VAL(0, printDone);
+	VAL(1, printCancelled);
+	VAL(2, printProgress);
+	strncpy(retState.RETS_text[0], printProgressText, 95);
+	if (printDone || printCancelled) {
+	    GStateHandle gs;
+
+	    GrEndGString(printGS);
+	    GrDestroyGString(printGS, 0, GSKT_LEAVE_DATA);
+	    gs = GrLoadGString(printBlock, GST_CHUNK, printChunk);
+	    CountGString(gs);
+	    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+	    MemFree(printBlock);
+	    VAL(3, gsTexts);
+	    VAL(4, gsPages);
+	    VAL(5, gsTotal);
+	    VAL(6, gsFonts);
+	}
 	break;
     case 20:
 	/* the imported document is dropped, the first one is saved (the string
