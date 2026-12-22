@@ -2628,3 +2628,14 @@ export GeodeGetUIThread
 #
 incminor GeodeResolveOptrAt
 export GeodeResolveOptrAt
+
+#
+# LMem blocks in the DOS16 layout (Port32: a tool that reads or writes the
+# resource blocks of a 16-bit geode as ResEdit does: an image to a block
+# with the chunk handles of the file plus LMBH_DELTA, a block back to an
+# image).
+#
+incminor LMemFromDOS16
+export LMemFromDOS16
+export LMemToDOS16
+export LMemDOS16Size

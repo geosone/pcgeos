@@ -1,0 +1,647 @@
+/***********************************************************************
+ * documentDB.goc -- ResEdit (Document/documentDB.asm) in C: the
+ * translation file's database (the ResourceMap and the ResourceArrays),
+ * the resources of the 16-bit geode as LMem blocks, and the copy of the
+ * localization file into the translation file.  Port32/ABI.md 13et.
+ *
+ * The geode is a 16-bit .geo read as data (file positions as in the
+ * asm's Geode16FindResource); a resource of it that is an LMem block is
+ * converted from the DOS16 layout by LMemFromDOS16 into a block of the
+ * port, whose chunk handles are LMEM_DOS16_DELTA higher than in the
+ * file.  RAD_handle of the translation file holds the handle of the
+ * file, so the translation file keeps its 16-bit meaning.
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+
+/* the layout of a 16-bit geode file: where the tables are (the asm's
+ * Geode16FindResource) */
+#define GEODE16_HEADER_SIZE	88   /* GFH_coreBlock + GH_geoHandle */
+#define GEODE16_IMPORT_SIZE	14   /* ImportedLibraryEntry */
+#define GEODE16_EXEC_HEADER_SIZE 24  /* ExecutableFileHeader */
+
+/*
+ * Geode16ReadHeader: read the ExecutableFileHeader of the geode and
+ * fill the counts and the position of the resource tables.
+ */
+word Geode16ReadHeader(FileHandle file, DocumentHandlesStruct *dhs)
+{
+    byte hdr[GEODE16_EXEC_HEADER_SIZE];
+
+    FilePos(file, 0, FILE_POS_START);
+    if (FileRead(file, hdr, sizeof(hdr), TRUE) != sizeof(hdr)) {
+	return EV_FILE_READ_HEADERS;
+    }
+    dhs->DHS_resourceCount = *(word *) (hdr + 8);
+    dhs->DHS_importCount = *(word *) (hdr + 10);
+    dhs->DHS_exportCount = *(word *) (hdr + 12);
+    dhs->DHS_tableBase = GEODE16_HEADER_SIZE +
+	(dword) dhs->DHS_importCount * GEODE16_IMPORT_SIZE +
+	(dword) dhs->DHS_exportCount * 4;
+    return EV_NO_ERROR;
+}
+
+/*
+ * Geode16ReadResourceTables: the sizes (words), the file positions
+ * (dwords), the sizes of the relocation tables (words) and the
+ * allocation flags (words) of the resources, in a block of 10 bytes
+ * per resource.  Returns the block, 0 on error.
+ */
+MemHandle Geode16ReadResourceTables(FileHandle file,
+				    const DocumentHandlesStruct *dhs)
+{
+    word	size = dhs->DHS_resourceCount * 10;
+    MemHandle	mh = MemAlloc(size, HF_SWAPABLE, HAF_LOCK);
+    void       *p;
+
+    if (!mh) {
+	return 0;
+    }
+    p = MemDeref(mh);
+    FilePos(file, dhs->DHS_tableBase, FILE_POS_START);
+    if (FileRead(file, p, size, TRUE) != size) {
+	MemFree(mh);
+	return 0;
+    }
+    MemUnlock(mh);
+    return mh;
+}
+
+/* the table of the resources: sizes, positions, relocation sizes, flags */
+#define ResSize(t, n, r)	(((word *) (t))[r])
+#define ResPos(t, n, r)		(((dword *) ((byte *) (t) + 2 * (n)))[r])
+#define ResRelocSize(t, n, r) \
+    (((word *) ((byte *) (t) + 6 * (n)))[r])
+#define ResFlags(t, n, r)	(((word *) ((byte *) (t) + 8 * (n)))[r])
+
+/* the chunk handles of a file are this much lower than in memory */
+static word ResEditLMemDelta(void)
+{
+    return (word) (sizeof(LMemBlockHeader) - 16);
+}
+
+/* GetResourceFlags: the HeapFlags/HeapAllocFlags word of a resource */
+word GetResourceFlags(MemHandle table, word resource, word total)
+{
+    void *t = MemLock(table);
+    word  flags = ResFlags(t, total, resource);
+
+    MemUnlock(table);
+    return flags;
+}
+
+/*
+ * Geode16FindResource: the position in the file and the size of a
+ * resource.  Returns FALSE if there is no such resource.
+ */
+Boolean Geode16FindResource(const DocumentHandlesStruct *dhs, word resource,
+			  dword *pos, word *size)
+{
+    void *t;
+
+    if (resource >= dhs->DHS_resourceCount) {
+	return FALSE;
+    }
+    t = MemLock(dhs->DHS_resourceTable);
+    *pos = ResPos(t, dhs->DHS_resourceCount, resource);
+    *size = ResSize(t, dhs->DHS_resourceCount, resource);
+    MemUnlock(dhs->DHS_resourceTable);
+    return TRUE;
+}
+
+/*
+ * ResEditLoadResourceLow: read the resource into a memory block.
+ * Returns a LoadResourceError and the block: LRE_NONE (an editable
+ * LMem resource), LRE_NOT_LMEM or LRE_NO_HANDLES (no block), or an error
+ * (LRE_ZERO_SIZE, LRE_FILE_READ, LRE_MEMALLOC; *block is 0).
+ */
+word ResEditLoadResourceLow(const DocumentHandlesStruct *dhs, word resource,
+			    MemHandle *block)
+{
+    word	flags, size, got;
+    dword	pos;
+    byte       *img;
+    MemHandle	mh, lmem;
+
+    *block = 0;
+    flags = GetResourceFlags(dhs->DHS_resourceTable, resource,
+			     dhs->DHS_resourceCount);
+    if (!Geode16FindResource(dhs, resource, &pos, &size) || size == 0) {
+	return LRE_ZERO_SIZE;
+    }
+    mh = MemAlloc(size, HF_SWAPABLE, HAF_LOCK);
+    if (!mh) {
+	return LRE_MEMALLOC;
+    }
+    img = (byte *) MemDeref(mh);
+    FilePos(dhs->DHS_geode, pos, FILE_POS_START);
+    got = FileRead(dhs->DHS_geode, img, size, TRUE);
+    if (got != size) {
+	MemFree(mh);
+	return LRE_FILE_READ;
+    }
+    if (size < 16 || !(flags & HF_LMEM)) {
+	MemFree(mh);
+	return LRE_NOT_LMEM;
+    }
+    /* no handles in the resource: LMF_NO_HANDLES or an empty table */
+    if ((*(word *) (img + 4) & LMF_NO_HANDLES) || *(word *) (img + 10) == 0) {
+	MemFree(mh);
+	return LRE_NO_HANDLES;
+    }
+    lmem = LMemFromDOS16(img, size, GeodeGetProcessHandle(), 0, 0);
+    MemFree(mh);
+    if (!lmem) {
+	return LRE_NOT_LMEM;
+    }
+    *block = lmem;
+    return LRE_NONE;
+}
+
+/* MyMemFree: free the resource block (it stays in the handle table,
+ * marked with the low bit, so another resource can take the slot) */
+void MyMemFree(DocumentHandlesStruct *dhs, MemHandle block)
+{
+    word i;
+
+    EC_ERROR_IF(dhs->DHS_signature != DOCUMENT_HANDLES_STRUCT_SIG,
+		BAD_DOCUMENT_HANDLES_STRUCT);
+    for (i = 0; i < RESOURCE_TABLE_SIZE; i++) {
+	if (dhs->DHS_resourceHandleTable[i].RHT_handle == block) {
+	    dhs->DHS_resourceHandleTable[i].RHT_handle |= 1;
+	    return;
+	}
+    }
+    EC_ERROR(RESEDIT_INTERNAL_LOGIC_ERROR);
+}
+
+/* MyMemLock: count the lock of a resource block, lock it */
+void *MyMemLock(DocumentHandlesStruct *dhs, MemHandle block)
+{
+    word i;
+
+    EC_ERROR_IF(dhs->DHS_signature != DOCUMENT_HANDLES_STRUCT_SIG,
+		BAD_DOCUMENT_HANDLES_STRUCT);
+    for (i = 0; i < RESOURCE_TABLE_SIZE; i++) {
+	if (dhs->DHS_resourceHandleTable[i].RHT_handle == block) {
+	    dhs->DHS_resourceHandleTable[i].RHT_counter++;
+	    return MemLock(block);
+	}
+    }
+    EC_ERROR(RESEDIT_INTERNAL_LOGIC_ERROR);
+    return NULL;
+}
+
+/*
+ * FindFreeResourceHandleTableEntry: an unused entry of the handle table,
+ * or one whose block was freed by the application (its block is freed
+ * then).  Returns the entry, NULL if the table is full.
+ */
+static ResourceHandleTable *
+FindFreeResourceHandleTableEntry(DocumentHandlesStruct *dhs)
+{
+    ResourceHandleTable *t = dhs->DHS_resourceHandleTable, *e = NULL;
+    word i;
+
+    for (i = 0; i < RESOURCE_TABLE_SIZE; i++) {
+	if (t[i].RHT_handle == 0) {
+	    e = &t[i];
+	    break;
+	}
+    }
+    if (e == NULL) {
+	for (i = RESOURCE_TABLE_SIZE; i-- > 0;) {
+	    if (t[i].RHT_handle & 1) {
+		e = &t[i];
+		break;
+	    }
+	}
+	if (e == NULL) {
+	    return NULL;
+	}
+    }
+    if (e->RHT_handle != 0) {
+	MemFree(e->RHT_handle & ~1);
+	/* the first entry takes the place of the freed one */
+	if (e != &t[0]) {
+	    *e = t[0];
+	    e = &t[0];
+	}
+	e->RHT_handle = 0;
+	e->RHT_number = (byte) -1;
+	e->RHT_counter = 0;
+    }
+    return e;
+}
+
+/*
+ * LoadResource: the block of the resource (the one of the handle table
+ * if it is loaded).  Returns the LoadResourceError, 0 if it is not an
+ * error: *block is then the handle of the editable resource, or 0 for
+ * LRE_NOT_LMEM and LRE_NO_HANDLES (not editable).
+ */
+word LoadResource(DocumentHandlesStruct *dhs, word resource,
+		  MemHandle *block)
+{
+    word i;
+    ResourceHandleTable *e;
+
+    EC_ERROR_IF(dhs->DHS_signature != DOCUMENT_HANDLES_STRUCT_SIG,
+		BAD_DOCUMENT_HANDLES_STRUCT);
+    *block = 0;
+    for (i = 0; i < RESOURCE_TABLE_SIZE; i++) {
+	e = &dhs->DHS_resourceHandleTable[i];
+	if (e->RHT_number == (byte) resource) {
+	    e->RHT_handle &= ~1;
+	    *block = e->RHT_handle;
+	    return LRE_NONE;
+	}
+    }
+    for (;;) {
+	word error;
+	MemHandle mh;
+
+	e = FindFreeResourceHandleTableEntry(dhs);
+	if (e == NULL) {
+	    return LRE_HANDLE_TABLE_FULL;
+	}
+	error = ResEditLoadResourceLow(dhs, resource, &mh);
+	if (error == LRE_MEMALLOC) {
+	    continue;
+	}
+	if (error == LRE_ZERO_SIZE || error == LRE_FILE_READ) {
+	    return error;
+	}
+	if (error == LRE_NONE) {
+	    e->RHT_handle = mh;
+	    e->RHT_number = (byte) resource;
+	    *block = mh;
+	}
+	return error;
+    }
+}
+
+/*
+ * AllocMapItem: allocate the ResourceMap in a new group of the file;
+ * returns the DBGroupAndItem.
+ */
+static optr AllocNameArray(VMFileHandle file, DBGroup group, word headerSize,
+			   word dataSize, DBItem *itemOut)
+{
+    DBItem  item = DBAlloc(file, group, headerSize);
+    optr    arr;
+    void   *p = DBLockGetRef(file, group, item, &arr);
+
+    NameArrayCreateAt(arr, dataSize, headerSize, 0);
+    ((ResourceArrayHeader *) LMemDeref(arr))->RAH_arrayType =
+	AT_RESOURCE_ARRAY;
+    DBDirty(p);
+    DBUnlock(p);
+    *itemOut = item;
+    return arr;
+}
+
+/* AllocMapItem: the ResourceMap (a NameArray with the TransMapHeader) of
+ * the file, in a new group */
+DBGroupAndItem AllocMapItem(VMFileHandle file)
+{
+    DBGroup group = DBGroupAlloc(file);
+    DBItem  item = DBAlloc(file, group, sizeof(TransMapHeader));
+    optr    arr;
+    void   *p = DBLockGetRef(file, group, item, &arr);
+
+    NameArrayCreateAt(arr, sizeof(ResourceMapData), sizeof(TransMapHeader),
+		      0);
+    ((TransMapHeader *) LMemDeref(arr))->TMH_arrayType = AT_RESOURCE_ARRAY;
+    DBDirty(p);
+    DBUnlock(p);
+    return DBCombineGroupAndItem(group, item);
+}
+
+/* CreateName: the name for a resource or chunk (the string of the
+ * StringsUI chunk with the number tacked on) */
+void CreateName(char *buffer, optr stringChunk, word number)
+{
+    char *s;
+    word  len;
+
+    MemLock(OptrToHandle(stringChunk));
+    s = LMemDeref(stringChunk);
+    strcpy(buffer, s);
+    MemUnlock(OptrToHandle(stringChunk));
+    len = strlen(buffer);
+    {
+	char digits[6];
+	word d = 0;
+
+	do {
+	    digits[d++] = (char) ('0' + number % 10);
+	    number /= 10;
+	} while (number);
+	while (d) {
+	    buffer[len++] = digits[--d];
+	}
+	buffer[len] = '\0';
+    }
+    EC_ERROR_IF(strlen(buffer) > MAX_NAME_LEN, RESEDIT_NAME_BUFFER_OVERFLOW);
+}
+
+/*
+ * AddNewResource: add an element to the ResourceMap (locked as the arr
+ * of the optr) for a resource: a group for it with an empty
+ * ResourceArray.  Returns the ErrorValue.
+ */
+static word AddNewResource(VMFileHandle file, optr map, word resource)
+{
+    ResourceMapData element;
+    char	    name[MAX_NAME_LEN + 1];
+    DBGroup	    group;
+    DBItem	    item;
+
+    CreateName(name, @ResourceName, resource);
+    group = DBGroupAlloc(file);
+    memset(&element, 0, sizeof(element));
+    element.RMD_group = group;
+    element.RMD_number = resource;
+    AllocNameArray(file, group, sizeof(ResourceArrayHeader),
+		   sizeof(ResourceArrayData), &item);
+    element.RMD_item = item;
+    if (NameArrayFind(map, name, 0, NULL) != CA_NULL_ELEMENT) {
+	DBGroupFree(file, group);
+	return EV_NAME_EXISTS;
+    }
+    if (NameArrayAdd(map, name, 0, 0, &element) == CA_NULL_ELEMENT) {
+	DBGroupFree(file, group);
+	return EV_NAME_ADD;
+    }
+    return EV_NO_ERROR;
+}
+
+/*
+ * AllocResourceGroups: add the ResourceMapElements for the resources of
+ * the geode to the map block of the translation file.
+ */
+word AllocResourceGroups(TranslationFileFrame *tff)
+{
+    VMFileHandle file = tff->TFF_transFile;
+    optr	 map;
+    void	*p;
+    word	 i, error = EV_NO_ERROR;
+    TransMapHeader *tmh;
+
+    EC_ERROR_IF(tff->TFF_signature != TRANSLATION_FILE_FRAME_SIG,
+		BAD_TRANSLATION_FILE_FRAME);
+    p = DBLockGetRefUngrouped(file, DBGetMap(file), &map);
+    tmh = (TransMapHeader *) LMemDeref(map);
+    DBDirty(p);
+    tmh->TMH_totalResources = tff->TFF_numResources;
+    EC_ERROR_IF(tff->TFF_numResources == 0, NO_RESOURCES);
+    tmh->TMH_arrayType = AT_RESOURCE_MAP;
+    for (i = 0; i < tff->TFF_numResources && error == EV_NO_ERROR; i++) {
+	error = AddNewResource(file, map, i);
+    }
+    DBUnlock(p);
+    return error;
+}
+
+/*
+ * AddChunkItems: for each chunk of the resource (the block of its
+ * LMem) add an element to the ResourceArray (group, item).
+ */
+static word AddChunkItems(VMFileHandle file, MemHandle resBlock, word nChunks,
+			  word group, word item)
+{
+    optr		arr;
+    void	       *p = DBLockGetRef(file, group, item, &arr);
+    byte	       *blk;
+    word		first, n, error = EV_NO_ERROR;
+    ResourceArrayData	element;
+    char		name[MAX_NAME_LEN + 1];
+
+    DBDirty(p);
+    blk = (byte *) MemLock(resBlock);
+    first = ((LMemBlockHeader *) blk)->LMBH_offset + ResEditLMemDelta();
+    for (n = 0; n < nChunks; n++) {
+	word handle = first + 2 * n;
+	word offset = *(word *) (blk + handle);
+
+	memset(&element, 0, sizeof(element));
+	element.RAD_number = n;
+	element.RAD_handle = handle - ResEditLMemDelta();
+	if (offset == 0 || offset == 0xffff) {
+	    element.RAD_chunkType = CT_NOT_EDITABLE;
+	}
+	CreateName(name, @ChunkName, n);
+	if (NameArrayFind(arr, name, 0, NULL) != CA_NULL_ELEMENT) {
+	    error = EV_NAME_EXISTS;
+	    break;
+	}
+	if (NameArrayAdd(arr, name, 0, 0, &element) == CA_NULL_ELEMENT) {
+	    error = EV_NAME_ADD;
+	    break;
+	}
+    }
+    MemUnlock(resBlock);
+    ((ResourceArrayHeader *) LMemDeref(arr))->RAH_arrayType =
+	AT_RESOURCE_ARRAY;
+    DBUnlock(p);
+    return error;
+}
+
+/*
+ * InitResArrays: load every resource of the geode and add the elements
+ * for its chunks to its ResourceArray.  Resources that cannot be edited
+ * (not LMem, no handles) are marked RT_NOT_EDITABLE.  Returns the
+ * ErrorValue.
+ */
+word InitResArrays(TranslationFileFrame *tff)
+{
+    VMFileHandle file = tff->TFF_transFile;
+    optr	 map;
+    void	*p;
+    word	 count, i, error = EV_NO_ERROR;
+
+    p = DBLockGetRefUngrouped(file, DBGetMap(file), &map);
+    count = ChunkArrayGetCount(map);
+    for (i = 0; i < count && error == EV_NO_ERROR; i++) {
+	word		size, loadError;
+	ResourceMapElement *rme =
+	    (ResourceMapElement *) ChunkArrayElementToPtr(map, i, &size);
+	MemHandle	block;
+
+	loadError = LoadResource(tff->TFF_handles, i, &block);
+	DBDirty(p);
+	if (loadError != LRE_NONE || block == 0) {
+	    if (block) {
+		MyMemFree(tff->TFF_handles, block);
+	    }
+	    EC_ERROR_IF(loadError == LRE_HANDLE_TABLE_FULL,
+			RESEDIT_INTERNAL_LOGIC_ERROR);
+	    rme->RME_data.RMD_resourceType |= RT_NOT_EDITABLE;
+	    if (loadError == LRE_MEMALLOC) {
+		error = EV_MEMALLOC;
+	    } else if (loadError == LRE_FILE_READ) {
+		error = EV_FILE_READ;
+	    }
+	    continue;
+	}
+	{
+	    word n;
+	    LMemBlockHeader *h = (LMemBlockHeader *) MyMemLock(
+		tff->TFF_handles, block);
+
+	    n = h->LMBH_nHandles;
+	    EC_ERROR_IF(n == 0, NO_CHUNKS);
+	    MemUnlock(block);
+	    rme->RME_data.RMD_numChunks = n;
+	    error = AddChunkItems(file, block, n, rme->RME_data.RMD_group,
+				  rme->RME_data.RMD_item);
+	    MyMemFree(tff->TFF_handles, block);
+	}
+    }
+    DBUnlock(p);
+    return error;
+}
+
+/*
+ * CopyLocToTrans: copy the localization file's information into the
+ * translation file, resource by resource: the resource's name, and for
+ * its chunks the name, the size limits, the flags and the instruction
+ * (a DB item copied to the translation file).  A chunk that is not
+ * localizable is deleted from the ResourceArray.
+ */
+typedef struct {
+    TranslationFileFrame *tff;
+    optr		  locArray;	/* the LocArray of the resource */
+    optr		  destArray;	/* the ResourceArray of the resource */
+    word		  destGroup;
+    word		  sourceGroup;
+} CopyLocFrame;
+
+static Boolean CopyLocElementCallback(void *element, void *enumData)
+{
+    CopyLocFrame	 *f = (CopyLocFrame *) enumData;
+    LocArrayElement	 *lae = (LocArrayElement *) element;
+    word		  size, destIndex, nameLength, locIndex;
+    ResourceArrayElement *rae;
+    byte		  type;
+    LocArrayData	  loc = lae->LAE_data;
+    char		  name[MAX_NAME_LEN + 1];
+
+    locIndex = ChunkArrayPtrToElement(f->locArray, element);
+    ChunkArrayElementToPtr(f->locArray, locIndex, &size);
+    nameLength = size - sizeof(LocArrayElement);
+    if (nameLength > MAX_NAME_LEN) {
+	nameLength = MAX_NAME_LEN;
+    }
+    memcpy(name, (byte *) element + sizeof(LocArrayElement), nameLength);
+    name[nameLength] = '\0';
+
+    rae = FindChunkNumber(f->destArray, loc.LAD_number, &destIndex);
+    if (rae == NULL) {
+	return FALSE;
+    }
+    if (loc.LAD_flags == 1) {
+	/* not localizable */
+	ChunkArrayDelete(f->destArray, rae);
+	return FALSE;
+    }
+    NameArrayChangeName(f->destArray, destIndex, name, nameLength);
+    rae = (ResourceArrayElement *) ChunkArrayElementToPtr(f->destArray,
+							  destIndex, &size);
+    switch (loc.LAD_chunkType) {
+    case CDT_visMoniker:	type = CT_MONIKER; break;
+    case CDT_GString:		type = CT_GSTRING; break;
+    case CDT_text:		type = CT_TEXT; break;
+    default:			type = 0; break;
+    }
+    if (!(rae->RAE_data.RAD_chunkType & type)) {
+	return FALSE;
+    }
+    if ((type & CT_TEXT) && (rae->RAE_data.RAD_chunkType & CT_MONIKER)) {
+	rae->RAE_data.RAD_chunkType = type;
+    }
+    rae->RAE_data.RAD_minSize = loc.LAD_minSize;
+    rae->RAE_data.RAD_maxSize = loc.LAD_maxSize;
+    rae->RAE_data.RAD_instFlags = loc.LAD_flags;
+    if (loc.LAD_instItem != 0) {
+	DBItem copy = DBCopyDBItem(f->tff->TFF_locFile, f->sourceGroup,
+				   loc.LAD_instItem, f->tff->TFF_transFile,
+				   f->destGroup);
+
+	rae = (ResourceArrayElement *)
+	    ChunkArrayElementToPtr(f->destArray, destIndex, &size);
+	rae->RAE_data.RAD_instItem = copy;
+    }
+    return FALSE;
+}
+
+typedef struct {
+    TranslationFileFrame *tff;
+    optr		  locMap;
+} CopyLocMapFrame;
+
+static Boolean CopyLocToTransCallback(void *element, void *enumData)
+{
+    CopyLocMapFrame	*mf = (CopyLocMapFrame *) enumData;
+    TranslationFileFrame *tff = mf->tff;
+    LocMapElement	*lme = (LocMapElement *) element;
+    LocMapData		 loc = lme->LME_data;
+    word		 size, index, nameLength, locIndex, resIndex;
+    char		 name[MAX_NAME_LEN + 1];
+    optr		 transMap, destArray;
+    void		*pMap, *pDest, *pLoc;
+    ResourceMapElement	*rme;
+    CopyLocFrame	 f;
+
+    locIndex = ChunkArrayPtrToElement(mf->locMap, element);
+    ChunkArrayElementToPtr(mf->locMap, locIndex, &size);
+    nameLength = size - sizeof(LocMapElement);
+    if (nameLength > MAX_NAME_LEN) {
+	nameLength = MAX_NAME_LEN;
+    }
+    memcpy(name, (byte *) element + sizeof(LocMapElement), nameLength);
+    name[nameLength] = '\0';
+
+    pMap = DBLockGetRefUngrouped(tff->TFF_transFile,
+				 DBGetMap(tff->TFF_transFile), &transMap);
+    rme = FindResourceNumber(transMap, loc.LMD_number, &resIndex);
+    if (rme == NULL) {
+	DBUnlock(pMap);
+	return FALSE;
+    }
+    NameArrayChangeName(transMap, resIndex, name, nameLength);
+    rme = (ResourceMapElement *) ChunkArrayElementToPtr(transMap, resIndex,
+							&size);
+    f.tff = tff;
+    f.destGroup = rme->RME_data.RMD_group;
+    index = rme->RME_data.RMD_item;
+    DBUnlock(pMap);
+
+    pDest = DBLockGetRef(tff->TFF_transFile, f.destGroup, index, &destArray);
+    f.destArray = destArray;
+    f.sourceGroup = loc.LMD_group;
+    pLoc = DBLockGetRef(tff->TFF_locFile, loc.LMD_group, loc.LMD_item,
+			&f.locArray);
+    ChunkArrayEnum(f.locArray, &f, CopyLocElementCallback);
+    DBUnlock(pLoc);
+    DBUnlock(pDest);
+    return FALSE;
+}
+
+word CopyLocToTrans(TranslationFileFrame *tff)
+{
+    CopyLocMapFrame mf;
+    void	   *p;
+
+    EC_ERROR_IF(tff->TFF_signature != TRANSLATION_FILE_FRAME_SIG,
+		BAD_TRANSLATION_FILE_FRAME);
+    mf.tff = tff;
+    p = DBLockGetRefUngrouped(tff->TFF_locFile, DBGetMap(tff->TFF_locFile),
+			      &mf.locMap);
+    ChunkArrayEnum(mf.locMap, &mf, CopyLocToTransCallback);
+    DBUnlock(p);
+    return EV_NO_ERROR;
+}
