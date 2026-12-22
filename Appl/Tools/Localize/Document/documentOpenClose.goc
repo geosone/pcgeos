@@ -1,0 +1,950 @@
+/***********************************************************************
+ * documentOpenClose.goc -- ResEdit (Document/documentOpenClose.asm) in
+ * C: a document's life: creating the translation file from a source
+ * geode and its localization file, opening and upgrading an earlier
+ * translation file, the UI of an open document, and the document
+ * control in batch mode.  Port32/ABI.md 13et.
+ *
+ * The TranslationFileFrame (the asm's ss:bp) is a C struct the caller
+ * passes by pointer.  A message that answered with the carry and an
+ * ErrorValue gives RESEDIT_FAILED(ev) or 0.
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+
+/* MSG_RESEDIT_DOCUMENT_LOCK_MAP: the TransMapHeader of the file, locked
+ * (the caller DBUnlocks it) */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_LOCK_MAP
+{
+    VMFileHandle file = GetFileHandle(oself);
+
+    return (TransMapHeader *) DBLockUngrouped(file, DBGetMap(file));
+}
+
+/* MSG_RESEDIT_DOCUMENT_MARK_CLEAN: mark the document clean so that on
+ * close the user is not asked to save (batch processing) */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_MARK_CLEAN
+{
+    pself->GDI_attrs &= ~GDA_DIRTY;
+}
+
+/* MSG_RESEDIT_DOCUMENT_DELAY_MESSAGE: send the message in dx later */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_DELAY_MESSAGE
+{
+    /* Port32: the messages that are delayed (a goc message is a typed
+     * call, so the message number alone cannot be sent) */
+    if (delayed == MSG_RESEDIT_DOCUMENT_CHANGE_RESOURCE) {
+	@send,forceQueue oself::MSG_RESEDIT_DOCUMENT_CHANGE_RESOURCE(0);
+    } else if (delayed == MSG_RESEDIT_DOCUMENT_CHANGE_CHUNK) {
+	@send,forceQueue oself::MSG_RESEDIT_DOCUMENT_CHANGE_CHUNK(0);
+    }
+}
+
+/* SetTextField: replace the text of a text object with the text, the
+ * object as it was before the user changed it */
+static void SetTextField(optr text, const char *string)
+{
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(string, 0);
+    @send text::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+}
+
+/* SetNameAndUserNotesInteraction: the file menu's name and notes */
+static void SetNameAndUserNotesInteraction(optr doc)
+{
+    TransMapHeader *tmh = @call doc::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+
+    SetTextField(@ResEditFileName, tmh->TMH_destName);
+    SetTextField(@UpdateNameTextEntry, tmh->TMH_sourceName);
+    SetTextField(@ResEditUserNotes, tmh->TMH_userNotes);
+    DBUnlock(tmh);
+}
+
+/* SetResetSourcePathInteraction: the Project menu's source path */
+void SetResetSourcePathInteraction(optr doc)
+{
+    TransMapHeader *tmh = @call doc::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+
+    SetTextField(@ResetSourcePathCurrentPath, tmh->TMH_relativePath);
+    SetTextField(@ResetSourcePathCurrentGeode, tmh->TMH_sourceName);
+    DBUnlock(tmh);
+}
+
+/* SetCopyrightInteraction: the copyright notice of the file menu */
+void SetCopyrightInteraction(optr doc)
+{
+    TransMapHeader *tmh = @call doc::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+    VMFileHandle    file = GetFileHandle(doc);
+
+    if (tmh->TMH_copyrightItem != 0) {
+	void *notice = DBLock(file, tmh->TMH_copyrightGroup,
+			      tmh->TMH_copyrightItem);
+
+	SetTextField(@NewCopyrightText, (const char *) notice);
+	DBUnlock(notice);
+    } else {
+	@call NewCopyrightText::MSG_VIS_TEXT_DELETE_ALL();
+    }
+    DBUnlock(tmh);
+}
+
+/*
+ * AssertFileType: is the file of the type?  0: it is, 1: it is not,
+ * 2: its type could not be read.
+ */
+static word AssertFileType(const char *name, word type)
+{
+    word fileType;
+
+    if (FileGetPathExtAttributes(name, FEA_FILE_TYPE, &fileType,
+				 sizeof(fileType))) {
+	return 2;
+    }
+    return fileType == type ? 0 : 1;
+}
+
+/* SourceGeodeFileError: tell the user about a source geode file error
+ * (the full source path and the geode's name are the arguments) */
+static word SourceGeodeFileError(optr doc, word error)
+{
+    PathName filePath;
+    TransMapHeader *tmh;
+
+    @call doc::MSG_RESEDIT_DOCUMENT_GET_FULL_SOURCE_PATH(filePath);
+    tmh = @call doc::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+    @call doc::MSG_RESEDIT_DOCUMENT_DISPLAY_MESSAGE(error, filePath,
+						    tmh->TMH_sourceName);
+    DBUnlock(tmh);
+    return RESEDIT_FAILED(EV_NO_ERROR);
+}
+
+/*
+ * BuildLocalizationFileName: the DOS name of the localization file:
+ * the DOS name of the geode without the extension, and ".VM".  A source
+ * name that starts with "EC " (the error checking geode) keeps the
+ * name of the non-EC geode, so both use the same file.
+ */
+void BuildLocalizationFileName(const TransMapHeader *tmh, char *buffer)
+{
+    const char *dos = tmh->TMH_dosName;
+    word	n = 0, cap = sizeof(tmh->TMH_dosName);
+    Boolean	ec = tmh->TMH_sourceName[0] == 'E' &&
+		     tmh->TMH_sourceName[1] == 'C' &&
+		     tmh->TMH_sourceName[2] == ' ';
+
+    while (n < cap && dos[n] != '.' && dos[n] != '\0') {
+	buffer[n] = dos[n];
+	n++;
+    }
+    if (ec && n > 0 && n <= 8) {
+	/* "ECxxxxxx.GEO": drop the leading E of EC when the root name
+	 * starts with it, otherwise a trailing one when the name was
+	 * extended to the limit */
+	if (n == 8 && buffer[n - 1] == 'C' && buffer[n - 2] == 'E') {
+	    n -= 2;
+	}
+    }
+    buffer[n++] = '.';
+    buffer[n++] = 'V';
+    buffer[n++] = 'M';
+    buffer[n] = '\0';
+}
+
+/*
+ * AssertLocalization: is the VM file a localization file (token 'LOCL',
+ * protocol 1.0)?  Returns the ErrorValue, EV_NO_ERROR if it is.
+ */
+static word AssertLocalization(VMFileHandle file)
+{
+    GeodeToken	   token;
+    ProtocolNumber protocol;
+
+    if (FileGetHandleExtAttributes(file, FEA_TOKEN, &token, sizeof(token))) {
+	return EV_GET_EXT_ATTRS;
+    }
+    if (*(word *) token.GT_chars != LOC_TOKEN_1_2 ||
+	*(word *) (token.GT_chars + 2) != LOC_TOKEN_3_4) {
+	return EV_NOT_LOCALIZATION_FILE;
+    }
+    if (FileGetHandleExtAttributes(file, FEA_PROTOCOL, &protocol,
+				   sizeof(protocol))) {
+	return EV_GET_EXT_ATTRS;
+    }
+    if (protocol.PN_major != LOCALIZE_PROTOCOL_MAJOR ||
+	protocol.PN_minor != LOCALIZE_PROTOCOL_MINOR) {
+	return EV_LOCALIZATION_PROTOCOL;
+    }
+    return EV_NO_ERROR;
+}
+
+/*
+ * TryOpenLocalizationFile: open the localization VM of the name in the
+ * current directory (a lower case name if the upper case one is not a
+ * VM file).  Returns the ErrorValue, EV_NO_ERROR with the file in *file.
+ */
+static word TryOpenLocalizationFile(char *name, VMFileHandle *file)
+{
+    word type, error;
+
+    type = AssertFileType(name, GFT_VM);
+    if (type == 1 || type == 2) {
+	word i;
+
+	for (i = 0; name[i]; i++) {
+	    if (name[i] >= 'A' && name[i] <= 'Z') {
+		name[i] += 'a' - 'A';
+	    }
+	}
+	type = AssertFileType(name, GFT_VM);
+	if (type == 1) {
+	    return EV_EXPECTED_LOCALIZATION_FILE;
+	}
+	if (type == 2) {
+	    return EV_FILE_OPEN;
+	}
+    }
+    *file = VMOpen(name, VMAF_FORCE_READ_ONLY | VMAF_FORCE_DENY_WRITE,
+		   VMO_OPEN, 0);
+    if (*file == 0) {
+	return EV_FILE_OPEN;
+    }
+    error = AssertLocalization(*file);
+    if (error != EV_NO_ERROR) {
+	VMClose(*file, FILE_NO_ERRORS);
+	*file = 0;
+    }
+    return error;
+}
+
+/*
+ * ChangeToDistapplSourcePathFromMap: change to the fallback directory
+ * of the source geode (WORLD paths rewritten to DISTAPPL).
+ */
+word ChangeToDistapplSourcePathFromMap(const TransMapHeader *tmh)
+{
+    PathName fallback;
+
+    if (!BuildDistapplPathFromMap(tmh, fallback) ||
+	FileSetCurrentPath(0, fallback) == 0) {
+	return EV_INVALID_PATH;
+    }
+    return EV_NO_ERROR;
+}
+
+/* REDChangeToEffectiveSourcePath: change to the source path selected
+ * for this operation (the fallback if that is where the geode was
+ * found) */
+static word ChangeToEffectiveSourcePath(optr doc,
+					const TranslationFileFrame *tff,
+					const TransMapHeader *tmh)
+{
+    word result;
+
+    if (tff->TFF_sourceFromDistappl) {
+	return ChangeToDistapplSourcePathFromMap(tmh);
+    }
+    result = @call doc::MSG_RESEDIT_DOCUMENT_CHANGE_TO_FULL_SOURCE_PATH();
+    return RESEDIT_ERROR_VALUE(result) | (result ? 0x8000 : 0);
+}
+
+/*
+ * TryOpenSourceGeode: open the source geode (its name from the map,
+ * with "EC " in front if that is the file that exists) in the current
+ * directory.  Returns the ErrorValue.
+ */
+static word TryOpenSourceGeode(TranslationFileFrame *tff,
+			       const TransMapHeader *tmh)
+{
+    char *name = tff->TFF_sourceGeodeName;
+    FileHandle file;
+    word type;
+
+    strcpy(name, tmh->TMH_sourceName);
+    type = AssertFileType(name, GFT_EXECUTABLE);
+    if (type != 0) {
+	/* the other of EC and non-EC */
+	if (tmh->TMH_sourceName[0] == 'E' && tmh->TMH_sourceName[1] == 'C' &&
+	    tmh->TMH_sourceName[2] == ' ') {
+	    strcpy(name, tmh->TMH_sourceName + 3);
+	} else {
+	    name[0] = 'E';
+	    name[1] = 'C';
+	    name[2] = ' ';
+	    strcpy(name + 3, tmh->TMH_sourceName);
+	}
+	if (AssertFileType(name, GFT_EXECUTABLE) != 0) {
+	    return EV_FILE_OPEN;
+	}
+    }
+    file = FileOpen(name, FILE_DENY_W | FILE_ACCESS_R);
+    if (file == 0) {
+	return EV_FILE_OPEN;
+    }
+    tff->TFF_geodeFile = file;
+    tff->TFF_handles->DHS_geode = file;
+    return EV_NO_ERROR;
+}
+
+/*
+ * Open the source geode: in the source directory (the init file's one
+ * and the geode's relative path), else in the DISTAPPL fallback.
+ * Returns 0 or RESEDIT_FAILED(ev).
+ */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_OPEN_SOURCE_GEODE
+{
+    TransMapHeader *tmh = @call oself::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+    word	    error = EV_NO_ERROR, result = 0;
+    Boolean	    triedFallback = FALSE;
+
+    FilePushDir();
+    EC_ERROR_IF(tff->TFF_signature != TRANSLATION_FILE_FRAME_SIG,
+		BAD_TRANSLATION_FILE_FRAME);
+    if (!tff->TFF_sourceFromDistappl) {
+	pself->REDI_state &= ~DS_SOURCE_FROM_DISTAPPL;
+	if (@call oself::MSG_RESEDIT_DOCUMENT_CHANGE_TO_FULL_SOURCE_PATH() ==
+	    0) {
+	    error = TryOpenSourceGeode(tff, tmh);
+	    if (error == EV_NO_ERROR) {
+		tff->TFF_sourceFromDistappl = 0;
+		goto unlock;
+	    }
+	}
+	/* the normal path failed: the fallback, unless a localization
+	 * file was opened already */
+	if (tff->TFF_locFile || !ReadDistapplFallbackFromInitFile()) {
+	    goto fail;
+	}
+    }
+    triedFallback = TRUE;
+    if (ChangeToDistapplSourcePathFromMap(tmh) != EV_NO_ERROR) {
+	goto fail;
+    }
+    error = TryOpenSourceGeode(tff, tmh);
+    if (error != EV_NO_ERROR) {
+	goto fail;
+    }
+    tff->TFF_sourceFromDistappl = TRUE;
+    pself->REDI_state |= DS_SOURCE_FROM_DISTAPPL;
+    goto unlock;
+fail:
+    (void) triedFallback;
+    result = SourceGeodeFileError(oself, EV_FILE_OPEN);
+unlock:
+    DBDirty(tmh);
+    DBUnlock(tmh);
+    FilePopDir();
+    return result;
+}
+
+/*
+ * Open the localization file (its name from the geode's DOS name) in
+ * the source directory, or the fallback.  The file is in
+ * tff->TFF_locFile.  Returns 0 or RESEDIT_FAILED(ev).
+ */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_OPEN_LOCALIZATION_FILE
+{
+    TransMapHeader *tmh = @call oself::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+    char	    vmName[DOS_DOT_FILE_NAME_SIZE + 4];
+    word	    error = EV_NO_ERROR, first;
+    VMFileHandle    file = 0;
+    Boolean	    fallback = tff->TFF_sourceFromDistappl;
+
+    FilePushDir();
+    EC_ERROR_IF(tff->TFF_signature != TRANSLATION_FILE_FRAME_SIG,
+		BAD_TRANSLATION_FILE_FRAME);
+    BuildLocalizationFileName(tmh, vmName);
+    if (!fallback) {
+	pself->REDI_state &= ~DS_SOURCE_FROM_DISTAPPL;
+	if (@call oself::MSG_RESEDIT_DOCUMENT_CHANGE_TO_FULL_SOURCE_PATH() ==
+	    0) {
+	    error = TryOpenLocalizationFile(vmName, &file);
+	} else {
+	    error = EV_INVALID_PATH;
+	}
+	if (error != EV_NO_ERROR) {
+	    first = error;
+	    if (tff->TFF_geodeFile || !ReadDistapplFallbackFromInitFile()) {
+		error = first;
+		goto fail;
+	    }
+	    fallback = TRUE;
+	}
+    }
+    if (fallback && file == 0) {
+	if (ChangeToDistapplSourcePathFromMap(tmh) != EV_NO_ERROR) {
+	    error = EV_INVALID_PATH;
+	    goto fail;
+	}
+	BuildLocalizationFileName(tmh, vmName);
+	error = TryOpenLocalizationFile(vmName, &file);
+	if (error != EV_NO_ERROR) {
+	    goto fail;
+	}
+	tff->TFF_sourceFromDistappl = TRUE;
+	pself->REDI_state |= DS_SOURCE_FROM_DISTAPPL;
+    }
+    if (IsBatchMode()) {
+	BatchReportUpdateFile(vmName);
+    }
+    tff->TFF_locFile = file;
+    DBUnlock(tmh);
+    FilePopDir();
+    return 0;
+fail:
+    {
+	PathName filePath;
+
+	@call oself::MSG_RESEDIT_DOCUMENT_GET_FULL_SOURCE_PATH(filePath);
+	@call oself::MSG_RESEDIT_DOCUMENT_DISPLAY_MESSAGE(error, filePath,
+							  vmName);
+    }
+    DBUnlock(tmh);
+    FilePopDir();
+    return RESEDIT_FAILED(EV_NO_ERROR);
+}
+
+/*
+ * ProcessGeodeHeader: the values of the geode header go to the
+ * TransMapHeader (the protocol, the number of resources, the copyright
+ * notice, the UI library flag).  Returns the ErrorValue.
+ */
+static word ProcessGeodeHeader(optr doc, FileHandle geode, TransMapHeader *tmh,
+			       word *resources, word *imports, word *exports)
+{
+    byte	   efh[24];
+    char	   name[GEODE_NAME_SIZE];
+    ProtocolNumber protocol;
+    FileCopyrightNotice copyright;
+
+    FilePos(geode, 0, FILE_POS_START);
+    if (FileRead(geode, efh, sizeof(efh), TRUE) != sizeof(efh)) {
+	return EV_FILE_READ_HEADERS;
+    }
+    /* GH_geodeName: 24 bytes into the core block, after the 16-byte
+     * start of GeodeHeader */
+    FilePos(geode, 24 + 16, FILE_POS_START);
+    if (FileRead(geode, name, sizeof(name), TRUE) != sizeof(name)) {
+	return EV_FILE_READ_HEADERS;
+    }
+    if (memcmp(name, "ui      ", GEODE_NAME_SIZE) == 0) {
+	tmh->TMH_flags |= TMHF_UI_LIBRARY;
+    }
+    if (FileGetHandleExtAttributes(geode, FEA_PROTOCOL, &protocol,
+				   sizeof(protocol))) {
+	return EV_GET_EXT_ATTRS;
+    }
+    tmh->TMH_version.PN_major = protocol.PN_major;
+    tmh->TMH_version.PN_minor = protocol.PN_minor;
+    *resources = *(word *) (efh + 8);
+    tmh->TMH_totalResources = *resources;
+    if (!FileGetHandleExtAttributes(geode, FEA_NOTICE, copyright,
+				    sizeof(copyright))) {
+	VMFileHandle file = GetFileHandle(doc);
+	void	    *notice;
+
+	if (tmh->TMH_copyrightItem == 0) {
+	    DBItem item = DBAllocUngrouped(file, GFH_NOTICE_SIZE);
+
+	    tmh->TMH_copyrightGroup = DBGroupFromGroupAndItem(item);
+	    tmh->TMH_copyrightItem = DBItemFromGroupAndItem(item);
+	}
+	notice = DBLock(file, tmh->TMH_copyrightGroup, tmh->TMH_copyrightItem);
+	memcpy(notice, copyright, sizeof(copyright));
+	DBDirty(notice);
+	DBUnlock(notice);
+    }
+    DBDirty(tmh);
+    *imports = *(word *) (efh + 10);
+    *exports = *(word *) (efh + 12);
+    return EV_NO_ERROR;
+}
+
+/* CopyFileNameInfo: the destination name (unless the user set one) and
+ * the DOS name of the source geode to the TransMapHeader */
+static word CopyFileNameInfo(TranslationFileFrame *tff, TransMapHeader *tmh)
+{
+    if (tmh->TMH_destName[0] == '\0') {
+	memcpy(tmh->TMH_destName, tff->TFF_sourceGeodeName,
+	       sizeof(tmh->TMH_destName));
+    }
+    if (FileGetPathExtAttributes(tff->TFF_sourceGeodeName, FEA_DOS_NAME,
+				 tmh->TMH_dosName, DOS_DOT_FILE_NAME_SIZE)) {
+	return EV_GET_DOS_NAME;
+    }
+    return EV_NO_ERROR;
+}
+
+/*
+ * LoadTables: read the geode's import, export and resource tables into
+ * memory blocks (the resource table is Geode16ReadResourceTables').
+ */
+static word LoadTables(TranslationFileFrame *tff, word imports, word exports)
+{
+    DocumentHandlesStruct *dhs = tff->TFF_handles;
+    word error;
+
+    EC_ERROR_IF(tff->TFF_numResources == 0, NO_RESOURCES);
+    error = Geode16ReadHeader(dhs->DHS_geode, dhs);
+    if (error != EV_NO_ERROR) {
+	return error;
+    }
+    dhs->DHS_importCount = imports;
+    dhs->DHS_exportCount = exports;
+    dhs->DHS_tableBase = 88 + (dword) imports * 14 + (dword) exports * 4;
+    dhs->DHS_resourceTable = Geode16ReadResourceTables(dhs->DHS_geode, dhs);
+    return dhs->DHS_resourceTable ? EV_NO_ERROR : EV_FILE_READ;
+}
+
+/* CloseGeodeAndFreeTables: close the geode and free the tables and the
+ * resource blocks */
+void CloseGeodeAndFreeTables(optr doc, TranslationFileFrame *tff)
+{
+    DocumentHandlesStruct *dhs = tff->TFF_handles;
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    word i;
+
+    pself->REDI_handles = 0;
+    if (dhs == NULL) {
+	return;
+    }
+    if (dhs->DHS_importTable) {
+	MemFree(dhs->DHS_importTable);
+    }
+    if (dhs->DHS_exportTable) {
+	MemFree(dhs->DHS_exportTable);
+    }
+    if (dhs->DHS_resourceTable) {
+	MemFree(dhs->DHS_resourceTable);
+    }
+    if (dhs->DHS_geode) {
+	FileClose(dhs->DHS_geode, FILE_NO_ERRORS);
+    }
+    for (i = 0; i < RESOURCE_TABLE_SIZE; i++) {
+	MemHandle h = dhs->DHS_resourceHandleTable[i].RHT_handle & ~1;
+
+	if (h) {
+	    MemFree(h);
+	    dhs->DHS_resourceHandleTable[i].RHT_handle = 0;
+	}
+    }
+    MemFree(dhs->DHS_handle);
+    tff->TFF_handles = NULL;
+}
+
+/*
+ * AllocResourceHandleTable: the handle table of the document, in a
+ * fixed block (its handle is REDI_handles).
+ */
+DocumentHandlesStruct *AllocResourceHandleTable(optr doc)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    MemHandle mh = MemAlloc(sizeof(DocumentHandlesStruct), HF_FIXED,
+			    HAF_ZERO_INIT);
+    DocumentHandlesStruct *dhs = (DocumentHandlesStruct *) MemDeref(mh);
+    word i;
+
+    dhs->DHS_handle = mh;
+    pself->REDI_handles = mh;
+    dhs->DHS_signature = DOCUMENT_HANDLES_STRUCT_SIG;
+    for (i = 0; i < RESOURCE_TABLE_SIZE; i++) {
+	dhs->DHS_resourceHandleTable[i].RHT_number = (byte) -1;
+    }
+    return dhs;
+}
+
+/*
+ * Read the source geode: its header into the TransMapHeader, its
+ * tables, the resources into the translation file and their chunks
+ * parsed.  Returns 0 or RESEDIT_FAILED(ev); the number of editable
+ * resources is in tff->TFF_editableResources.
+ */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_READ_SOURCE_GEODE
+{
+    TransMapHeader *tmh = @call oself::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+    word	    error, resources, imports, exports;
+    word	    result;
+
+    FilePushDir();
+    tff->TFF_editableResources = 0;
+    result = @call oself::MSG_RESEDIT_DOCUMENT_OPEN_SOURCE_GEODE(tff);
+    if (result) {
+	DBUnlock(tmh);
+	FilePopDir();
+	return result;
+    }
+    error = ChangeToEffectiveSourcePath(oself, tff, tmh);
+    if (error == EV_NO_ERROR) {
+	error = ProcessGeodeHeader(oself, tff->TFF_geodeFile, tmh, &resources,
+				   &imports, &exports);
+    }
+    if (error == EV_NO_ERROR) {
+	tff->TFF_numResources = resources;
+	error = CopyFileNameInfo(tff, tmh);
+    }
+    DBUnlock(tmh);
+    if (error == EV_NO_ERROR) {
+	pself->REDI_totalResources = tff->TFF_numResources;
+	error = LoadTables(tff, imports, exports);
+    }
+    if (error == EV_NO_ERROR) {
+	error = AllocResourceGroups(tff);
+	if (error != EV_NO_ERROR) {
+	    error = EV_ALLOC_DATABASE;
+	}
+    }
+    if (error == EV_NO_ERROR) {
+	error = InitResArrays(tff);
+    }
+    if (error == EV_NO_ERROR) {
+	tff->TFF_editableResources = ParseResources(oself, tff);
+	result = 0;
+    } else {
+	result = error == EV_FILE_READ ?
+	    SourceGeodeFileError(oself, error) : RESEDIT_FAILED(error);
+    }
+    CloseGeodeAndFreeTables(oself, tff);
+    FilePopDir();
+    return result;
+}
+
+/*
+ * FreeTheDB: creating the translation file failed: free the groups of
+ * the DB made for it.
+ */
+static void FreeTheDB(optr doc)
+{
+    VMFileHandle file = GetFileHandle(doc);
+    optr	 map;
+    void	*p = DBLockGetRefUngrouped(file, DBGetMap(file), &map);
+    word	 count, i, size;
+
+    count = ChunkArrayGetCount(map);
+    for (i = 0; i < count; i++) {
+	ResourceMapElement *e =
+	    (ResourceMapElement *) ChunkArrayElementToPtr(map, i, &size);
+
+	if (e->RME_data.RMD_group) {
+	    DBGroupFree(file, e->RME_data.RMD_group);
+	}
+    }
+    DBUnlock(p);
+    DBGroupFree(file, DBGroupFromGroupAndItem(DBGetMap(file)));
+}
+
+/* CloseFilesAndFreeBlocks: an error creating the translation file */
+void CloseFilesAndFreeBlocks(optr doc, TranslationFileFrame *tff)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+
+    if (pself->REDI_handles) {
+	CloseGeodeAndFreeTables(doc, tff);
+    }
+    if (tff->TFF_locFile && (tff->TFF_sourceType == GFT_VM)) {
+	VMClose(tff->TFF_locFile, FILE_NO_ERRORS);
+    }
+}
+
+/* ReadLocalizationFile: copy the localization file into the translation
+ * file, close it */
+word ReadLocalizationFile(TranslationFileFrame *tff)
+{
+    word error = CopyLocToTrans(tff);
+    VMFileHandle loc = tff->TFF_locFile;
+
+    tff->TFF_locFile = 0;
+    VMClose(loc, FILE_NO_ERRORS);
+    return error;
+}
+
+/*
+ * MSG_GEN_DOCUMENT_INITIALIZE_DOCUMENT_FILE: the user wants a new
+ * translation file: ask for the source geode, read it and its
+ * localization file.  Returns TRUE on error.
+ */
+@extern method ResEditDocumentClass, MSG_GEN_DOCUMENT_INITIALIZE_DOCUMENT_FILE
+{
+    TranslationFileFrame tff;
+    DocumentHandlesStruct *dhs;
+    DBGroupAndItem map;
+    word	  result = 0, error = EV_NO_ERROR;
+    void	 *p;
+    Boolean	  failed;
+
+    failed = @callsuper();
+    (void) failed;
+    MarkBusyAndHoldUpInput();
+    pself->REDI_curTarget = ST_TRANSLATION;
+    dhs = AllocResourceHandleTable(oself);
+    memset(&tff, 0, sizeof(tff));
+    tff.TFF_handles = dhs;
+    tff.TFF_transFile = GetFileHandle(oself);
+    map = AllocMapItem(tff.TFF_transFile);
+    DBSetMapUngrouped(tff.TFF_transFile, map);
+    tff.TFF_destGroup = DBGroupFromGroupAndItem(map);
+    tff.TFF_destItem = DBItemFromGroupAndItem(map);
+    tff.TFF_signature = TRANSLATION_FILE_FRAME_SIG;
+    p = DBLockUngrouped(tff.TFF_transFile, map);
+    DBDirty(p);
+    DBUnlock(p);
+    result = @call oself::MSG_RESEDIT_DOCUMENT_PROMPT_FOR_SOURCE_GEODE_NAME();
+    if (!result) {
+	result = @call oself::MSG_RESEDIT_DOCUMENT_READ_SOURCE_GEODE(&tff);
+    }
+    if (!result && tff.TFF_editableResources == 0) {
+	result = RESEDIT_FAILED(EV_NO_RESOURCES);
+    }
+    if (!result) {
+	result = @call oself::MSG_RESEDIT_DOCUMENT_OPEN_LOCALIZATION_FILE(&tff);
+    }
+    if (!result) {
+	error = ReadLocalizationFile(&tff);
+	if (error != EV_NO_ERROR) {
+	    result = RESEDIT_FAILED(error);
+	}
+    }
+    if (result) {
+	word ev = RESEDIT_ERROR_VALUE(result);
+
+	CloseFilesAndFreeBlocks(oself, &tff);
+	FreeTheDB(oself);
+	if (ev != EV_NO_ERROR) {
+	    @call oself::MSG_RESEDIT_DOCUMENT_DISPLAY_MESSAGE(ev, NULL, NULL);
+	}
+    }
+    MarkNotBusyAndResumeInput();
+    return result != 0;
+}
+
+/*
+ * A document with an earlier protocol was opened: 1.0 documents get
+ * their string arguments counted in the new way, 2.0 documents the
+ * ResetSourcePath box.  Returns TRUE (non-zero to up the protocol).
+ */
+static Boolean Upgrade10Callback(optr arr, ResourceArrayElement *e,
+				 VMFileHandle file, word group, void *data)
+{
+    byte old = e->RAE_data.RAD1_stringArgs;
+    word args = 0;
+
+    (void) arr; (void) file; (void) group; (void) data;
+    e->RAE_data.RAD1_stringArgs = 0;
+    if (old) {
+	if (old & TEXT_FIRST_ARGUMENT_10) {
+	    args |= 0x0100;
+	}
+	if (old & TEXT_SECOND_ARGUMENT_10) {
+	    args |= 0x0001;
+	}
+    }
+    e->RAE_data.RAD_stringArgs = args;
+    return FALSE;
+}
+
+@extern method ResEditDocumentClass,
+	MSG_GEN_DOCUMENT_UPDATE_EARLIER_INCOMPATIBLE_DOCUMENT
+{
+    ProtocolNumber protocol;
+    word	   major;
+
+    if (FileGetHandleExtAttributes(GetFileHandle(oself), FEA_PROTOCOL,
+				   &protocol, sizeof(protocol))) {
+	return FALSE;
+    }
+    major = protocol.PN_major;
+    if (major != 2 && major != 1) {
+	return FALSE;
+    }
+    if (major == 1) {
+	EnumAllChunks(oself, Upgrade10Callback, NULL);
+    }
+    /* the 2.0 upgrade: the user is shown the ResetSourcePath box */
+    @send ResetSourcePathInteraction::MSG_GEN_SET_USABLE(VUM_MANUAL);
+    @call ResetSourcePathInteraction::MSG_GEN_INTERACTION_INITIATE();
+    return TRUE;
+}
+
+/* A 3.0 or 3.1 document: the copyright item of the map is cleared, as
+ * the block is made when the translation file is updated */
+@extern method ResEditDocumentClass,
+	MSG_GEN_DOCUMENT_UPDATE_EARLIER_COMPATIBLE_DOCUMENT
+{
+    ProtocolNumber protocol;
+    TransMapHeader *tmh;
+
+    if (FileGetHandleExtAttributes(GetFileHandle(oself), FEA_PROTOCOL,
+				   &protocol, sizeof(protocol))) {
+	return FALSE;
+    }
+    if (protocol.PN_major != 3 || protocol.PN_minor > 1) {
+	return FALSE;
+    }
+    tmh = @call oself::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+    tmh->TMH_copyrightGroup = 0;
+    tmh->TMH_copyrightItem = 0;
+    DBDirty(tmh);
+    DBUnlock(tmh);
+    return TRUE;
+}
+
+/* The file is about to be closed: destroy the UI made when it was
+ * opened */
+@extern method ResEditDocumentClass, MSG_GEN_DOCUMENT_DESTROY_UI_FOR_DOCUMENT
+{
+    optr content = ConstructOptr(OptrToHandle(pself->REDI_editText),
+				 OptrToChunk(@OrigContent));
+
+    @send DocDisplayObject(oself, @LeftView)::MSG_GEN_VIEW_SET_CONTENT(0);
+    @send content::MSG_VIS_DESTROY(VUM_NOW);
+    @send content::MSG_META_BLOCK_FREE();
+    @callsuper();
+}
+
+/* The document is about to close: detach the UI from it */
+@extern method ResEditDocumentClass, MSG_GEN_DOCUMENT_DETACH_UI_FROM_DOCUMENT
+{
+    MemHandle posArray = pself->REDI_posArray;
+    optr      editText = pself->REDI_editText;
+    optr      content = ConstructOptr(OptrToHandle(editText),
+				      OptrToChunk(@OrigContent));
+
+    pself->REDI_posArray = 0;
+    if (posArray) {
+	MemFree(posArray);
+    }
+    @send editText::MSG_VIS_REMOVE(VUM_MANUAL);
+    @send ConstructOptr(OptrToHandle(editText), OptrToChunk(@TransDrawText))::
+	MSG_VIS_REMOVE(VUM_MANUAL);
+    @send content::MSG_RESEDIT_CONTENT_SET_DOCUMENT(0);
+    @send DocDisplayObject(oself, @LeftView)::MSG_GEN_VIEW_SET_CONTENT(0);
+}
+
+/* A new document: make the UI for it (a duplicate of the content
+ * template resource) */
+@extern method ResEditDocumentClass, MSG_GEN_DOCUMENT_CREATE_UI_FOR_DOCUMENT
+{
+    MemHandle block;
+
+    @callsuper();
+    block = ObjDuplicateResource(OptrToHandle(@OrigContent), 0, 0);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(oself);
+    pself->REDI_editText = ConstructOptr(block, OptrToChunk(@EditText));
+}
+
+/* DocumentAddChildren: the text and glyph objects become Vis children
+ * of the document */
+static void DocumentAddChildren(optr doc)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    MemHandle block = OptrToHandle(pself->REDI_editText);
+    optr      trans = ConstructOptr(block, OptrToChunk(@TransDrawText));
+    optr      edit = ConstructOptr(block, OptrToChunk(@EditText));
+
+    @call doc::MSG_VIS_ADD_CHILD(trans, CCO_FIRST << CCF_REFERENCE_OFFSET);
+    @call doc::MSG_VIS_ADD_CHILD(edit, CCO_FIRST << CCF_REFERENCE_OFFSET);
+    @send edit::MSG_VIS_MARK_INVALID(VOF_WINDOW_INVALID, VUM_MANUAL);
+    @send trans::MSG_VIS_MARK_INVALID(VOF_WINDOW_INVALID, VUM_MANUAL);
+    @call doc::MSG_VIS_VUP_UPDATE_WIN_GROUP(VUM_NOW);
+}
+
+/* SetUIState: the state of the UI components from the document */
+void SetUIState(optr doc)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+
+    SetNameAndUserNotesInteraction(doc);
+    SetResetSourcePathInteraction(doc);
+    SetCopyrightInteraction(doc);
+    @call doc::MSG_RESEDIT_DOCUMENT_SET_TYPE_FILTER_LIST_STATE(
+	pself->REDI_typeFilter);
+    @call doc::MSG_RESEDIT_DOCUMENT_SET_STATE_FILTER_LIST_STATE(
+	pself->REDI_stateFilter);
+    if (pself->REDI_state & DS_UPDATE_NOT_COMMITTED) {
+	@send CommitTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@send CommitTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+/* SetCurrentResourceState: attaching UI without a state block:
+ * initialize the current resource and chunk */
+static void SetCurrentResourceState(optr doc)
+{
+    ResEditDocumentInstance *pself;
+    TransMapHeader *tmh = @call doc::MSG_RESEDIT_DOCUMENT_LOCK_MAP();
+    word	    count, total;
+    byte	    stateFlags;
+    optr	    map;
+    void	   *p;
+    VMFileHandle    file = GetFileHandle(doc);
+
+    total = tmh->TMH_totalResources;
+    stateFlags = tmh->TMH_stateFlags;
+    DBUnlock(tmh);
+    p = DBLockGetRefUngrouped(file, DBGetMap(file), &map);
+    count = ChunkArrayGetCount(map);
+    DBUnlock(p);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    pself->REDI_state |= (stateFlags & DS_UPDATE_NOT_COMMITTED);
+    pself->REDI_totalResources = total;
+    pself->REDI_mapResources = count;
+    SetUIState(doc);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    pself->REDI_curChunk = PA_NULL_ELEMENT;
+    SetCurrentResourceInfo(doc, 0);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    pself->REDI_curResource = PA_NULL_ELEMENT;
+    @call DocDisplayObject(doc, @ResourceList)::MSG_GEN_DYNAMIC_LIST_INITIALIZE(
+	pself->REDI_mapResources);
+    @call DocDisplayObject(doc, @ResourceList)::
+	MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, 0);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    pself->REDI_curTarget = ST_TRANSLATION;
+    pself->REDI_newTarget = ST_TRANSLATION;
+    @send,forceQueue doc::MSG_RESEDIT_DOCUMENT_CHANGE_RESOURCE(0);
+    @send,forceQueue doc::MSG_RESEDIT_DOCUMENT_CHANGE_CHUNK(0);
+    @send DocDisplayObject(doc, @ChunkList)::
+	MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, 0);
+}
+
+/* Document opened: add the things in visually */
+@extern method ResEditDocumentClass, MSG_GEN_DOCUMENT_ATTACH_UI_TO_DOCUMENT
+{
+    optr content, editText;
+
+    pself->REDI_state |= DS_IGNORE_HEIGHT_CHANGES;
+    @callsuper();
+    pself = (ResEditDocumentInstance *) ObjDerefGen(oself);
+    editText = pself->REDI_editText;
+    content = ConstructOptr(OptrToHandle(editText), OptrToChunk(@OrigContent));
+    @call DocDisplayObject(oself, @LeftView)::MSG_GEN_VIEW_SET_CONTENT(content);
+    @send content::MSG_RESEDIT_CONTENT_SET_DOCUMENT(oself);
+    @send editText::MSG_VIS_TEXT_SET_OUTPUT(content);
+    DocumentAddChildren(oself);
+    if (@call process::MSG_RESEDIT_GET_RESTORING_FROM_STATE()) {
+	pself = (ResEditDocumentInstance *) ObjDerefGen(oself);
+	pself->REDI_posArray = CreatePosArray(oself, pself->REDI_numChunks);
+	RecalcChunkPositions(oself, pself->REDI_viewWidth);
+    } else {
+	SetCurrentResourceState(oself);
+    }
+}
+
+/* The New/Open dialog only comes up if there is no batch job */
+@extern method ResEditGenDocumentControlClass,
+	MSG_GEN_DOCUMENT_CONTROL_DISPLAY_DIALOG
+{
+    if (!IsBatchMode()) {
+	@callsuper();
+    }
+    if (IsBatchModeCancelled()) {
+	@send ResEditApp::MSG_RESEDIT_APPLICATION_END_BATCH();
+	@call ResEditBatchStatus::MSG_GEN_INTERACTION_ACTIVATE_COMMAND(
+	    IC_DISMISS);
+    }
+}

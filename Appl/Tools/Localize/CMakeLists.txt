@@ -21,7 +21,7 @@ set(LOCALIZE_GOC
     Main/mainProcess.goc Main/mainList.goc
     Text/textManager.goc
     Document/documentManager.goc
-		Document/documentUtilities.goc Document/documentInitfile.goc Document/documentPath.goc Document/documentDB.goc Document/documentDraw.goc
+		Document/documentUtilities.goc Document/documentInitfile.goc Document/documentPath.goc Document/documentDB.goc Document/documentOpenClose.goc Document/documentDraw.goc
     Document/documentKeyboard.goc)
 list(TRANSFORM LOCALIZE_GOC PREPEND ${L}/)
 
