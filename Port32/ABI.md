@@ -16128,6 +16128,91 @@ first drive chosen, applied: `[link] name`, `baudRate` and `drives` written.
 The link itself (the remote file system driver of the swat stub, RFSD) is not
 ported (Port-Inventory.md); the module only sets the ini file's keys.
 
+## 13eo. The BestSound drivers (`Driver/Sound/BSD16`, `BSD8ST`; `driver.bsd16`, `driver.bsd8st`)
+
+The Sound Blaster 16 and Sound Blaster Pro drivers of Breadbox (Dirk
+Lausecker), the same hardware as the ported `SoundBlaster` driver, with the
+extensions of `CInclude/dirksnd.h`: a secondary DMA buffer, the mixer,
+recording and NewWave play.  dos32 only (`bsd16.geo`, `bsd8st.geo` in
+`SYSTEM/SOUND`, DXE3 like the other DOS drivers); one C file per asm file
+(`bsstrate`, `bsinit`, `bsregs`, `bsdelay`, `bsint`, `bsvoice`, `bsdac`,
+`bsstream`, `bswav`, `bsmixer`, `bsrecord`, `bsnwav`; `bserror.asm` and
+`bstimer.asm` are `bsd*.h` and `bsdelay.c`), a header (`bsd16.h`,
+`bsd8st.h`) and a `.gp` each.  The instruments are made by `sbigen` from
+`bsvoice.asm`.  The BestSound library that calls the extensions is not in
+the tree, so the tests call the driver strategy directly.
+
+**On GHAL.**  The port, the interrupt and the DMA are what `SoundBlaster`
+uses: `ghal_io_in8/out8` (DSP at the base port, OPL2 at +8, mixer at +4),
+the interrupt as a `GHAL_IRQ_HW` handler (GHAL unmasks, runs it inside
+`ghal_crit` and sends the EOI; no `BSCreateStack`, no vector hooking), the
+DMA driver `dosreal.geo` (`DR_REQUEST_CHANNEL`, `DR_START_DMA_TRANSFER`,
+...) loaded at `DR_INIT`.  The secondary buffer (`bufferHandle`/
+`bufferSegment`, a `MemAlloc` moved off 64K pages by `BSDMAGrenzen`) is
+`ghal_dos_mem_alloc(GHAL_DOS_MEM_DMA)`: conventional memory the 8237 can
+reach that does not cross a page; callers of the NewWave extension get it
+as `DR_farPtr` (`DR_ax` is its real-mode segment, `DR_cx` its size).  The
+board's settings are `BLASTER` (A, I, D, and H for the SB16's 16-bit
+channel) and then `[sound] Address/Irq/Dma` of the ini file.  16-bit
+samples (BSD16) use the high DMA channel (5), counting words.  `bsd16.h`
+names the registers of each BestSound function (`DR_ax` ... `DR_dx`,
+`DR_farPtr` for the asm's far pointers) in the file that has it.
+
+**The DAC through the buffer.**  Where `SoundBlaster` programs a block per
+interrupt, BestSound copies the stream (`SBDDACReadNotification`) into a
+16K buffer, lets the DSP play it in auto-initialized DMA and takes one
+interrupt per half (`BSDACISR`: `dacStatus` 1/2 for the half playing, 3
+for the end).  The asm's notifier waited for room in the writer's thread
+(a tick at a time, 60 at most); that deadlocks with the Port32 sound
+library, whose writer notifier runs the reader's notification from inside
+itself with interrupts off, and the writer gets no second notification
+while it runs.  The port never waits: the notification copies what fits
+and leaves the rest on the stream, the interrupt of a half played
+(`BSPumpStream`) goes on (and tells the writer of the room), a one-shot
+timer (20 ticks) starts the DSP for a partly filled buffer with silence
+after it (a sample shorter than the buffer), and after the DSP ran dry
+the 8237 is programmed over the buffer again (`BSResetDMA`; it stands at
+the half after the last played one).
+
+**Where the port differs from the asm** (each also in the file's header):
+a voice that is out of range is just not played (the asm's two exits of
+`SBDVoiceOn` were swapped); the mixer's value tables end with a zero
+token (the asm counted to a zero it only had after the Pro's table, so the
+SB16 reported 18 values, 17 real); an attach allocates its buffer before it
+sets the notifier and takes its state back on an error; the buffer
+allocation fails if the DMA channel cannot be had; `BSCreateStack`,
+`BSDMAGrenzen` and the `BSECTest*` checks are not ported.  BSD16: the asm's
+`BSPrepareMode` forces the DSP version to 2.00, which is kept: 8-bit mono of
+23000 Hz and more plays at half the rate with every second byte.
+BSD8ST: `bsRecDataFlag` after an overrun is not reset by `BSDRecGetData`
+(as the asm); the recording buffer is always 16K (as the asm); NewWave's
+silencing of a played half honors `bsOptions` bit 0 (BSD16's asm ORs it
+with 1, so it always silences).  BSD8ST has the Pro's stereo: output and
+recording in the DSP's high speed mode (`DSP_DMA_PCM_AI_HIGH` 90h, `98h`
+and `A8h`), the mixer's output register stereo bit (0Eh) and filter bit
+(0Ch), which `BSResetMode` and a DSP reset (`SBDInitChipDSP`) undo;
+`DSP_FORCE_INTERRUPT` (F2h) follows the reset as in the Pro driver's
+asm.  The DAC formats: BSD16 4000 - 45000 Hz for the BestSound 8/16-bit
+mono and stereo, BSD8ST 4000 - 23000 Hz for 8-bit mono only.
+
+**Tests** (`Port32/Tests/Driver/test_bsd16.c`, `test_bsd8st.c`, under
+`dosrun.sh` with `DOSRUN_SB16=1`, `GEOS_AUDIO=null`: QEMU's `sb16` and
+`adlib` with an audio backend of none; `driver.bsd8st` has
+`DOSRUN_SB16_VERSION=0x302`, a DSP of a Pro): the driver as the sound
+driver (9 voices, one DAC, notes on the FM chip), the sample stream of
+`sound.geo` through the buffer (48000 bytes at 22050 Hz: 6 interrupts in
+1.9 s, the 8237's channel 1 counted at them, a writer that waits for the
+halves), the mixer (SB16: 17 values, DSP 4.05; Pro: 9 values, DSP 3.02;
+registers written and read back through the board's ports, sub tokens,
+texts, reset), recording and NewWave play (8-bit mono, 16-bit stereo on
+channel 5 for BSD16, 8-bit stereo for BSD8ST with the mixer's stereo bit
+checked while it plays and after it stops; halves counted by the
+driver's own interrupt counter and the 8237; pause and continue).  QEMU's
+SB16 has no ADC: the recording is started (the DSP takes its commands, the
+buffer is programmed) and `BSDRecGetData` runs into its wait (8 s,
+`DR_cx` 1); the test accepts that and only checks the halves when a board
+delivers them.  Nothing is audible, no real card is touched.
+
 ## 13es. Uki (`Appl/Games/Uki`, Othello)
 
 `uki.asm`, `ukiCommon.asm`, `ukiMouse.asm` and `ukiKbd.asm` are the four
