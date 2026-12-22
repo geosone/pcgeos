@@ -1,0 +1,451 @@
+/***********************************************************************
+ * textDraw.goc -- ResEdit (Text/textDraw.asm) in C: the methods of the
+ * text object (ResEditTextClass) that shows and edits the text of a
+ * chunk, and of the glyph (ResEditGlyphClass) that measures a graphics
+ * chunk.  The classes are in textManager.goc.  Port32/ABI.md 13et.
+ *
+ * The items of the translation file are the 16-bit items (DB items,
+ * the chunks of a moniker with the packed 16-bit VisMoniker header);
+ * what the text object holds is the Port32 object.
+ *
+ * Differences from the asm: the EC checks AssertIsResEditText (the class
+ * of the object) and the height clamp of ResEditGlyphRecalcHeight (EC
+ * only: a height of 256 or more is 5) are not done; DBCS is not ported.
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+
+/* the text of the text object (the chunk VTI_text) */
+static char *TextOfObject(optr text, word *size)
+{
+    VisTextInstance *v = ObjDerefVis(text);
+    char *p = (char *) LMemDeref(ConstructOptr(OptrToHandle(text),
+					       v->VTI_text));
+
+    *size = LMemGetChunkSizePtr(p);
+    return p;
+}
+
+/*
+ * ResEditGlyphRecalcHeight: the height of the bitmap or graphics string of
+ * the chunk (for the PosArray).  A bitmap knows its size.  A graphics
+ * string has the height in its header, or the glyph takes it as its
+ * moniker and measures it.
+ */
+@extern method ResEditGlyphClass, MSG_RESEDIT_GLYPH_RECALC_HEIGHT
+{
+    byte chunkType = sdp->SDP_chunkType;
+    byte *p = (byte *) DBLock(sdp->SDP_file, sdp->SDP_group, sdp->SDP_item);
+    word size = LMemGetChunkSizePtr(p);
+    const byte *source;
+    word height;
+    GStateHandle gstate;
+    SizeAsDWord moniker;
+    word vmMoniker;
+
+    if (chunkType & CT_BITMAP) {
+	height = (word) DWORD_Y(GrGetBitmapSize((const Bitmap *) p));
+	DBUnlock(p);
+	return height;
+    }
+    if (chunkType & CT_TEXT) {
+	source = p + MONIKER_TEXT_OFFSET;
+    } else {
+	memcpy(&height, p + VM_DATA_OFFSET, sizeof(word)); /* VMGS_height */
+	if (height != 0) {
+	    DBUnlock(p);
+	    return height;
+	}
+	source = p + MONIKER_GSTRING_OFFSET;
+    }
+    /* the moniker of the glyph is the data of the chunk (as a graphics
+     * string, the asm's data type for a text chunk too) */
+    @call oself::MSG_GEN_REPLACE_VIS_MONIKER(
+	VUM_NOW, 0, 0, size, VMDT_GSTRING, VMST_FPTR,
+	(VisMonikerSource) (uintptr_t) source);
+    DBUnlock(p);
+    gstate = GrCreateState(0);
+    vmMoniker = ((GenInstance *) ObjDerefGen(oself))->GI_visMoniker;
+    moniker = VisGetMonikerSize(oself, vmMoniker, 0, gstate);
+    GrDestroyState(gstate);
+    return (word) DWORD_Y(moniker);
+}
+
+/*
+ * ReplaceText: the text of the chunk (a text, the text of a moniker, or
+ * the name of an object) becomes the text of the text object.  The
+ * terminating null is not part of it; a mnemonic character after the
+ * null (VMO_MNEMONIC_NOT_IN_MKR_TEXT) is not either.
+ */
+static void ReplaceText(optr text, const SetDataParams *sdp)
+{
+    byte *p = (byte *) DBLock(sdp->SDP_file, sdp->SDP_group, sdp->SDP_item);
+    const char *s = (const char *) p;
+    word length;
+
+    if (sdp->SDP_chunkType & CT_OBJECT) {
+	length = (word) strlen(s);
+    } else {
+	length = LMemGetChunkSizePtr(p);
+	if (sdp->SDP_chunkType & CT_MONIKER) {
+	    s += MONIKER_TEXT_OFFSET;
+	    length -= MONIKER_TEXT_OFFSET;
+	    if (p[VM_DATA_OFFSET] == VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+		length -= 1;
+	    }
+	}
+	if (length != 0 && s[length - 1] == '\0') {
+	    length--;
+	}
+    }
+    EC_ERROR_IF(length != 0 && memchr(s, 0, length) != NULL,
+		STRING_LENGTH_INCORRECT);
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, length);
+    DBUnlock(p);
+}
+
+/* the height of the text of the chunk at the width of the object */
+@extern method ResEditTextClass, MSG_RESEDIT_TEXT_RECALC_HEIGHT
+{
+    ReplaceText(oself, sdp);
+    return @call oself::MSG_VIS_TEXT_CALC_HEIGHT(sdp->SDP_width, 0);
+}
+
+/* the height of the text object has changed: EditText tells the document */
+@extern method ResEditTextClass, MSG_VIS_TEXT_HEIGHT_NOTIFY
+{
+    if (pself->RETI_type == RETT_EDIT) {
+	@call @visParent::MSG_RESEDIT_DOCUMENT_HEIGHT_NOTIFY(newHeight);
+    }
+}
+
+/*
+ * CalculateNewMnemonicOffset: text is being modified: the new offset of
+ * the mnemonic character, from the range replaced, the count of the
+ * characters inserted, the old offset and the text style (the underline
+ * is the mnemonic).  VMO_NO_MNEMONIC if the character is replaced.
+ */
+byte CalculateNewMnemonicOffset(const VisTextRange *range, dword insCount,
+				byte mnemonic, byte style)
+{
+    word offset = mnemonic;
+    word startLow = (word) range->VTR_start, endLow = (word) range->VTR_end;
+
+    if (!(style & TS_UNDERLINE)) {
+	return VMO_NO_MNEMONIC;
+    }
+    if ((range->VTR_start >> 16) != 0 || offset < startLow) {
+	return (byte) offset;
+    }
+    if ((range->VTR_end >> 16) != 0 || offset < endLow) {
+	return VMO_NO_MNEMONIC;
+    }
+    offset = (word) (offset - endLow + startLow);
+    if ((insCount >> 16) != 0) {
+	return VMO_NO_MNEMONIC;
+    }
+    offset = (word) (offset + (word) insCount);
+    if (offset >= VMO_CANCEL) {
+	return VMO_NO_MNEMONIC;
+    }
+    return (byte) offset;
+}
+
+/*
+ * Text is about to be entered into EditText: the new offset of the
+ * mnemonic is calculated, and the underline restored (after the
+ * replacement, from the queue).
+ */
+@extern method ResEditTextClass, MSG_VIS_TEXT_FILTER_VIA_REPLACE_PARAMS
+{
+    byte mnemonic = CalculateNewMnemonicOffset(&params->VTRP_range,
+					       params->VTRP_insCount,
+					       pself->RETI_mnemonic,
+					       (byte) pself->RETI_style);
+
+    pself->RETI_mnemonic = mnemonic;
+    @send, forceQueue, checkDuplicate, replace
+	oself::MSG_RESEDIT_TEXT_FILTER_VIA_REPLACE_PARAMS(mnemonic);
+    return FALSE;
+}
+
+/*
+ * Text has been entered into EditText: the underline of the mnemonic is
+ * set again, and the document is told that the user modified the text.
+ */
+@extern method ResEditTextClass, MSG_RESEDIT_TEXT_FILTER_VIA_REPLACE_PARAMS
+{
+    byte character = 0;
+
+    @call oself::MSG_META_SUSPEND();
+    pself = ObjDerefVis(oself);
+    pself->RETI_style |= TS_UNDERLINE;
+    @call oself::MSG_RESEDIT_TEXT_CLEAR_UNDERLINE();
+    if (mnemonic != VMO_NO_MNEMONIC) {
+	@call oself::MSG_RESEDIT_TEXT_SET_UNDERLINE(mnemonic);
+	character = (byte) @call oself::MSG_RESEDIT_TEXT_GET_CHARACTER(
+	    mnemonic);
+    }
+    EC_ERROR_IF(OptrToChunk(oself) != OptrToChunk(@EditText),
+		RESEDIT_INTERNAL_LOGIC_ERROR);
+    @call @visParent::MSG_RESEDIT_DOCUMENT_USER_MODIFIED_TEXT(mnemonic,
+							       character);
+    @call oself::MSG_META_UNSUSPEND();
+}
+
+/*
+ * SetText: the text object is placed where the chunk is, and the text of
+ * the chunk becomes its text.
+ */
+static void SetText(optr text, const SetDataParams *sdp)
+{
+    word max = sdp->SDP_maxLength ? sdp->SDP_maxLength : (word) -1;
+
+    @call text::MSG_RESEDIT_TEXT_CLEAR_UNDERLINE();
+    @call text::MSG_VIS_SET_POSITION(sdp->SDP_left,
+				     sdp->SDP_top + sdp->SDP_border);
+    @call text::MSG_VIS_SET_SIZE(sdp->SDP_width,
+				 sdp->SDP_height - SELECT_LINE_WIDTH);
+    @call text::MSG_VIS_TEXT_SET_MAX_LENGTH(max);
+    ReplaceText(text, sdp);
+}
+
+@extern method ResEditTextClass, MSG_RESEDIT_TEXT_SET_TEXT
+{
+    SetText(oself, sdp);
+}
+
+/* when drawing a text object, the underline of the mnemonic is set */
+static void SetMnemonicUnderline(optr text, const SetDataParams *sdp)
+{
+    byte position;
+    ResEditTextInstance *pself;
+
+    if (!(sdp->SDP_chunkType & CT_MONIKER) ||
+	sdp->SDP_mnemonicType == VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+	return;
+    }
+    position = GetMnemonicPosition(sdp->SDP_mnemonicType,
+				   sdp->SDP_mnemonicCount);
+    if (position < 2) {
+	return;
+    }
+    position -= 2;
+    @call text::MSG_RESEDIT_TEXT_SET_UNDERLINE(position);
+    pself = (ResEditTextInstance *) ObjDerefVis(text);
+    pself->RETI_style |= TS_UNDERLINE;
+    pself->RETI_mnemonic = position;
+}
+
+@extern method ResEditTextClass, MSG_RESEDIT_TEXT_SET_MNEMONIC_UNDERLINE
+{
+    SetMnemonicUnderline(oself, sdp);
+}
+
+/*
+ * The text object updates itself (the chunk's position, size and text,
+ * the mnemonic) and then draws.  It is not drawable meanwhile, so the
+ * changes do not draw.
+ */
+@extern method ResEditTextClass, MSG_RESEDIT_TEXT_DRAW
+{
+    VisInstance *vself = ObjDerefVis(oself);
+
+    vself->VI_attrs &= ~VA_DRAWABLE;
+    SetText(oself, &vdp->VDP_data);
+    SetMnemonicUnderline(oself, &vdp->VDP_data);
+    vself = ObjDerefVis(oself);
+    vself->VI_attrs |= VA_DRAWABLE;
+    @call oself::MSG_VIS_DRAW(vdp->VDP_drawFlags, vdp->VDP_gstate);
+}
+
+/* the character at the offset is underlined (the mnemonic) */
+@extern method ResEditTextClass, MSG_RESEDIT_TEXT_SET_UNDERLINE
+{
+    pself->RETI_style |= TS_UNDERLINE;
+    pself->RETI_mnemonic = offset;
+    EC_ERROR_IF((word) (offset + 1) >
+		(word) @call oself::MSG_RESEDIT_TEXT_GET_SIZE(),
+		POSITION_OUT_OF_RANGE);
+    @call oself::MSG_VIS_TEXT_SET_TEXT_STYLE(0, 0, 0, TS_UNDERLINE,
+					     (dword) offset + 1, (dword) offset);
+}
+
+/* all underline is cleared from the text */
+@extern method ResEditTextClass, MSG_RESEDIT_TEXT_CLEAR_UNDERLINE
+{
+    word size;
+
+    if (!(pself->RETI_style & TS_UNDERLINE)) {
+	return;
+    }
+    size = (word) @call oself::MSG_RESEDIT_TEXT_GET_SIZE();
+    @call oself::MSG_VIS_TEXT_SET_TEXT_STYLE(0, 0, TS_UNDERLINE, 0,
+					     (dword) size, 0);
+    pself = ObjDerefVis(oself);
+    pself->RETI_style &= ~TS_UNDERLINE;
+    pself->RETI_mnemonic = 0;
+}
+
+/* the VisAttrs flags: those of `set' are set, those of `clear' cleared */
+@extern method ResEditTextClass, MSG_RESEDIT_TEXT_SET_ATTRS
+{
+    VisInstance *vself = ObjDerefVis(oself);
+
+    vself->VI_attrs = (vself->VI_attrs & ~clear) | set;
+}
+
+/* the character at the offset; 0xff if the offset is out of range */
+@extern method ResEditTextClass, MSG_RESEDIT_TEXT_GET_CHARACTER
+{
+    word size;
+    const char *s = TextOfObject(oself, &size);
+
+    size--;			/* without the null */
+    if (offset > size) {
+	return 0xff;
+    }
+    return (byte) s[offset];
+}
+
+/* the offset of the first character of the text, 0xffff if it is not in it */
+@extern method ResEditTextClass, MSG_RESEDIT_TEXT_FIND_CHARACTER
+{
+    word size;
+    const char *s = TextOfObject(oself, &size);
+    const char *found;
+
+    size--;			/* without the null */
+    found = size ? (const char *) memchr(s, (byte) character, size) : NULL;
+    return found ? (word) (found - s) : 0xffff;
+}
+
+/* the number of characters of the text, without the null */
+@extern method ResEditTextClass, MSG_RESEDIT_TEXT_GET_SIZE
+{
+    word size;
+    const char *s = TextOfObject(oself, &size);
+
+    return (word) strlen(s);
+}
+
+/*
+ * AllocNewTransItem: the text of the object has been modified: a
+ * translation item of the size is allocated (near origItem), or the
+ * translation item is reallocated.  *newItem is the item; TRUE if the
+ * size changed.
+ */
+Boolean AllocNewTransItem(VMFileHandle file, word group, word item,
+			  word origItem, word size, word *newItem)
+{
+    void *p;
+    word  current;
+
+    (void) origItem;		/* (the asm allocates near it) */
+    if (item == 0) {
+	*newItem = DBAlloc(file, group, size);
+	return TRUE;
+    }
+    p = DBLock(file, group, item);
+    current = LMemGetChunkSizePtr(p);
+    DBUnlock(p);
+    *newItem = item;
+    if (current == size) {
+	return FALSE;
+    }
+    DBReAlloc(file, group, item, size);
+    return TRUE;
+}
+
+/*
+ * CopyVisMoniker: the header of the VisMoniker of the source item (the
+ * translation item, or the original if there is none yet) is saved before
+ * the item is resized.
+ */
+static void CopyVisMoniker(byte *buffer, const SetDataParams *sdp,
+			   word origItem)
+{
+    word item = sdp->SDP_item ? sdp->SDP_item : origItem;
+    void *p = DBLock(sdp->SDP_file, sdp->SDP_group, item);
+
+    memcpy(buffer, p, MONIKER_TEXT_OFFSET);
+    DBUnlock(p);
+}
+
+/*
+ * SaveNewMnemonic: the new mnemonic is saved to the translation item:
+ * the offset in the moniker, the mnemonic character after the text if
+ * it is not in the text.
+ */
+static void SaveNewMnemonic(const SetDataParams *sdp, word item, byte type,
+			    byte character)
+{
+    byte *p = (byte *) DBLock(sdp->SDP_file, sdp->SDP_group, item);
+
+    DBDirty(p);
+    p[VM_DATA_OFFSET] = type;	/* VMT_mnemonicOffset */
+    if (type == VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+	p[LMemGetChunkSizePtr(p) - 1] = character;
+    }
+    DBUnlock(p);
+}
+
+/*
+ * SaveNewText: the text object has been modified: its text is saved to
+ * the translation item (after the moniker header, if it is a moniker).
+ */
+static void SaveNewText(optr text, const SetDataParams *sdp, word item,
+			const byte *header)
+{
+    byte *p = (byte *) DBLock(sdp->SDP_file, sdp->SDP_group, item);
+    byte *dest = p;
+    word  length, size = LMemGetChunkSizePtr(p);
+
+    DBDirty(p);
+    if (sdp->SDP_chunkType & CT_MONIKER) {
+	memcpy(p, header, MONIKER_TEXT_OFFSET);
+	dest += MONIKER_TEXT_OFFSET;
+	size -= MONIKER_TEXT_OFFSET;
+    }
+    length = (word) @call text::MSG_VIS_TEXT_GET_ALL_PTR((char *) dest);
+    EC_ERROR_IF(sdp->SDP_mnemonicType != VMO_MNEMONIC_NOT_IN_MKR_TEXT &&
+		size != length + 1, TEXT_SIZE_DOES_NOT_MATCH_CHUNK_SIZE);
+    DBUnlock(p);
+}
+
+/*
+ * The text of the object is saved to the translation item (origItem is
+ * the original).  The result: the item (high word), the mnemonic type
+ * and character (low word), see localizeInt.goh.
+ */
+@extern method ResEditTextClass, MSG_RESEDIT_TEXT_SAVE_TEXT
+{
+    dword textSize = @call oself::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    word  size, item;
+    byte  header[MONIKER_TEXT_OFFSET];
+
+    EC_ERROR_IF(textSize >> 16 != 0, TEXT_SIZE_IS_TOO_LARGE_FOR_DBITEM);
+    if (!(sdp->SDP_chunkType & CT_MONIKER)) {
+	/* a text: the text and its null */
+	size = (word) textSize + 1;
+	AllocNewTransItem(sdp->SDP_file, sdp->SDP_group, sdp->SDP_item,
+			  origItem, size, &item);
+	SaveNewText(oself, sdp, item, NULL);
+	return (dword) item << 16;
+    }
+    /* a text moniker: the header, the text, its null and a mnemonic
+     * character that is not in the text */
+    size = (word) textSize + MONIKER_TEXT_OFFSET + 1;
+    if (sdp->SDP_mnemonicType == VMO_MNEMONIC_NOT_IN_MKR_TEXT) {
+	size++;
+    }
+    CopyVisMoniker(header, sdp, origItem);
+    AllocNewTransItem(sdp->SDP_file, sdp->SDP_group, sdp->SDP_item, origItem,
+		      size, &item);
+    SaveNewText(oself, sdp, item, header);
+    SaveNewMnemonic(sdp, item, sdp->SDP_mnemonicType, sdp->SDP_mnemonicChar);
+    return ((dword) item << 16) | ((word) sdp->SDP_mnemonicType << 8) |
+	sdp->SDP_mnemonicChar;
+}
