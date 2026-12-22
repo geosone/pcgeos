@@ -389,8 +389,8 @@ int main(int argc, char **argv)
 
     /* the word count dialog */
     step(8);
-    printf("words: total %u (port %u), different %u (port %u)\n", V(0), V(3),
-	   V(1), V(2));
+    printf("words: total %u (port %u), different %u (port %u, at least %u)\n", V(0), V(3),
+	   V(1), V(2), V(4));
 
     /* the search through the file, forwards and backwards */
     step(9);
@@ -440,7 +440,7 @@ int main(int argc, char **argv)
 			 "[************ BODY ************]\r\n\r\n") != NULL);
 	    CHECK(nChunk == chunks && nOrig == chunks && nTrans == chunks);
 	    CHECK(nMnem == chunks && nShort == chunks && nLoc == chunks);
-	    CHECK(nRes >= 1 && nRes == nEnd);
+	    CHECK(nRes == V(2) && nEnd == V(2));
 	    CHECK(nZed == 1);
 	    p = strstr((const char *) atf, "[************ BODY");
 	    if (p)
