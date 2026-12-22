@@ -18,7 +18,7 @@ geos_uic(localizeObjs ${L}/UI/uiManager.ui
          INCLUDES ${L} ${L}/UI ${L}/Art)
 
 set(LOCALIZE_GOC
-    Main/mainProcess.goc Main/mainList.goc
+    Main/mainProcess.goc Main/mainList.goc Main/mainBatch.goc
     Text/textManager.goc Text/textDraw.goc
     Document/documentManager.goc
 		Document/documentUtilities.goc Document/documentInitfile.goc Document/documentPath.goc Document/documentDB.goc Document/documentOpenClose.goc Document/documentResource.goc Document/documentParse.goc Document/documentDraw.goc

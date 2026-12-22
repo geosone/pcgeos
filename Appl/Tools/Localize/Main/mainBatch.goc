@@ -1,0 +1,324 @@
+/***********************************************************************
+ * mainBatch.goc -- ResEdit (Main/mainBatch.asm) in C: the batch job
+ * (every translation file of a directory gets a geode or patch file
+ * built) and the report that goes to the status dialog and the log
+ * file.  Port32/ABI.md 13et.
+ *
+ * The asm passed the job's data in a block as a segment; the block
+ * (BatchProcessStruct) is passed by its handle here, the file name list
+ * is read by an index.
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+
+typedef struct {
+    DocumentCommonParams BPS_docParams;
+    word	BPS_batchMessage;
+    MemHandle	BPS_fileNameListHandle;
+    word	BPS_nextFileName;	/* the index in the list */
+    word	BPS_countToProcess;
+} BatchProcessStruct;
+
+/*---------------------------------------------------------------------
+ *			     the report
+ *---------------------------------------------------------------------*/
+
+/* a string goes to the log file (if there is one) */
+static void LogString(const char *s, word length)
+{
+    if (batchLogFile != 0) {
+	FileWrite(batchLogFile, s, length, TRUE);
+    }
+}
+
+/* the status text object takes the string, a pointer or an optr of
+ * BatchStringsUI; the log file gets the same */
+void BatchReportPtr(const char *s)
+{
+    LogString(s, (word) strlen(s));
+    @call ResEditBatchStatusText::MSG_VIS_TEXT_APPEND_PTR(s, 0);
+}
+
+void BatchReportOptr(optr string)
+{
+    MemHandle block = OptrToHandle(string);
+    const char *s;
+
+    MemLock(block);
+    s = LMemDeref(string);
+    LogString(s, (word) strlen(s));
+    @call ResEditBatchStatusText::MSG_VIS_TEXT_APPEND_OPTR(string, 0);
+    MemUnlock(block);
+}
+
+/* BatchReportNumber: a number as text */
+void BatchReportNumber(word number)
+{
+    char buffer[UHTA_NULL_TERM_BUFFER_SIZE];
+
+    UtilHex32ToAscii(buffer, (dword) number, UHTAF_NULL_TERMINATE);
+    BatchReportPtr(buffer);
+}
+
+void BatchReportReturn(void)
+{
+    static const char returnChar[] = { C_ENTER, 0 };
+    static const char returnCharWin[] = { C_ENTER, C_LINEFEED, 0 };
+
+    LogString(returnCharWin, 2);
+    @call ResEditBatchStatusText::MSG_VIS_TEXT_APPEND_PTR(returnChar, 0);
+}
+
+void BatchReportTab(void)
+{
+    static const char tabChar[] = { C_TAB, 0 };
+
+    LogString(tabChar, 1);
+    @call ResEditBatchStatusText::MSG_VIS_TEXT_APPEND_PTR(tabChar, 0);
+}
+
+/* BatchReportSetValue / IncrementValue: the value indicators */
+void BatchReportSetValue(optr value, word number)
+{
+    @call value::MSG_GEN_VALUE_SET_INTEGER_VALUE(number, 0);
+}
+
+void BatchReportIncrementValue(optr value)
+{
+    @call value::MSG_GEN_VALUE_INCREMENT();
+}
+
+/* BatchReportError: "<tab>string<return>" */
+void BatchReportError(optr string)
+{
+    BatchReportTab();
+    BatchReportOptr(string);
+    BatchReportReturn();
+}
+
+/* the update of the translation file is reported with the name of the
+ * localization file (documentOpenClose) */
+void BatchReportUpdateFile(const char *fileName)
+{
+    BatchReportTab();
+    BatchReportOptr(@ResEditBatchUpdateText);
+    BatchReportPtr(fileName);
+    BatchReportReturn();
+}
+
+/*---------------------------------------------------------------------
+ *			     the batch job
+ *---------------------------------------------------------------------*/
+
+/* InitiateBatchStatusDialog: the dialog that reports the job */
+static void InitiateBatchStatusDialog(void)
+{
+    @call ResEditBatchStatusText::MSG_VIS_TEXT_DELETE_ALL();
+    @call ResEditBatchOKTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    @call ResEditBatchCancelTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+    @call ResEditBatchStatus::MSG_GEN_INTERACTION_INITIATE();
+    @call ResEditBatchStatus::MSG_GEN_BRING_TO_TOP();
+    BatchReportOptr(@ResEditBatchStartText);
+    BatchReportReturn();
+}
+
+static const GeodeToken translationFileToken = { "TRNS",
+						 MANUFACTURER_ID_GEOWORKS };
+
+/* the batch job: the log file and the status dialog, the directory of
+ * the translation files (the autorun key of the .ini file or the batch
+ * directory selector), the names of all translation files, the first
+ * is processed */
+@extern method ResEditProcessClass, MSG_RESEDIT_RUN_BATCH_JOB
+{
+    FileExtAttrDesc matchAttrs[2];
+    FileEnumParams  params;
+    MemHandle	    bpsBlock, names, block;
+    BatchProcessStruct *bps;
+    word	    size, count, numNoFit;
+    const char     *category, *key;
+    DiskHandle	    disk;
+    Boolean	    autorun;
+
+    SetBatchMode(BM_ON);
+    /* the log file */
+    MemLock(OptrToHandle(@BatchLogFileKey));
+    category = LMemDeref(@CategoryString);
+    if (!InitFileReadStringBlock(category, LMemDeref(@BatchLogFileKey), &block,
+				 0, &size)) {
+	char *logName = MemLock(block);
+
+	FilePushDir();
+	FileSetStandardPath(SP_DOCUMENT);
+	batchLogFile = FileCreate(logName, FCF_NATIVE | FILE_CREATE_TRUNCATE |
+				  FILE_ACCESS_W | FILE_DENY_NONE,
+				  FILE_ATTR_NORMAL);
+	FilePopDir();
+	MemFree(block);
+    }
+    MemUnlock(OptrToHandle(@BatchLogFileKey));
+    InitiateBatchStatusDialog();
+
+    bpsBlock = MemAlloc(sizeof(BatchProcessStruct), HF_DYNAMIC,
+			HAF_STANDARD_NO_ERR | HAF_ZERO_INIT | HAF_LOCK);
+    bps = (BatchProcessStruct *) MemDeref(bpsBlock);
+    bps->BPS_batchMessage = @call ResEditBatchOptionList::
+	MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    /* the directory: the autorun key (drive M:) or the selector */
+    MemLock(OptrToHandle(@AutorunBatchKey));
+    category = LMemDeref(@CategoryString);
+    key = LMemDeref(@AutorunBatchKey);
+    autorun = !InitFileReadStringBuffer(category, key,
+					bps->BPS_docParams.DCP_path,
+					sizeof(bps->BPS_docParams.DCP_path), &size);
+    MemUnlock(OptrToHandle(@AutorunBatchKey));
+    if (autorun) {
+	disk = DiskRegisterDiskSilently('M' - 'A');
+    } else {
+	dword r = @call ResEditBatchDirSelector::
+	    MSG_GEN_FILE_SELECTOR_GET_FULL_SELECTION_PATH(
+		bps->BPS_docParams.DCP_path);
+
+	disk = GFS_GET_FULL_SELECTION_PATH_DISK_HANDLE(r);
+    }
+    FilePushDir();
+    FileSetCurrentPath(disk, bps->BPS_docParams.DCP_path);
+    bps->BPS_docParams.DCP_diskHandle = disk;
+
+    /* the names of the translation files */
+    memset(&params, 0, sizeof(params));
+    matchAttrs[0].FEAD_attr = FEA_TOKEN;
+    matchAttrs[0].FEAD_value = (void *) &translationFileToken;
+    matchAttrs[0].FEAD_size = sizeof(GeodeToken);
+    matchAttrs[1].FEAD_attr = FEA_END_OF_LIST;
+    params.FEP_searchFlags = FESF_GEOS_NON_EXECS;
+    params.FEP_returnAttrs = (FileExtAttrDesc *) FESRT_NAME;
+    params.FEP_returnSize = sizeof(FileLongName);
+    params.FEP_matchAttrs = matchAttrs;
+    params.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
+    params.FEP_skipCount = 0;
+    count = FileEnum(&params, &names, &numNoFit);
+    FilePopDir();
+    if (count == 0) {
+	MemFree(bpsBlock);
+	DisplayErrorString(
+	    EV_ERROR_NO_FILES_TO_BATCH, NULL, NULL);
+	@call ResEditBatchStatus::MSG_GEN_INTERACTION_ACTIVATE_COMMAND(
+	    IC_DISMISS);
+	@send ResEditApp::MSG_RESEDIT_APPLICATION_CANCEL_BATCH();
+	SetBatchMode(BM_OFF);
+	return;
+    }
+    bps = (BatchProcessStruct *) MemDeref(bpsBlock);
+    bps->BPS_fileNameListHandle = names;
+    bps->BPS_countToProcess = count;
+    bps->BPS_nextFileName = 0;
+    BatchReportSetValue(@ResEditBatchCurrentFileNumber, 0);
+    BatchReportSetValue(@ResEditBatchTotalFileNumber, count);
+    MemUnlock(bpsBlock);
+    @call process::MSG_RESEDIT_PROCESS_BATCH_FILE(bpsBlock);
+}
+
+/* the job is done (or cancelled): the blocks are freed, the dialog
+ * gets its OK, the log file is closed, an autorun job exits */
+static void BatchJobEnd(MemHandle bpsBlock, Boolean cancelled)
+{
+    BatchProcessStruct *bps = (BatchProcessStruct *) MemLock(bpsBlock);
+
+    MemFree(bps->BPS_fileNameListHandle);
+    MemFree(bpsBlock);
+    if (cancelled) {
+	return;
+    }
+    @call ResEditBatchOKTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+    @call ResEditBatchCancelTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    BatchReportOptr(@ResEditBatchEndText);
+    BatchReportReturn();
+    if (batchLogFile != 0) {
+	FileClose(batchLogFile, TRUE);
+	batchLogFile = 0;
+    }
+    if (autorunMode == TRUE) {
+	SysShutdown(SST_DIRTY);
+    }
+}
+
+/* the next file is processed: its translation file is opened, the
+ * geode or patch file built, the file saved if wanted and closed */
+@extern method ResEditProcessClass, MSG_RESEDIT_PROCESS_BATCH_FILE
+{
+    BatchProcessStruct *job = (BatchProcessStruct *) MemLock(bps);
+    DocumentCommonParams params;
+    const char *name;
+    GeodeToken	token;
+    optr	doc = 0;
+    word	booleans;
+    optr	errorString = NullOptr;
+
+    name = (const char *) MemLock(job->BPS_fileNameListHandle) +
+	job->BPS_nextFileName * sizeof(FileLongName);
+    memcpy(job->BPS_docParams.DCP_name, name, sizeof(FileLongName));
+    BatchReportIncrementValue(@ResEditBatchCurrentFileNumber);
+    @call ResEditBatchCurrentFileName::MSG_VIS_TEXT_REPLACE_ALL_PTR(name, 0);
+    BatchReportOptr(@ResEditBatchOpenDocumentText);
+    BatchReportPtr(name);
+    BatchReportReturn();
+    memcpy(&params, &job->BPS_docParams, sizeof(params));
+    MemUnlock(job->BPS_fileNameListHandle);
+
+    if (FileGetPathExtAttributes(params.DCP_name, FEA_TOKEN, &token,
+				 sizeof(token)) != 0) {
+	errorString = @ResEditBatchOpenTranslationError;
+    } else if (memcmp(token.GT_chars, "TRNS", 4) != 0 ||
+	       token.GT_manufID != MANUFACTURER_ID_GEOWORKS) {
+	errorString = @ResEditBatchNotTranslationFileError;
+    } else {
+	doc = @call ResEditDocumentGroup::MSG_GEN_DOCUMENT_GROUP_OPEN_DOC(
+	    &params);
+	if (doc == NullOptr) {
+	    errorString = @ResEditBatchOpenTranslationError;
+	}
+    }
+    if (errorString == NullOptr) {
+	byte update = CEU_UPDATE_IF_NECESSARY;
+
+	booleans = @call ResEditBatchSaveBooleanGroup::
+	    MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+	if (booleans & BF_FORCE_UPDATE) {
+	    @call doc::MSG_RESEDIT_DOCUMENT_UPDATE_TRANSLATION();
+	    update = CEU_DO_NOT_ATTEMPT_UPDATE;
+	}
+	if (job->BPS_batchMessage == MSG_RESEDIT_DOCUMENT_CREATE_EXECUTABLE) {
+	    (void) @call doc::MSG_RESEDIT_DOCUMENT_CREATE_EXECUTABLE(
+		CET_TRANSLATED_GEODE, update,
+		CEN_TRANSLATED_NAME | (CED_DESTINATION_DIR << 8));
+	} else if (job->BPS_batchMessage ==
+		   MSG_RESEDIT_DOCUMENT_CREATE_PATCH_FILE) {
+	    (void) @call doc::MSG_RESEDIT_DOCUMENT_CREATE_PATCH_FILE();
+	} else {
+	    (void) @call doc::MSG_RESEDIT_DOCUMENT_CREATE_NULL_PATCH_FILE();
+	}
+	@call doc::MSG_GEN_DOCUMENT_UPDATE();
+	booleans = @call ResEditBatchSaveBooleanGroup::
+	    MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+	if (booleans & BF_SAVE_TRANSLATION_FILES) {
+	    @call doc::MSG_GEN_DOCUMENT_SAVE();
+	}
+	@call doc::MSG_RESEDIT_DOCUMENT_MARK_CLEAN();
+	@send doc::MSG_GEN_DOCUMENT_CLOSE(0);
+    } else {
+	BatchReportError(errorString);
+    }
+    job = (BatchProcessStruct *) MemDeref(bps);
+    job->BPS_countToProcess--;
+    if (job->BPS_countToProcess != 0 && !IsBatchModeCancelled()) {
+	job->BPS_nextFileName++;
+	MemUnlock(bps);
+	@send process::MSG_RESEDIT_PROCESS_BATCH_FILE(bps);
+	return;
+    }
+    MemUnlock(bps);
+    BatchJobEnd(bps, IsBatchModeCancelled());
+}
