@@ -1,0 +1,420 @@
+/***********************************************************************
+ * documentList.goc -- ResEdit (Document/documentList.asm) in C: the
+ * resource and chunk lists of the document, the current resource and
+ * chunk, and what is done when a chunk is left (FinishEdit).  Port32/
+ * ABI.md 13et.  The initialization of the text objects for a new chunk
+ * and the graphics selection (InitializeEdit*, FinishEditGraphics)
+ * follow with the text classes (Text/textDraw) they draw with.
+ ***********************************************************************/
+@include "localizeInt.goh"
+@include "localizeObjs.goh"
+
+#include <string.h>
+
+/*
+ * CreatePosArray: the PosArray of a resource: one PosElement per chunk
+ * (reallocated if the document has one).  Returns its handle, 0 if the
+ * memory could not be allocated.
+ */
+MemHandle CreatePosArray(optr doc, word numChunks)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    word size = (word) (sizeof(PosElement) * numChunks);
+
+    if (size == 0) {
+	size = 10;
+    }
+    if (pself->REDI_posArray) {
+	return MemReAlloc(pself->REDI_posArray, size, HAF_STANDARD_NO_ERR)
+	    ? pself->REDI_posArray : 0;
+    }
+    return MemAlloc(size, HF_SWAPABLE, HAF_STANDARD_NO_ERR);
+}
+
+/* a name of the map or an array, as the dynamic list's item text */
+static void ReplaceItemText(optr list, word position, const byte *name,
+			    word length)
+{
+    char text[MAX_NAME_LEN + 2];
+
+    if (length > MAX_NAME_LEN + 1) {
+	length = MAX_NAME_LEN + 1;
+    }
+    memcpy(text, name, length);
+    text[length] = '\0';
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(position, text);
+}
+
+/* the ResourceList wants the name of the resource at the position */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_GET_RESOURCE_NAME
+{
+    VMFileHandle file;
+    optr	 map;
+    void	*p;
+    word	 size;
+    ResourceMapElement *rme;
+
+    if (IsBatchMode()) {
+	return;
+    }
+    file = GetFileHandle(oself);
+    p = DBLockGetRefUngrouped(file, DBGetMap(file), &map);
+    rme = (ResourceMapElement *) ChunkArrayElementToPtr(map, position, &size);
+    ReplaceItemText(list, position, (byte *) rme + sizeof(ResourceMapElement),
+		    size - sizeof(ResourceMapElement));
+    DBUnlock(p);
+}
+
+/* the ChunkList wants the name of the chunk at the position */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_GET_CHUNK_NAME
+{
+    VMFileHandle file;
+    optr	 arr;
+    void	*p;
+    word	 size;
+    ResourceArrayElement *e;
+
+    if (pself->REDI_numChunks == 0 || IsBatchMode() ||
+	position >= pself->REDI_numChunks) {
+	return;
+    }
+    file = GetFileHandle(oself);
+    p = DBLockGetRef(file, pself->REDI_resourceGroup, pself->REDI_resArrayItem,
+		     &arr);
+    e = ResArrayElementToPtr(arr, position, pself->REDI_stateFilter,
+			     pself->REDI_typeFilter, &size);
+    ReplaceItemText(list, position, (byte *) e + sizeof(ResourceArrayElement),
+		    size - sizeof(ResourceArrayElement));
+    DBUnlock(p);
+}
+
+/*
+ * SetCurrentResourceInfo: the current resource changes: the group and
+ * item of its array, its number of chunks (those that pass the filters),
+ * a PosArray.  Returns the number of chunks.
+ */
+word SetCurrentResourceInfo(optr doc, word resource)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    VMFileHandle file;
+    optr	 map;
+    void	*p;
+    word	 size, count, group, item;
+    ResourceMapElement *rme;
+
+    FinishEdit(doc, TRUE);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    pself->REDI_state |= DS_CHANGING_RESOURCE;
+    file = GetFileHandle(doc);
+    p = DBLockGetRefUngrouped(file, DBGetMap(file), &map);
+    rme = (ResourceMapElement *) ChunkArrayElementToPtr(map, resource, &size);
+    count = ResMapGetArrayCount(file, rme, pself->REDI_stateFilter,
+				pself->REDI_typeFilter);
+    group = rme->RME_data.RMD_group;
+    item = rme->RME_data.RMD_item;
+    DBUnlock(p);
+    pself->REDI_curResource = resource;
+    pself->REDI_curChunk = PA_NULL_ELEMENT;
+    pself->REDI_resourceGroup = group;
+    pself->REDI_resArrayItem = item;
+    pself->REDI_numChunks = count;
+    ObjMarkDirty(doc);
+    if (count != 0) {
+	MemHandle posArray = CreatePosArray(doc, count);
+
+	pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+	pself->REDI_posArray = posArray;
+    }
+    return count;
+}
+
+/* the current resource is changing: the visuals follow */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_CHANGE_RESOURCE
+{
+    optr doc = oself;
+
+    if (IsBatchMode()) {
+	return;
+    }
+    MarkBusyAndHoldUpInput();
+    if (resource != (word) PA_NULL_ELEMENT) {
+	word count = SetCurrentResourceInfo(doc, resource);
+
+	pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+	pself->REDI_curChunk = PA_NULL_ELEMENT;
+	@send DocDisplayObject(doc, @ResourceList)::
+	    MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(resource, 0);
+	@send DocDisplayObject(doc, @ChunkList)::
+	    MSG_GEN_DYNAMIC_LIST_INITIALIZE(pself->REDI_numChunks);
+	if (pself->REDI_numChunks != 0) {
+	    @send DocDisplayObject(doc, @ChunkList)::
+		MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(0);
+	}
+	(void) count;
+	SendToContentObjects(doc, MSG_VIS_INVALIDATE);
+	pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+	if (pself->REDI_viewWidth != 0) {
+	    RecalcChunkPositions(doc, pself->REDI_viewWidth);
+	    SendToContentObjects(doc, MSG_VIS_INVALIDATE);
+	    @call DocDisplayObject(doc, @RightView)::MSG_GEN_VIEW_SCROLL_TOP();
+	}
+    }
+    MarkNotBusyAndResumeInput();
+}
+
+/* ValueToAscii: a number as text */
+static void ValueToAscii(char *buffer, word value)
+{
+    char digits[6];
+    word n = 0;
+
+    do {
+	digits[n++] = (char) ('0' + value % 10);
+	value /= 10;
+    } while (value != 0);
+    while (n != 0) {
+	*buffer++ = digits[--n];
+    }
+    *buffer = '\0';
+}
+
+/*
+ * SetCurrentChunkInfoLow: the instruction, the minimum and maximum and
+ * the type of the chunk are shown.
+ */
+static void SetCurrentChunkInfoLow(optr doc, word instItem)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    VMFileHandle file = GetFileHandle(doc);
+    optr	 text;
+    word	 min, max;
+    char	 buffer[8];
+    optr	 type;
+    byte	 chunkType;
+
+    text = DocDisplayObject(doc, @InstructionText);
+    if (instItem != 0) {
+	@call text::MSG_VIS_TEXT_REPLACE_ALL_DB_ITEM(file,
+						pself->REDI_resourceGroup,
+						instItem);
+    } else {
+	@call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(" ", 0);
+    }
+    GetMinMaxValues(doc, &min, &max);
+    if ((min | max) != 0) {
+	ValueToAscii(buffer, min);
+	@call DocDisplayObject(doc, @MinText)::
+	    MSG_VIS_TEXT_REPLACE_ALL_PTR(buffer, 0);
+	ValueToAscii(buffer, max);
+	@call DocDisplayObject(doc, @MaxText)::
+	    MSG_VIS_TEXT_REPLACE_ALL_PTR(buffer, 0);
+    } else {
+	@call DocDisplayObject(doc, @MinText)::
+	    MSG_VIS_TEXT_REPLACE_ALL_PTR(" ", 0);
+	@call DocDisplayObject(doc, @MaxText)::
+	    MSG_VIS_TEXT_REPLACE_ALL_PTR(" ", 0);
+    }
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    text = DocDisplayObject(doc, @ChunkTypeText);
+    if (pself->REDI_curChunk == (word) PA_NULL_ELEMENT) {
+	@call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(" ", 0);
+	return;
+    }
+    chunkType = pself->REDI_chunkType;
+    if (chunkType & CT_NOT_EDITABLE) {
+	type = @TypeUnparseable;
+    } else if (chunkType & CT_MONIKER) {
+	type = (chunkType & CT_TEXT) ? @TypeTextMoniker : @TypeGStringMoniker;
+    } else if (chunkType & CT_TEXT) {
+	type = @TypeText;
+    } else if (chunkType & CT_GSTRING) {
+	type = @TypeGString;
+    } else if (chunkType & CT_BITMAP) {
+	type = @TypeBitmap;
+    } else {
+	type = @TypeObject;
+    }
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_OPTR(type, 0);
+}
+
+/*
+ * SetCurrentChunkInfo: the current chunk changes (element = the
+ * element number): the items, type, mnemonic and shortcut of the
+ * document are those of the element.
+ */
+static void SetCurrentChunkInfo(optr doc, word element)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    VMFileHandle file = GetFileHandle(doc);
+    word	 inst = 0, trans = 0, orig = 0, kbd = 0;
+    byte	 chunkType = 0, mnemonicType = 0, mnemonicChar = 0;
+
+    pself->REDI_curChunk = element;
+    if (element != (word) PA_NULL_ELEMENT) {
+	optr	arr;
+	void   *p = DBLockGetRef(file, pself->REDI_resourceGroup,
+				 pself->REDI_resArrayItem, &arr);
+	word	size;
+	ResourceArrayElement *e = ResArrayElementToPtr(
+	    arr, element, pself->REDI_stateFilter, pself->REDI_typeFilter,
+	    &size);
+
+	inst = e->RAE_data.RAD_instItem;
+	trans = e->RAE_data.RAD_transItem;
+	orig = e->RAE_data.RAD_origItem;
+	chunkType = e->RAE_data.RAD_chunkType;
+	mnemonicType = e->RAE_data.RAD_mnemonicType;
+	mnemonicChar = e->RAE_data.RAD_mnemonicChar;
+	kbd = e->RAE_data.RAD_kbdShortcut;
+	DBUnlock(p);
+	pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    }
+    pself->REDI_transItem = trans;
+    pself->REDI_origItem = orig;
+    pself->REDI_chunkType = chunkType;
+    pself->REDI_mnemonicType = mnemonicType;
+    pself->REDI_mnemonicChar = mnemonicChar;
+    pself->REDI_mnemonicPos = 0;
+    pself->REDI_mnemonicCount = 0;
+    pself->REDI_kbdShortcut = kbd;
+    SetCurrentChunkInfoLow(doc, inst);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    pself->REDI_curTarget = pself->REDI_newTarget;
+    ObjMarkDirty(doc);
+}
+
+/* the user selected another chunk of the ChunkList */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_CHANGE_CHUNK
+{
+    optr doc = oself;
+
+    if (IsBatchMode()) {
+	pself->REDI_curChunk = PA_NULL_ELEMENT;
+	return;
+    }
+    FinishEdit(doc, FALSE);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    if (pself->REDI_numChunks == 0) {
+	pself->REDI_curChunk = PA_NULL_ELEMENT;
+	return;
+    }
+    SetCurrentChunkInfo(doc, chunk);
+    @call doc::MSG_RESEDIT_DOCUMENT_MAKE_CHUNK_VISIBLE(chunk);
+    DocumentChangeHighlight(doc);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    @send DocDisplayObject(doc, @ChunkList)::
+	MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(pself->REDI_curChunk, 0);
+    InitializeEdit(doc, pself->REDI_curTarget);
+    InitializeMnemonicList(doc);
+    InitializeKbdShortcut(doc);
+}
+
+/* the instruction text is removed */
+static void ClearInstructionText(optr doc)
+{
+    @call DocDisplayObject(doc, @InstructionText)::MSG_VIS_TEXT_DELETE_ALL();
+}
+
+/* the edit operation is completing: the triggers of the edit menu */
+static void DisableEditMenuTriggers(optr doc)
+{
+    DocumentNotifySelectStateChange(doc, SDT_TEXT, FALSE, FALSE,
+				    FALSE);
+    @send EditUndo::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/*
+ * FinishEdit: the gadgets that go with the current chunk are disabled.
+ * (`groupInvalid': the resource group is no longer valid.)
+ */
+void FinishEdit(optr doc, word groupInvalid)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+
+    if (pself->REDI_curChunk == (word) PA_NULL_ELEMENT ||
+	(pself->REDI_state & DS_CHANGING_RESOURCE)) {
+	return;
+    }
+    DisableEditMenuTriggers(doc);
+    ClearInstructionText(doc);
+    pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+    if (pself->REDI_chunkType & (CT_GSTRING | CT_BITMAP)) {
+	FinishEditGraphics(doc, groupInvalid);
+    } else if (pself->REDI_chunkType & CT_OBJECT) {
+	@call doc::MSG_RESEDIT_DOCUMENT_DISABLE_KBD_SHORTCUT();
+    } else if (pself->REDI_chunkType & CT_TEXT) {
+	FinishEditText(doc);
+	pself = (ResEditDocumentInstance *) ObjDerefGen(doc);
+	if (pself->REDI_chunkType != CT_MONIKER) {
+	    @call doc::MSG_RESEDIT_DOCUMENT_DISABLE_MNEMONIC_LIST();
+	}
+    }
+}
+
+/*
+ * FinishEditText: the selection is removed, the text object gives up
+ * the target and the focus.
+ */
+void FinishEditText(optr doc)
+{
+    ResEditDocumentInstance *pself = (ResEditDocumentInstance *)
+	ObjDerefGen(doc);
+    optr text;
+    byte visible;
+
+    if (pself->REDI_curChunk == (word) PA_NULL_ELEMENT) {
+	return;
+    }
+    visible = IsChunkVisible(doc, pself->REDI_curChunk);
+    text = (pself->REDI_curTarget == ST_TRANSLATION)
+	? pself->REDI_editText : DocDisplayObject(doc, @OrigText);
+    if (pself->REDI_curTarget != ST_TRANSLATION) {
+	text = ConstructOptr(OptrToHandle(pself->REDI_editText),
+			     OptrToChunk(@OrigText));
+    }
+    if (visible != VT_NOT_VISIBLE) {
+	@send text::MSG_VIS_TEXT_SELECT_END();
+    }
+    if (pself->REDI_curTarget == ST_TRANSLATION) {
+	@call doc::MSG_META_MUP_ALTER_FTVMC_EXCL(
+	    OptrToHandle(pself->REDI_editText),
+	    OptrToChunk(pself->REDI_editText),
+	    MAEF_FOCUS | MAEF_TARGET);
+    } else {
+	@call text::MSG_META_RELEASE_FT_EXCL();
+    }
+}
+
+/* the selection of the current chunk is cleared, the target given up */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_CLEAR_SELECTION
+{
+    if (pself->REDI_chunkType & CT_TEXT) {
+	FinishEditText(oself);
+    } else {
+	FinishEditGraphics(oself, FALSE);
+    }
+}
+
+/* the current chunk is made visible; TRUE if the view scrolled */
+@extern method ResEditDocumentClass, MSG_RESEDIT_DOCUMENT_MAKE_CHUNK_VISIBLE
+{
+    optr doc = oself;
+    word top, bottom;
+
+    if (IsBatchMode()) {
+	return FALSE;
+    }
+    if (IsChunkVisible(doc, chunk) == VT_ALL_VISIBLE) {
+	return FALSE;
+    }
+    GetChunkBounds(doc, chunk, &top, &bottom);
+    @call DocDisplayObject(doc, @RightView)::MSG_GEN_VIEW_MAKE_RECT_VISIBLE(
+	0, MRVM_50_PERCENT, 0, MRVM_50_PERCENT,
+	(sdword) bottom, (sdword) pself->REDI_viewWidth, (sdword) top, 0L);
+    return TRUE;
+}
