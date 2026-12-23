@@ -150,7 +150,7 @@ includes geodes that are obsolete for Port32 by design (marked *obsolete*).
 | geoladde | Appl/Games/GeoLadder | 0 / 9596 C | sound |
 | launcher | Appl/Launcher | 2332 | the DOS program launcher (GeoManager "no DOS launchers yet"); dos32 |
 | sclock, trayapps | Appl/SysTray/* | 972 / 1852 C | |
-| reader | Appl/Reader | 440 | conview |
+| reader | Appl/Reader | 440 (C port, 13fb; app.reader) | conview |
 | swarm, worms (+ options) | Appl/Saver/* | 3111 | saver |
 | maze | Appl/Breadbox/FunPak/Maze | 0 / 6904 C | game, sound |
 | idialup | Appl/IDialup | 605 / 6094 C | socket, accpnt |
@@ -178,12 +178,12 @@ copies (`Hop.bak`, `old_LastWords`, the `Template` samples) are left out.
 The translators ported in the same rounds (ABI.md 13ew: Webp, Svg,
 HtmlImpx; 13ex: CSV, DBase3, DBase4; 13ey: Lotus123; 13ez: Wmf) are not in the lists any more.
 
-**Applications (43).** `Bindery`, `Breadbox/{babase, BIM, Bnkr30, GPCBnkr,
+**Applications (42, after Reader: ABI.md 13fb).** `Bindery`, `Breadbox/{babase, BIM, Bnkr30, GPCBnkr,
 NView, palmview, radio}`, `coop/FreeCell`, `dil/bbxmail`,
 `FileMgrs2/ISDesk`, `GClient`, `GeoFile`, `GeoPoint`, `GPCMail`,
 `GrafCalc`, `GServer`, `Installers/{ftpinst, gzipinst}`,
 `Install/{Instc, Instf}`, `Launcher`, `NinFnt`, `NTaker`, `PDFViewer`,
-`Reader`, `Safari2`, `SafBuild`, `Saver/Album`, `Saver/Letter/LetterPrefVM`,
+`Safari2`, `SafBuild`, `Saver/Album`, `Saver/Letter/LetterPrefVM`,
 `Slides`, `Startup/{BStartup, IStartup, JStartup, RStartup, Welcome,
 WinDemo}`, `SysTray/{SClock, TrayApps}`, `Test/{KernelErrorTest, WebServ}`,
 `Tools/ProtoBiffer`, `WClock`. Most of them are rated in the sources

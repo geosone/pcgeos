@@ -16872,3 +16872,46 @@ Runs on the worktree at 5a15e40cc, each with `ctest --repeat until-fail:N`:
 - **`app.bjack` (djgpp): not reproduced in 30 runs** (about 72 s each, no
   failure; the one failure in a matrix ended at 73 s, i.e. in a check, not
   in a timeout).
+
+## 13fb. Book Reader (`Appl/Reader`, reader.geo)
+
+`reader.geo` after `reader.asm` (`reader.goc`) with the UI of `reader.ui` and
+the monikers of `Art/` by uic -g (`readerObjs`, prolog
+`readerUIClasses.goh`: `conview.goh` and `gViewCC.goh`); `reader32.gp` has
+`library geos, ui, conview`. The 16-bit `reader.gp` stays. The part of
+`reader.asm` under `_FULL_SCREEN` (the product `PRODUCT_FULL_SCREEN`:
+`FullScreenContentViewClass`, a view without scroll bars and its own file
+selector token "fscr") is not built; `reader.ui` is compiled for the
+ordinary product.
+
+The process class has the three methods of the asm:
+- `MSG_GEN_PROCESS_INSTALL_TOKEN`: the superclass installs the application's
+  token, then the token of the book files ("cntb" of Geoworks) with the
+  moniker list `DatafileMonikerList`, unless it is there. The UI does not
+  send this message when it starts an application (the installer does), so
+  the test sends it.
+- `MSG_GEN_PROCESS_CLOSE_APPLICATION`: with the state `AS_QUITTING` the
+  navigation controller's history is freed (`MSG_CNC_FREE_HISTORY_LIST`),
+  no state block; else `MSG_CNC_GET_STATE_BLOCK` returns the history for
+  the state file (the controller lets go of it).
+- `MSG_META_SEND_CLASSED_EVENT`: the special hyperlinks (!B, !N, !P) send
+  their messages to the navigation controller as a classed event to the
+  process (`@record ContentNavControlClass::...`). In Port32 the class
+  of a classed event is the `dest` of `ObjGetMessageInfo` (a `ClassStruct *`
+  in the optr); the asm compared the segment and offset of the class
+  (`cx:si`). An event of another class goes to the superclass.
+
+Test `app.reader` (DISPLAY, driver `Geode/rdtest.goc`, host
+`Tests/Appl/test_reader.c`, the same way as `app.msweep`): up with the
+primary and the objects of `reader.ui` of the classes of the library;
+the book token not in a fresh token database (the test deletes the one of
+the run before) and there after the installer's message; a book of two
+pages (made as `cvobj.goc` does) loaded into the view (history of one
+entry, the first page), a page turned (two entries, the second page); the
+classed event to the navigation controller going back; a classed event of
+`MetaClass` leaving the history as it is; the state block of the close
+message (non-zero, the history is gone from the controller); quit (the
+process frees the history, the application is gone). 22 checks, 20 of 20
+runs on amd64.
+
+Run on amd64 only.

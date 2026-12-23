@@ -1,0 +1,417 @@
+/*
+ * rdtest.goc -- the driver of the app.reader test
+ * (Port32/Tests/Appl/test_reader.c): a process of its own that looks at
+ * Book Reader (Appl/Reader, started by the UI through "[ui]
+ * execOnStartup") and sends its objects what the user would: the
+ * application up with its view and controllers (the objects of
+ * reader.ui), the token of the book files (the process installs it), a
+ * book of two pages loaded into the view (the files are made here, as
+ * Port32/Tests/Geode/cvobj.goc does for the library), the history of the
+ * navigation controller, the classed event the special hyperlinks send to
+ * the process (it must reach the navigation controller, any other class
+ * not), and what the process hands the state file when the application
+ * is closed.  The checks count in rdState, the test prints them.
+ */
+@include <stdapp.goh>
+@include <conview.goh>
+#include <string.h>
+#include <token.h>
+#include "reader32_res.h"
+#include "reader32_objs.h"
+
+typedef struct {
+    GeodeHandle	RDS_process;
+    word	RDS_attached;
+    word	RDS_checks, RDS_fails, RDS_failLine;
+    word	RDS_failLines[16];
+    word	RDS_vals[12];		/* of the last step, to print */
+} RDState;
+
+RDState rdState;
+
+#define CVCHECK(c) \
+    do { rdState.RDS_checks++; if (!(c)) { \
+	if (rdState.RDS_fails < 16) \
+	    rdState.RDS_failLines[rdState.RDS_fails] = __LINE__; \
+	rdState.RDS_fails++; \
+	if (!rdState.RDS_failLine) rdState.RDS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(rdState.RDS_vals[i] = (word) (v))
+
+@class RDProcessClass, GenProcessClass;
+    @message void MSG_RD_STEP(word step);
+@endc
+@classdecl RDProcessClass, neverSaved;
+
+/* Book Reader's geode */
+static GeodeHandle rd;
+
+/* an object of Book Reader's by its name in reader.ui */
+#define RD(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(rd, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method RDProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    rdState.RDS_process = GeodeGetProcessHandle();
+    rdState.RDS_attached++;
+}
+
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the navigation controller's state: the history as the number of its
+ * entries (high byte) and the go back index; 0xffff: the controller is
+ * not there, 0x00ff: no history, no index */
+static word NavState(void)
+{
+    ContentNavControlInstance *c;
+    optr nav = RD(ContentNav);
+    word r;
+
+    ObjLockObjBlock(OptrToHandle(nav));
+    c = (ContentNavControlInstance *) ObjDerefGen(nav);
+    if (c->CNCI_historyList) {
+	MemHandle h = c->CNCI_historyList;
+	word back = c->CNCI_gobackIndex;
+	word count;
+
+	MemLock(h);
+	count = ChunkArrayGetCount(ConstructOptr(h, sizeof(LMemBlockHeader)));
+	MemUnlock(h);
+	r = (count << 8) | (back & 0xff);
+    } else
+	r = c->CNCI_gobackIndex & 0xff;
+    MemUnlock(OptrToHandle(nav));
+    return r;
+}
+
+/* ---- the files of a book (as cvobj.goc) ---- */
+
+static void SetToken(VMFileHandle f, const char *token, const char *creator)
+{
+    GeodeToken t;
+
+    memcpy(t.GT_chars, token, 4);
+    t.GT_manufID = MANUFACTURER_ID_GEOWORKS;
+    FileSetHandleExtAttributes(f, FEA_TOKEN, &t, sizeof(t));
+    memcpy(t.GT_chars, creator, 4);
+    FileSetHandleExtAttributes(f, FEA_CREATOR, &t, sizeof(t));
+}
+
+static void MakeBookFile(const char *name, const char *first,
+			 const char *second, BookFeatureFlags features,
+			 BookFeatureFlags tools)
+{
+    VMFileHandle f = VMOpen((char *) name, VMAF_FORCE_READ_WRITE,
+			    VMO_CREATE_TRUNCATE, 0);
+    VMBlockHandle map, list;
+    MemHandle mh;
+    BookFileHeader *h;
+    char *l;
+
+    CVCHECK(f != 0);
+    if (!f)
+	return;
+    SetToken(f, "cntb", "cntv");
+    list = VMAlloc(f, 2 * sizeof(FileLongName), 0);
+    l = (char *) VMLock(f, list, &mh);
+    memset(l, 0, 2 * sizeof(FileLongName));
+    strcpy(l, first);
+    strcpy(l + sizeof(FileLongName), second);
+    VMDirty(mh);
+    VMUnlock(mh);
+    map = VMAlloc(f, sizeof(BookFileHeader), 0);
+    h = (BookFileHeader *) VMLock(f, map, &mh);
+    memset(h, 0, sizeof(*h));
+    h->BFH_protocolMajor = BOOK_FILE_PROTO_MAJOR;
+    h->BFH_protocolMinor = BOOK_FILE_PROTO_MINOR;
+    h->BFH_featureFlags = features;
+    h->BFH_toolFlags = tools;
+    h->BFH_count = 2;
+    h->BFH_nameList = list;
+    h->BFH_firstFile = 0;
+    strcpy(h->BFH_firstPage, strcmp(first, "cvpage2.cnt") ? "TOC" : "Start");
+    strcpy(h->BFH_path, "cvbook");
+    VMDirty(mh);
+    VMUnlock(mh);
+    VMSetMapBlock(f, map);
+    VMClose(f, FALSE);
+}
+
+static void SetRequest(ContentTextRequest *r, const char *book)
+{
+    memset(r, 0, sizeof(*r));
+    r->CTR_diskhandle = SP_DOCUMENT;
+    r->CTR_pathname[0] = 0;
+    strcpy(r->CTR_bookname, book);
+    r->CTR_flags = CTRF_NEED_CONTEXT;
+}
+
+/* the name data of a page: the text and the neighbours */
+/* the name data of a page: the text and the neighbours */
+typedef struct GEOS_PACKED {
+    VisTextNameData d;
+    word next, prev, up, page;
+} PageData;
+
+static VisTextCharAttr defCharAttr;
+static Boolean haveCharAttr;
+
+static void MakeTextFile(const char *name)
+{
+    static const byte toc[] = { 0x00, 0x80, 0x0b, 0x00,
+				'H','e','l','l','o',' ','b','o','o','k', 0 };
+    static const byte two[] = { 0x00, 0x80, 0x0c, 0x00,
+				'S','e','c','o','n','d',' ','p','a','g','e', 0 };
+    VMFileHandle f = VMOpen((char *) name, VMAF_FORCE_READ_WRITE,
+			    VMO_CREATE_TRUNCATE, 0);
+    DBGroupAndItem id, t1, t2;
+    ContentFileMapBlock *map;
+    VMBlockHandle names, charAttrs = 0;
+    MemHandle mh;
+    ChunkHandle ch;
+    PageData d;
+    byte *p;
+
+    CVCHECK(f != 0);
+    if (!f)
+	return;
+    SetToken(f, "cntf", "cntf");
+    t1 = DBAllocUngrouped(f, sizeof(toc));
+    p = (byte *) DBLockUngrouped(f, t1);
+    memcpy(p, toc, sizeof(toc));
+    DBDirty(p);
+    DBUnlock(p);
+    t2 = DBAllocUngrouped(f, sizeof(two));
+    p = (byte *) DBLockUngrouped(f, t2);
+    memcpy(p, two, sizeof(two));
+    DBDirty(p);
+    DBUnlock(p);
+    names = VMAllocLMem(f, LMEM_TYPE_GENERAL, 0);
+    VMLock(f, names, &mh);
+    ch = NameArrayCreate(mh, sizeof(PageData), 0, 0);
+    memset(&d, 0, sizeof(d));
+    d.d.VTND_type = VTNT_CONTEXT;
+    d.d.VTND_file = VIS_TEXT_CURRENT_FILE_TOKEN;
+    d.d.VTND_helpText = t1;
+    d.next = 1;
+    d.prev = 0xffff;
+    d.up = 0xffff;
+    d.page = 1;
+    NameArrayAdd(ConstructOptr(mh, ch), "TOC", 0, 0, &d);
+    d.d.VTND_helpText = t2;
+    d.next = 0xffff;
+    d.prev = 0;
+    d.page = 2;
+    NameArrayAdd(ConstructOptr(mh, ch), "Two", 0, 0, &d);
+    VMDirty(mh);
+    VMUnlock(mh);
+    if (haveCharAttr) {
+	/* the arrays of a file of Studio: the viewer's text takes its
+	 * names from the file only with those of the characters */
+	charAttrs = VMAllocLMem(f, LMEM_TYPE_GENERAL, 0);
+	VMLock(f, charAttrs, &mh);
+	ch = ElementArrayCreate(mh, sizeof(VisTextCharAttr), 0, 0);
+	ElementArrayAddElement(ConstructOptr(mh, ch), &defCharAttr, 0, NULL);
+	VMDirty(mh);
+	VMUnlock(mh);
+    }
+    id = DBAllocUngrouped(f, sizeof(ContentFileMapBlock));
+    map = (ContentFileMapBlock *) DBLockUngrouped(f, id);
+    memset(map, 0, sizeof(*map));
+    map->CFMB_protocolMajor = CONTENT_FILE_PROTO_MAJOR;
+    map->CFMB_protocolMinor = CONTENT_FILE_PROTO_MINOR;
+    map->CFMB_flags = HFF_CREATED_BY_STUDIO;
+    map->CFMB_names = names;
+    map->CFMB_charAttrs = charAttrs;
+    DBDirty(map);
+    DBUnlock(map);
+    DBSetMapUngrouped(f, id);
+    VMClose(f, FALSE);
+}
+
+/* the text of the page on show: its length and the first letter */
+static word TextSize(void)
+{
+    optr text;
+    char buf[40];
+
+    if (@call RD(ContentView)::MSG_CGV_GET_TEXT_OD(&text))
+	return 0xffff;
+    buf[0] = 0;
+    (void) @call text::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    return (word) strlen(buf) | (buf[0] == 'H' ? 0x100 : buf[0] == 'S' ? 0x200 : 0);
+}
+
+/* ---- the steps ---- */
+
+static ContentTextRequest req;
+
+static void Step1(void)
+{
+    TokenFlags flags;
+    ApplicationStates st;
+
+    rd = GeodeFind("reader  ", GEODE_NAME_SIZE, 0, 0);
+    CVCHECK(rd != 0);
+    if (!rd)
+	return;
+    st = @call RD(ContentViewApp)::MSG_GEN_APPLICATION_GET_STATE();
+    VAL(0, st);
+    CVCHECK(!(st & AS_QUITTING));
+    VAL(1, Realized(RD(ContentViewPrimary)));
+    CVCHECK(Realized(RD(ContentViewPrimary)));
+    VAL(2, ObjIsObjectInClass(RD(ContentView), &ContentGenViewClass));
+    CVCHECK(ObjIsObjectInClass(RD(ContentView), &ContentGenViewClass));
+    VAL(3, ObjIsObjectInClass(RD(ContentNav), &ContentNavControlClass));
+    CVCHECK(ObjIsObjectInClass(RD(ContentNav), &ContentNavControlClass));
+    CVCHECK(ObjIsObjectInClass(RD(ContentFind), &ContentFindControlClass));
+    CVCHECK(ObjIsObjectInClass(RD(ContentSend), &ContentSendControlClass));
+    CVCHECK(ObjIsObjectInClass(RD(ContextBar), &ContextControlClass));
+    /* a fresh token database: the book token is not there yet */
+    VAL(6, TokenGetTokenInfo(TOKEN_CHARS('c', 'n', (dword) 't', (dword) 'b'),
+			     MANUFACTURER_ID_GEOWORKS, &flags));
+    CVCHECK(!rdState.RDS_vals[6]);
+    /* the installer tells the process to install its tokens (the UI does
+     * not at a start): "cntb" of the book files is Geoworks', a token of
+     * the application as well */
+    @call ConstructOptr(rd, 0)::MSG_GEN_PROCESS_INSTALL_TOKEN();
+    VAL(4, TokenGetTokenInfo(TOKEN_CHARS('c', 'n', (dword) 't', (dword) 'b'),
+			     MANUFACTURER_ID_GEOWORKS, &flags));
+    CVCHECK(TokenGetTokenInfo(TOKEN_CHARS('c', 'n', (dword) 't', (dword) 'b'),
+			      MANUFACTURER_ID_GEOWORKS, &flags));
+    VAL(5, NavState());
+    CVCHECK(NavState() == 0x00ff);
+}
+
+static void Step2(word part)
+{
+    word r;
+
+    switch (part) {
+    case 0:
+	FilePushDir();
+	FileSetStandardPath(SP_DOCUMENT);
+	{
+	    optr text;
+	    VisTextCharAttrDiffs diffs;
+
+	    haveCharAttr = FALSE;
+	    if (!@call RD(ContentView)::MSG_CGV_GET_TEXT_OD(&text)) {
+		(void) @call text::MSG_VIS_TEXT_GET_CHAR_ATTR(
+		    0, &diffs, &defCharAttr, TEXT_ADDRESS_PAST_END, 0);
+		haveCharAttr = TRUE;
+	    }
+	}
+	MakeTextFile("rdtext.cnt");
+	MakeBookFile("rdbook.bok", "rdtext.cnt", "rdtext.cnt",
+		     DEFAULT_VIEWER_FEATURES, DEFAULT_VIEWER_TOOLS);
+	FilePopDir();
+	SetRequest(&req, "rdbook.bok");
+	r = @call RD(ContentView)::MSG_CGV_LOAD_BOOK_LOW(&req);
+	VAL(1, r);
+	CVCHECK(r == LFE_NO_ERROR);
+	break;
+    case 1:
+	/* the first page, one entry in the history, a page after */
+	VAL(1, NavState());
+	VAL(2, TextSize());
+	CVCHECK(NavState() == 0x0100);
+	CVCHECK(TextSize() == (0x100 | 10));
+	@call RD(ContentNav)::MSG_CNC_NEXT_PAGE();
+	break;
+    case 2:
+	VAL(1, NavState());
+	VAL(2, TextSize());
+	CVCHECK(NavState() == 0x0201);
+	CVCHECK(TextSize() == (0x200 | 11));
+	break;
+    }
+}
+
+/* the classed event the special hyperlinks send: a message of the
+ * navigation controller's class; the process passes it on */
+static void Step3(word part)
+{
+    EventHandle ev;
+    optr proc = ConstructOptr(rd, 0);
+
+    switch (part) {
+    case 0:
+	ev = @record ContentNavControlClass::MSG_CNC_GO_BACK();
+	@send proc::MSG_META_SEND_CLASSED_EVENT(ev, TO_SELF);
+	break;
+    case 1:
+	/* it came to the controller: back to the first page, the entry
+	 * after it stays */
+	VAL(1, NavState());
+	VAL(2, TextSize());
+	CVCHECK(NavState() == 0x0200);
+	CVCHECK(TextSize() == (0x100 | 10));
+	/* an event of another class is the superclass's: the
+	 * navigation controller does not see it */
+	ev = @record MetaClass::MSG_META_DUMMY();
+	@send proc::MSG_META_SEND_CLASSED_EVENT(ev, TO_SELF);
+	break;
+    case 2:
+	VAL(1, NavState());
+	CVCHECK(NavState() == 0x0200);
+	break;
+    }
+}
+
+/* the state of the application: the history is the block for the state
+ * file (the controller lets go of it) */
+static void Step4(word part)
+{
+    MemHandle blk;
+
+    switch (part) {
+    case 0:
+	blk = @call ConstructOptr(rd, 0)::MSG_GEN_PROCESS_CLOSE_APPLICATION();
+	VAL(1, blk != 0);
+	CVCHECK(blk != 0);
+	VAL(2, NavState() >> 8);
+	CVCHECK((NavState() >> 8) == 0);
+	if (blk)
+	    MemFree(blk);
+	FilePushDir();
+	FileSetStandardPath(SP_DOCUMENT);
+	FileDelete("rdtext.cnt");
+	FileDelete("rdbook.bok");
+	FilePopDir();
+	break;
+    }
+}
+
+@method RDProcessClass, MSG_RD_STEP
+{
+    VAL(0, step);
+    if (step == 10)
+	Step1();
+    else if (step >= 20 && step < 30)
+	Step2(step - 20);
+    else if (step >= 30 && step < 40)
+	Step3(step - 30);
+    else if (step >= 40 && step < 50)
+	Step4(step - 40);
+}
+
+void RDStep(word step)
+{
+    @call ConstructOptr(rdState.RDS_process, 0)::MSG_RD_STEP(step);
+}

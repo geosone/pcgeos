@@ -379,6 +379,12 @@ if(TARGET geode_ladder)
                       ${CMAKE_BINARY_DIR}/Appl/Games/GeoLadder/goc/geoladder32)
   geos_geode_depends(ladtest geode_ladder)
 endif()
+# the driver of app.reader: it looks at Book Reader and loads a book
+if(TARGET geode_reader)
+  geos_geode(rdtest GP rdtest.gp GOC rdtest.goc
+             INCLUDES ${CMAKE_BINARY_DIR}/Appl/Reader/goc/reader32)
+  geos_geode_depends(rdtest geode_reader)
+endif()
 # the driver of app.msweep, as clktest the Clock's
 if(TARGET geode_msweep)
   geos_geode(mntest GP mntest.gp GOC mntest.goc

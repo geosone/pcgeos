@@ -323,6 +323,16 @@ if(TARGET geode_ladder)
                           berkeley bison)
   geos_add_test(app.ladder test_ladder DISPLAY)
 endif()
+# Book Reader (Appl/Reader) the same way, driven by rdtest: the view and
+# controllers up, the token of the book files, a book of two pages loaded,
+# the history, the classed event of the special hyperlinks, the state, quit
+if(TARGET geode_reader)
+  geos_test_program(test_reader
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic compress conview reader rdtest
+                          berkeley)
+  geos_add_test(app.reader test_reader DISPLAY)
+endif()
 # Mine Sweeper (Appl/Games/Mine) the same way, driven by mntest: the
 # field, flags, clicks against a model of the game, a mine, a win, the
 # levels, quit
