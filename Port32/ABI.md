@@ -17035,3 +17035,21 @@ application ends by itself after its timer; the same test for TrayApps is
 `app.trayapps.notray`.
 
 Run on amd64 only.
+
+## 13fe. GeoPoint (`Appl/GeoPoint`, geopoint.geo)
+
+The slide show application of Breadbox (goc only, from SlideShow): the
+four `.goc` files (`proc.goc`, `functs.goc`, `show.goc`, `ui.goc`) built as
+they are for 32 bits with `geos_bb_app` (`BreadboxApps.cmake`, as `hinv10`),
+its own `geopoint.gp`. Smoke test `app.geopoint` (the generic list of
+`Tests/Appl/CMakeLists.txt`: the application and its primary up, quit); no
+slide file is opened.
+
+Port change (`GEOS_PORT32` in `proc.goc`, the 16-bit build is unchanged):
+the process's `MSG_META_DETACH` dumps the transition thread's semaphores
+and frees them. In Port32 the UI sends a second detach to the process after
+the application's own, and it found the semaphore handles freed
+(`NON_SEMAPHORE_PASSED_TO_SEM_ROUTINE` in `ThreadPTimedSem`). The handles
+are set to 0 after the free and a detach with none passes to the superclass.
+
+Run on amd64 only.
