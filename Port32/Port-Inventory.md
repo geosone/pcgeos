@@ -184,10 +184,10 @@ NView, palmview, radio}`, `coop/FreeCell`, `dil/bbxmail`,
 `GrafCalc`, `GServer`, `Installers/{ftpinst, gzipinst}`,
 `Install/{Instc, Instf}`, `Launcher`, `NinFnt`, `NTaker`, `PDFViewer`,
 `Safari2`, `SafBuild`, `Saver/Album`, `Saver/Letter/LetterPrefVM`,
-`Slides`, `Startup/{BStartup, IStartup, JStartup, RStartup, Welcome,
+`Startup/{BStartup, IStartup, JStartup, RStartup, Welcome,
 WinDemo}`, `Test/{KernelErrorTest, WebServ}`,
-`Tools/ProtoBiffer`. (`WClock` is ported: ABI.md 13fg.) Most of them are rated in the sources
-section below (A to E); the ones that are new to it: `Slides` (6.3k asm),
+`Tools/ProtoBiffer`. (`WClock` is ported: ABI.md 13fg; `Slides`: ABI.md 13fh.) Most of them are rated in the sources
+section below (A to E); the ones that are new to it: 
 `WClock` (12.7k asm),
 `NinFnt` (9.6k asm), `NTaker` (13.7k asm),
 `Bindery`, `SafBuild`, `Safari2`, `GPCMail`.
@@ -419,7 +419,7 @@ Single libraries and apps among the 201, by size:
   (13k asm), `Library/Gadgets` (15k asm), `Appl/NinFnt` (9.6k asm).
 - under 10k: `Appl/Safari2`, `SafBuild`, `Library/Safari`, `Library/HotSpot`,
   `PhotoPC`, `CGadget`, `BckRst`, `BkRt`, `CWrite`, `CTEdit`, `FFinder`,
-  `FirstRun`, `WavPlay`, `TicTac`, `Bounce`, `Slides`, `coop`, `Hyperlink`,
+  `FirstRun`, `WavPlay`, `TicTac`, `Bounce`, `coop`, `Hyperlink`,
   `Hash`, `GDI`, `Inkfix`, `ProfPnt`, `Task`.
 
 ### Best candidates to port next

@@ -17124,3 +17124,85 @@ mark and the user city dialog (drawing and input; looked at by the
 program running only).
 
 Run on amd64 only.
+
+## 13fh. Slide Show (`Appl/Slides`, slides.geo)
+
+`slides.asm` is `scrapbk.asm` (13bz, `Appl/ScrapBk/scrapbk.goc`) built
+with `_SLIDE_SHOW`, without the user levels (no options menu, no
+`MSG_SCRAPBOOK_APPLICATION_*` messages: `ScrapbookApplicationClass` has
+only `MSG_META_QUIT`, which saves the options and quits) and without
+`_REMEMBER_LAST_SCRAP`; its `HEADER_SIZE_CHECKING` is on and `NO_BACKUP`
+off. `slides.goc` is `scrapbk.goc` with these differences and the slide
+show; `slidesInt.goh` holds the classes and constants (`SlideShowClass`
+with `SSI_window`, `SSI_trans` and `SSI_color` as instance data, the
+transition enum, `MSG_SCRAPBOOK_DRAW_SLIDE_WINDOW`), `slidesUIClasses.goh`
+is the uic prolog (the text chunks of `ScrapText` as in 13bz), the UI comes
+from `slides.ui` by `uic -g`, `slides32.gp` has the parameters (the 16-bit
+`slides.gp` stays; the libraries are those of the Scrapbook with `saver` and
+`color`).
+
+What differs from the Scrapbook:
+ * The document: a `ScrapBookIndexEntry` is three words (the VM block, two
+   words "for future expansion", zero), so a map block is 2 + 6 bytes a
+   slide; the document token is "slid", the application's data file token
+   "slid" too (`ScrapBookInstallToken`); the beep in engine mode of
+   `FileSizeWarning` (a header over the warning size, no document: no
+   dialog, the operation is cancelled).
+ * `MSG_GEN_PROCESS_CLOSE_APPLICATION` first sends `MSG_SLIDE_SHOW_END` to
+   `SlideControl`.
+ * `SlideShowClass` (a Vis object, `SlideControl` in `slides.ui`):
+   `MSG_SLIDE_SHOW_START` asks the application for the field window
+   (`MSG_GEN_GUP_QUERY`, `GUQT_FIELD`), opens a window of the size of the
+   field over it (on top, the layer and window priority `ON_TOP`, input and
+   exposures to the object, color map mode zero, RGB unless the color is an
+   index) and adds the keyboard monitor; `MSG_SLIDE_SHOW_END` closes the
+   window and removes the monitor; `MSG_META_EXPOSED` sends the process
+   `MSG_SCRAPBOOK_DRAW_SLIDE_WINDOW` with the show's window (a queued send,
+   as the asm), which draws the current slide with the Scrapbook's
+   `DrawScrap`; `MSG_META_START_SELECT`/`MSG_SLIDE_SHOW_NEXT` and
+   `MSG_META_START_MOVE_COPY`/`MSG_SLIDE_SHOW_PREVIOUS` clear the window as the
+   transition says (corner wipe, edge wipe: `SaverFadeWipe`; fade:
+   `SaverFadePatternFade`; clear: nothing; the area color is the show's),
+   send the process the next or previous message and invalidate the whole
+   window; `MSG_META_START_OTHER` (both buttons) ends the show;
+   `MSG_SLIDE_SHOW_SET_TRANSITION` and `MSG_META_COLORED_OBJECT_SET_COLOR`
+   set the instance data.
+ * The keyboard monitor (`SlideShowKbdMon`, an `ImAddMonitor` routine at
+   `ML_DRIVER`; the asm's one was a far routine in `FixedSlideCode` with the
+   registers of the input manager): a key press that is one of space and
+   the right arrow (next), the left arrow (previous), Escape and the down
+   arrow (end) sends that message (queued) to the show's object; every
+   other key press is swallowed too, a release passes on. The shortcut
+   table is checked with `FlowCheckKbdShortcut(IE_cx, IE_dx, IE_bp)`. The
+   object the keys go to is a static `ssTarget` (the asm kept the
+   handle of its block in `ssUIHan`).
+ * Port32 deviations: a second `MSG_SLIDE_SHOW_START` while the show is on
+   does nothing (the asm opened a second window and added the monitor a
+   second time, which would corrupt its chain); `MSG_SLIDE_SHOW_END` of a
+   show that is not on does nothing, as the asm. The transitions run on the
+   UI thread, as the asm's.
+ * `uic -g` takes `TCHAR` in data (`TCHAR "Page ", 0x01, " of ", 0x02, 0` of
+   `PageNumberString`) as characters, as the 16-bit uic (SBCS).
+
+Test `app.slides` (`Tests/Appl/test_slides.c`, driver `Tests/Geode/sltest.goc`):
+the Slide Show started by the UI (`execOnStartup`) as `app.scrapbook`: up
+with the empty default document; a graphics string (a red RGB rectangle)
+pasted as the first slide, the text pasted at the end as the second (the
+map block 2 + 6 and 2 + 12 bytes, the extra words zero); the background set
+to dark blue (what the color selector sends) and the show started: the
+window is 640 x 480 (the configuration's screen) and the screen shows the
+rectangle red at 0, 0 to 100, 60 (the gstring's bounds moved to the origin)
+on dark blue; a second start leaves the window; space, left arrow and right
+arrow are sent through the input manager (the monitor sees them) and change
+the slide (the red rectangle gone on the text slide, back on the first), the
+three transitions and the clear run with a next/previous message and the
+slide shown is the right one; Escape and the down arrow end the show, the
+window is gone, the background pixel is no longer blue, and the space bar
+afterwards does not change the slide (the monitor is removed); then as the
+Scrapbook's test: a slide renamed and deleted, the document saved, closed
+and opened again, quit. 5 of 5 runs on amd64.
+
+Not covered: the mouse of the show (the buttons and the window's pixels
+under the transitions' intermediate steps), the options dialog's
+`ColorSelector`, the other configs (the matrix runs them), a comparison of
+the screen with the 16-bit build.
