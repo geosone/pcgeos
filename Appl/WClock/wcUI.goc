@@ -1,0 +1,805 @@
+/***********************************************************************
+ * wcUI.goc -- after wcUI.asm: the times of the cities (the dateline
+ * time, the date and time arithmetic, the formatted time of a city, of a
+ * time zone and of the title), the daylight band over the map, the time
+ * zone under a click on the map (the polygons of the data file), the
+ * blinking mark of the destination city, the dialog of the user's own
+ * city, and the classes of the primary and its groups.
+ * Port32/ABI.md 13fg.
+ ***********************************************************************/
+@include "wcInt.goh"
+@include "wcObjs.goh"		/* the UI's objects (uic -g) */
+
+#define PROCESS		ConstructOptr(GeodeGetProcessHandle(), 0)
+
+static void InitiateSetLocationDialogAndBlinker(void);
+
+/*----------------------------------------------------------------------
+ *			city names
+ *----------------------------------------------------------------------*/
+
+/* The text of a city, "City, Country", and its place on the map */
+void WorldClockFormCityNameText(word city, char *buf, word *x, word *y)
+{
+    const char *name = (const char *) cityInfo + cityNamesIndex[city];
+    const byte *p;
+    word len = strlen(name);
+
+    strcpy(buf, name);
+    buf[len] = ',';
+    buf[len + 1] = ' ';
+    p = (const byte *) name + len + 1;		/* the country */
+    strcpy(buf + len + 2, (const char *) p);
+    p += strlen((const char *) p) + 1;
+    memcpy(x, p, sizeof(word));
+    memcpy(y, p + sizeof(word), sizeof(word));
+}
+
+/* Use the user's own city for the home or the destination city (or
+ * both): its time zone, its place and its name */
+void WorldClockUpdateUserCities(void)
+{
+    SetUserCityTimeZone(WorldClockResolvePointToTimeZone(
+	    wcSaved.userCityX, wcSaved.userCityY));
+    if (wcSaved.userCities & HOME_CITY) {
+	wcSaved.homeCityTimeZone = wcSaved.userCityTimeZone;
+	wcSaved.homeCityX = wcSaved.userCityX;
+	wcSaved.homeCityY = wcSaved.userCityY;
+	(void) @call HomeCityName::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(
+		wcSaved.userCityName, VUM_NOW);
+    }
+    if (wcSaved.userCities & DEST_CITY) {
+	wcSaved.destCityTimeZone = wcSaved.userCityTimeZone;
+	wcSaved.destCityX = wcSaved.userCityX;
+	wcSaved.destCityY = wcSaved.userCityY;
+	BlinkerMove(wcSaved.destCityX, wcSaved.destCityY);
+	(void) @call DestCityName::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(
+		wcSaved.userCityName, VUM_NOW);
+    }
+    WorldClockUpdateTimeDates();
+}
+
+/* Back to the cities of the lists */
+void WorldClockClearAllUserCities(void)
+{
+    if (wcSaved.userCities & HOME_CITY) {
+	wcSaved.userCities &= ~HOME_CITY;
+	wcSaved.changeCity = HOME_CITY;
+	WorldClockUseCityRoutine(wcSaved.homeCityPtr);
+    }
+    if (wcSaved.userCities & DEST_CITY) {
+	wcSaved.userCities &= ~DEST_CITY;
+	wcSaved.changeCity = DEST_CITY;
+	WorldClockUseCityRoutine(wcSaved.destCityPtr);
+    }
+    SetUserCities();
+}
+
+/*----------------------------------------------------------------------
+ *			date and time arithmetic
+ *----------------------------------------------------------------------*/
+
+/* The days of a month (1 to 12) of a year.  Port32: the Gregorian leap
+ * year rule; the asm took every year with a multiple of 100 for a leap
+ * year (2100 too), see ABI.md 13fg */
+word DaysInMonth(word year, byte month)
+{
+    if (month == 2)
+	return (!(year & 3) && (year % 100 || !(year % 400))) ? 29 : 28;
+    if (month < 8)
+	month++;
+    return 31 - (month & 1);
+}
+
+/* The date and time with minutes, hours or days out of range (a time
+ * zone was added): in range, the days of the week with them */
+void NormalizeTimeDate(WCDate *d)
+{
+    int minute = d->minutes, hour = d->hours, day = d->day;
+    int month = d->month, dow = d->dayOfWeek, dim;
+    word year = d->year;
+
+    if (minute >= MINUTES_PER_HOUR) {
+	minute -= MINUTES_PER_HOUR;
+	hour++;
+    } else if (minute < 0) {
+	minute += MINUTES_PER_HOUR;
+	hour--;
+    }
+    if (hour >= HOURS_PER_DAY) {
+	hour -= HOURS_PER_DAY;
+	day++;
+	dow++;
+    } else if (hour < 0) {
+	hour += HOURS_PER_DAY;
+	day--;
+	dow--;
+    }
+    if (month > MONTHS_PER_YEAR)
+	goto monthTooLarge;
+    if (month < 1)
+	goto monthTooSmall;
+checkDayAgain:
+    dim = DaysInMonth(year, month);
+    if (day > dim) {
+	day -= dim;
+	month++;
+    } else if (day >= 1) {
+	/* in range */
+    } else {
+	month--;
+	if (month <= 0)
+	    goto monthTooSmall;
+	day += DaysInMonth(year, month);
+    }
+    if (month > MONTHS_PER_YEAR)
+	goto monthTooLarge;
+    if (month >= 1)
+	goto checkDayOfWeek;
+monthTooSmall:
+    month += MONTHS_PER_YEAR;
+    year--;
+    if (day >= 1)
+	goto checkDayAgain;
+    day += DaysInMonth(year, month);
+    goto checkDayOfWeek;
+monthTooLarge:
+    month -= MONTHS_PER_YEAR;
+    year++;
+    goto checkDayAgain;
+checkDayOfWeek:
+    if (dow >= DAYS_PER_WEEK)
+	dow -= DAYS_PER_WEEK;
+    else if (dow < 0)
+	dow += DAYS_PER_WEEK;
+    d->year = year;
+    d->month = month;
+    d->day = day;
+    d->dayOfWeek = dow;
+    d->hours = hour;
+    d->minutes = minute;
+}
+
+/* The time at the dateline: the system time less the time zone of the
+ * city the system clock shows (its hours only, as the asm).  The
+ * seconds are returned too */
+void WorldClockGetDatelineTime(WCDate *d, word *seconds)
+{
+    TimerDateAndTime t;
+
+    TimerGetDateAndTime(&t);
+    d->year = t.TDAT_year;
+    d->month = t.TDAT_month;
+    d->day = t.TDAT_day;
+    d->dayOfWeek = t.TDAT_dayOfWeek;
+    d->hours = t.TDAT_hours;
+    d->minutes = t.TDAT_minutes;
+    if (seconds)
+	*seconds = t.TDAT_seconds;
+    if (wcSaved.systemClockCity & HOME_CITY) {
+	d->hours -= (sbyte) wcSaved.homeCityTimeZone;
+	if (wcSaved.citySummerTime & HOME_CITY)
+	    d->hours--;
+    } else {
+	d->hours -= (sbyte) wcSaved.destCityTimeZone;
+	if (wcSaved.citySummerTime & DEST_CITY)
+	    d->hours--;
+    }
+}
+
+static void ToTimerDateAndTime(const WCDate *d, TimerDateAndTime *t)
+{
+    t->TDAT_year = d->year;
+    t->TDAT_month = d->month;
+    t->TDAT_day = d->day;
+    t->TDAT_dayOfWeek = d->dayOfWeek;
+    t->TDAT_hours = d->hours;
+    t->TDAT_minutes = d->minutes;
+    t->TDAT_seconds = 0;
+}
+
+/* The time and the date of the dateline time at a time zone (its hours
+ * in the low byte, its minutes in the high byte of `timeZone', one more
+ * hour with summer time) as the text "12:34 PM Mon 12/23/2026" */
+word WorldClockFormatTimeDate(const WCDate *dateline, sword timeZone,
+			      byte summerTime, char *buf)
+{
+    WCDate d = *dateline;
+    TimerDateAndTime t;
+    char *p = buf;
+
+    if (summerTime)
+	d.hours++;
+    d.hours += (sbyte) timeZone;
+    d.minutes += (byte) ((word) timeZone >> 8);
+    NormalizeTimeDate(&d);
+    ToTimerDateAndTime(&d, &t);
+    p += LocalFormatDateTime(p, DTF_HM, &t);
+    p += LocalCustomFormatDateTime(p, " |SW| ", &t);
+    p += LocalFormatDateTime(p, DTF_SHORT, &t);
+    return p - buf;
+}
+
+/* The time and the date of a city or of the time zone in the group of
+ * the object */
+void WorldClockUpdateOneTimeDate(const WCDate *dateline, optr object,
+				 sword timeZone, byte summerTime)
+{
+    char buf[DATE_TIME_BUFFER_SIZE + 2 * DATE_TIME_FORMAT_SIZE];
+
+    WorldClockFormatTimeDate(dateline, timeZone, summerTime, buf);
+    (void) @call object::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(buf, VUM_NOW);
+}
+
+/* The time of the system clock in the title ("World Clock - 12:34 PM") */
+void WorldClockUpdateWorldClockTitleTime(const WCDate *dateline)
+{
+    WCDate d = *dateline;
+    TimerDateAndTime t;
+    char title[32 + DATE_TIME_FORMAT_SIZE];
+    optr heading = @worldClockTitle;
+    MemHandle h = OptrToHandle(heading);
+    word len;
+
+    if (wcSaved.systemClockCity & HOME_CITY) {
+	d.hours += (sbyte) wcSaved.homeCityTimeZone;
+	d.minutes += (byte) ((word) wcSaved.homeCityTimeZone >> 8);
+	if (wcSaved.citySummerTime & HOME_CITY)
+	    d.hours++;
+    } else {
+	d.hours += (sbyte) wcSaved.destCityTimeZone;
+	d.minutes += (byte) ((word) wcSaved.destCityTimeZone >> 8);
+	if (wcSaved.citySummerTime & DEST_CITY)
+	    d.hours++;
+    }
+    NormalizeTimeDate(&d);
+    MemLock(h);
+    strcpy(title, (char *) LMemDerefHandles(h, OptrToChunk(heading)));
+    MemUnlock(h);
+    len = strlen(title);
+    ToTimerDateAndTime(&d, &t);
+    LocalFormatDateTime(title + len, DTF_HM, &t);
+    /* Port32: the moniker is replaced, not edited in place */
+    if (wcSaved.haveTitleBar)
+	(void) @call WorldClockPrimary::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(title,
+								   VUM_NOW);
+    else
+	(void) @call TitleGlyph::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(title, VUM_NOW);
+}
+
+/* Display the times of the cities and of the selected time zone, the
+ * title and the daylight band */
+void WorldClockUpdateTimeDates(void)
+{
+    WCDate dateline;
+
+    if (!wcSaved.uiMinimized && uiSetupSoUpdatingUIIsOk == FALSE)
+	return;
+    WorldClockGetDatelineTime(&dateline, NULL);
+    if (!wcSaved.uiMinimized) {
+	if (wcSaved.homeCityPtr != CITY_NOT_SELECTED)
+	    WorldClockUpdateOneTimeDate(&dateline, @HomeCityTimeDate,
+					wcSaved.homeCityTimeZone,
+					wcSaved.citySummerTime & HOME_CITY);
+	if (wcSaved.destCityPtr != CITY_NOT_SELECTED)
+	    WorldClockUpdateOneTimeDate(&dateline, @DestCityTimeDate,
+					wcSaved.destCityTimeZone,
+					wcSaved.citySummerTime & DEST_CITY);
+	WorldClockUpdateOneTimeDate(&dateline, @SelectedTimeZoneTimeDate,
+				    wcSaved.selectedTimeZone, 0);
+    }
+    WorldClockUpdateWorldClockTitleTime(&dateline);
+    if (!wcSaved.uiMinimized)
+	WorldClockUpdateDaylightBar(0);
+}
+
+/* Set the system clock to the time of the home or the destination city */
+void WorldClockSetDateAndTime(word places)
+{
+    WCDate d;
+    TimerDateAndTime t;
+
+    WorldClockGetDatelineTime(&d, NULL);
+    if (places & HOME_CITY) {
+	d.hours += (sbyte) wcSaved.homeCityTimeZone;
+	if (wcSaved.citySummerTime & HOME_CITY)
+	    d.hours++;
+    } else {
+	d.hours += (sbyte) wcSaved.destCityTimeZone;
+	if (wcSaved.citySummerTime & DEST_CITY)
+	    d.hours++;
+    }
+    NormalizeTimeDate(&d);
+    ToTimerDateAndTime(&d, &t);
+    TimerSetDateAndTime(TIME_SET_DATE | TIME_SET_TIME, &t);
+    SetHomeIsSystemClock(places);
+}
+
+/*----------------------------------------------------------------------
+ *			the daylight band
+ *----------------------------------------------------------------------*/
+
+/* The sun's band above the map, the daylight half of it: where it
+ * starts follows from the dateline time; with a gstate (an exposure) it
+ * is drawn into it, else only if it moved */
+void WorldClockUpdateDaylightBar(GStateHandle gs)
+{
+    WCDate d;
+    long x;
+    sword start;
+    word w = worldWidth, i;
+    MemHandle h;
+    Bitmap *sun;
+    optr icon = @SunIcon;
+    Boolean mine = FALSE;
+
+    if (uiSetupSoUpdatingUIIsOk == FALSE)
+	return;
+    WorldClockGetDatelineTime(&d, NULL);
+    NormalizeTimeDate(&d);
+    x = ((dword) ((word) (d.hours * MINUTES_PER_HOUR + d.minutes)) * w) /
+	(MINUTES_PER_HOUR * HOURS_PER_DAY);
+    start = -(sword) x + (sword) (w >> 2);
+    if (!gs) {
+	if ((word) start == daylightStart)
+	    return;
+	gs = GrCreateState(winHandle);
+	mine = TRUE;
+    }
+    daylightStart = start;
+    GrFillRect(gs, 0, 0, WORLD_MAP_WIDTH, DAYLIGHT_AREA_HEIGHT - 1);
+    GrSetAreaColor(gs, CF_INDEX, C_WHITE, 0, 0);
+    GrSetAreaMaskSys(gs, SDM_50);
+    GrFillRect(gs, 0, 0, WORLD_MAP_WIDTH, DAYLIGHT_AREA_HEIGHT - 1);
+    GrSetAreaMaskSys(gs, SDM_100);
+    GrDrawLine(gs, 0, DAYLIGHT_AREA_HEIGHT - 1, WORLD_MAP_WIDTH,
+	       DAYLIGHT_AREA_HEIGHT - 1);
+    /* the day is half the width of the world, drawn three times for the
+     * band to wrap around the dateline */
+    GrFillRect(gs, start, 1, start + (w >> 1), DAYLIGHT_AREA_HEIGHT - 2);
+    GrFillRect(gs, start + w, 1, start + (w >> 1) + w,
+	       DAYLIGHT_AREA_HEIGHT - 2);
+    GrFillRect(gs, start - w, 1, start + (w >> 1) - w,
+	       DAYLIGHT_AREA_HEIGHT - 2);
+    /* the sun in the middle of the day */
+    h = OptrToHandle(icon);
+    MemLock(h);
+    sun = LMemDerefHandles(h, OptrToChunk(icon));
+    for (i = 0; i < 3; i++)
+	GrDrawBitmap(gs, start + (w >> 2) - SUN_ICON_WIDTH / 2 +
+		     (i == 1 ? (sword) w : i == 2 ? -(sword) w : 0), 1, sun,
+		     NULL);
+    MemUnlock(h);
+    if (mine)
+	GrDestroyState(gs);
+}
+
+/*----------------------------------------------------------------------
+ *			time zones
+ *----------------------------------------------------------------------*/
+
+#define TZ(i)	((const TimeZoneElement *) \
+		 (timeZoneInfo + *(const word *) (timeZoneInfo + 2 * (i))))
+
+/* Fill the time zone with the hours and minutes `timeZone' (low and
+ * high byte) over the map: the current color, mask and mix mode of the
+ * gstate */
+void WorldMapDrawTimeZone(GStateHandle gs, sword timeZone)
+{
+    word i;
+
+    GrSaveTransform(gs);
+    GrApplyTranslation(gs, 0, MakeWWFixed(DAYLIGHT_AREA_HEIGHT));
+    for (i = 0; i < timeZoneCount; i++) {
+	const TimeZoneElement *tz = TZ(i);
+	word hm;
+
+	memcpy(&hm, tz, sizeof(word));
+	if (hm == (word) timeZone)
+	    GrFillPolygon(gs, ODD_EVEN,
+			  (const Point *) ((const byte *) tz +
+					   offsetof(TimeZoneElement, TZE_data)),
+			  tz->TZE_pointCount);
+    }
+    GrRestoreTransform(gs);
+}
+
+/* The time zone at a place of the map: its hours and minutes, or
+ * NO_TIME_ZONE */
+sword WorldClockResolvePointToTimeZone(sword x, sword y)
+{
+    word i;
+
+    for (i = 0; i < timeZoneCount; i++)
+	if (IsPointInTimeZone(TZ(i), x, y)) {
+	    word hm;
+
+	    memcpy(&hm, TZ(i), sizeof(word));
+	    return hm;
+	}
+    return NO_TIME_ZONE;
+}
+
+/* Is the point in the polygon of the time zone: the edges to its left
+ * are counted (the rounding of the intersection as the asm's) */
+Boolean IsPointInTimeZone(const TimeZoneElement *tz, sword px, sword py)
+{
+    const byte *pts = (const byte *) tz + offsetof(TimeZoneElement, TZE_data);
+    int n = tz->TZE_pointCount, i, count = 0;
+
+    if (px < tz->TZE_leftExtent || px >= tz->TZE_rightExtent)
+	return FALSE;
+    for (i = 0; i < n; i++) {
+	sword x1, y1, x2, y2;
+	long rise, run, q, r;
+	const byte *p1 = pts + 4 * i;
+	const byte *p2 = pts + 4 * ((i + 1) % n);
+	sword hit;
+
+	memcpy(&x1, p1, 2);
+	memcpy(&y1, p1 + 2, 2);
+	memcpy(&x2, p2, 2);
+	memcpy(&y2, p2 + 2, 2);
+	if (y1 > y2) {
+	    if (py < y2 || py >= y1)
+		continue;
+	} else if (py < y1 || py >= y2)
+	    continue;
+	rise = y1 - y2;
+	if (!rise)
+	    continue;
+	run = x1 - x2;
+	if (!run)
+	    hit = x1;
+	else {
+	    q = ((long) (py - y1) * run) / rise;
+	    r = ((long) (py - y1) * run) % rise;
+	    r *= 2;
+	    if (rise < 0) {
+		r = -r;
+		if (r < rise)
+		    q--;
+	    } else if (r >= rise)
+		q++;
+	    hit = q + x1;
+	}
+	if (px >= hit)
+	    count++;
+    }
+    return count & 1;
+}
+
+/* A click on the map: the user's city (in the dialog that sets it), or
+ * the time zone under it is selected (drawn, and its time displayed) */
+@extern method WorldClockProcessClass, MSG_META_START_SELECT
+{
+    GStateHandle gs;
+    sword tz;
+
+    retVal->flags = MRF_PROCESSED;
+
+    if (!uiSetupSoUpdatingUIIsOk)
+	return;
+    /* only the first button, pressed (the asm's ButtonInfo test) */
+    if ((inputState & 0xff) !=
+	(BUTTON_0 | BI_PRESS | BI_B0_DOWN))
+	return;
+    yPosition -= DAYLIGHT_AREA_HEIGHT;
+    if ((sword) yPosition < 0)
+	return;
+    if (wcSaved.userCityMode) {
+	wcSaved.tempUserCityX = xPosition;
+	wcSaved.tempUserCityY = yPosition;
+	BlinkerMove(xPosition, yPosition);
+	return;
+    }
+    tz = WorldClockResolvePointToTimeZone(xPosition, yPosition);
+    gs = GrCreateState(winHandle);
+    GrSetAreaMaskSys(gs, SDM_12_5);
+    GrSetMixMode(gs, MM_INVERT);
+    if (wcSaved.selectedTimeZone != tz) {
+	if (wcSaved.selectedTimeZone != NO_TIME_ZONE)
+	    WorldMapDrawTimeZone(gs, wcSaved.selectedTimeZone);
+	WorldMapDrawTimeZone(gs, tz);
+    }
+    GrDestroyState(gs);
+    if (wcSaved.selectedTimeZone != tz) {
+	SetSelectedTimeZone(tz);
+	WorldClockUpdateTimeDates();
+    }
+}
+
+/*----------------------------------------------------------------------
+ *			the timer, the blinking mark
+ *----------------------------------------------------------------------*/
+
+/* A second: the destination city blinks, and every minute the times
+ * are displayed again */
+@extern method WorldClockProcessClass, MSG_WC_TIMER_TICK
+{
+    if (wcSaved.destCityPtr != CITY_NOT_SELECTED && destCityCanBlink != FALSE)
+	BlinkerBlink();
+    minuteCountdown -= TICKS_PER_SECOND;
+    if (minuteCountdown == 0) {
+	WorldClockUpdateTimeDates();
+	minuteCountdown = TICKS_PER_SECOND * SECONDS_PER_MINUTE;
+    }
+}
+
+/* The mark stays off (the dialog is up) */
+void BlinkerStop(void)
+{
+    destCityCanBlink = FALSE;
+    blinkerCountOfBlinksLeftToDisplayBlinkerBecauseItJustMoved = 0;
+    if (destCityBlinkDrawn != FALSE)
+	BlinkerBlink();
+}
+
+/* The mark moves: it shows at once (queued) */
+void BlinkerMove(word x, word y)
+{
+    BlinkerStop();
+    blinkerX = x;
+    blinkerY = y;
+    if (destCityBlinkDrawn == FALSE) {
+	blinkerCountOfBlinksLeftToDisplayBlinkerBecauseItJustMoved = 2;
+	@send, forceQueue PROCESS::MSG_WC_BLINKER_ON();
+    }
+}
+
+/* the mark, an X of 9 by 9 pixels */
+static const struct {
+    Bitmap	header;
+    byte	data[9 * 2];
+} BlinkerBitmap = {
+    { DEST_X_WIDTH, DEST_X_HEIGHT, 0, BMF_MONO },
+    { 0xc1, 0x80, 0xe3, 0x80, 0x77, 0x00, 0x3e, 0x00, 0x1c, 0x00,
+      0x3e, 0x00, 0x77, 0x00, 0xe3, 0x80, 0xc1, 0x80 }
+};
+
+/* Draw the mark inverted: on to off, off to on */
+void BlinkerBlink(void)
+{
+    GStateHandle gs;
+
+    if (uiSetupSoUpdatingUIIsOk == FALSE || wcSaved.uiMinimized)
+	return;
+    if (blinkerCountOfBlinksLeftToDisplayBlinkerBecauseItJustMoved != 0) {
+	blinkerCountOfBlinksLeftToDisplayBlinkerBecauseItJustMoved--;
+	if (destCityBlinkDrawn != 0)
+	    return;
+    }
+    destCityBlinkDrawn ^= 1;
+    gs = GrCreateState(winHandle);
+    GrSetMixMode(gs, MM_INVERT);
+    GrFillBitmap(gs, blinkerX - DEST_X_WIDTH / 2,
+		 blinkerY + DAYLIGHT_AREA_HEIGHT - DEST_X_HEIGHT / 2,
+		 &BlinkerBitmap.header, NULL);
+    GrDestroyState(gs);
+}
+
+@extern method WorldClockProcessClass, MSG_WC_BLINKER_ON
+{
+    destCityCanBlink = TRUE;
+    BlinkerBlink();
+}
+
+/* The mark is at the destination city (the user's if that is one) */
+void BlinkerShowDestCity(void)
+{
+    if (wcSaved.userCities & DEST_CITY)
+	BlinkerMove(wcSaved.userCityX, wcSaved.userCityY);
+    else
+	BlinkerMove(wcSaved.destCityX, wcSaved.destCityY);
+}
+
+/*----------------------------------------------------------------------
+ *			the dialog of the user's own city
+ *----------------------------------------------------------------------*/
+
+/* The user's city is to be placed on the map: the dialog is dismissed,
+ * the click on the map sets the place */
+@extern method WorldClockProcessClass, MSG_WC_START_USER_CITY_MODE
+{
+    wcSaved.userCityMode = TRUE;
+    (void) @call OptionsGroup::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    InitiateSetLocationDialogAndBlinker();
+}
+
+static void InitiateSetLocationDialogAndBlinker(void)
+{
+    word x, y;
+
+    @call HomeDestOptionsInteraction::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    @send UserCitySelectionInteraction::MSG_GEN_SET_USABLE(VUM_NOW);
+    x = wcSaved.tempUserCityX;
+    y = wcSaved.tempUserCityY;
+    if (x == y && !x) {
+	x = wcSaved.homeCityX;
+	y = wcSaved.homeCityY;
+    }
+    BlinkerMove(x, y);
+}
+
+/* "Use <user city name>" in the item of the user's city */
+void SetUserCityText(const char *name)
+{
+    optr use = @userCityUseText;
+    MemHandle h = OptrToHandle(use);
+    char string[sizeof("Use ") + USER_CITY_NAME_LENGTH_MAX + 1 + 8 + 16];
+
+    MemLock(h);
+    strcpy(string, (char *) LMemDerefHandles(h, OptrToChunk(use)));
+    MemUnlock(h);
+    strncat(string, name, USER_CITY_NAME_LENGTH_MAX + 8);
+    (void) @call UserCity::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(string, VUM_NOW);
+}
+
+/* The dialog comes up */
+@extern method OptionsInteractionClass, MSG_GEN_INTERACTION_INITIATE
+{
+    BlinkerStop();
+    if (!wcSaved.userCityMode) {
+	wcSaved.tempUserCityX = wcSaved.userCityX;
+	wcSaved.tempUserCityY = wcSaved.userCityY;
+	@call SetSystemClock::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+		wcSaved.systemClockCity, 0);
+	/* the asm sent the message of an item group to the boolean group
+	 * of the summer times, where nothing handles it */
+	@call SetSummerTime::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(
+		wcSaved.citySummerTime, 0);
+	@call UserCityText::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+		wcSaved.userCityName, 0);
+    } else {
+	@call UserCitySelectionInteraction::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@call HomeDestOptionsInteraction::MSG_GEN_SET_USABLE(VUM_NOW);
+	if (wcSaved.userCityMode == 2) {
+	    /* the place was set: the dialog is not shown, its settings
+	     * are applied */
+	    wcSaved.userCityMode = FALSE;
+	    OptionsInteractionApplyRoutine();
+	    BlinkerShowDestCity();
+	    return;
+	}
+	@send, forceQueue SetUserCityLocation::MSG_GEN_MAKE_APPLYABLE();
+    }
+    wcSaved.userCityMode = FALSE;
+    @callsuper();
+}
+
+@extern method OptionsInteractionClass, MSG_GEN_APPLY
+{
+    @callsuper();
+    OptionsInteractionApplyRoutine();
+}
+
+/* The dialog is applied: the user city's name and place are kept (the
+ * place is asked for if there is none), or the user city is cleared */
+void OptionsInteractionApplyRoutine(void)
+{
+    (void) @call UserCityText::MSG_VIS_TEXT_GET_ALL_PTR(wcSaved.userCityName);
+    if (!wcSaved.userCityName[0]) {
+	optr def = @userCityDefaultText;
+	MemHandle h = OptrToHandle(def);
+
+	WorldClockClearAllUserCities();
+	MemLock(h);
+	SetUserCityText((char *) LMemDerefHandles(h, OptrToChunk(def)));
+	MemUnlock(h);
+	@send UserCity::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    } else if (wcSaved.tempUserCityX || wcSaved.tempUserCityY) {
+	SetUserCityText(wcSaved.userCityName);
+	@send UserCity::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	wcSaved.userCityMode = 2;
+	InitiateSetLocationDialogAndBlinker();
+	return;
+    }
+    SetUserCityName();
+    SetUserCityX(wcSaved.tempUserCityX);
+    SetUserCityY(wcSaved.tempUserCityY);
+    WorldClockUpdateUserCities();
+}
+
+/* The dialog is closed: the mark blinks at the destination city */
+@extern method OptionsInteractionClass, MSG_VIS_CLOSE
+{
+    @callsuper();
+    if (!wcSaved.userCityMode)
+	BlinkerShowDestCity();
+}
+
+/*----------------------------------------------------------------------
+ *			the classes of the UI
+ *----------------------------------------------------------------------*/
+
+/* a Vis part that lays its children out in one pass */
+@extern method GenFastInteractionClass, MSG_SPEC_BUILD
+{
+    @callsuper();
+    if (VisCheckIfVisGrown(oself))
+	((VisCompInstance *) ObjDerefVis(oself))->VCI_geoAttrs |=
+	    VCGA_ONE_PASS_OPTIMIZATION;
+}
+
+/* The primary is not larger than a size that fits the map; on the
+ * desktop the title is the primary's, not the glyph's */
+@extern method SpecialSizePrimaryClass, MSG_VIS_RECALC_SIZE
+{
+    Boolean fixWidth = TRUE;
+
+    if (wcSaved.formfactor == CD_UNKNOWN) {
+	if (!ObjVarFindData(oself, HINT_DISPLAY_NOT_RESIZABLE)) {
+	    wcSaved.formfactor = CD_ZOOMER;
+	    return @callsuper();
+	}
+	wcSaved.formfactor = CD_OTHER;
+	if (wcSaved.haveTitleBar)
+	    fixWidth = FALSE;
+	else {
+	    @call TitleGlyph::MSG_GEN_SET_NOT_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+	    wcSaved.haveTitleBar = TRUE;
+	}
+    }
+    if (fixWidth && width > IDEAL_PRIMARY_MAXIMUM_WIDTH)
+	width = IDEAL_PRIMARY_MAXIMUM_WIDTH;
+    if (height > IDEAL_PRIMARY_MAXIMUM_HEIGHT)
+	height = IDEAL_PRIMARY_MAXIMUM_HEIGHT;
+    return @callsuper();
+}
+
+@extern method SpecialSizePrimaryClass, MSG_GEN_DISPLAY_SET_MINIMIZED
+{
+    wcSaved.uiMinimized = TRUE;
+    winHandle = 0;
+    @callsuper();
+}
+
+@extern method SpecialSizePrimaryClass, MSG_GEN_DISPLAY_SET_NOT_MINIMIZED
+{
+    @callsuper();
+    winHandle = @call WorldView::MSG_GEN_VIEW_GET_WINDOW();
+    wcSaved.uiMinimized = FALSE;
+    WorldClockUpdateTimeDates();
+}
+
+@extern method GenNotSmallerThanWorldMapInteractionClass, MSG_VIS_RECALC_SIZE
+{
+    if (width < WORLD_MAP_WIDTH)
+	width = WORLD_MAP_WIDTH;
+    return @callsuper();
+}
+
+/*----------------------------------------------------------------------
+ *			system clock, summer time
+ *----------------------------------------------------------------------*/
+
+/* The list of the system clock: the home or the destination city's time
+ * is to be the clock of the system.  The user is asked (it sets the
+ * time of the system); if no, or if a city is not selected, the list
+ * goes back to the city it was at */
+@extern method WorldClockProcessClass, MSG_WC_SET_SYSTEM_CLOCK
+{
+    if (wcSaved.systemClockCity == (byte) which)
+	return;
+    if (wcSaved.homeCityPtr != CITY_NOT_SELECTED &&
+	wcSaved.destCityPtr != CITY_NOT_SELECTED) {
+	optr text = (which == HOME_CITY) ? @homeCityText : @destCityText;
+
+	if (DisplayUserMessage(WC_MSG_NOTIFY_ABOUT_TO_SET_SYSTEM_CLOCK, &text, TRUE)
+	    == IC_YES) {
+	    WorldClockSetDateAndTime(which);
+	    WorldClockUpdateTimeDates();
+	    return;
+	}
+    }
+    @call SetSystemClock::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+	    (~which) & (HOME_CITY | DEST_CITY), 0);
+}
+
+/* The summer time of the cities was changed: the times are new */
+@extern method WorldClockProcessClass, MSG_WC_SET_SUMMER_TIME
+{
+    SetCitySummerTime(selected);
+    WorldClockUpdateTimeDates();
+}

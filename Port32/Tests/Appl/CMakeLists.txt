@@ -871,3 +871,17 @@ if(TARGET geode_sclock)
   geos_add_test(app.sclock test_sclock DISPLAY)
   geos_add_test(app.sclock.notray test_sclock DISPLAY notray)
 endif()
+# World Clock (Appl/WClock) the same way, driven by wctest: the data file
+# (world.wcm of the product files) read and checked against an independent
+# parser, the time zone of places of the map against a polygon test of its
+# own, the date arithmetic against a calendar, the times of the cities
+if(TARGET geode_wclock AND TARGET geode_wctest)
+  geos_test_embed(worldwcm
+                  ${PROJECT_SOURCE_DIR}/Installed/ProductFiles/Build/Common/Appl/Data/WorldClock/world.wcm
+                  world_wcm)
+  geos_test_program(test_wclock
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic compress wclock wctest berkeley
+                          worldwcm)
+  geos_add_test(app.wclock test_wclock DISPLAY)
+endif()

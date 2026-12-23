@@ -545,3 +545,9 @@ if(TARGET geode_sclock)
                       ${CMAKE_BINARY_DIR}/Appl/SysTray/SClock/goc/sclock32)
   geos_geode_depends(sctest geode_sclock)
 endif()
+# the driver of app.wclock: it reads the monikers of the times of World Clock
+if(TARGET geode_wclock)
+  geos_geode(wctest GP wctest.gp GOC wctest.goc
+             INCLUDES ${CMAKE_BINARY_DIR}/Appl/WClock/goc/wclock32)
+  geos_geode_depends(wctest geode_wclock)
+endif()

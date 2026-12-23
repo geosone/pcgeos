@@ -1,0 +1,332 @@
+/***********************************************************************
+ * wcLists.goc -- after wcLists.asm: the lists of the city dialog (all
+ * cities by name, or the countries and the cities of the country), the
+ * dialog that sets the home or the destination city, the city that the
+ * user's own location replaces, and the apply and close of the dialog.
+ * Port32/ABI.md 13fg.
+ ***********************************************************************/
+@include "wcInt.goh"
+@include "wcObjs.goh"		/* the UI's objects (uic -g) */
+
+/* the process of the application, to send it messages from the UI's
+ * objects (the asm's "GeodeGetProcessHandle") */
+#define PROCESS		ConstructOptr(GeodeGetProcessHandle(), 0)
+
+/* The city list and the country list know how many items they have */
+void WorldClockInitSelectionLists(void)
+{
+    @call CityList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(cityCount);
+    @call CountryList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(countryCount);
+}
+
+/*----------------------------------------------------------------------
+ *			city and country numbers
+ *----------------------------------------------------------------------*/
+
+/* The country and the position in it of a city */
+void WorldClockMapCityToCountryAndCity(word city, word *country,
+				       word *cityInCountry)
+{
+    word offset = cityNamesIndex[city];
+    const char *name = (const char *) cityInfo + offset;
+    word c, i;
+
+    while (*name++)
+	;
+    for (c = 0; c < countryCount; c++)
+	if (!LocalCmpStrings((const char *) cityInfo +
+			     countryNamesIndex[c].CIE_name, name, 0))
+	    break;
+    if (c == countryCount)
+	c = 0;
+    for (i = countryNamesIndex[c].CIE_firstCity; i < cityCount; i++)
+	if (countryCityNamesIndex[i] == offset)
+	    break;
+    *country = c;
+    *cityInCountry = i - countryNamesIndex[c].CIE_firstCity;
+}
+
+/* The city of a country's city */
+word WorldClockMapCountryAndCityToCity(word country, word cityInCountry)
+{
+    word offset = countryCityNamesIndex
+	[countryNamesIndex[country].CIE_firstCity + cityInCountry];
+    word i;
+
+    for (i = 0; i < cityCount; i++)
+	if (cityNamesIndex[i] == offset)
+	    return i;
+    return 0;
+}
+
+/*----------------------------------------------------------------------
+ *		the dialog that sets the home or destination city
+ *----------------------------------------------------------------------*/
+
+/* The dialog comes up: its lists show the city as the user last chose
+ * it (all cities, or the country), the title says which city it is */
+@extern method WorldClockProcessClass, MSG_WC_POPUP_HOME_CITY_UI
+{
+    byte state;
+    MemHandle h;
+    char *text;
+    char title[TEMP_STR_SIZE];
+    optr titleText;
+    word len;
+
+    WorldClockMarkAppBusy();
+    BlinkerStop();
+    wcSaved.changeCity = which;
+    if (which == DEST_CITY && wcSaved.destCityPtr != CITY_NOT_SELECTED)
+	wcSaved.userSelectedCity = wcSaved.destCityPtr;
+    else
+	wcSaved.userSelectedCity = wcSaved.homeCityPtr;
+    state = which & wcSaved.userCities ? USER_CITY_SELECTION : 0;
+    state |= wcSaved.citySelection & CITY_SELECTION;
+    @call CityCountrySelectionOption::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(
+	    state, 0);
+    @send CityCountrySelectionOption::MSG_GEN_BOOLEAN_GROUP_SEND_STATUS_MSG(
+	    CITY_SELECTION | USER_CITY_SELECTION);
+    titleText = (wcSaved.changeCity & HOME_CITY) ? @homeCityText : @destCityText;
+    /* the title is the text without its last character (the colon) */
+    h = OptrToHandle(titleText);
+    MemLock(h);
+    text = LMemDerefHandles(h, OptrToChunk(titleText));
+    len = strlen(text);
+    if (len >= sizeof(title))
+	len = sizeof(title) - 1;
+    memcpy(title, text, len);
+    if (len)
+	len--;
+    title[len] = 0;
+    MemUnlock(h);
+    (void) @call CitySelectionInteraction::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(title,
+								      VUM_MANUAL);
+    @call CitySelectionInteraction::MSG_GEN_INTERACTION_INITIATE();
+    WorldClockMarkAppNotBusy();
+}
+
+/* The text of an item of a list: set in the list by the item's number */
+static void ReplaceItemText(optr list, word item, const char *text)
+{
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, (char *) text);
+}
+
+@extern method WorldClockProcessClass, MSG_WC_CITY_LIST_REQUEST_MONIKER
+{
+    char buf[2 * TEMP_STR_SIZE];
+    word x, y;
+
+    WorldClockFormCityNameText(item, buf, &x, &y);
+    ReplaceItemText(list, item, buf);
+}
+
+@extern method WorldClockProcessClass, MSG_WC_COUNTRY_CITY_LIST_REQUEST_MONIKER
+{
+    char buf[TEMP_STR_SIZE];
+
+    strncpy(buf, (const char *) cityInfo +
+	    countryCityNamesIndex[item + firstCityInCountry],
+	    sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = 0;
+    ReplaceItemText(list, item, buf);
+}
+
+@extern method WorldClockProcessClass, MSG_WC_COUNTRY_LIST_REQUEST_MONIKER
+{
+    char buf[TEMP_STR_SIZE];
+
+    strncpy(buf, (const char *) cityInfo + countryNamesIndex[item].CIE_name,
+	    sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = 0;
+    ReplaceItemText(list, item, buf);
+}
+
+/* A city of the lists is chosen: it is no user's city any more */
+static void WorldClockNotUserCity(void)
+{
+    if (!(wcSaved.citySelection & USER_CITY_SELECTION))
+	return;
+    @call CityCountrySelectionOption::MSG_GEN_BOOLEAN_GROUP_SET_BOOLEAN_STATE(
+	    USER_CITY_SELECTION, 0);
+    @send CityCountrySelectionOption::MSG_GEN_BOOLEAN_GROUP_SEND_STATUS_MSG(
+	    USER_CITY_SELECTION);
+}
+
+/* Use a city as the home or the destination city (changeCity): the
+ * name goes into the dialog's group, the times are calculated again */
+void WorldClockUseCityRoutine(word city)
+{
+    char buf[2 * TEMP_STR_SIZE];
+    word x, y;
+    VisUpdateMode update;
+
+    if (wcSaved.changeCity == HOME_CITY)
+	SetHomeCity(city);
+    else {
+	SetDestCity(city);
+	EnableDestCityUI();
+    }
+    WorldClockFormCityNameText(city, buf, &x, &y);
+    update = uiSetupSoUpdatingUIIsOk != FALSE ? VUM_NOW : VUM_MANUAL;
+    if (wcSaved.changeCity == HOME_CITY) {
+	wcSaved.homeCityX = x;
+	wcSaved.homeCityY = y;
+	wcSaved.homeCityTimeZone = WorldClockResolvePointToTimeZone(x, y);
+	(void) @call HomeCityName::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(buf, update);
+    } else {
+	wcSaved.destCityX = x;
+	wcSaved.destCityY = y;
+	BlinkerMove(x, y);
+	wcSaved.destCityTimeZone = WorldClockResolvePointToTimeZone(x, y);
+	(void) @call DestCityName::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(buf, update);
+    }
+    WorldClockUpdateTimeDates();
+}
+
+@extern method WorldClockProcessClass, MSG_WC_USE_CITY
+{
+    WorldClockUseCityRoutine(city);
+}
+
+/* The destination city's items become usable once there is a city */
+void EnableDestCityUI(void)
+{
+    @call SetSystemToDestTime::MSG_GEN_SET_ENABLED(VUM_NOW);
+    @call SetDestTimeToSummer::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/*----------------------------------------------------------------------
+ *			the choice in the lists
+ *----------------------------------------------------------------------*/
+
+/* A city in the list of a country's cities is chosen */
+@extern method WorldClockProcessClass, MSG_WC_COUNTRY_CITY_CHANGE
+{
+    word country, cityInCountry;
+
+    country = @call CountryList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (country == GIGS_NONE) {
+	/* the country list has no selection (a user's city was in
+	 * the lists): select the country of the city */
+	WorldClockMapCityToCountryAndCity(wcSaved.userSelectedCity, &country,
+					  &cityInCountry);
+	@send CountryList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(country, 0);
+    }
+    wcSaved.userSelectedCity = WorldClockMapCountryAndCityToCity(country, city);
+    WorldClockNotUserCity();
+}
+
+/* A city in the list of all cities is chosen */
+@extern method WorldClockProcessClass, MSG_WC_CITY_CHANGE
+{
+    wcSaved.userSelectedCity = city;
+    WorldClockNotUserCity();
+}
+
+/* The list of a country's cities has the cities of the country, the
+ * first city is selected */
+static void WorldClockCountryChangeHandleListStuffOnly(word country)
+{
+    CountryIndexElement *c;
+
+    if (currentCountry == country)
+	return;
+    currentCountry = country;
+    c = &countryNamesIndex[country];
+    firstCityInCountry = c->CIE_firstCity;
+    cityInCountryCount = c->CIE_cityCount;
+    @call CountryCityList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(cityInCountryCount);
+    @call CountryCityList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, 0);
+}
+
+/* A country is chosen: its first city is the chosen city */
+@extern method WorldClockProcessClass, MSG_WC_COUNTRY_CHANGE
+{
+    WorldClockCountryChangeHandleListStuffOnly(country);
+    wcSaved.userSelectedCity =
+	WorldClockMapCountryAndCityToCity(currentCountry, 0);
+    WorldClockNotUserCity();
+}
+
+/* Show the chosen city in the lists the dialog has now */
+static void WorldClockUpdateListSelections(void)
+{
+    word country, cityInCountry;
+
+    if (wcSaved.citySelection & USER_CITY_SELECTION) {
+	/* the user's own city is no city of the lists: nothing selected */
+	if (wcSaved.citySelection & CITY_SELECTION) {
+	    @call CityList::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(0);
+	    @send, forceQueue CityList::MSG_GEN_ITEM_GROUP_MAKE_ITEM_VISIBLE(
+		    wcSaved.userSelectedCity);
+	} else {
+	    WorldClockMapCityToCountryAndCity(wcSaved.userSelectedCity,
+					      &country, &cityInCountry);
+	    WorldClockCountryChangeHandleListStuffOnly(country);
+	    @call CountryCityList::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(0);
+	    @send, forceQueue CountryCityList::
+		MSG_GEN_ITEM_GROUP_MAKE_ITEM_VISIBLE(cityInCountry);
+	    @call CountryList::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(0);
+	    @send, forceQueue CountryList::MSG_GEN_ITEM_GROUP_MAKE_ITEM_VISIBLE(
+		    country);
+	}
+	return;
+    }
+    if (wcSaved.citySelection & CITY_SELECTION) {
+	@send CityList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+		wcSaved.userSelectedCity, 0);
+	return;
+    }
+    WorldClockMapCityToCountryAndCity(wcSaved.userSelectedCity, &country,
+				      &cityInCountry);
+    WorldClockCountryChangeHandleListStuffOnly(country);
+    @send CountryCityList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+	    cityInCountry, 0);
+    @send CountryList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(country, 0);
+}
+
+/* The "all cities" and "user city" choices of the dialog changed: the
+ * all-cities list or the countries and their cities are the usable ones */
+@extern method WorldClockProcessClass, MSG_WC_SWITCH_SELECTION
+{
+    (void) indeterminate;
+    wcSaved.citySelection = (byte) selected;
+    if (changed & CITY_SELECTION) {
+	if (!(selected & CITY_SELECTION)) {
+	    @call CityList::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	    @call CityCountrySelectionGroup::MSG_GEN_SET_USABLE(VUM_NOW);
+	} else {
+	    @call CityCountrySelectionGroup::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	    @call CityList::MSG_GEN_SET_USABLE(VUM_NOW);
+	}
+    }
+    WorldClockUpdateListSelections();
+}
+
+/*----------------------------------------------------------------------
+ *			apply and close of the dialog
+ *----------------------------------------------------------------------*/
+
+/* The dialog is applied: the city of the lists or the user's own */
+@extern method CustomApplyInteractionClass, MSG_GEN_APPLY
+{
+    @callsuper();
+    if (wcSaved.citySelection & USER_CITY_SELECTION) {
+	wcSaved.userCities |= wcSaved.changeCity;
+	SetUserCities();
+	WorldClockUpdateUserCities();
+    } else {
+	wcSaved.userCities &= ~wcSaved.changeCity;
+	SetUserCities();
+	WorldClockUseCityRoutine(wcSaved.userSelectedCity);
+    }
+}
+
+/* The dialog is closed: the destination city may blink again (queued,
+ * as the dialog is still on the screen) */
+@extern method CustomApplyInteractionClass, MSG_VIS_CLOSE
+{
+    @callsuper();
+    @send, forceQueue PROCESS::MSG_WC_BLINKER_ON();
+}

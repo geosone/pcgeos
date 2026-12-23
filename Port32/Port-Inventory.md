@@ -186,7 +186,7 @@ NView, palmview, radio}`, `coop/FreeCell`, `dil/bbxmail`,
 `Safari2`, `SafBuild`, `Saver/Album`, `Saver/Letter/LetterPrefVM`,
 `Slides`, `Startup/{BStartup, IStartup, JStartup, RStartup, Welcome,
 WinDemo}`, `Test/{KernelErrorTest, WebServ}`,
-`Tools/ProtoBiffer`, `WClock`. Most of them are rated in the sources
+`Tools/ProtoBiffer`. (`WClock` is ported: ABI.md 13fg.) Most of them are rated in the sources
 section below (A to E); the ones that are new to it: `Slides` (6.3k asm),
 `WClock` (12.7k asm),
 `NinFnt` (9.6k asm), `NTaker` (13.7k asm),

@@ -17073,3 +17073,54 @@ on amd64. The evaluation of formulas (`parser.goc` with the parse library)
 and the plot are not tested yet.
 
 Run on amd64 only.
+
+## 13fg. World Clock (`Appl/WClock`, wclock.geo)
+
+The world clock (asm with a hand-written UI, `wc.ui`/`uiStrings.ui`) in C
+after the asm files of the same names: `wcMain.goc` (the classes, the map
+exposure, the error boxes), `wcInit.goc` (the data file `USERDATA/WCLOCK/
+WORLD.WCM`, the city database, the application's open/close, the timer),
+`wcInitFile.goc` (the state in the ini category `worldClock`), `wcLists.goc`
+(the country and city lists and their monikers, the city switching),
+`wcUI.goc` (the date arithmetic, the times of the cities, the daylight
+band, the time zones, the click on the map, the blinking mark, the user
+city dialog, the primary's classes); `wcUser.goc` and `wcAlarm.goc` hold
+nothing (the asm files only had error checks and an empty code resource).
+The UI by `uic -g` (`wcUIClasses.goh` is the uic prolog), the parameters in
+`wclock32.gp` (the 16-bit `wclock.gp` stays), the state of the asm's
+`RestoreState` is one packed structure `wcSaved`.
+
+Port changes:
+ * The data file's blocks are read into `malloc`ed memory (the asm used
+   lmem/blocks); `free(NULL)` is not done (fatal in GEOS ansic).
+ * `DaysInMonth` uses the Gregorian leap year rule (the asm took every
+   year divisible by 100 for one, i.e. 1900 and 2100); the test's calendar
+   checks 1980 to 2099.
+ * `MSG_META_START_SELECT` tests the button info byte as the asm
+   (`BI_PRESS | BI_B0_DOWN`, button 0).
+ * The summer time item group message of the options dialog's initiate
+   went to a boolean group in the asm (no effect); the port sends the
+   boolean group message that is meant.
+ * `WorldClockSetupFromStateData` passes `changed = CITY_SELECTION` to the
+   switch (the asm had an undefined register there).
+ * The messages that other files define are declared with `@extern method`
+   in `wcMain.goc` (the classdecl file).
+
+Test `app.wclock` (`Tests/Appl/test_wclock.c`, driver `Tests/Geode/
+wctest.goc`): the product file `world.wcm` is put in `USERDATA/WCLOCK` and
+parsed again by the test (an independent parser): the header, the count and
+names index of the cities (215, every one once), the time zones of 3901
+places of the map against a polygon test of its own (33 differ, all on
+edges: the asm's rounding), `DaysInMonth` against a calendar for 120 years,
+`NormalizeTimeDate` for 5232 dates with hours and minutes out of range
+against days-since-epoch arithmetic, the text of the time of a zone
+(`4:15 AM Thu 12/24/26` for +5:30), the default cities of the file as the
+state (home Washington, D.C. at its place and its time zone), the monikers
+of the times of the home, destination and selected zone, quit. 18 of 18
+runs on amd64.
+
+Not covered by the test: the clicks on the map, the dialogs, the blinking
+mark and the user city dialog (drawing and input; looked at by the
+program running only).
+
+Run on amd64 only.

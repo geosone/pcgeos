@@ -1,0 +1,361 @@
+/***********************************************************************
+ * wcInit.goc -- after wcInit.asm: the application starts and ends.  The
+ * data file (WCLOCK\WORLD.WCM of the user data directory: the world map,
+ * the time zones and the cities) is read into three blocks; the cities
+ * get two indexes (by name, and by country and name) and the countries
+ * an index of the second.  The settings come from the state file or the
+ * ini file, the lists of the UI are initialized, and a timer ticks once
+ * a second.  Port32/ABI.md 13fg.
+ *
+ * Port32: the asm's chunk arrays of the indexes are arrays of words in
+ * memory; a city, as in the asm, is its position in the names index, a
+ * country its position in the country index.
+ ***********************************************************************/
+@include "wcInt.goh"
+@include "wcObjs.goh"		/* the UI's objects (uic -g) */
+
+#include <stdlib.h>
+
+/* the timer's ID (the asm's timerHandle only; the timer is a continual one) */
+static word timerID;
+
+/*----------------------------------------------------------------------
+ *			the data file
+ *----------------------------------------------------------------------*/
+
+void WorldClockFreeData(void)
+{
+    if (cityInfo)
+	free(cityInfo);
+    if (cityNamesIndex)
+	free(cityNamesIndex);
+    if (countryCityNamesIndex)
+	free(countryCityNamesIndex);
+    if (countryNamesIndex)
+	free(countryNamesIndex);
+    if (timeZoneInfo)
+	free(timeZoneInfo);
+    if (worldMapBitmap)
+	free(worldMapBitmap);
+    cityInfo = NULL;
+    cityNamesIndex = countryCityNamesIndex = NULL;
+    countryNamesIndex = NULL;
+    timeZoneInfo = NULL;
+    worldMapBitmap = NULL;
+    cityCount = countryCount = cityInfoSize = 0;
+    dataFileLoaded = FALSE;
+}
+
+/* Read a block of the data file: a word with its size, then the data.
+ * Returns the block (malloc), its size in *size; NULL and the error
+ * value in *error if it cannot be read */
+static byte *ReadBlockFromDataFile(FileHandle f, word *size,
+				   WCUserErrorValue *error)
+{
+    word n;
+    byte *block;
+
+    if (FileRead(f, &n, sizeof(n), FALSE) != sizeof(n)) {
+	*error = WC_MSG_ERROR_BAD_DATA_FILE;
+	return NULL;
+    }
+    block = malloc(n ? n : 1);
+    if (!block) {
+	*error = WC_MSG_ERROR_CRITICAL_OUT_OF_MEMORY;
+	return NULL;
+    }
+    if (FileRead(f, block, n, FALSE) != n) {
+	free(block);
+	*error = WC_MSG_ERROR_BAD_DATA_FILE;
+	return NULL;
+    }
+    *size = n;
+    return block;
+}
+
+/* Read the data file `name' of the current directory; TRUE: it could
+ * not be read (the error box is displayed if `report') */
+Boolean WorldClockReadDataFileFrom(const char *name, Boolean report)
+{
+    FileHandle f;
+    WCUserErrorValue error;
+    word size;
+    byte *map;
+
+    WorldClockFreeData();
+    f = FileOpen(name, FILE_ACCESS_R | FILE_DENY_NONE);
+    if (!f) {
+	error = WC_MSG_ERROR_NO_DATA_FILE;
+	goto report;
+    }
+    if (FileRead(f, &wcData, sizeof(wcData), FALSE) != sizeof(wcData)) {
+	error = WC_MSG_ERROR_BAD_DATA_FILE;
+	goto closeAndReport;
+    }
+    if (versionWCM != CURRENT_VERSION_WCM) {
+	error = WC_MSG_ERROR_DATA_FILE_IS_BAD_VERSION;
+	goto closeAndReport;
+    }
+    map = ReadBlockFromDataFile(f, &size, &error);
+    if (!map)
+	goto closeAndReport;
+    worldMapBitmap = (Bitmap *) map;
+    timeZoneInfo = ReadBlockFromDataFile(f, &size, &error);
+    if (!timeZoneInfo)
+	goto closeAndReport;
+    cityInfo = ReadBlockFromDataFile(f, &cityInfoSize, &error);
+    if (!cityInfo)
+	goto closeAndReport;
+    FileClose(f, FALSE);
+    dataFileLoaded = TRUE;
+    return FALSE;
+
+closeAndReport:
+    FileClose(f, FALSE);
+report:
+    WorldClockFreeData();
+    if (report)
+	DisplayUserMessage(error, dataFileName, FALSE);
+    return TRUE;
+}
+
+/* the file of the user data directory, WCLOCK\WORLD.WCM */
+static Boolean WorldClockReadDataFile(void)
+{
+    FileSetCurrentPath(SP_USER_DATA, dataFilePath);
+    return WorldClockReadDataFileFrom(dataFileName, TRUE);
+}
+
+/*----------------------------------------------------------------------
+ *			the city indexes
+ *----------------------------------------------------------------------*/
+
+/* the end of the string at `offset' of the city info */
+static word SkipString(word offset)
+{
+    while (cityInfo[offset])
+	offset++;
+    return offset + 1;
+}
+
+/* the country's name of the city record at `offset' */
+static const char *CountryOf(word offset)
+{
+    return (const char *) cityInfo + SkipString(offset);
+}
+
+static int CompareCities(word a, word b)
+{
+    return LocalCmpStrings((const char *) cityInfo + a,
+			   (const char *) cityInfo + b, 0);
+}
+
+/* by country, then by city */
+static int CompareCountryCities(word a, word b)
+{
+    int c = LocalCmpStrings(CountryOf(a), CountryOf(b), 0);
+
+    return c ? c : CompareCities(a, b);
+}
+
+/* the sort of the index (stable) */
+static void SortIndex(word *index, word n, int (*compare)(word, word))
+{
+    word i, j;
+
+    for (i = 1; i < n; i++) {
+	word v = index[i];
+
+	for (j = i; j > 0 && compare(index[j - 1], v) > 0; j--)
+	    index[j] = index[j - 1];
+	index[j] = v;
+    }
+}
+
+/* Build the indexes of the cities (the records are two strings, the
+ * city's and the country's, and the x and y of the city on the map)
+ * and the index of the countries; the names are converted from the DOS
+ * character set.  TRUE: out of memory */
+Boolean WorldClockInitCityDatabase(void)
+{
+    word pos, n = 0, i;
+    word *names, *byCountry;
+    CountryIndexElement *countries;
+    word countries_n = 0;
+    const char *last = NULL;
+
+    /* the cities, converted */
+    for (pos = 0; pos < cityInfoSize; n++) {
+	word len = SkipString(pos);
+
+	LocalDosToGeos((char *) cityInfo + pos, 0, '.');
+	pos = SkipString(pos);
+	LocalDosToGeos((char *) cityInfo + pos, 0, '.');
+	(void) len;
+	pos = SkipString(pos) + 2 * sizeof(word);
+    }
+    names = malloc(n * sizeof(word) + 2);
+    byCountry = malloc(n * sizeof(word) + 2);
+    countries = malloc(n * sizeof(CountryIndexElement) + 2);
+    if (!names || !byCountry || !countries) {
+	free(names);
+	free(byCountry);
+	free(countries);
+	return TRUE;
+    }
+    for (pos = 0, i = 0; i < n; i++) {
+	names[i] = pos;
+	pos = SkipString(SkipString(pos)) + 2 * sizeof(word);
+    }
+    memcpy(byCountry, names, n * sizeof(word));
+    SortIndex(names, n, CompareCities);
+    SortIndex(byCountry, n, CompareCountryCities);
+    /* the countries: the runs of the second index with one country */
+    for (i = 0; i < n; i++) {
+	const char *c = CountryOf(byCountry[i]);
+
+	if (last && !LocalCmpStrings(c, last, 0)) {
+	    countries[countries_n - 1].CIE_cityCount++;
+	    continue;
+	}
+	countries[countries_n].CIE_name = SkipString(byCountry[i]);
+	countries[countries_n].CIE_firstCity = i;
+	countries[countries_n].CIE_cityCount = 1;
+	countries_n++;
+	last = c;
+    }
+    cityNamesIndex = names;
+    countryCityNamesIndex = byCountry;
+    countryNamesIndex = countries;
+    cityCount = n;
+    countryCount = countries_n;
+    return FALSE;
+}
+
+/*----------------------------------------------------------------------
+ *			the timer
+ *----------------------------------------------------------------------*/
+
+/* Calibrate the clock: the countdown to the next minute, in ticks */
+void WorldClockCalibrateClock(void)
+{
+    TimerDateAndTime dt;
+
+    TimerGetDateAndTime(&dt);
+    minuteCountdown = (SECONDS_PER_MINUTE - dt.TDAT_seconds) * TICKS_PER_SECOND;
+}
+
+static void WorldClockStartTimer(void)
+{
+    timerHandle = TimerStart(TIMER_EVENT_CONTINUAL,
+			     ConstructOptr(GeodeGetProcessHandle(), 0),
+			     TICKS_PER_SECOND, MSG_WC_TIMER_TICK,
+			     TICKS_PER_SECOND, &timerID);
+    WorldClockCalibrateClock();
+}
+
+/*----------------------------------------------------------------------
+ *			the start
+ *----------------------------------------------------------------------*/
+
+static void SetupUIFromData(void)
+{
+    if (wcSaved.destCityPtr != CITY_NOT_SELECTED ||
+	(wcSaved.userCities & DEST_CITY))
+	EnableDestCityUI();
+    if (wcSaved.userCityName[0] &&
+	(wcSaved.userCityX || wcSaved.userCityY)) {
+	SetUserCityText(wcSaved.userCityName);
+	@call UserCity::MSG_GEN_SET_ENABLED(VUM_NOW);
+    }
+    if (wcSaved.systemClockCity != HOME_CITY)
+	@send SetSystemClock::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+		wcSaved.systemClockCity, 0);
+    if (wcSaved.citySummerTime != NO_CITY)
+	@send SetSummerTime::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(
+		wcSaved.citySummerTime, 0);
+}
+
+/* The settings: the state file's if there is one, else the ini file's
+ * and the data file's defaults; the cities, the lists and the clock
+ * are set up */
+static void WorldClockSetupFromStateData(void)
+{
+    optr oself = ConstructOptr(GeodeGetProcessHandle(), 0);
+
+    if (wcSaved.homeCityPtr == CITY_NOT_SELECTED) {
+	wcSaved.selectedTimeZone = defaultTimeZone;
+	wcSaved.homeCityPtr = defaultHomeCity;
+	wcSaved.destCityPtr = defaultDestinationCity;
+	GetHomeCity();
+	GetDestCity();
+	GetSelectedTimeZone();
+	GetCitySummerTime();
+	GetUserCities();
+	GetHomeIsSystemClock();
+	GetUserCityTimeZone();
+	GetUserCityX();
+	GetUserCityY();
+	GetUserCityName();
+    }
+    if (!(wcSaved.userCities & HOME_CITY)) {
+	wcSaved.changeCity = HOME_CITY;
+	@call oself::MSG_WC_USE_CITY(wcSaved.homeCityPtr);
+    }
+    if (!(wcSaved.userCities & DEST_CITY)) {
+	wcSaved.changeCity = DEST_CITY;
+	@call oself::MSG_WC_USE_CITY(wcSaved.destCityPtr);
+	if (wcSaved.userCities)
+	    WorldClockUpdateUserCities();
+    } else
+	WorldClockUpdateUserCities();
+    SetupUIFromData();
+    if (wcSaved.citySelection != FALSE)
+	@call oself::MSG_WC_SWITCH_SELECTION(wcSaved.citySelection, 0,
+					       CITY_SELECTION);
+    uiSetupSoUpdatingUIIsOk = TRUE;
+    WorldClockUpdateTimeDates();
+}
+
+@extern method WorldClockProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    @callsuper();
+    if (extraState) {
+	WCSaved *s = MemLock(extraState);
+
+	memcpy(&wcSaved, s, sizeof(wcSaved));
+	MemUnlock(extraState);
+    }
+    if (WorldClockReadDataFile() || WorldClockInitCityDatabase()) {
+	@send WorldClockApp::MSG_META_QUIT();
+	return;
+    }
+    (void) GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_DATE_TIME);
+    WorldClockInitSelectionLists();
+    winHandle = @call WorldView::MSG_GEN_VIEW_GET_WINDOW();
+    WorldClockSetupFromStateData();
+    WorldClockStartTimer();
+}
+
+/* the timer stops and the application leaves the date and time list */
+@extern method WorldClockProcessClass, MSG_META_DETACH
+{
+    (void) TimerStop(timerHandle, timerID);
+    (void) GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_DATE_TIME);
+    @callsuper();
+}
+
+/* the state the application saves: a block with the settings */
+@extern method WorldClockProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    MemHandle h;
+    WCSaved *s;
+
+    uiSetupSoUpdatingUIIsOk = FALSE;
+    destCityBlinkDrawn = FALSE;
+    h = MemAlloc(sizeof(WCSaved), HF_DYNAMIC | HF_SHARABLE, HAF_NO_ERR);
+    s = MemLock(h);
+    memcpy(s, &wcSaved, sizeof(wcSaved));
+    MemUnlock(h);
+    return h;
+}

@@ -1,0 +1,232 @@
+/***********************************************************************
+ * wcMain.goc -- after wcMain.asm: World Clock.  The classes, the
+ * variables of the asm's dgroup, the view's exposure (the map, the
+ * daylight band, the selected time zone), the date and time change, the
+ * error box and the busy cursor.  The UI is wc.ui (uic -g).
+ * Port32/ABI.md 13fg.
+ *
+ * goc takes an @method only in the file of the @classdecl, so the other
+ * files (wcInit, wcLists, wcUI) declare their methods here with
+ * "@extern method" and define them with it.
+ ***********************************************************************/
+@include "wcInt.goh"
+@include "wcObjs.goh"		/* the UI's objects (uic -g) */
+
+#include <stdlib.h>
+
+@classdecl WorldClockProcessClass, neverSaved;
+@classdecl WorldClockApplicationClass;
+@classdecl CustomApplyInteractionClass;
+@classdecl OptionsInteractionClass;
+@classdecl GenFastInteractionClass;
+@classdecl GenNotSmallerThanWorldMapInteractionClass;
+@classdecl SpecialSizePrimaryClass;
+
+/* the methods of the other files */
+@extern method WorldClockProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION;
+@extern method WorldClockProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION;
+@extern method WorldClockProcessClass, MSG_META_DETACH;
+@extern method WorldClockProcessClass, MSG_WC_POPUP_HOME_CITY_UI;
+@extern method WorldClockProcessClass, MSG_WC_CITY_LIST_REQUEST_MONIKER;
+@extern method WorldClockProcessClass, MSG_WC_COUNTRY_CITY_LIST_REQUEST_MONIKER;
+@extern method WorldClockProcessClass, MSG_WC_COUNTRY_LIST_REQUEST_MONIKER;
+@extern method WorldClockProcessClass, MSG_WC_USE_CITY;
+@extern method WorldClockProcessClass, MSG_WC_COUNTRY_CITY_CHANGE;
+@extern method WorldClockProcessClass, MSG_WC_CITY_CHANGE;
+@extern method WorldClockProcessClass, MSG_WC_COUNTRY_CHANGE;
+@extern method WorldClockProcessClass, MSG_WC_SWITCH_SELECTION;
+@extern method WorldClockProcessClass, MSG_WC_SET_SYSTEM_CLOCK;
+@extern method WorldClockProcessClass, MSG_WC_SET_SUMMER_TIME;
+@extern method WorldClockProcessClass, MSG_META_START_SELECT;
+@extern method WorldClockProcessClass, MSG_WC_TIMER_TICK;
+@extern method WorldClockProcessClass, MSG_WC_BLINKER_ON;
+@extern method WorldClockProcessClass, MSG_WC_START_USER_CITY_MODE;
+@extern method CustomApplyInteractionClass, MSG_GEN_APPLY;
+@extern method CustomApplyInteractionClass, MSG_VIS_CLOSE;
+@extern method OptionsInteractionClass, MSG_GEN_INTERACTION_INITIATE;
+@extern method OptionsInteractionClass, MSG_GEN_APPLY;
+@extern method OptionsInteractionClass, MSG_VIS_CLOSE;
+@extern method GenFastInteractionClass, MSG_SPEC_BUILD;
+@extern method SpecialSizePrimaryClass, MSG_VIS_RECALC_SIZE;
+@extern method SpecialSizePrimaryClass, MSG_GEN_DISPLAY_SET_MINIMIZED;
+@extern method SpecialSizePrimaryClass, MSG_GEN_DISPLAY_SET_NOT_MINIMIZED;
+@extern method GenNotSmallerThanWorldMapInteractionClass, MSG_VIS_RECALC_SIZE;
+
+/*----------------------------------------------------------------------
+ *			the variables
+ *----------------------------------------------------------------------*/
+
+/* RestoreStateBegin..RestoreStateEnd */
+WCSaved wcSaved = {
+    HOME_CITY,				/* changeCity */
+    CITY_NOT_SELECTED, 0, 0, 0,		/* the home city */
+    CITY_NOT_SELECTED, 0, 0, 0,		/* the destination city */
+    0,					/* selectedTimeZone */
+    NO_CITY,				/* citySummerTime */
+    HOME_CITY,				/* systemClockCity */
+    0,					/* citySelection */
+    NO_CITY,				/* userCities */
+    0, 0, 0,				/* the user city */
+    { 0 },				/* its name */
+    FALSE, FALSE, CD_UNKNOWN, FALSE,
+    0, 0, 0
+};
+
+word		currentCountry = GIGS_NONE;
+TimerHandle	timerHandle = 0;
+byte		destCityBlinkDrawn = FALSE;
+byte		destCityCanBlink = TRUE;
+word		blinkerX = 0, blinkerY = 0;
+byte		uiSetupSoUpdatingUIIsOk = FALSE;
+byte		blinkerCountOfBlinksLeftToDisplayBlinkerBecauseItJustMoved = 0;
+byte		dataFileLoaded = FALSE;
+/* the data file: WCLOCK\WORLD.WCM in the user data directory */
+char		dataFilePath[] = "WCLOCK";
+char		dataFileName[] = "WORLD.WCM";
+
+WindowHandle	winHandle;
+byte		*cityInfo;
+word		cityInfoSize;
+word		*cityNamesIndex;
+word		cityCount;
+word		*countryCityNamesIndex;
+CountryIndexElement *countryNamesIndex;
+word		countryCount;
+word		firstCityInCountry;
+word		cityInCountryCount;
+byte		*timeZoneInfo;
+Bitmap		*worldMapBitmap;
+word		daylightStart;
+word		minuteCountdown;
+WCDataFileVariables wcData;
+
+/*----------------------------------------------------------------------
+ *			WorldClockProcessClass
+ *----------------------------------------------------------------------*/
+
+/***********************************************************************
+ *		MSG_META_EXPOSED
+ ***********************************************************************
+ * SYNOPSIS:	Draw the world map bitmap in the genView, the daylight bar
+ *		above it and the selected time zone over it.
+ ***********************************************************************/
+@method WorldClockProcessClass, MSG_META_EXPOSED
+{
+    GStateHandle gs;
+
+    if (!dataFileLoaded)
+	return;
+    gs = GrCreateState(win);
+    GrBeginUpdate(gs);
+    WorldClockUpdateDaylightBar(gs);
+    /* the map under the daylight bar */
+    GrDrawBitmap(gs, 0, DAYLIGHT_AREA_HEIGHT, worldMapBitmap, NULL);
+    if (wcSaved.selectedTimeZone != NO_TIME_ZONE) {
+	GrSetAreaMaskSys(gs, SDM_12_5);
+	GrSetMixMode(gs, MM_INVERT);
+	WorldMapDrawTimeZone(gs, wcSaved.selectedTimeZone);
+    }
+    GrEndUpdate(gs);
+    GrDestroyState(gs);
+    destCityBlinkDrawn = FALSE;
+}
+
+/***********************************************************************
+ *		MSG_NOTIFY_DATE_TIME_CHANGE
+ ***********************************************************************
+ * SYNOPSIS:	The date or the time changed: the clock is calibrated
+ *		again and the times are displayed again.
+ ***********************************************************************/
+@method WorldClockProcessClass, MSG_NOTIFY_DATE_TIME_CHANGE
+{
+    @callsuper();
+    WorldClockCalibrateClock();
+    WorldClockUpdateTimeDates();
+}
+
+/*----------------------------------------------------------------------
+ *			DisplayUserMessage
+ *----------------------------------------------------------------------*/
+
+/* the strings and the dialog types of the ErrorArray of uiStrings.ui
+ * (the asm indexes the array by the error value) */
+static optr ErrorText(word error, CustomDialogBoxFlags *flags)
+{
+    *flags = (CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+	     (GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET);
+    switch (error) {
+    case WC_MSG_ERROR_NO_DATA_FILE:
+	return @ErrorNoDataFileText;
+    case WC_MSG_ERROR_CRITICAL_OUT_OF_MEMORY:
+	return @ErrorCriticalOutOfMemoryText;
+    case WC_MSG_ERROR_BAD_DATA_FILE:
+	return @ErrorBadDataFileText;
+    case WC_MSG_ERROR_DATA_FILE_IS_BAD_VERSION:
+	return @ErrorDataFileIsBadVersionText;
+    default:
+	*flags = (CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+		 (GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET);
+	return @NotifyAboutToSetSystemClockText;
+    }
+}
+
+/* Display the world clock error box; returns the InteractionCommand
+ * of the box.  arg1 is the string of the first argument (the box shows
+ * it where the text has \1), or its optr (isOptr) */
+word DisplayUserMessage(word error, const void *arg1, Boolean isOptr)
+{
+    CustomDialogBoxFlags flags;
+    optr text = ErrorText(error, &flags);
+
+    if (isOptr)
+	return UserStandardDialogOptr(NULL, NULL, 0, *(const optr *) arg1,
+				      text, flags);
+    {
+	/* the string is in a chunk of the error block, and the text
+	 * with it in memory: the box wants optrs for the one and
+	 * pointers for the other, so the text is copied */
+	MemHandle h = OptrToHandle(text);
+	char *t, *copy;
+	word r;
+
+	MemLock(h);
+	t = LMemDerefHandles(h, OptrToChunk(text));
+	copy = malloc(strlen(t) + 1);
+	if (!copy) {
+	    MemUnlock(h);
+	    return IC_NULL;
+	}
+	strcpy(copy, t);
+	MemUnlock(h);
+	r = UserStandardDialog(NULL, NULL, NULL, (char *) arg1, copy, flags);
+	free(copy);
+	return r;
+    }
+}
+
+@method WorldClockProcessClass, MSG_WC_DISPLAY_USER_MESSAGE
+{
+    return DisplayUserMessage(error, arg1, FALSE);
+}
+
+@method WorldClockProcessClass, MSG_WC_DISPLAY_USER_MESSAGE_OPTR
+{
+    return DisplayUserMessage(error, &arg1, TRUE);
+}
+
+/*----------------------------------------------------------------------
+ *			the busy cursor
+ *----------------------------------------------------------------------*/
+
+/* Remove the busy cursor after things have finished: queued, so that
+ * everything else finishes first */
+void WorldClockMarkAppNotBusy(void)
+{
+    @send, forceQueue WorldClockApp::MSG_GEN_APPLICATION_MARK_NOT_BUSY();
+}
+
+/* Display the busy cursor at once */
+void WorldClockMarkAppBusy(void)
+{
+    @call WorldClockApp::MSG_GEN_APPLICATION_MARK_BUSY();
+}
