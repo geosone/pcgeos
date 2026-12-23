@@ -17053,3 +17053,23 @@ the application's own, and it found the semaphore handles freed
 are set to 0 after the free and a detach with none passes to the superclass.
 
 Run on amd64 only.
+
+## 13ff. GrafCalc (`Appl/GrafCalc`, grafcalc.geo)
+
+The graphing calculator of W. Konczynski (goc only, German identifiers):
+the twelve `.goc` files of `Main/` and `UI/` built as they are for 32 bits
+with `geos_bb_app` (`BreadboxApps.cmake`; the include path has `Main/` and
+`UI/`, the sources include `"Main/grafcalc.goh"`). Uses the parse, math and
+cell libraries (the test embeds them in this order).
+
+Port change (`GEOS_PORT32` in `Main/parser.goc`): `extern word
+arbeitsbereich=1;` is a definition in C (the initializer) and clashed with
+the definition in `process.goc` (`multiple definition` at link time); the
+extern has no initializer in Port32 (the value is 1 in `process.goc`).
+
+Smoke test `app.grafcalc` (the generic list of `Tests/Appl/CMakeLists.txt`:
+the application, its six children and its window up, quit); 10 of 10 runs
+on amd64. The evaluation of formulas (`parser.goc` with the parse library)
+and the plot are not tested yet.
+
+Run on amd64 only.

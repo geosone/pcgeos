@@ -156,7 +156,7 @@ includes geodes that are obsolete for Port32 by design (marked *obsolete*).
 | idialup | Appl/IDialup | 605 / 6094 C | socket, accpnt |
 | geofile | Appl/GeoFile | 554 / 21948 C | ffile, parse, cell, spline, ssheet |
 | pdfvu | Appl/PDFViewer | 91 / 33956 C | zlib, ijgjpeg |
-| grafcalc | Appl/GrafCalc | 0 / 7811 C | parse |
+| grafcalc | Appl/GrafCalc | 7811 C (built as it is, 13ff; app.grafcalc, a smoke test) | |
 | geopoint | Appl/GeoPoint | 6433 C (built as it is, 13fe; app.geopoint, a smoke test) | |
 | wordmat | Appl/WordMat | 4536 C (ported) | wmlib; `app.wordmat` (13eb) |
 | instc, instf | Appl/Install/* | 0 / 16282 C | |
