@@ -689,6 +689,10 @@ int main(int argc, char **argv)
 	    Put("DOCUMENT/src/banner.geo", newer, banner16_geo_size);
 	}
     }
+    /* one chunk exists in the old version only, and the new geode has one
+     * the file does not know: "deleted" and "added" */
+    step(53);
+    CHECK(V(0));
     step(22);
     step(23);
     printf("update: changed %u, added %u, deleted %u, unmarked %u; "
@@ -696,7 +700,7 @@ int main(int argc, char **argv)
 	   "resources %u\n", V(0), V(1), V(2), V(3), V(4), V(5), V(6), V(7));
     printf("update: original \"%s\", translation \"%s\", topPostfix \"%s\"\n",
 	   st->RETS_text[0], st->RETS_text[1], st->RETS_text[2]);
-    CHECK(V(0) == 1 && V(1) == 0 && V(2) == 0);
+    CHECK(V(0) == 1 && V(1) == 1 && V(2) == 1);
     step(24);
     printf("commit: changed+added+deleted %u, state %u\n", V(0), V(1));
     /* the patch file: the translated geode in the destination directory,
