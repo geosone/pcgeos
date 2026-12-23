@@ -28,10 +28,21 @@ set(LOCALIZE_GOC
     Document/documentTransView.goc Document/documentSourceView.goc)
 list(TRANSFORM LOCALIZE_GOC PREPEND ${L}/)
 
+# the classes of the UI library by their 16-bit entry numbers (the objects of
+# the geodes this tool reads relocate to them)
+include(${L}/ui16entries.cmake)
+generate_ui16_entries(${PROJECT_SOURCE_DIR}/Library/User/ui.gp
+                      ${PROJECT_SOURCE_DIR}/Library/User/ui32.gp
+                      ${CMAKE_CURRENT_BINARY_DIR}/ui16entries.h)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+             ${PROJECT_SOURCE_DIR}/Library/User/ui.gp
+             ${PROJECT_SOURCE_DIR}/Library/User/ui32.gp ${L}/ui16entries.cmake)
+
 geos_geode(resedit TREE "WORLD/Extras" GP localize32.gp REV localize.rev
            GOC ${LOCALIZE_GOC} ${localizeObjs_UI_GOC}
            GOC_DEPENDS ${localizeObjs_UI_GOH} ${L}/localizeInt.goh
                        ${L}/localizeUIClasses.goh
            OPTIONS ${GEOS_OLD_GOC_OPTIONS}
            INCLUDES ${L} ${localizeObjs_UI_DIR}
-                    ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+                    ${PROJECT_SOURCE_DIR}/CInclude/Internal
+                    ${CMAKE_CURRENT_BINARY_DIR})

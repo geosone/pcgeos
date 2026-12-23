@@ -36,6 +36,12 @@ extern const unsigned char berkeley_fnt[];
 extern const unsigned long berkeley_fnt_size;
 extern const unsigned char banner16_geo[], banner16_vm[];
 extern const unsigned long banner16_geo_size, banner16_vm_size;
+/* a 16-bit geode with objects that have keyboard shortcuts (the TEdit of
+ * the 16-bit build) and its localization file */
+extern const unsigned char scrapbk16_geo[], scrapbk16_vm[];
+extern const unsigned long scrapbk16_geo_size, scrapbk16_vm_size;
+#define KS_CTRL_ 0x2000
+#define KS_SHIFT_ 0x1000
 
 /* as tetest.goc */
 typedef struct {
@@ -355,6 +361,81 @@ static void VerifyPatch(const char *what, const unsigned char *oldGeo,
     CHECK(ok == n);
 }
 
+/* the objects of a geode have keyboard shortcuts, which the ATF carries:
+ * export, change the shortcut of the first object chunk in the ATF, import
+ * into a new document, the shortcut (and its text, the translation of an
+ * object) is the new one */
+static void ObjectChunks(RETState *st, void (*step)(word))
+{
+    static unsigned char atf[200000], edited[200000];
+    unsigned objs, idx, sc, k;
+    long len;
+    char *p, *s, *eol;
+    int i;
+
+    step(54);
+    printf("chunk types: %u with a type, %u not editable, %u text, %u moniker, "
+	   "%u object, %u other\n", st->RETS_vals[1], st->RETS_vals[3],
+	   st->RETS_vals[4], st->RETS_vals[5], st->RETS_vals[6], st->RETS_vals[7]);
+    step(55);
+    objs = st->RETS_vals[0];
+    idx = st->RETS_vals[1];
+    sc = st->RETS_vals[2];
+    printf("objects: %u object chunks, the first is exportable chunk %u, "
+	   "its shortcut 0x%04x\n", objs, idx, sc);
+    CHECK(objs > 0);
+    if (!objs)
+	return;
+    step(11);
+    len = GetNoCase("DOCUMENT/banner.atf", atf, sizeof(atf) - 1);
+    CHECK(len > 100);
+    if (len <= 100)
+	return;
+    atf[len] = 0;
+    p = (char *) atf;
+    for (k = 0; k <= idx; k++) {
+	p = strstr(p, "[chunk     ] ");
+	CHECK(p != NULL);
+	if (!p)
+	    return;
+	p += 5;
+    }
+    s = strstr(p, "[shortcut  ] ");
+    CHECK(s != NULL);
+    if (!s)
+	return;
+    eol = strstr(s, "\r\n");
+    CHECK(eol != NULL);
+    if (!eol)
+	return;
+    /* Ctrl+Shift+k */
+    memcpy(edited, atf, s - (char *) atf);
+    k = (unsigned) (s - (char *) atf);
+    memcpy(edited + k, "[shortcut  ] CS,k", 17);
+    k += 17;
+    strcpy((char *) edited + k, eol);
+    Put("DOCUMENT/src/banner.atf", edited, strlen((char *) edited));
+    step(12);
+    for (i = 0; i < 200 && !st->RETS_vals[0]; i++) {
+	TimerSleep(5);
+	step(13);
+    }
+    step(14);
+    step(15);
+    step(16);
+    for (i = 0; i < 200 && st->RETS_vals[0] < 2; i++) {
+	TimerSleep(5);
+	step(17);
+    }
+    CHECK(st->RETS_vals[0] >= 2 && st->RETS_vals[1] == 0);
+    step(56);
+    printf("objects imported: %u object chunks, the first one's shortcut "
+	   "0x%04x\n", st->RETS_vals[0], st->RETS_vals[2]);
+    CHECK(st->RETS_vals[0] == objs);
+    CHECK(st->RETS_vals[1] == idx);
+    CHECK(st->RETS_vals[2] == (KS_CTRL_ | KS_SHIFT_ | 'k'));
+}
+
 static void __attribute__((constructor)) LineBuffered(void)
 {
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -389,7 +470,8 @@ int main(int argc, char **argv)
     size_t k;
     int i;
 
-    (void) argc;
+    int objMode = argc > 1 && !strcmp(argv[1], "objects");
+
     setvbuf(stdout, NULL, _IONBF, 0);
 #ifdef __linux__
     setenv("GEOS_DISPLAY", "window", 1);
@@ -432,8 +514,13 @@ int main(int argc, char **argv)
     Put("DOCUMENT/DOCUMENT", NULL, 0);
     Put("DOCUMENT/DOCUMENT/src", NULL, 0);
     ClearDir("DOCUMENT/DOCUMENT/src");
-    Put("DOCUMENT/src/banner.geo", banner16_geo, banner16_geo_size);
-    Put("DOCUMENT/src/banner.vm", banner16_vm, banner16_vm_size);
+    if (objMode) {
+	Put("DOCUMENT/src/scrapbk.geo", scrapbk16_geo, scrapbk16_geo_size);
+	Put("DOCUMENT/src/scrapbk.vm", scrapbk16_vm, scrapbk16_vm_size);
+    } else {
+	Put("DOCUMENT/src/banner.geo", banner16_geo, banner16_geo_size);
+	Put("DOCUMENT/src/banner.vm", banner16_vm, banner16_vm_size);
+    }
     Put("geos.ini", ini, sizeof(ini) - 1);
 #define RE_REG(n) GeodeRegisterImage(#n, n##_geode, n##_geode_size);
     RE_EMBEDDED(RE_REG)
@@ -466,6 +553,10 @@ int main(int argc, char **argv)
     CHECK(V(0));
     Shot(1);
 
+    if (objMode) {
+	strcpy(st->RETS_text[5], "scrapbk");
+	step(57);
+    }
     /* File > New: the dialog asks for the geode */
     step(2);
     printf("top \"%s\", source \"%s\"\n", st->RETS_text[0], st->RETS_text[1]);
@@ -481,8 +572,12 @@ int main(int argc, char **argv)
     step(42);
     POLL(5, V(0) && V(1) != 0);
     printf("document: %u, resources %u\n", V(0), V(1));
-    CHECK(V(0) && V(1) == 9);
+    CHECK(V(0) && (objMode || V(1) == 9));
     Shot(5);
+    if (objMode) {
+	ObjectChunks(st, step);
+	goto quit;
+    }
 
     /* the geode built from the unchanged translation file */
     step(6);
@@ -551,6 +646,8 @@ int main(int argc, char **argv)
     /* a translation with a character the DOS code page lacks (GEOS 0xAD) */
     step(51);
     CHECK(V(0));
+    step(54);
+    printf("object chunks in the file: %u\n", V(0));
     step(11);
     {
 	static unsigned char atf[200000];
@@ -752,6 +849,7 @@ int main(int argc, char **argv)
 	CHECK(V(0) == 1 && V(1) == 0);
 	CHECK(V(2) >= 1 && V(3) >= 10 && V(4) >= 1);
     }
+quit:
     step(20);
     Shot(21);
     WAIT_FOR(!Find("resedit "));

@@ -822,9 +822,16 @@ if(TARGET geode_resedit AND TARGET geode_restest)
                   banner16_geo)
   geos_test_embed(banner16vm ${CMAKE_CURRENT_SOURCE_DIR}/Data/banner16.vm
                   banner16_vm)
+  geos_test_embed(scrapbk16geo ${CMAKE_CURRENT_SOURCE_DIR}/Data/scrapbk16.geo
+                  scrapbk16_geo)
+  geos_test_embed(scrapbk16vm ${CMAKE_CURRENT_SOURCE_DIR}/Data/scrapbk16.vm
+                  scrapbk16_vm)
   geos_test_program(test_resedit
                     EMBED ui motif hostvid vidmem styles text ruler color
                           spool math ansic bitmap resedit restest compress
-                          berkeley banner16geo banner16vm)
+                          berkeley banner16geo banner16vm scrapbk16geo scrapbk16vm)
   geos_add_test(app.resedit.build test_resedit DISPLAY)
+  # the shortcuts of the objects of TEdit (the 16-bit geode and its loc file)
+  # through the ATF
+  geos_add_test(app.resedit.objects test_resedit objects DISPLAY)
 endif()
