@@ -16649,3 +16649,84 @@ translators `CSV`, `DBase3`, `DBase4`, `Lotus123` and `Wmf` (12k to 4k asm
 each with their own import and export code over the spreadsheet or graphics
 libraries: the next batch).
 
+
+## 13ex. The database translators CSV, DBase3 and DBase4; a cell type bug in ssmeta
+
+The three translation libraries of `Library/Trans/Database` (spreadsheet
+transfer item, `CIF_SPREADSHEET`, to and from a file; tests `library.csv`,
+`library.dbase3`, `library.dbase4`, each on `ssmeta`, `impex`, `math`).
+`DBCommon/dbCommonUtil.goc` is what they share (dbCommonUtil.asm: the file
+caches `InputCache*`/`OutputCache*` with the block size of the disk, at most
+3000 bytes; `GetMappedRowAndColNumber`, the map list block of
+`ImpexMapControl` as a chunk array of `ChunkMapList` sorted by destination;
+`GetDefaultFieldName`, "Field " and the number). Each geode has the files of
+the asm in C: `Lib/libFormat.goc` (the format table in `FormatStrings`, the
+`TransLibraryHeader`), `Lib/libMain.goc` (the import and export UI of
+libImport.ui and libExport.ui as goc objects with an `ImpexMapControl`,
+`TransGetImportUI/ExportUI`, `TransGetImportOptions/ExportOptions`, the
+class `ImpexMappingControlClass` that the import dialog has as a variant
+superclass and its `MSG_IMPORT_EXPORT_FILE_SELECTION_INFO` handler, which
+reads the selected file and sends the field names or their number to the map
+control as `GWNT_MAP_LIBRARY_CHANGE`; for goc the class has `@uses
+ImportExportClass`), `Import/importFile.goc`, `Export/exportFile.goc`.
+`TransCommon` supplies the entry and `transUI.c` (REENTRANT_CODE and both
+options UIs). The fields of the dBase files are read byte by byte (no
+alignment); the cells are DOS16 `CellCommon` (12 bytes: type at 4) followed
+by the text or a 10-byte 80-bit float.
+
+**CSV** (`csv.geo`): format "Comma Separated Value" / `*.CSV`, check of the
+first 4000 bytes (no control characters but tab, line feed and CR, a ^Z only
+as the last); the import makes a text cell of each field and a constant of
+what `FloatAsciiToFloat` reads as a number (sign, `$`, thousands separators,
+exponent), no cell for an empty field, a field info with the default name and
+the largest size of each column; quotes, doubled quotes, CR LF inside quotes;
+a null character or a text field over 254 characters is
+`TE_INVALID_FORMAT` (a quoted field has no limit, as the asm). The export
+writes the cells in the order of the item without a map (empty fields for the
+gaps, one record per row) or record by record with a map, quotes around a
+field with a quote, comma or CR (an apostrophe prefix means quotes without
+it), and the end of file mark. The import map and the export map are the
+same block, the direction is `IMF_IMPORT` / `IMF_EXPORT`.
+
+**DBase3** (`dbase3.geo`): format "dBase III" / `*.DBF`, check the version
+byte (3, 0x83), then descriptors until the size of the header is used up
+(types C N L M D, at least one). The import keeps C as text (trailing spaces
+cut), N as a constant (a field with decimals is `FDT_REAL`), L as the strings
+Yes, No, True, False of the `Strings` resource (blank: no cell, any other
+byte an error), M as nothing, D as a date number (`FloatGetDateNumber`; a
+blank or wrong date: no cell); deleted records (`*` or a zero byte) are
+skipped; a record flag of another byte, a cut file or a wrong record size
+are `TE_FILE_ERROR`. The scrap is the number of kept records by the number of
+fields. The export: a descriptor for each mapped column from the field info
+of the item (name, `FDT_*`, size) or, without one, from its first rows (the
+text of row 0 as name, row 1 for the width (+5) and the type), a record for
+each row, fixed width, text left, numbers right adjusted (`FloatFloatToAscii`,
+two decimals for reals), dates as YYYYMMDD, a cell of another type than its
+field as blanks, ^Z at the end.
+
+**DBase4** (`dbase4.geo`): DBase3's code with the differences of the asm: the
+format is the version byte alone (3, 0x43 MDX, 0x8b memo), `F` (float) fields
+in the import (`FDT_REAL`, an `F` without decimals is `FDT_INTEGER`, an `N`
+with decimals is real) and in the export (a real is `F` with two decimals).
+
+What the port decides where the asm left it to chance (each is in the file
+header comment): more than 128 columns in a dBase export or import (the asm's
+block has room for 128: import `TE_INVALID_FORMAT`, export the first 128); the
+export advances to the next descriptor for every mapped field (the asm tested
+a register left by earlier calls); a numeric field that does not convert
+(blank) is the number 0; an item without rows with a map exports no records
+(the asm's loop would make 65536); what the asm writes for a text formula
+cell (the bytes of its result field, not the text after the formula) is kept.
+A hard read error sets the character to the error code (`InputCacheGetChar`).
+
+**ssmeta port bug found by the CSV test.** `CellType` of ssheet.def is an
+etype with step 2 (`CT_TEXT` 0, `CT_CONSTANT` 2, `CT_FORMULA` 4, `CT_NAME` 6,
+`CT_CHART` 8, `CT_EMPTY` 10, `CT_DISPLAY_FORMULA` 12), the table of the asm is
+indexed by the byte value; `Library/SSMeta/ssmetaInt.h` had 1 and 2, so the
+constants of a spreadsheet (and of FlatFile) were formatted as formulas or
+empty cells. The constants are corrected and `test_ssmeta.c` uses the real
+values.
+
+Not ported of the batch: `Lotus123` (11.7k asm; own worksheet cell and
+formula conversion) and `Wmf` (3.8k asm of record decoding into a graphics
+string), left for the next round.
