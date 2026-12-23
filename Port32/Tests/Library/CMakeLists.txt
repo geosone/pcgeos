@@ -741,6 +741,13 @@ if(TARGET geode_webplib)
   endforeach()
   geos_test_program(test_webplib EMBED webplib ui impex dib ansic math vidmem ${_webpembed})
   geos_add_test(library.webplib test_webplib)
+
+  # the translation library over it (Library/Trans/Graphics/Bitmap/Webp,
+  # Port32/ABI.md 13ew): the same images imported through impex's routines
+  if(TARGET geode_webp)
+    geos_test_program(test_webp EMBED webp webplib ui impex dib ansic math vidmem ${_webpembed})
+    geos_add_test(library.webp test_webp)
+  endif()
 endif()
 
 # the meta drawing layer (Library/Breadbox/Meta): its commands, and the HPGL
