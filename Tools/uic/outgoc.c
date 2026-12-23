@@ -523,7 +523,7 @@ EspExpr(const char *in)
  * STRATEGY:	    A directive a line (a ';' starts a comment):
  *		    byte word dword db dw dd sbyte sword sdword
  *				    the expressions
- *		    char wchar	    the strings and characters; a 0 that
+ *		    char wchar TCHAR the strings and characters; a 0 that
  *				    ends a string is C's
  *		    lptr nptr	    OptrToChunk(@X)
  *		    optr I_OPTR UN_OPTR	    @X
@@ -1117,7 +1117,8 @@ EspData(const char *in, int *count, int bytes)
 	}
 	if (wlen > 0) {
 	    int	isChar = WordIs(word, wlen, "char") ||
-			 WordIs(word, wlen, "wchar");
+			 WordIs(word, wlen, "wchar") ||
+			 WordIs(word, wlen, "tchar");	/* TCHAR: SBCS */
 	    int	isChunk = WordIs(word, wlen, "lptr") ||
 			  WordIs(word, wlen, "nptr");
 	    int	isOptr = WordIs(word, wlen, "optr") ||
