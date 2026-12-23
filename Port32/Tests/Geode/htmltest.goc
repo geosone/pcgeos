@@ -1,0 +1,236 @@
+/*
+ * htmltest.goc -- the application of the app.htmltest test (Port32/Tests/
+ * Appl/test_apps.c): the HTML translation library (htmlimpx.geo, on
+ * html4par and the text library).  The process writes an HTML document to
+ * a file, loads the library as impex does, asks it for the format of the
+ * file (and of files that are none), imports it into a transfer VM file
+ * (with the options of the fast mode as well), reads the text of the item
+ * back, and exports that item into an HTML file again.  A wrong answer is
+ * a fatal error (the test fails).
+ */
+@include <stdapp.goh>
+@include <impex.goh>
+#include <library.h>
+#include <xlatLib.h>
+#include <Ansi/string.h>
+#include <Ansi/stdlib.h>
+
+@class HTMTProcessClass, GenProcessClass;
+@endc
+@classdecl HTMTProcessClass, neverSaved;
+
+@start AppResource;
+@object GenApplicationClass HtmtApp = {
+    GI_visMoniker = "HTML Translator Test";
+    GI_comp = @HtmtPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @HtmtPrimary;
+}
+@object GenPrimaryClass HtmtPrimary = {
+    HINT_SIZE_WINDOW_AS_DESIRED;
+}
+@end AppResource;
+
+static const char htmlDoc[] =
+    "  \r\n<HTML><head><title>Doc</title></head><body><h1>Heading</h1>"
+    "<p>Hello <b>bold</b> world &amp; <a href=\"x.htm\">link</a></p>"
+    "<ul><li>one</li><li>two</li></ul></body></html>";
+
+/* the text of the transfer item, up to 511 characters */
+static char htmtText[512];
+
+static void
+HTMTReadText(VMFileHandle vf, VMBlockHandle header)
+{
+    TextTransferBlockHeader *ttbh;
+    VMBlockHandle text;
+    MemHandle mh;
+    dword count, pos = 0;
+    word n, size, out = 0;
+    void *el;
+
+    ttbh = VMLock(vf, header, &mh);
+    text = VMCHAIN_GET_VM_BLOCK(ttbh->TTBH_text);
+    if (!VMCHAIN_GET_VM_BLOCK(ttbh->TTBH_pageSetup))
+	CFatalError(20);			/* the page layout is added */
+    VMUnlock(mh);
+    count = HugeArrayGetCount(vf, text);
+    while (pos < count && out < sizeof(htmtText) - 1) {
+	n = HAL_COUNT(HugeArrayLock(vf, text, pos, &el, &size));
+	if (!n)
+	    break;
+	if (n > sizeof(htmtText) - 1 - out)
+	    n = sizeof(htmtText) - 1 - out;
+	memcpy(htmtText + out, el, n);
+	HugeArrayUnlock(el);
+	out += n;
+	pos += n;
+    }
+    htmtText[out] = 0;
+}
+
+static FileHandle
+HTMTMake(const char *name, const char *data, word size)
+{
+    FileHandle fh = FileCreate(name, FCF_NATIVE | FILE_CREATE_TRUNCATE |
+			       FILE_ACCESS_RW | FILE_DENY_W, 0);
+
+    if (!fh || FileWrite(fh, data, size, FALSE) != size)
+	CFatalError(1);
+    FilePos(fh, 0, FILE_POS_START);
+    return fh;
+}
+
+static void
+HTMTWords(const char *all, word err)
+{
+    static const char *words[] = { "Heading", "Hello", "bold", "world", "&",
+				   "link", "one", "two" };
+    word i;
+
+    for (i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+	if (!strstr(all, words[i]))
+	    CFatalError(err + i);
+    if (strchr(all, '<') || strchr(all, '>') || strstr(all, "href"))
+	CFatalError(err + 9);
+}
+
+@method HTMTProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    TransError (*getFormat)(FileHandle, word *);
+    TransError (*import)(ImportFrame *, TransImportResult *);
+    TransError (*export)(ExportFrame *, MemHandle *);
+    GeodeLoadError e;
+    GeodeHandle lib;
+    FileHandle fh, out;
+    VMFileHandle vf;
+    ImportFrame frame;
+    TransImportResult result;
+    ExportFrame xframe;
+    MemHandle msg = 0, opts;
+    TransError te;
+    word format, got;
+    static char html[2048];
+
+    @callsuper();
+
+    FilePushDir();
+    FileSetStandardPath(SP_DOCUMENT);
+    fh = HTMTMake("htmtest.htm", htmlDoc, sizeof(htmlDoc) - 1);
+    FileSetStandardPath(SP_IMPORT_EXPORT_DRIVERS);
+    lib = GeodeUseLibraryPermName("htmlimpx", XLATLIB_PROTO_MAJOR,
+				  XLATLIB_PROTO_MINOR, &e);
+    FilePopDir();
+    if (!lib)
+	CFatalError(3);
+    getFormat = (TransError (*)(FileHandle, word *))
+	ProcGetLibraryEntry(lib, TR_GET_FORMAT);
+    import = (TransError (*)(ImportFrame *, TransImportResult *))
+	ProcGetLibraryEntry(lib, TR_IMPORT);
+    export = (TransError (*)(ExportFrame *, MemHandle *))
+	ProcGetLibraryEntry(lib, TR_EXPORT);
+
+    /* the format: HTML, number 0 (blanks before <HTML>, any case) */
+    format = 99;
+    if ((*getFormat)(fh, &format) != TE_NO_ERROR || format != 0)
+	CFatalError(4);
+
+    /* what is no HTML: text, a tag of another kind first, a short file */
+    {
+	static const char *junk[] = { "just some plain text, no markup at all",
+				      "<p>a paragraph, but no html tag</p>",
+				      "<ht" };
+	word i;
+
+	for (i = 0; i < 3; i++) {
+	    FileHandle j;
+
+	    FilePushDir();
+	    FileSetStandardPath(SP_DOCUMENT);
+	    j = HTMTMake("htmjunk.htm", junk[i], strlen(junk[i]));
+	    FilePopDir();
+	    format = 99;
+	    if ((*getFormat)(j, &format) != TE_NO_ERROR ||
+		format != (word) NO_IDEA_FORMAT)
+		CFatalError(5);
+	    FileClose(j, FALSE);
+	}
+    }
+
+    /* the import */
+    FilePushDir();
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    vf = VMOpen("htmtransf.vm", VMAF_FORCE_READ_WRITE | VMAF_FORCE_DENY_WRITE,
+		VMO_CREATE_TRUNCATE, 0);
+    FilePopDir();
+    if (!vf)
+	CFatalError(6);
+    memset(&frame, 0, sizeof(frame));
+    frame.IF_formatNumber = 0;
+    frame.IF_sourceFile = fh;
+    frame.IF_transferVMFile = vf;
+    memset(&result, 0, sizeof(result));
+    FilePos(fh, 0, FILE_POS_START);
+    if ((*import)(&frame, &result) != TE_NO_ERROR)
+	CFatalError(7);
+    if (result.TIR_clipboardFormat != CIF_TEXT || !result.TIR_transferVMChain)
+	CFatalError(8);
+    HTMTReadText(vf, VMCHAIN_GET_VM_BLOCK(result.TIR_transferVMChain));
+    HTMTWords(htmtText, 30);
+
+    /* the import with the options of the fast mode (no styles) */
+    opts = MemAlloc(sizeof(word), HF_SHARABLE | HF_SWAPABLE, HAF_LOCK);
+    *(word *) MemDeref(opts) = 1;
+    MemUnlock(opts);
+    FilePos(fh, 0, FILE_POS_START);
+    frame.IF_importOptions = opts;
+    memset(&result, 0, sizeof(result));
+    te = (*import)(&frame, &result);
+    MemFree(opts);
+    if (te != TE_NO_ERROR || result.TIR_clipboardFormat != CIF_TEXT)
+	CFatalError(9);
+    HTMTReadText(vf, VMCHAIN_GET_VM_BLOCK(result.TIR_transferVMChain));
+    HTMTWords(htmtText, 40);
+
+    /* the export of that item into an HTML file */
+    FilePushDir();
+    FileSetStandardPath(SP_DOCUMENT);
+    out = FileCreate("htmout.htm", FCF_NATIVE | FILE_CREATE_TRUNCATE |
+		     FILE_ACCESS_RW | FILE_DENY_W, 0);
+    FilePopDir();
+    if (!out)
+	CFatalError(10);
+    memset(&xframe, 0, sizeof(xframe));
+    xframe.EF_formatNumber = 0;
+    xframe.EF_outputFile = out;
+    xframe.EF_transferVMFile = vf;
+    xframe.EF_transferVMChain = result.TIR_transferVMChain;
+    xframe.EF_clipboardFormat = CIF_TEXT;
+    xframe.EF_manufacturerID = MANUFACTURER_ID_GEOWORKS;
+    if ((*export)(&xframe, &msg) != TE_NO_ERROR)
+	CFatalError(11);
+    FilePos(out, 0, FILE_POS_START);
+    got = FileRead(out, html, sizeof(html) - 1, FALSE);
+    html[got] = 0;
+    if (got < 40)
+	CFatalError(12);
+    {
+	char *p;
+
+	for (p = html; *p; p++)		/* the tags in lower case to look */
+	    if (*p >= 'A' && *p <= 'Z')
+		*p += 'a' - 'A';
+    }
+    if (!strstr(html, "<html") || !strstr(html, "hello") ||
+	!strstr(html, "bold") || !strstr(html, "world"))
+	CFatalError(13);
+    /* and the file is HTML for the format check */
+    FilePos(out, 0, FILE_POS_START);
+    format = 99;
+    if ((*getFormat)(out, &format) != TE_NO_ERROR || format != 0)
+	CFatalError(14);
+    FileClose(out, FALSE);
+
+    VMClose(vf, FALSE);
+    FileClose(fh, FALSE);
+    GeodeFreeLibrary(lib);
+}
