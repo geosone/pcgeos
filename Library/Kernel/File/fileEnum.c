@@ -561,7 +561,10 @@ word FileEnum(FileEnumParams *params, MemHandle *bufCreated, word *numNoFit)
 	      : params->FEP_returnAttrs;
     st->returnSize = st->ret == fesrtaCountOnly ? 0 : params->FEP_returnSize;
     st->bufSize = st->returnSize ? params->FEP_bufSize : 0;
-    st->cbAttrs = params->FEP_callbackAttrs;
+    /* the callback's attributes only with a callback (FEFormFECD): a
+     * caller without one need not set FEP_callbackAttrs */
+    st->cbAttrs = (params->FEP_searchFlags & FESF_CALLBACK)
+		  ? params->FEP_callbackAttrs : NULL;
     if (params->FEP_searchFlags & FESF_CALLBACK) {
 	if ((uintptr_t) params->FEP_callback == FESC_WILDCARD) {
 	    st->callback = WildcardCallback;
