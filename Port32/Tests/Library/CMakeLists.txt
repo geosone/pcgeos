@@ -819,3 +819,11 @@ if(TARGET geode_dbase4)
   set_source_files_properties(test_dbase4.c PROPERTIES
                               COMPILE_OPTIONS -fno-builtin)
 endif()
+
+# the Windows metafile library (Library/Trans/Graphics/Vector/Wmf,
+# Port32/ABI.md 13ez): a WMF file into a graphics string through impex's
+# routine for metafile libraries
+if(TARGET geode_wmf)
+  geos_test_program(test_wmf EMBED wmf dib ui impex ansic math vidmem)
+  geos_add_test(library.wmf test_wmf)
+endif()

@@ -16730,3 +16730,63 @@ values.
 Not ported of the batch: `Lotus123` (11.7k asm; own worksheet cell and
 formula conversion) and `Wmf` (3.8k asm of record decoding into a graphics
 string), left for the next round.
+
+## 13ez. The Windows metafile library Wmf
+
+`Library/Trans/Graphics/Vector/Wmf` (3.8k asm, `wmf.geo`): a WMF file into a
+graphics string (import only; the Export files of the asm are empty). Not a
+translator but a metafile library: no `TransImport`, one export,
+`ImportVectorConvertToTransferItem` (entry 0), which impex calls through
+`ImpexImportFromMetafile`. Port32 signature is `MetafileImportRoutine`
+(`xlatLib.h`): `(metafile, xferFile, data, &xferFormat, &customMsg)`; the
+result is the VM block of the graphics string (`VMCHAIN_MAKE_FROM_VM_BLOCK`),
+`customMsg` is 0. Files: `Import/importMain.goc`, `Import/importWMF.goc`
+(the record loop, the 65 opcodes, the object table and the handlers),
+`wmfGeode.h`, `wmf32.gp`. The other asm files only include files or are
+empty.
+
+Test `library.wmf` (`test_wmf.c`): metafiles built byte by byte (standard
+header, Aldus placeable header with the key in either word order), the
+graphics string walked with `GrGetGStringElement` and `GSSPT_SKIP_1` and
+every element compared with the bytes written down in the test from the
+format of `gstring.h`: the default device context, brushes, pens, select and
+delete (the slot of a deleted object is the next one made), the text color,
+Ellipse, SaveDC/RestoreDC, Polygon (opaque and transparent background, dashed
+pen), the comment escape, skipped records, a 1000-point polygon, and the
+refusals (no string made, the library goes on).
+
+Deviations from the asm, each in the file header comment:
+
+1. The object list is in memory, not a huge array in the transfer VM file; a
+   refused metafile's string is destroyed with its data (the asm left both in
+   the file).
+2. After each record the unread rest is skipped. This fixes RestoreDC (the
+   asm did not read its parameter word, so every record after it was read
+   one word off) and the stack overwrite for records with more parameters
+   than the 16-byte buffer.
+3. A record shorter than its handler needs, or of fewer than 3 words, is
+   `TE_INVALID_FORMAT`; so is a SelectObject of an object not made or
+   deleted (the asm returned the id as the error), a polygon with more
+   points than the record, an escape with a wrong count.
+4. The asm had 65 opcodes but 64 routines: from ExtTextOut on every routine
+   was the next one's and StretchDIBits jumped behind the table. All of them
+   are skipped records; each opcode has its own entry here.
+5. Mistakes of the asm: SetTextColor took the red from the 4th byte (always
+   0), the polygon background color had green and blue swapped, the hatch
+   fill used the red byte as fill rule, the hatch was tested in the data
+   byte of `GrGetAreaPattern`, not the type. The gstate of a graphics string
+   does not keep the pattern it records (as in the 16-bit kernel), so the
+   test finds the default pattern and the background fill behind a hatch is
+   written but never reached; kept as it is.
+6. Kept as in the asm: MoveTo, LineTo, Rectangle, PolyLine, Arc, Pie,
+   Chord, RoundRect, text, bitmaps, clip, mapping and palettes only skip
+   their parameters; HOLLOW brushes are solid; crosses are diagonal; pattern
+   brushes are not stored but counted (the ids shift); DeleteObject changes
+   the counts before it looks at the slot; a file without an EOF record
+   ends with `TE_FILE_READ`; the header is not validated.
+
+Found on the way: `free(NULL)` is a fatal error in the ansic library (the
+test aborted with `C_FATAL_ERROR`), so the library frees through a null
+check.
+
+Run on amd64 only. Not ported of the batch: `Lotus123` (another round).

@@ -176,7 +176,7 @@ mentions. The SDK samples (`Appl/SDK_Asm`, `Appl/SDK_C`, `Library/SDK_C`),
 the Breadbox test programs (`Appl/Breadbox/testapps`) and the backup
 copies (`Hop.bak`, `old_LastWords`, the `Template` samples) are left out.
 The translators ported in the same rounds (ABI.md 13ew: Webp, Svg,
-HtmlImpx; 13ex: CSV, DBase3, DBase4) are not in the lists any more.
+HtmlImpx; 13ex: CSV, DBase3, DBase4; 13ez: Wmf) are not in the lists any more.
 
 **Applications (43).** `Bindery`, `Breadbox/{babase, BIM, Bnkr30, GPCBnkr,
 NView, palmview, radio}`, `coop/FreeCell`, `dil/bbxmail`,
@@ -200,10 +200,9 @@ X10DRVR}`, `CoProcessor/{Int8087, Intx87}`, `DHCP`, `dil/bbxmail`,
 `Pref/{PrefAppl, Preffax, Preffax2, PrefPM, Prefsock, Prefspui, Prefui,
 Prefuic}`, `ProfPnt`, `Safari`, `SpecUI/BBoxUI`, `Swap`,
 `Trans/Graphics/Bitmap/Pcx/Redwood`,
-`Trans/Graphics/Vector/Wmf`, `Trans/SSheet/Lotus123`. The next ones that
+`Trans/SSheet/Lotus123`. (Wmf is ported, ABI.md 13ez.) The next ones that
 need only what is built already: (CSV, DBase3 and DBase4 are ported, ABI.md 13ex)
 `Trans/SSheet/Lotus123` (12k asm, an Impex translator, `ssmeta` is built),
-`Trans/Graphics/Vector/Wmf` (4.4k asm over Impex and the graphics system),
 `Hash` (2.2k asm, `HashTable*`, `MiniHeap*`; the kernel has its own copy
 for the init file), `MapHeap` (1k asm, a heap in a mapped block),
 `Hyperlink` (6k asm over the text library), `ProfPnt` (0.2k goc, a profile

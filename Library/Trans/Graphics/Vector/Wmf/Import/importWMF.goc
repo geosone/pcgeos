@@ -1,0 +1,705 @@
+/*
+ * importWMF.goc -- after importWMF.asm: a Windows metafile (WMF) into a
+ * graphics string in the transfer VM file.
+ *
+ * The file is read record by record (size in words, function, parameters
+ * in reverse order); the function number is looked up in the table of
+ * opcodes and its handler draws into the graphics string, or, for what
+ * the asm did not support (MoveTo, LineTo, Rectangle, PolyLine, text, the
+ * bitmaps, the clip regions, the mapping modes and the palettes: the asm
+ * read the parameters and did nothing), the parameters are skipped.  What
+ * is converted: the default device context (the pen at (0,0), the font
+ * URW Roman 12), SaveDC and RestoreDC, pens and brushes (solid, hollow
+ * and hatched) made, selected and deleted, the background mode and color,
+ * the text color, Ellipse, Polygon and the comment escape.
+ *
+ * What differs from the asm (Port32/ABI.md 13ez):
+ *  - the object list is in memory, not a huge array in the transfer VM
+ *    file, and the graphics string of a metafile that is refused is
+ *    destroyed with its data (the asm left both in the file);
+ *  - what the handlers do not read of a record is skipped, after each
+ *    record: RestoreDC did not read its parameter (the asm lost the
+ *    position of the stream) and a record with more parameters than the
+ *    handler's buffer overwrote the stack;
+ *  - a record that is shorter than what its handler needs, and a record
+ *    of fewer than 3 words (the asm took its parameters for 64K), are
+ *    TE_INVALID_FORMAT; an object that is not there (selecting a number
+ *    that was never made, or deleted) is TE_INVALID_FORMAT (the asm
+ *    returned the object number as the error);
+ *  - the table of opcodes of the asm had 65 entries and the table of
+ *    routines 64: from ExtTextOut (0x0a32) on, the routine was that of
+ *    the next record, and StretchDIBits (0x0f43) jumped behind the table
+ *    into ReadWmfHeader.  They are all records that are skipped, and here
+ *    each opcode has its own entry;
+ *  - three color mistakes of the asm: SetTextColor took the red from the
+ *    fourth byte of the COLORREF (always 0: red ignored), the background
+ *    color of a polygon swapped green and blue, and the polygon was
+ *    filled behind a hatch with a fill rule of the red byte of the
+ *    background color; and the hatch of the area pattern was tested in
+ *    the data byte (AH) of GrGetAreaPattern, not in its type (AL).
+ *    Here: red, green and blue in their places, the fill rule of the
+ *    polygon, the type of the pattern.  (The gstate of a graphics string
+ *    does not keep the pattern it records, so that test finds the default
+ *    pattern, as in the 16-bit kernel: the background fill is written
+ *    but never reached.)
+ */
+@include <stdapp.goh>
+@include <impex.goh>
+#include <stdlib.h>
+#include <string.h>
+#include "wmfGeode.h"
+
+/* (free of the ansic library does not take a null pointer) */
+static void
+Free(void *p)
+{
+    if (p)
+	free(p);
+}
+
+static word
+Rd16(const byte *p)
+{
+    return p[0] | (p[1] << 8);
+}
+
+static dword
+Rd32(const byte *p)
+{
+    return p[0] | (p[1] << 8) | ((dword) p[2] << 16) | ((dword) p[3] << 24);
+}
+
+/* n bytes of the file, all or nothing */
+static Boolean
+ReadBytes(FileHandle f, void *buf, dword n)
+{
+    byte *p = buf;
+
+    while (n) {
+	word chunk = n > 0x4000 ? 0x4000 : (word) n;
+
+	if (FileRead(f, p, chunk, FALSE) != chunk)
+	    return FALSE;
+	p += chunk;
+	n -= chunk;
+    }
+    return TRUE;
+}
+
+/***********************************************************************
+ *		WmfReadParameters
+ ***********************************************************************
+ * SYNOPSIS:	The macro of wmfMacro.def: n of the parameters of the
+ *		record; it needs n of them, more are for WmfSkipRecord
+ ***********************************************************************/
+static TransError
+RecRead(MetafileInfo *c, void *buf, dword n)
+{
+    if (n > c->MI_left)
+	return TE_INVALID_FORMAT;
+    if (!ReadBytes(c->MI_wmf, buf, n))
+	return TE_FILE_READ;
+    c->MI_left -= n;
+    return TE_NO_ERROR;
+}
+
+/* the same into the parameter buffer: what the record has of it, as many
+ * as it holds, at least need; the rest of the record is skipped later */
+static TransError
+RecReadParams(MetafileInfo *c, dword need)
+{
+    dword n = c->MI_left < SIZE_MAX_FIXED_PARMS ? c->MI_left
+						: SIZE_MAX_FIXED_PARMS;
+
+    memset(c->MI_paramBuffer, 0, sizeof(c->MI_paramBuffer));
+    if (n < need)
+	return TE_INVALID_FORMAT;
+    return RecRead(c, c->MI_paramBuffer, n);
+}
+
+/***********************************************************************
+ *		WmfAddObject
+ ***********************************************************************
+ * SYNOPSIS:	Add an object to the object list: appended, or, if
+ *		objects were deleted, into the first free slot
+ ***********************************************************************/
+static TransError
+WmfAddObject(MetafileInfo *c, const WmfObject *obj)
+{
+    word i;
+
+    if (c->MI_freeObjs) {
+	word n = c->MI_currObjs < c->MI_nStored ? c->MI_currObjs
+						: c->MI_nStored;
+
+	c->MI_freeObjs--;
+	for (i = 0; i < n; i++)
+	    if (c->MI_objects[i].WO_kind == WOK_FREE) {
+		c->MI_objects[i] = *obj;
+		return TE_NO_ERROR;
+	    }
+	/* (the asm replaced an element that was not there) */
+    }
+    if (c->MI_nStored == c->MI_capacity) {
+	word cap = c->MI_capacity ? c->MI_capacity * 2 : 16;
+	WmfObject *o;
+
+	if (cap < c->MI_capacity || cap > 0x7fff)
+	    return TE_INVALID_FORMAT;
+	o = realloc(c->MI_objects, cap * sizeof(WmfObject));
+	if (!o)
+	    return TE_OUT_OF_MEMORY;
+	c->MI_objects = o;
+	c->MI_capacity = cap;
+    }
+    c->MI_objects[c->MI_nStored++] = *obj;
+    return TE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		WmfEOF
+ ***********************************************************************
+ * SYNOPSIS:	Flags the end of the input (the object list is freed
+ *		by the caller)
+ ***********************************************************************/
+static TransError
+WmfEOF(MetafileInfo *c)
+{
+    c->MI_eof = TRUE;
+    return TE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		WmfSaveDC, WmfRestoreDC
+ ***********************************************************************/
+static TransError
+WmfSaveDC(MetafileInfo *c)
+{
+    GrSaveState(c->MI_gstring);
+    return TE_NO_ERROR;
+}
+
+static TransError
+WmfRestoreDC(MetafileInfo *c)
+{
+    GrRestoreState(c->MI_gstring);
+    return TE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		WmfSetBkMode, WmfSetBkColor
+ ***********************************************************************
+ * SYNOPSIS:	The background mode (OPAQUE or TRANSPARENT) and color are
+ *		kept: a graphics string has no background, they are used
+ *		for the gaps of broken lines and hatches of a polygon
+ ***********************************************************************/
+static TransError
+WmfSetBkMode(MetafileInfo *c)
+{
+    TransError e = RecReadParams(c, 2);
+
+    if (e == TE_NO_ERROR)
+	c->MI_bkMode = Rd16(c->MI_paramBuffer);
+    return e;
+}
+
+static TransError
+WmfSetBkColor(MetafileInfo *c)
+{
+    TransError e = RecReadParams(c, 4);
+
+    if (e == TE_NO_ERROR)
+	memcpy(c->MI_bkColor, c->MI_paramBuffer, 4);
+    return e;
+}
+
+/***********************************************************************
+ *		WmfSetTextColor
+ ***********************************************************************
+ * SYNOPSIS:	The text color: a COLORREF, the bytes red, green, blue
+ ***********************************************************************/
+static TransError
+WmfSetTextColor(MetafileInfo *c)
+{
+    TransError e = RecReadParams(c, 4);
+
+    if (e == TE_NO_ERROR)
+	GrSetTextColor(c->MI_gstring, CF_RGB, c->MI_paramBuffer[0],
+		       c->MI_paramBuffer[1], c->MI_paramBuffer[2]);
+    return e;
+}
+
+/***********************************************************************
+ *		WmfCreatePenIndirect
+ ***********************************************************************
+ * SYNOPSIS:	A pen of the LOGPEN (style, width as a POINT, COLORREF):
+ *		the style of the line from the pen style (none and inside
+ *		frame are solid), its width the x of the width
+ ***********************************************************************/
+static TransError
+WmfCreatePenIndirect(MetafileInfo *c)
+{
+    WmfObject o;
+    TransError e;
+    word style;
+
+    c->MI_currObjs++;
+    e = RecReadParams(c, 10);
+    if (e != TE_NO_ERROR)
+	return e;
+    memset(&o, 0, sizeof(o));
+    o.WO_kind = WOK_PEN;
+    style = Rd16(c->MI_paramBuffer);
+    o.WO_line.LA_mask = SDM_100;
+    o.WO_line.LA_style = style >= PS_NULL ? LS_SOLID : (LineStyle) style;
+    o.WO_line.LA_mapMode = CMT_DITHER;
+    o.WO_line.LA_colorFlag = CF_RGB;
+    o.WO_line.LA_color.RGB_red = c->MI_paramBuffer[6];
+    o.WO_line.LA_color.RGB_green = c->MI_paramBuffer[7];
+    o.WO_line.LA_color.RGB_blue = c->MI_paramBuffer[8];
+    o.WO_line.LA_end = LE_BUTTCAP;
+    o.WO_line.LA_join = LJ_MITERED;
+    o.WO_line.LA_width.WWF_frac = 0;
+    o.WO_line.LA_width.WWF_int = (sword) Rd16(c->MI_paramBuffer + 2);
+    return WmfAddObject(c, &o);
+}
+
+/***********************************************************************
+ *		WmfCreateBrushIndirect
+ ***********************************************************************
+ * SYNOPSIS:	A brush of the LOGBRUSH (style, COLORREF, hatch): solid
+ *		and hollow ones are a solid color (hollow too: the asm
+ *		made no difference), a hatched one a system hatch (both
+ *		kinds of crosses are the diagonal one, as the asm); a
+ *		pattern brush is not made, but counts as one
+ ***********************************************************************/
+static TransError
+WmfCreateBrushIndirect(MetafileInfo *c)
+{
+    WmfObject o;
+    TransError e;
+    word style, hatch;
+
+    c->MI_currObjs++;
+    e = RecReadParams(c, 8);
+    if (e != TE_NO_ERROR)
+	return e;
+    memset(&o, 0, sizeof(o));
+    style = Rd16(c->MI_paramBuffer);
+    hatch = Rd16(c->MI_paramBuffer + 6);
+    if (style == BS_SOLID || style == BS_HOLLOW) {
+	o.WO_kind = WOK_SOLID_BRUSH;
+	o.WO_area.AA_mapMode = CMT_DITHER;
+	o.WO_area.AA_mask = SDM_100;
+	o.WO_area.AA_colorFlag = CF_RGB;
+	o.WO_area.AA_color.RGB_red = c->MI_paramBuffer[2];
+	o.WO_area.AA_color.RGB_green = c->MI_paramBuffer[3];
+	o.WO_area.AA_color.RGB_blue = c->MI_paramBuffer[4];
+    } else if (style == BS_HATCHED) {
+	byte pat;
+
+	switch (hatch) {
+	case HS_HORIZONTAL: pat = SDM_HORIZONTAL; break;
+	case HS_VERTICAL: pat = SDM_VERTICAL; break;
+	case HS_BDIAGONAL: pat = SDM_DIAG_NE; break;
+	case HS_FDIAGONAL:
+	case HS_CROSS:
+	case HS_DIAGCROSS: pat = SDM_DIAG_NW; break;
+	default: return TE_NO_ERROR;	/* not supported */
+	}
+	o.WO_kind = WOK_HATCH_BRUSH;
+	o.WO_pattern.HP_type = PT_SYSTEM_HATCH;
+	o.WO_pattern.HP_data = pat;
+    } else
+	return TE_NO_ERROR;		/* pattern brushes: not supported */
+    return WmfAddObject(c, &o);
+}
+
+/***********************************************************************
+ *		WmfSelectObject
+ ***********************************************************************
+ * SYNOPSIS:	Select an object of the list: a brush sets the area
+ *		pattern (and the area attributes of a solid one), a pen
+ *		the line attributes
+ ***********************************************************************/
+static TransError
+WmfSelectObject(MetafileInfo *c)
+{
+    TransError e = RecReadParams(c, 2);
+    word id;
+    const WmfObject *o;
+
+    if (e != TE_NO_ERROR)
+	return e;
+    id = Rd16(c->MI_paramBuffer);
+    if (id >= c->MI_numObjects || id >= c->MI_nStored)
+	return TE_INVALID_FORMAT;
+    o = &c->MI_objects[id];
+    switch (o->WO_kind) {
+    case WOK_SOLID_BRUSH: {
+	/* WmfSetBrushSolid */
+	GraphicPattern solid;
+
+	solid.HP_type = PT_SOLID;
+	solid.HP_data = 0;
+	GrSetAreaPattern(c->MI_gstring, solid);
+	GrSetAreaAttr(c->MI_gstring, &o->WO_area);
+	break;
+    }
+    case WOK_HATCH_BRUSH:
+	/* WmfSetBrushPattern */
+	GrSetAreaPattern(c->MI_gstring, o->WO_pattern);
+	break;
+    case WOK_PEN:
+	GrSetLineAttr(c->MI_gstring, &o->WO_line);
+	break;
+    default:
+	return TE_INVALID_FORMAT;	/* a deleted object */
+    }
+    return TE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		WmfDeleteObject
+ ***********************************************************************
+ * SYNOPSIS:	Delete an object of the list: its slot is free for the
+ *		next object made.  The counts go first, as the asm; an
+ *		object that is not there (a pattern brush) is nothing
+ ***********************************************************************/
+static TransError
+WmfDeleteObject(MetafileInfo *c)
+{
+    TransError e;
+    word id;
+
+    c->MI_currObjs--;
+    c->MI_freeObjs++;
+    e = RecReadParams(c, 2);
+    if (e != TE_NO_ERROR)
+	return e;
+    id = Rd16(c->MI_paramBuffer);
+    if (id < c->MI_nStored)
+	c->MI_objects[id].WO_kind = WOK_FREE;
+    return TE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		WmfEllipse
+ ***********************************************************************
+ * SYNOPSIS:	The ellipse in the box (left, top, right, bottom: the
+ *		parameters are in the reverse order), filled and drawn
+ ***********************************************************************/
+static TransError
+WmfEllipse(MetafileInfo *c)
+{
+    TransError e = RecReadParams(c, 8);
+    sword x1, y1, x2, y2;
+
+    if (e != TE_NO_ERROR)
+	return e;
+    y2 = (sword) Rd16(c->MI_paramBuffer);
+    x2 = (sword) Rd16(c->MI_paramBuffer + 2);
+    y1 = (sword) Rd16(c->MI_paramBuffer + 4);
+    x1 = (sword) Rd16(c->MI_paramBuffer + 6);
+    GrFillEllipse(c->MI_gstring, x1, y1, x2, y2);
+    GrDrawEllipse(c->MI_gstring, x1, y1, x2, y2);
+    return TE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		WmfPolygon
+ ***********************************************************************
+ * SYNOPSIS:	A closed polygon (the number of points, the points),
+ *		filled with the current area attributes and drawn with the
+ *		line attributes.  If the background is opaque, a hatch is
+ *		over a fill of the background color, and a broken line is
+ *		over a solid one of it
+ ***********************************************************************/
+static TransError
+WmfPolygon(MetafileInfo *c)
+{
+    TransError e;
+    byte count[2], *raw;
+    Point *pts;
+    dword n, i;
+
+    e = RecRead(c, count, 2);
+    if (e != TE_NO_ERROR)
+	return e;
+    n = Rd16(count);
+    if (n * 4 > c->MI_left)
+	return TE_INVALID_FORMAT;
+    raw = malloc(n * 4 + 4);
+    pts = malloc(n * sizeof(Point) + sizeof(Point));
+    if (!raw || !pts) {
+	Free(raw);
+	Free(pts);
+	return TE_OUT_OF_MEMORY;
+    }
+    e = RecRead(c, raw, n * 4);
+    if (e != TE_NO_ERROR) {
+	Free(raw);
+	Free(pts);
+	return e;
+    }
+    for (i = 0; i < n; i++) {
+	pts[i].P_x = (sword) Rd16(raw + i * 4);
+	pts[i].P_y = (sword) Rd16(raw + i * 4 + 2);
+    }
+    Free(raw);
+
+    if (c->MI_bkMode != TRANSPARENT) {
+	MemHandle custom = 0;
+	word customSize = 0;
+	GraphicPattern pat = GrGetAreaPattern(c->MI_gstring, &custom,
+					      &customSize);
+
+	if (pat.HP_type == PT_SYSTEM_HATCH ||
+	    pat.HP_type == PT_CUSTOM_HATCH) {
+	    GrSaveState(c->MI_gstring);
+	    GrSetAreaColor(c->MI_gstring, CF_RGB, c->MI_bkColor[0],
+			   c->MI_bkColor[1], c->MI_bkColor[2]);
+	    GrFillPolygon(c->MI_gstring, c->MI_polyFillMode, pts, (word) n);
+	    GrRestoreState(c->MI_gstring);
+	}
+    }
+    GrFillPolygon(c->MI_gstring, c->MI_polyFillMode, pts, (word) n);
+    if (GrGetLineStyle(c->MI_gstring) != LS_SOLID) {
+	GrSaveState(c->MI_gstring);
+	GrSetLineColor(c->MI_gstring, CF_RGB, c->MI_bkColor[0],
+		       c->MI_bkColor[1], c->MI_bkColor[2]);
+	GrDrawPolygon(c->MI_gstring, pts, (word) n);
+	GrRestoreState(c->MI_gstring);
+    }
+    GrDrawPolygon(c->MI_gstring, pts, (word) n);
+    Free(pts);
+    return TE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		WmfEscape
+ ***********************************************************************
+ * SYNOPSIS:	An escape: the number, the count of bytes and the data.
+ *		Only the comment (MFCOMMENT) is converted, a comment of
+ *		the graphics string; the record must hold the count
+ ***********************************************************************/
+static TransError
+WmfEscape(MetafileInfo *c)
+{
+    byte *buf;
+    dword size = c->MI_left;
+    TransError e;
+    word count;
+
+    if (size < 4 || size > 0xff00)
+	return TE_INVALID_FORMAT;
+    buf = malloc(size);
+    if (!buf)
+	return TE_OUT_OF_MEMORY;
+    e = RecRead(c, buf, size);
+    if (e == TE_NO_ERROR) {
+	count = Rd16(buf + 2);
+	/* the record is the number, the count and the data, to words */
+	if ((dword) ((count + 5) >> 1) != (size >> 1))
+	    e = TE_INVALID_FORMAT;
+	else if (Rd16(buf) == MFCOMMENT)
+	    GrComment(c->MI_gstring, buf + 4, count);
+    }
+    Free(buf);
+    return e;
+}
+
+/* what a record does: the handler, or NULL for a record that is not
+ * converted (its parameters are skipped) */
+typedef TransError WmfHandler(MetafileInfo *c);
+
+typedef struct {
+    word	WOT_opcode;
+    WmfHandler	*WOT_handler;
+} WmfOpcode;
+
+/* OpcodeLookUpTable and VectorRoutineJumpTable together */
+static const WmfOpcode opcodes[] = {
+    { 0x0000, WmfEOF },
+    { 0x001e, WmfSaveDC },
+    { 0x0035, NULL },			/* RealizePalette */
+    { 0x0037, NULL },			/* SetPaletteEntries */
+    { 0x00f7, NULL },			/* CreatePalette */
+    { 0x0102, WmfSetBkMode },
+    { 0x0103, NULL },			/* SetMapMode */
+    { 0x0104, NULL },			/* SetROP2 */
+    { 0x0105, NULL },			/* SetRelAbs */
+    { 0x0106, NULL },			/* SetPolyFillMode */
+    { 0x0107, NULL },			/* SetStretchBltMode */
+    { 0x0108, NULL },			/* SetTextCharacterExtra */
+    { 0x0127, WmfRestoreDC },
+    { 0x012c, NULL },			/* SelectClipRegion */
+    { 0x012d, WmfSelectObject },
+    { 0x012e, NULL },			/* SetTextAlign */
+    { 0x0139, NULL },			/* ResizePalette */
+    { 0x0142, NULL },			/* CreateDIBPatternBrush */
+    { 0x01f0, WmfDeleteObject },
+    { 0x01f9, NULL },			/* CreatePatternBrush20 */
+    { 0x0201, WmfSetBkColor },
+    { 0x0209, WmfSetTextColor },
+    { 0x020a, NULL },			/* SetTextJustification */
+    { 0x020b, NULL },			/* SetWindowOrg */
+    { 0x020c, NULL },			/* SetWindowExt */
+    { 0x020d, NULL },			/* SetViewportOrg */
+    { 0x020e, NULL },			/* SetViewportExt */
+    { 0x020f, NULL },			/* OffsetWindowOrg */
+    { 0x0211, NULL },			/* OffsetViewportOrg */
+    { 0x0213, NULL },			/* LineTo */
+    { 0x0214, NULL },			/* MoveTo */
+    { 0x0220, NULL },			/* OffsetClipRegion */
+    { 0x0231, NULL },			/* SetMapperFlags */
+    { 0x0234, NULL },			/* SelectPalette */
+    { 0x02fa, WmfCreatePenIndirect },
+    { 0x02fb, NULL },			/* CreateFontIndirect */
+    { 0x02fc, WmfCreateBrushIndirect },
+    { 0x0324, WmfPolygon },
+    { 0x0325, NULL },			/* PolyLine */
+    { 0x0400, NULL },			/* ScaleWindowExt */
+    { 0x0412, NULL },			/* ScaleViewportExt */
+    { 0x0415, NULL },			/* ExcludeClipRect */
+    { 0x0416, NULL },			/* IntersectClipRect */
+    { 0x0418, WmfEllipse },
+    { 0x0419, NULL },			/* FloodFill */
+    { 0x041b, NULL },			/* Rectangle */
+    { 0x041f, NULL },			/* SetPixel */
+    { 0x0436, NULL },			/* AnimatePalette */
+    { 0x0521, NULL },			/* TextOut */
+    { 0x0538, NULL },			/* PolyPolygon */
+    { 0x061c, NULL },			/* RoundRect */
+    { 0x061d, NULL },			/* PatBlt */
+    { 0x0626, WmfEscape },
+    { 0x062f, NULL },			/* DrawText */
+    { 0x06ff, NULL },			/* CreateRegion */
+    { 0x0817, NULL },			/* Arc */
+    { 0x081a, NULL },			/* Pie */
+    { 0x0830, NULL },			/* Chord */
+    { 0x0922, NULL },			/* BitBlt20 */
+    { 0x0940, NULL },			/* BitBlt30 */
+    { 0x0a32, NULL },			/* ExtTextOut */
+    { 0x0b23, NULL },			/* StretchBlt20 */
+    { 0x0b41, NULL },			/* StretchBlt30 */
+    { 0x0d33, NULL },			/* SetDIBitsToDevice */
+    { 0x0f43, NULL }			/* StretchDIBits */
+};
+#define N_OPCODES	(sizeof(opcodes) / sizeof(opcodes[0]))
+
+/***********************************************************************
+ *		ReadWmfHeader
+ ***********************************************************************
+ * SYNOPSIS:	Read the file header, after the Aldus placeable header if
+ *		there is one (its key is 0x9ac6cdd7, in either order of
+ *		the words).  The header is not checked.
+ * RETURN:	the TransError; *numObjects the most objects at a time
+ ***********************************************************************/
+static TransError
+ReadWmfHeader(FileHandle f, word *numObjects)
+{
+    byte buf[SIZE_OF_WMF_HEADER];
+    word w0, w1;
+
+    if (!ReadBytes(f, buf, SIZE_ALDUS_KEY))
+	return TE_FILE_READ;
+    w0 = Rd16(buf);
+    w1 = Rd16(buf + 2);
+    if ((w0 == ALDUS_HDR_KEY1 && w1 == ALDUS_HDR_KEY2) ||
+	(w0 == ALDUS_HDR_KEY2 && w1 == ALDUS_HDR_KEY1))
+	FilePos(f, SIZE_ALDUS_HDR - SIZE_ALDUS_KEY, FILE_POS_RELATIVE);
+    else
+	FilePos(f, (dword) -(sdword) SIZE_ALDUS_KEY, FILE_POS_RELATIVE);
+    if (!ReadBytes(f, buf, SIZE_OF_WMF_HEADER))
+	return TE_FILE_READ;
+    *numObjects = Rd16(buf + 10);	/* WMF_numObjects */
+    return TE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		SetAttrToDefaultDC
+ ***********************************************************************
+ * SYNOPSIS:	The attributes of the default device context of a
+ *		metafile: the background opaque and white, the fill rule
+ *		odd-even, the pen at (0,0) and the font URW Roman 12
+ ***********************************************************************/
+static void
+SetAttrToDefaultDC(MetafileInfo *c)
+{
+    c->MI_bkColor[0] = c->MI_bkColor[1] = c->MI_bkColor[2] = 0xff;
+    c->MI_bkColor[3] = 0;
+    c->MI_bkMode = OPAQUE;
+    c->MI_polyFillMode = ODD_EVEN;
+    c->MI_pointSize = DEFAULT_POINT_SIZE;
+    GrMoveTo(c->MI_gstring, 0, 0);
+    GrSetFont(c->MI_gstring, FID_DTC_URW_ROMAN,
+	      MakeWWFixed(DEFAULT_POINT_SIZE));
+}
+
+/***********************************************************************
+ *		ImportWMF
+ ***********************************************************************
+ * SYNOPSIS:	Convert a Windows metafile into a graphics string
+ * PASS:	wmf = the metafile (open, at its start)
+ *		vmFile = the VM file to create the string in
+ * RETURN:	the TransError; *chain the VM chain of the string if
+ *		there is no error, else 0
+ ***********************************************************************/
+TransError
+ImportWMF(FileHandle wmf, VMFileHandle vmFile, VMChain *chain)
+{
+    MetafileInfo mi;
+    TransError e;
+    VMBlockHandle block;
+    byte rec[SIZE_OF_RECORD_HEADER];
+
+    *chain = 0;
+    memset(&mi, 0, sizeof(mi));
+    mi.MI_wmf = wmf;
+    mi.MI_outfile = vmFile;
+    e = ReadWmfHeader(wmf, &mi.MI_numObjects);
+    if (e != TE_NO_ERROR)
+	return e;
+    mi.MI_gstring = GrCreateGString(vmFile, GST_VMEM, &block);
+    SetAttrToDefaultDC(&mi);
+
+    for (;;) {
+	dword size;
+	word fn, i;
+
+	/* GetNextOpcode */
+	if (!ReadBytes(wmf, rec, SIZE_OF_RECORD_HEADER)) {
+	    e = TE_FILE_READ;
+	    break;
+	}
+	size = Rd32(rec);
+	fn = Rd16(rec + 4);
+	for (i = 0; i < N_OPCODES; i++)
+	    if (opcodes[i].WOT_opcode == fn)
+		break;
+	if (i == N_OPCODES || size < WORDS_OF_RECORD_HEADER) {
+	    e = TE_INVALID_FORMAT;
+	    break;
+	}
+	mi.MI_left = (size - WORDS_OF_RECORD_HEADER) * 2;
+	if (opcodes[i].WOT_handler) {
+	    e = opcodes[i].WOT_handler(&mi);
+	    if (e != TE_NO_ERROR)
+		break;
+	    if (mi.MI_eof)
+		break;
+	}
+	/* what the handler left of the record */
+	if (mi.MI_left)
+	    FilePos(wmf, mi.MI_left, FILE_POS_RELATIVE);
+    }
+    Free(mi.MI_objects);
+    GrEndGString(mi.MI_gstring);
+    if (e == TE_NO_ERROR) {
+	GrDestroyGString(mi.MI_gstring, mi.MI_gstring, GSKT_LEAVE_DATA);
+	*chain = VMCHAIN_MAKE_FROM_VM_BLOCK(block);
+    } else
+	GrDestroyGString(mi.MI_gstring, mi.MI_gstring, GSKT_KILL_DATA);
+    return e;
+}
