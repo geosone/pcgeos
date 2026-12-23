@@ -9,7 +9,9 @@
  * 13fc): the folder, the application found, the tray interaction of the
  * express menu with one trigger for it (token and file name), a press of
  * the trigger starting the application through IACP; quit (the tray
- * interaction destroyed).
+ * interaction destroyed).  With the argument "notray" there is no task bar:
+ * the express menu makes no tray interaction and TrayApps ends by itself
+ * after its timer of three seconds.
  */
 #include "kernelC.h"
 #include <initfile.h>
@@ -105,20 +107,26 @@ static GeodeHandle Find(const char *name)
 
 int main(int argc, char **argv)
 {
-    static const char ini[] =
+    static const char iniHead[] =
 	"[ui]\r\ngeneric = ui\r\nspecific = motif\r\n"
 	"execOnStartup = trayapps\r\n"
 	"[screen 0]\r\ndriver = hostvid\r\n"
 	"device = Host Display: 640x480\r\n"
-	"[input]\r\nkeyboardOnly = false\r\n"
+	"[input]\r\nkeyboardOnly = false\r\n";
+    static const char iniTray[] =
 	"[uiFeatures]\r\nexpressOptions = 4041\r\n"
 	"docControlOptions = 0\r\nlaunchOptions = 32768\r\n"
 	"launchModel = 2\r\nlaunchLevel = 3\r\nwindowOptions = 2048\r\n"
 	"helpOptions = 0\r\n"
 	"[motif options]\r\ntaskBarEnabled = true\r\n"
 	"taskBarPosition = 2\r\ntaskBarAutoHide = false\r\n"
-	"taskBarMovable = false\r\n"
-	"[spool]\r\nhostPrinters = false\r\n";
+	"taskBarMovable = false\r\n";
+    static const char iniNoTray[] =
+	"[uiFeatures]\r\nexpressOptions = 0\r\n"
+	"[motif options]\r\ntaskBarEnabled = false\r\n";
+    static const char iniTail[] = "[spool]\r\nhostPrinters = false\r\n";
+    int notray = argc > 1 && !strcmp(argv[1], "notray");
+    char ini[1024];
     GeodeLoadError e;
     char *slash;
     GeodeHandle ui, app, drv;
@@ -127,7 +135,7 @@ int main(int argc, char **argv)
     struct { word callerID; optr ackOD; } dp = { 0, 0 };
     int i;
 
-    (void) argc;
+
     setvbuf(stdout, NULL, _IONBF, 0);
 #ifdef __linux__
     setenv("GEOS_DISPLAY", "window", 1);
@@ -139,9 +147,9 @@ int main(int argc, char **argv)
 	slash = strrchr(top, '\\');
     if (slash) {
 	sep = *slash;
-	strcpy(slash + 1, "TRTOP");
+	strcpy(slash + 1, notray ? "TRNTOP" : "TRTOP");
     } else
-	strcpy(top, "TRTOP");
+	strcpy(top, notray ? "TRNTOP" : "TRTOP");
     ghal_fs_mkdir(top);
     {
 	char path[300];
@@ -170,7 +178,9 @@ int main(int argc, char **argv)
     Put("USERDATA/TRAYAPPS/reader.geo", reader_geode, reader_geode_size);
     Put("WORLD", NULL, 0);
     Put("DOCUMENT", NULL, 0);
-    Put("geos.ini", ini, sizeof(ini) - 1);
+    snprintf(ini, sizeof(ini), "%s%s%s", iniHead,
+	     notray ? iniNoTray : iniTray, iniTail);
+    Put("geos.ini", ini, strlen(ini));
 #define TR_REG(n) GeodeRegisterImage(#n, n##_geode, n##_geode_size);
     TR_EMBEDDED(TR_REG)
 
@@ -182,6 +192,20 @@ int main(int argc, char **argv)
     CHECK(app != 0);
     if (!app)
 	return 1;
+    if (notray) {
+	/* no system tray: the express menu makes no tray interaction; the
+	 * application ends after its timer of three seconds (the timer's
+	 * message carries the tick count before the timer ID) */
+	WAIT_FOR(!Find("trayapps"));
+	printf("notray: trayapps gone by itself %u\n", !Find("trayapps"));
+	CHECK(!Find("trayapps"));
+	SysShutdown(SST_CLEAN, NullOptr, 0);	/* (no user application) */
+	WAIT_FOR(!Find("ui      ") && !Find("spool   "));
+	CHECK(!Find("spool   "));
+	CHECK(!Find("ui      "));
+	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+	return fails != 0;
+    }
     drv = GeodeLoad("traytest", GA_PROCESS, GA_LIBRARY, 0, 0, &e);
     CHECK(drv != 0);
     if (!drv) {
