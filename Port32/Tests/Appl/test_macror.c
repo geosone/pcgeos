@@ -195,7 +195,7 @@ int main(int argc, char **argv)
     char *slash;
     GeodeHandle ui, app, drv;
     struct { word callerID; optr ackOD; } dp = { 0, 0 };
-    unsigned i, n, kbd;
+    unsigned i, j, n, kbd;
     int tries;
 
     (void) argc;
@@ -440,11 +440,20 @@ int main(int argc, char **argv)
 
     /* 20. quit */
     step(20);
+    /* the quit takes its time (the recorder asks, or ends at once, in a
+     * thread of its own): it is not called while it is going away */
+    TimerSleep(90);
     for (i = 0; i < 100 && Find("macror  "); i++) {
-	TimerSleep(5);
+	TimerSleep(30);
 	step(9);
-	if (V(0))
+	if (V(0)) {
 	    printf("quit: a dialog answered\n");
+	    /* the answer ends the recorder: leave it alone meanwhile, a
+	     * call to an application that is just going away is a call
+	     * to a thread that is gone */
+	    for (j = 0; j < 100 && Find("macror  "); j++)
+		TimerSleep(5);
+	}
     }
     printf("quit: recorder gone %u\n", !Find("macror  "));
     CHECK(!Find("macror  "));
