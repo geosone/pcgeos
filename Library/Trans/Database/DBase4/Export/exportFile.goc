@@ -1,0 +1,626 @@
+/*
+ * exportFile.goc -- after exportFile.asm: the export of the dBase IV
+ * translation library: TransExport (a spreadsheet transfer item into a
+ * dBase IV file) with its parts (ExportFileHeader, ExportFieldDescriptor,
+ * ExportGetDefaultFieldInfo, ConvertCellType, ConvertFieldType,
+ * ExportGetFieldLength, ExportFileFast, ExportRecordData, ExportFieldData
+ * and the routines of the field types, ExportEndOfFileChar).
+ *
+ * The file header has a descriptor for each field the map has (for each
+ * column of the transfer item without a map), made from the field info
+ * of the transfer item if it has one, else from the first row (the name)
+ * and the second (the size and the type); the records follow, fixed
+ * width, a space for each, and the end of file mark ^Z.  Without a map the
+ * cells are written in the order of the transfer item (ExportFileFast),
+ * with one record for each row up to the last row there is a cell in;
+ * with a map record by record (ExportRecordData).
+ *
+ * The state the asm routines shared in the stack frame of TransExport
+ * (ImpexStackFrame, .enter inherit) is the ImpexStackFrame of
+ * dbase4Constant.h.  What the asm left to chance and the port decides:
+ *   - more than MAX_NUM_FIELDS (128) columns: the first 128 are used (the
+ *     asm's block has room for 128 and its loop over all of them);
+ *   - ExportFieldDescriptor's result for "go to the next descriptor" was
+ *     left in ax by the calls before it; it is a mapped field that has one;
+ *   - what the asm writes for a text formula (the bytes from the cell's
+ *     CF_current on, up to a null, not the text after the formula) is kept;
+ *   - a transfer item without rows with a map: no records (the asm's
+ *     loop would make 65536).
+ */
+@include <stdapp.goh>
+@include <impex.goh>
+#include <geoworks.h>
+#include <ssmeta.h>
+#include <float.h>
+#include <localize.h>
+#include <system.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include "transCommonGlobal.h"
+#include "dbase4Constant.h"
+
+#define FDT_COMPUTED_		1
+#define FDT_TIME_		5
+#define FDT_IGNORE		255
+#define FDT_FORMULA_TEXT	254
+#define FDT_FORMULA_CONST	253
+#define INTEGER_FIELD_SIZE	(DECIMAL_PRECISION + 1)
+#define FLOAT_FIELD_SIZE	INTEGER_FIELD_SIZE
+#define TIME_FIELD_SIZE		16
+#define CT_NAME_		6
+#define CT_CHART_		8
+#define CT_EMPTY_		10
+#define CF_RETURN_TYPE		12	/* ReturnType of a formula cell */
+
+typedef struct {
+    ImpexStackFrame	f;
+    SSMetaStruc		ss;
+} DB4Export;
+
+static Boolean
+WriteSpace(DB4Export *de)
+{
+    return OutputCacheWrite(de->f.cache, " ", 1);
+}
+
+/***********************************************************************
+ *		ConvertCellType, ConvertFieldType, ExportGetFieldLength
+ ***********************************************************************/
+/* the FieldDataType a cell (its CellCommon) makes */
+static byte
+ConvertCellType(byte ct, const byte *cell)
+{
+    switch (ct) {
+    case 0:
+	return FDT_GENERAL_TEXT_;
+    case 2:
+	return FDT_REAL_;
+    case CT_NAME_:
+    case CT_CHART_:
+    case CT_EMPTY_:
+	return FDT_IGNORE;
+    default:				/* the formulas */
+	if (cell[CF_RETURN_TYPE] == 0)
+	    return FDT_FORMULA_CONST;
+	if (cell[CF_RETURN_TYPE] == 1)
+	    return FDT_FORMULA_TEXT;
+	return FDT_FORMULA_CONST;
+    }
+}
+
+/* the dBase IV type of a FieldDataType */
+static byte
+ConvertFieldType(byte fdt)
+{
+    switch (fdt) {
+    case FDT_COMPUTED_:
+    case FDT_INTEGER_:
+    case FDT_FORMULA_CONST:
+	return 'N';
+    case FDT_REAL_:
+	return 'F';
+    case FDT_DATE_:
+	return 'D';
+    default:
+	return 'C';
+    }
+}
+
+/* the dBase IV type and length of a field of the transfer item */
+static byte
+ExportGetFieldLength(byte fdt, word fieldSize, word *length)
+{
+    switch (fdt) {
+    case FDT_GENERAL_TEXT_:
+	*length = fieldSize > TEXT_FIELD_SIZE ? TEXT_FIELD_SIZE : fieldSize;
+	return 'C';
+    case FDT_COMPUTED_:
+	*length = FLOAT_FIELD_SIZE;
+	return 'N';
+    case FDT_INTEGER_:
+	*length = INTEGER_FIELD_SIZE;
+	return 'N';
+    case FDT_REAL_:
+	*length = FLOAT_FIELD_SIZE;
+	return 'F';
+    case FDT_DATE_:
+	*length = DATE_FIELD_SIZE;
+	return 'D';
+    default:
+	*length = TIME_FIELD_SIZE;
+	return 'C';
+    }
+}
+
+/* up to 10 characters of text into the name of a descriptor */
+static void
+CopyName(char *dest, const char *s, word len)
+{
+    word i;
+
+    for (i = 0; i < FIELD_NAME_SIZE - 1 && i < len; i++) {
+	dest[i] = s[i];
+	if (!s[i])
+	    break;
+    }
+}
+
+/***********************************************************************
+ *		ExportGetDefaultFieldInfo
+ ***********************************************************************
+ * SYNOPSIS:	The descriptor of a column of the transfer item that has
+ *		no field information: the name from the first row (the
+ *		default name if it has no text), the size from the second
+ *		(the text's size and 5, 10 if it has none) and the type
+ *		of it
+ ***********************************************************************/
+static void
+ExportGetDefaultFieldInfo(DB4Export *de, word col, byte *desc)
+{
+    ImpexStackFrame *f = &de->f;
+    SSMetaEntry *e;
+    MemHandle mh = 0;
+    word len = 0;
+    char *text;
+    word size = DEFAULT_FIELD_WIDTH;
+    byte fdt = FDT_GENERAL_TEXT_;
+
+    de->ss.SSMDAS_dataArraySpecifier = DAS_CELL;
+    de->ss.SSMDAS_col = col;
+    de->ss.SSMDAS_row = 0;
+    e = SSMetaDataArrayGetEntryByCoord(&de->ss);
+    if (e) {
+	text = SSMetaFormatCellText(&de->ss, e,
+				    de->ss.SSMDAS_cellEntry.SSMED_size,
+				    &mh, &len);
+	if (text)
+	    CopyName((char *) desc, text, len);
+	else
+	    GetDefaultFieldName((char *) desc, FIELD_NAME_SIZE - 1, col);
+	SSMetaDataRecordFieldUnlock(&de->ss, mh);
+    } else {
+	GetDefaultFieldName((char *) desc, FIELD_NAME_SIZE - 1, col);
+    }
+    de->ss.SSMDAS_col = col;
+    de->ss.SSMDAS_row = 1;
+    e = SSMetaDataArrayGetEntryByCoord(&de->ss);
+    if (e) {
+	mh = 0;
+	len = 0;
+	text = SSMetaFormatCellText(&de->ss, e,
+				    de->ss.SSMDAS_cellEntry.SSMED_size,
+				    &mh, &len);
+	SSMetaDataRecordFieldUnlock(&de->ss, mh);
+	if (text)
+	    size = len + FIELD_WIDTH_ADJUSTMENT;
+    }
+    desc[FD_SIZE_OFFSET] = (byte) size;
+    f->fieldLength = size;
+    f->recordSize += size;
+    e = SSMetaDataArrayGetEntryByCoord(&de->ss);
+    if (e) {
+	const byte *cell = (const byte *) (e + 1);
+
+	fdt = ConvertCellType(cell[CC_TYPE_OFFSET], cell);
+	SSMetaDataArrayUnlock(&de->ss);
+    }
+    f->fieldType = fdt;
+    desc[FD_TYPE_OFFSET] = ConvertFieldType(fdt);
+}
+
+/***********************************************************************
+ *		ExportFieldDescriptor
+ ***********************************************************************
+ * SYNOPSIS:	The descriptor of field dx of the file into desc (32
+ *		bytes, zeros)
+ * RETURN:	TRUE if the field is mapped (it has a descriptor); the
+ *		type and the length of the field are in f->fieldType and
+ *		f->fieldLength
+ ***********************************************************************/
+static Boolean
+ExportFieldDescriptor(DB4Export *de, word dx, byte *desc)
+{
+    ImpexStackFrame *f = &de->f;
+    word col = dx, length;
+    SSMetaEntry *e;
+    byte letter;
+
+    if (!GetMappedRowAndColNumber(&col, f->mapBlock, DB_IF_EXPORT))
+	return FALSE;
+    de->ss.SSMDAS_dataArraySpecifier = DAS_FIELD;
+    de->ss.SSMDAS_col = col;
+    de->ss.SSMDAS_row = 0;
+    e = SSMetaDataArrayGetEntryByCoord(&de->ss);
+    if (!e) {
+	ExportGetDefaultFieldInfo(de, col, desc);
+	return TRUE;
+    }
+    {
+	const byte *fib = (const byte *) (e + 1);
+	word fieldSize = (word) (fib[43] | (fib[44] << 8));
+
+	if (fieldSize)
+	    CopyName((char *) desc, (const char *) fib + 1,
+		     FIELD_NAME_SIZE - 1);
+	f->fieldType = fib[42];
+	letter = ExportGetFieldLength(f->fieldType, fieldSize, &length);
+    }
+    desc[FD_TYPE_OFFSET] = letter;
+    if (letter == 'F')
+	desc[FD_DEC_OFFSET] = DEFAULT_DECIMAL_OFFSET;
+    desc[FD_SIZE_OFFSET] = (byte) length;
+    f->fieldLength = length;
+    f->recordSize += length;
+    SSMetaDataArrayUnlock(&de->ss);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		ExportFileHeader
+ ***********************************************************************
+ * RETURN:	0 or the TransError
+ ***********************************************************************/
+static TransError
+ExportFileHeader(DB4Export *de)
+{
+    ImpexStackFrame *f = &de->f;
+    word n = f->numSourceFields, dx, di;
+    byte *h;
+    Boolean err;
+
+    h = calloc(1, (n + 1) * FIELD_DESCRIPTOR_SIZE + 1);
+    if (!h)
+	return TE_OUT_OF_MEMORY;
+    h[0] = DBASE4_NO_MEMO;
+    h[4] = (byte) f->numRecords;
+    h[5] = (byte) (f->numRecords >> 8);
+    f->recordSize = 1;
+    di = DBASE_HEADER_SIZE;
+    for (dx = 0; dx < n; dx++) {
+	if (ExportFieldDescriptor(de, dx, h + di)) {
+	    f->fieldInfo[dx].type = f->fieldType;
+	    f->fieldInfo[dx].length = f->fieldLength;
+	    di += FIELD_DESCRIPTOR_SIZE;
+	}
+    }
+    h[di++] = CR;			/* file header terminator */
+    h[10] = (byte) f->recordSize;	/* DBH_recordSize */
+    h[11] = (byte) (f->recordSize >> 8);
+    h[8] = (byte) di;			/* DBH_headerSize */
+    h[9] = (byte) (di >> 8);
+    err = OutputCacheWrite(f->cache, h, di);
+    free(h);
+    return err ? TE_FILE_ERROR : TE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		The field data: ExportTextField, ExportIntegerField,
+ *		ExportDateField, ExportTimeFieldData, ExportEmptyFieldData
+ ***********************************************************************
+ * PASS:	data the data of the cell (its CellCommon skipped)
+ * RETURN:	TRUE on a file error
+ ***********************************************************************/
+static Boolean
+ExportEmptyFieldData(DB4Export *de)
+{
+    char buf[256];
+
+    memset(buf, ' ', sizeof(buf));
+    return OutputCacheWrite(de->f.cache, buf, de->f.fieldLength);
+}
+
+static Boolean
+ExportTextField(DB4Export *de, const byte *data)
+{
+    char buf[256];
+    word i;
+
+    memset(buf, ' ', sizeof(buf));
+    for (i = 0; i < TEXT_FIELD_SIZE && data[i]; i++)
+	buf[i] = (char) data[i];
+    return OutputCacheWrite(de->f.cache, buf, de->f.fieldLength);
+}
+
+/* the number as the string of the field: right adjusted in the width of
+ * the field, a number that is too long cut at its end */
+static Boolean
+ExportIntegerField(DB4Export *de, const byte *data, byte fdt)
+{
+    ImpexStackFrame *f = &de->f;
+    FFA_stackFrame ffa;
+    FloatNum num;
+    char text[64], out[256];
+    word cx, len = f->fieldLength;
+
+    memset(&ffa, 0, sizeof(ffa));
+    ffa.FFA_float.FFA_params.formatFlags = FFAF_FROM_ADDR;
+    ffa.FFA_float.FFA_params.decimalLimit =
+	(fdt == FDT_FORMULA_CONST || fdt == FDT_REAL_) ?
+	DEFAULT_DECIMAL_OFFSET : 0;
+    ffa.FFA_float.FFA_params.totalDigits = DECIMAL_PRECISION;
+    ffa.FFA_float.FFA_params.decimalOffset = 0;
+    ffa.FFA_float.FFA_params.preNegative[0] = '-';
+    memcpy(&num, data, sizeof(num));
+    cx = FloatFloatToAscii(&ffa, text, &num);
+    if (!cx)
+	cx = LocalStringSize(text);
+    memset(out, ' ', sizeof(out));
+    if (cx >= len)
+	memcpy(out, text, len);
+    else
+	memcpy(out + (len - cx), text, cx);
+    return OutputCacheWrite(f->cache, out, len);
+}
+
+static Boolean
+ExportDateField(DB4Export *de, const byte *data)
+{
+    FloatNum num;
+    word year;
+    byte month = 0, day = 0;
+    char s[8];
+    Boolean err;
+
+    memcpy(&num, data, sizeof(num));
+    FloatInit(FP_DEFAULT_STACK_SIZE, FLOAT_STACK_GROW);
+    FloatPushNumber(&num);
+    year = FloatDateNumberGetYear();
+    if (year == FLOAT_GEN_ERR)
+	year = 0;
+    sprintf(s, "%04u", (unsigned) (year % 10000));
+    err = OutputCacheWrite(de->f.cache, s, DATE_YEAR_SIZE);
+    if (!err) {
+	FloatPushNumber(&num);
+	FloatDateNumberGetMonthAndDay(&month, &day);
+	sprintf(s, "%02u", (unsigned) (month % 100));
+	err = OutputCacheWrite(de->f.cache, s, 2);
+    }
+    if (!err) {
+	sprintf(s, "%02u", (unsigned) (day % 100));
+	err = OutputCacheWrite(de->f.cache, s, 2);
+    }
+    FloatExit();
+    return err;
+}
+
+static Boolean
+ExportTimeFieldData(DB4Export *de, const byte *data)
+{
+    FFA_stackFrame ffa;
+    FloatNum num;
+    char buf[256];
+    word cx;
+
+    memset(&ffa, 0, sizeof(ffa));
+    ffa.FFA_dateTime.FFA_dateTimeParams.FFA_dateTimeFlags =
+	DTF_HMS | FFDT_DATE_TIME_OP | FFDT_FROM_ADDR;
+    memcpy(&num, data, sizeof(num));
+    memset(buf, ' ', sizeof(buf));
+    FloatFloatToAscii(&ffa, buf, &num);
+    cx = LocalStringSize(buf);
+    buf[cx] = ' ';
+    return OutputCacheWrite(de->f.cache, buf, de->f.fieldLength);
+}
+
+/***********************************************************************
+ *		ExportFieldData
+ ***********************************************************************
+ * SYNOPSIS:	Write field dx of a record: the cell (NULL: none) in the
+ *		width and type of the field; a cell of another type is
+ *		written as an empty field
+ * RETURN:	TRUE on an error
+ ***********************************************************************/
+static Boolean
+ExportFieldData(DB4Export *de, word dx, const byte *cell)
+{
+    ImpexStackFrame *f = &de->f;
+    byte fdt = f->fieldInfo[dx].type;
+    byte ct;
+    Boolean same;
+    const byte *data;
+
+    f->fieldType = fdt;
+    f->fieldLength = f->fieldInfo[dx].length;
+    if (!cell || f->emptyField)
+	goto empty;
+    ct = cell[CC_TYPE_OFFSET];
+    if (ct == 2)
+	same = fdt == FDT_REAL_ || fdt == FDT_INTEGER_ ||
+	    fdt == FDT_DATE_ || fdt == FDT_TIME_;
+    else
+	same = fdt == ConvertCellType(ct, cell);
+    if (!same)
+	goto empty;
+    data = cell + CELL_COMMON_SIZE;
+    switch (fdt) {
+    case FDT_GENERAL_TEXT_:
+	return ExportTextField(de, data);
+    case FDT_INTEGER_:
+    case FDT_REAL_:
+	return ExportIntegerField(de, data, fdt);
+    case FDT_DATE_:
+	return ExportDateField(de, data);
+    case FDT_TIME_:
+	return ExportTimeFieldData(de, data);
+    case FDT_IGNORE:
+	goto empty;
+    case FDT_FORMULA_TEXT:
+	return ExportTextField(de, data + 1);
+    case FDT_FORMULA_CONST:
+	return ExportIntegerField(de, data + 1, fdt);
+    }
+    return TRUE;
+empty:
+    if (!f->fieldLength)
+	return FALSE;
+    return ExportEmptyFieldData(de);
+}
+
+/***********************************************************************
+ *		ExportFileFast
+ ***********************************************************************
+ * SYNOPSIS:	No map: the cells in the order of the transfer item, a
+ *		record for each row (up to the last one with a cell), the
+ *		fields a record has all the columns of the item
+ * RETURN:	TRUE on an error
+ ***********************************************************************/
+static Boolean
+ExportFileFast(DB4Export *de)
+{
+    ImpexStackFrame *f = &de->f;
+    SSMetaEntry *e = NULL;
+
+    f->endOfFile = FALSE;
+    f->endOfLine = FALSE;
+    de->ss.SSMDAS_dataArraySpecifier = DAS_CELL;
+    SSMetaDataArrayResetEntryPointer(&de->ss);
+    f->rowNumber = 0;
+nextRecord:
+    if (WriteSpace(de))
+	return TRUE;
+    f->colNumber = 0;
+nextField:
+    if (!f->endOfLine) {
+	e = SSMetaDataArrayGetNextEntry(&de->ss);
+	if (!e) {
+	    f->endOfFile = TRUE;
+	    goto checkEOL;
+	}
+    }
+    if (f->rowNumber == e->SSME_coordRow)
+	goto checkField;
+    if (f->rowNumber > e->SSME_coordRow) {	/* bogus cell data */
+	f->endOfLine = FALSE;
+	goto nextField;
+    }
+checkEOL:
+    while (f->colNumber != f->numSourceFields) {
+	f->emptyField = TRUE;
+	if (ExportFieldData(de, f->colNumber, NULL))
+	    return TRUE;
+	f->colNumber++;
+    }
+    if (f->endOfFile)
+	goto done;
+    f->endOfLine = TRUE;
+    f->rowNumber++;
+    goto nextRecord;
+checkField:
+    while (f->colNumber < e->SSME_coordCol && f->colNumber < f->numSourceFields) {
+	f->emptyField = TRUE;
+	if (ExportFieldData(de, f->colNumber, NULL))
+	    return TRUE;
+	f->colNumber++;
+    }
+    if (f->colNumber != e->SSME_coordCol) {	/* bogus cell data */
+	f->endOfLine = FALSE;
+	goto nextField;
+    }
+    f->emptyField = FALSE;
+    if (ExportFieldData(de, f->colNumber, (const byte *) (e + 1)))
+	return TRUE;
+    f->colNumber++;
+    f->endOfLine = FALSE;
+    goto nextField;
+done:
+    SSMetaDataArrayUnlock(&de->ss);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		ExportRecordData
+ ***********************************************************************
+ * SYNOPSIS:	With a map: record by record, the fields the map has
+ * RETURN:	TRUE on an error
+ ***********************************************************************/
+static Boolean
+ExportRecordData(DB4Export *de)
+{
+    ImpexStackFrame *f = &de->f;
+    word row, dx, col;
+
+    for (row = 0; row < f->numRecords; row++) {
+	de->ss.SSMDAS_row = row;
+	if (WriteSpace(de))
+	    return TRUE;
+	for (dx = 0; dx < f->numSourceFields; dx++) {
+	    SSMetaEntry *e;
+	    Boolean err;
+
+	    col = dx;
+	    if (!GetMappedRowAndColNumber(&col, f->mapBlock, DB_IF_EXPORT))
+		continue;
+	    de->ss.SSMDAS_dataArraySpecifier = DAS_CELL;
+	    de->ss.SSMDAS_col = col;
+	    de->ss.SSMDAS_row = row;
+	    e = SSMetaDataArrayGetEntryByCoord(&de->ss);
+	    f->emptyField = e == NULL;
+	    err = ExportFieldData(de, dx, e ? (const byte *) (e + 1) : NULL);
+	    if (e)
+		SSMetaDataArrayUnlock(&de->ss);
+	    if (err)
+		return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		TransExport
+ ***********************************************************************
+ * SYNOPSIS:	Export a spreadsheet transfer item into a dBase IV file
+ * RETURN:	the TransError
+ ***********************************************************************/
+TransError
+TransExport(ExportFrame *frame, MemHandle *customMsg)
+{
+    DB4Export *de;
+    TransError err = TE_NO_ERROR;
+    Boolean failed;
+
+    *customMsg = 0;
+    if (frame->EF_clipboardFormat != CIF_SPREADSHEET ||
+	frame->EF_manufacturerID != MANUFACTURER_ID_GEOWORKS)
+	return TE_EXPORT_INVALID_CLIPBOARD_FORMAT;
+    if (!frame->EF_transferVMChain)
+	return TE_EXPORT_FILE_EMPTY;
+    de = calloc(1, sizeof(DB4Export));
+    if (!de)
+	return TE_OUT_OF_MEMORY;
+    de->f.cache = OutputCacheAttach(frame->EF_outputFile);
+    if (!de->f.cache) {
+	free(de);
+	return TE_OUT_OF_MEMORY;
+    }
+    de->f.mapBlock = frame->EF_exportOptions;
+    SSMetaInitForRetrieval(&de->ss, frame->EF_transferVMFile,
+			   VMCHAIN_GET_VM_BLOCK(frame->EF_transferVMChain));
+    de->f.numRecords = de->ss.SSMDAS_scrapRows;
+    de->f.numSourceFields = de->ss.SSMDAS_scrapCols;
+    if (de->f.numSourceFields > MAX_NUM_FIELDS)
+	de->f.numSourceFields = MAX_NUM_FIELDS;
+    err = ExportFileHeader(de);
+    if (!err) {
+	if (!de->f.mapBlock)
+	    failed = ExportFileFast(de);
+	else
+	    failed = ExportRecordData(de);
+	if (failed) {
+	    err = TE_FILE_ERROR;
+	} else {
+	    static const byte endOF[] = { 26 };
+
+	    OutputCacheWrite(de->f.cache, endOF, 1);
+	    if (OutputCacheFlush(de->f.cache))
+		err = TE_FILE_ERROR;
+	}
+    } else {
+	OutputCacheFlush(de->f.cache);
+    }
+    if (err)
+	OutputCacheFlush(de->f.cache);
+    OutputCacheDestroy(de->f.cache);
+    free(de);
+    return err;
+}

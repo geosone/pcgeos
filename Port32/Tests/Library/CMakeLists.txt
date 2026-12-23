@@ -810,3 +810,12 @@ if(TARGET geode_dbase3)
   set_source_files_properties(test_dbase3.c PROPERTIES
                               COMPILE_OPTIONS -fno-builtin)
 endif()
+
+# the dBase IV translation library (Library/Trans/Database/DBase4,
+# Port32/ABI.md 13ex): the same on a dBase IV file (float fields, MDX)
+if(TARGET geode_dbase4)
+  geos_test_program(test_dbase4 EMBED dbase4 ssmeta ui impex dib ansic math vidmem)
+  geos_add_test(library.dbase4 test_dbase4)
+  set_source_files_properties(test_dbase4.c PROPERTIES
+                              COMPILE_OPTIONS -fno-builtin)
+endif()
