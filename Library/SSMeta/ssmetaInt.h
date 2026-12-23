@@ -58,9 +58,9 @@ enum {
 
 /* CellType, ReturnType */
 #define SSM_CT_TEXT		0
-#define SSM_CT_CONSTANT		1
-#define SSM_CT_FORMULA		2
-#define SSM_CT_LAST		7	/* the asm's handler table */
+#define SSM_CT_CONSTANT		2
+#define SSM_CT_FORMULA		4
+#define SSM_CT_LAST		14	/* CellType: 7 types, step 2 */
 #define SSM_RT_VALUE		0
 #define SSM_RT_TEXT		1
 

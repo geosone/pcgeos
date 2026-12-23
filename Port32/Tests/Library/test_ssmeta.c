@@ -161,7 +161,7 @@ static word TextCell(byte *c, const char *s)
 static word ConstCell(byte *c, word attrs)
 {
     memset(c, 0, 12);
-    c[4] = 1;			/* CT_CONSTANT */
+    c[4] = 2;			/* CT_CONSTANT */
     SetW(c + 6, attrs);
     Num(c + 12);
     return 22;
@@ -170,7 +170,7 @@ static word ConstCell(byte *c, word attrs)
 static word FormulaCell(byte *c, word attrs, byte ret, const char *text)
 {
     memset(c, 0, 25);
-    c[4] = 2;			/* CT_FORMULA */
+    c[4] = 4;			/* CT_FORMULA */
     SetW(c + 6, attrs);
     c[12] = ret;
     if (ret == 0)
@@ -403,7 +403,7 @@ static VMBlockHandle TestStorage(VMFileHandle vm)
     }
     /* an empty cell: none, and its entry unlocked */
     memset(c, 0, 12);
-    c[4] = 3;
+    c[4] = 10;		/* CT_EMPTY */
     AddCell(&s, SSMAEF_ADD_IN_ROW_ORDER, 3, 0, c, 12);
     s.SSMDAS_row = 3;
     s.SSMDAS_col = 0;
