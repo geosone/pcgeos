@@ -16915,3 +16915,52 @@ process frees the history, the application is gone). 22 checks, 20 of 20
 runs on amd64.
 
 Run on amd64 only.
+
+## 13fc. TrayApps (`Appl/SysTray/TrayApps`, trayapps.geo)
+
+`trayapps.geo` from `trayapps.goc` (a goc source, built as it is; the 16-bit
+`trayapps.gp` stays, `trayapps32.gp` is the Port32 one). The process puts a
+`TrayAppsInteractionClass` item into the system tray of every express menu
+(`MSG_EXPRESS_MENU_CONTROL_CREATE_ITEM` through the GCN list of the express
+menu objects, and for the ones that come later: `MSG_NOTIFY_EXPRESS_MENU_CHANGE`)
+with a `GenGeodeTokenTriggerClass` trigger for each application of the folder
+`USERDATA/TRAYAPPS` (made if it is not there); a press launches the
+application through IACP. `trayapps32.gp` also exports `TAPC_itemList` and
+`TAPC_filesCount` (after the two classes: entries 2 and 3), so that the
+test driver can look at the tray; nothing else needs them.
+
+Changes in `trayapps.goc`, all in `#ifdef GEOS_PORT32` (the 16-bit goc
+output is unchanged; compared with `bin/goc -cw`):
+- `NULL` is the number 0 (the source assigns it to words and handles);
+- `strcat(..., &fname)` of a name array is `strcat(..., fname)`;
+- the walk through the file change batch (`MSG_NOTIFY_FILE_CHANGE`) compares
+  the offset of the item in the block with `FCBND_end` (the asm and the
+  16-bit source compared the near pointer), and the size of an item without
+  a name is `offsetof(FileChangeBatchNotificationItem, FCBNI_name)` (the
+  16-bit source has `sizeof(offsetof(...))`, which is the size of a word and
+  not the offset: left as it is there).
+Not changed, as the source has it: `MSG_COUNT_APPS_IN_FOLDER` reads the
+count from the "not handled" word of `FileEnum` (`FESRT_COUNT_ONLY` returns
+the count as the result), so the delete branch of the file change message
+never sees fewer files.
+
+Kernel bug found by the test: `FileEnum` took `FEP_callbackAttrs` from the
+caller's parameters without a callback; TrayApps does not set it (the asm
+reads it only with `FESF_CALLBACK` and a non-zero segment: `FEFormFECD`), so
+`AddAttrs` ran over stack garbage (SIGSEGV). `fileEnum.c` reads it only with
+`FESF_CALLBACK`; `kernel.fileenum` still passes.
+
+Test `app.trayapps` (DISPLAY, driver `Geode/traytest.goc`, host
+`Tests/Appl/test_trayapps.c`, as `app.msweep`; the task bar of the Motif UI
+is on): `USERDATA/TRAYAPPS` holds Book Reader (`reader.geo`, 13fb) before the
+boot. The driver finds the folder, one application (`TAPC_filesCount`),
+one item in the tray (`TAPC_itemList`: the express menu and the interaction),
+the interaction usable with one trigger of `GenGeodeTokenTriggerClass`
+holding the application's token ("cntv") and its long name ("Book Reader");
+the trigger pressed starts Book Reader. When Book Reader quits (the one
+application a user can use) the UI goes with TrayApps (its close message
+destroys the items). 11 checks, 20 of 20 runs on amd64.
+
+SClock (`Appl/SysTray/SClock`, asm with its own `.ui`) is not ported yet.
+
+Run on amd64 only.

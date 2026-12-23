@@ -323,6 +323,16 @@ if(TARGET geode_ladder)
                           berkeley bison)
   geos_add_test(app.ladder test_ladder DISPLAY)
 endif()
+# TrayApps (Appl/SysTray/TrayApps) in the system tray of the express menu,
+# driven by traytest: the folder TRAYAPPS, the application in it as a
+# trigger of the tray interaction, a press starting the application
+if(TARGET geode_trayapps AND TARGET geode_reader)
+  geos_test_program(test_trayapps
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic compress conview reader trayapps
+                          traytest berkeley)
+  geos_add_test(app.trayapps test_trayapps DISPLAY)
+endif()
 # Book Reader (Appl/Reader) the same way, driven by rdtest: the view and
 # controllers up, the token of the book files, a book of two pages loaded,
 # the history, the classed event of the special hyperlinks, the state, quit

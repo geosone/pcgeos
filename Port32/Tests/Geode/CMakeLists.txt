@@ -379,6 +379,11 @@ if(TARGET geode_ladder)
                       ${CMAKE_BINARY_DIR}/Appl/Games/GeoLadder/goc/geoladder32)
   geos_geode_depends(ladtest geode_ladder)
 endif()
+# the driver of app.trayapps: it looks at TrayApps and presses its trigger
+if(TARGET geode_trayapps AND TARGET geode_reader)
+  geos_geode(traytest GP traytest.gp GOC traytest.goc)
+  geos_geode_depends(traytest geode_trayapps)
+endif()
 # the driver of app.reader: it looks at Book Reader and loads a book
 if(TARGET geode_reader)
   geos_geode(rdtest GP rdtest.gp GOC rdtest.goc
