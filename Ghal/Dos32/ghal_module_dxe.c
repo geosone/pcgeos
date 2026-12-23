@@ -24,6 +24,8 @@
 #include "ghal.h"
 
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define DXE_MAGIC 0x31455844u           /* "DXE1" */
@@ -185,7 +187,15 @@ ghal_status ghal_module_load(const void *image, size_t size,
                              ghal_module_import import, void *ctx,
                              ghal_module **out)
 {
-    return layout(image, size, 0, import, ctx, out);
+    ghal_status st = layout(image, size, 0, import, ctx, out);
+
+    /* dosrun.sh (GEOS_STDERR_STDOUT): where a module sits, to look up the
+     * EIPs of a call frame traceback (a module's EIP minus its base is
+     * the offset in the .dxe's section) */
+    if (st == GHAL_OK && getenv("GEOS_STDERR_STDOUT"))
+        fprintf(stderr, "module image %lu bytes at 0x%lx\n",
+                (unsigned long) size, (unsigned long) (*out)->section);
+    return st;
 }
 
 ghal_status ghal_module_inspect(const void *image, size_t size,

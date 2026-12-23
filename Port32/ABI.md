@@ -16845,3 +16845,30 @@ test aborted with `C_FATAL_ERROR`), so the library frees through a null
 check.
 
 Run on amd64 only. Not ported of the batch: `Lotus123` (another round).
+
+## 13ew. One-off test failures: causes found, one not reproduced
+
+Runs on the worktree at 5a15e40cc, each with `ctest --repeat until-fail:N`:
+
+- **`app.bbxbrow.http` (djgpp): port bug, fixed.** Failed about every second
+  run with `ILLEGAL_HANDLE` in `Route` right after "page 2" (the "back"
+  step). The traceback (EIPs looked up in the `html4par` module, whose base
+  `ghal_module_load` now prints when `GEOS_STDERR_STDOUT` is set) ends in
+  `HTMLTextClass::MSG_HTML_TEXT_SHOW_ITEM`: the method read
+  `pself->HTI_myView` after `MSG_HTML_TEXT_CALCULATE_LAYOUT`, which
+  allocates in the object's block; the block (or the chunk) moved and
+  `pself` pointed into the old place. The 16-bit `@call` refreshes
+  the pointer, a Port32 `@call` does not (section 6 of this file, the same
+  class as the stale `pself` of the Calendar fixes). The method now refreshes
+  `pself` with `ObjDerefVis` after each call (`#ifdef GEOS_PORT32`, the
+  16-bit goc output is unchanged). 30 of 30 runs pass, before about every
+  second one failed.
+- **`app.pyramid` (arm64): not reproduced in 60 runs.**
+- **`app.resedit.build` (arm64): not reproduced in 60 runs** (7 s per run;
+  the one 600 s timeout was seen while other tests ran in the same build).
+- **`app.breadbox.noid` (arm64): not reproduced in 60 runs.**
+- **`library.saver.blackhol` (arm64): not reproduced in 60 runs** (about 4 s
+  per run; the 245 s hang was seen once in a full matrix).
+- **`app.bjack` (djgpp): not reproduced in 30 runs** (about 72 s each, no
+  failure; the one failure in a matrix ended at 73 s, i.e. in a check, not
+  in a timeout).
