@@ -1,0 +1,594 @@
+/*
+ * importFile.goc -- after importFile.asm: the import of the dBase III
+ * translation library: TransGetFormat (is it a dBase III file),
+ * TransImport (the records of a dBase III file into a spreadsheet
+ * transfer item: each field a cell, text or, for the numeric and date
+ * fields, a constant) with its parts (ImportParseHeader and the routines
+ * of it, ImportGetFieldDescriptor, ImportParseData, ImportGetFieldData and
+ * the routines of the field types, ImportAddFieldToArray).
+ *
+ * The state the asm routines shared in the stack frame of TransImport
+ * (ImpexStackFrame, .enter inherit) is the ImpexStackFrame of
+ * dbase3Constant.h and the SSMetaStruc (TI_SSMeta) is in DB3Import.
+ * Where the asm's characters are bytes, a byte 0xff in the data is the
+ * end of the file (its EOF), as in the asm.
+ *
+ * What the asm left to chance and the port decides:
+ *   - a file with more than MAX_NUM_FIELDS (128) fields (the field
+ *     information block of the asm has room for 128) is TE_INVALID_FORMAT;
+ *   - the records are read as in the asm: the number of records is the
+ *     low word of the header's (a file of 0 or 65536 records is read
+ *     until its end, which is an error), a file whose records are not
+ *     of the size the header says or are cut is TE_FILE_ERROR.
+ */
+@include <stdapp.goh>
+@include <impex.goh>
+#include <geoworks.h>
+#include <ssmeta.h>
+#include <float.h>
+#include <localize.h>
+#include <stdlib.h>
+#include <string.h>
+#include "transCommonGlobal.h"
+#include "dbase3Constant.h"
+
+@extern chunk ImportYesString;
+@extern chunk ImportNoString;
+@extern chunk ImportTrueString;
+@extern chunk ImportFalseString;
+
+typedef struct {
+    ImpexStackFrame	f;
+    SSMetaStruc		ss;
+} DB3Import;
+
+/***********************************************************************
+ *		TransGetFormat
+ ***********************************************************************
+ * SYNOPSIS:	Is it a dBase III file?  The version byte (3 or 0x83),
+ *		then the field descriptors the header size says (at least
+ *		one, each of a type C, N, L, M or D) and nothing else in
+ *		the header but the byte after them
+ * RETURN:	TE_NO_ERROR; *formatNumber 0 or NO_IDEA_FORMAT
+ ***********************************************************************/
+static Boolean
+CheckFieldType(byte c)
+{
+    return c == 'C' || c == 'N' || c == 'L' || c == 'M' || c == 'D';
+}
+
+TransError
+TransGetFormat(FileHandle file, word *formatNumber)
+{
+    byte header[FIELD_DESCRIPTOR_SIZE], field[FIELD_DESCRIPTOR_SIZE];
+    sword cx;
+
+    *formatNumber = NO_IDEA_FORMAT;
+    if (FileRead(file, header, FIELD_DESCRIPTOR_SIZE, FALSE) !=
+	FIELD_DESCRIPTOR_SIZE)
+	return TE_NO_ERROR;
+    if (header[0] != DBASE3_NO_MEMO && header[0] != DBASE3_MEMO)
+	return TE_NO_ERROR;
+    cx = (sword) (word) (header[DBH_HEADER_SIZE_OFFSET] |
+			 (header[DBH_HEADER_SIZE_OFFSET + 1] << 8)) -
+	FIELD_DESCRIPTOR_SIZE - 1;
+    cx = (sword) (word) cx;
+    for (;;) {
+	if (FileRead(file, field, FIELD_DESCRIPTOR_SIZE, FALSE) !=
+	    FIELD_DESCRIPTOR_SIZE)
+	    return TE_NO_ERROR;
+	if (!CheckFieldType(field[FD_TYPE_OFFSET]))
+	    return TE_NO_ERROR;
+	cx = (sword) (word) (cx - FIELD_DESCRIPTOR_SIZE);
+	if (cx < 0)
+	    return TE_NO_ERROR;
+	if (cx == 0)
+	    break;
+    }
+    *formatNumber = 0;
+    return TE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		ImportSkipBytes
+ ***********************************************************************
+ * SYNOPSIS:	Skip count characters (0 is 65536, as the asm's loop)
+ * RETURN:	TRUE on an error
+ ***********************************************************************/
+static Boolean
+ImportSkipBytes(DB3Import *di, word count)
+{
+    word ch;
+
+    do {
+	if (InputCacheGetChar(di->f.cache, &ch))
+	    return TRUE;
+    } while (--count);
+    return FALSE;
+}
+
+/* a little endian word of the file */
+static Boolean
+GetWord(DB3Import *di, word *w)
+{
+    word a, b;
+
+    if (InputCacheGetChar(di->f.cache, &a) ||
+	InputCacheGetChar(di->f.cache, &b))
+	return TRUE;
+    *w = (word) ((a & 0xff) | ((b & 0xff) << 8));
+    return FALSE;
+}
+
+/***********************************************************************
+ *		ImportGetFieldDescriptor
+ ***********************************************************************
+ * SYNOPSIS:	Read a field descriptor: its name, type, length and
+ *		decimal count; the type and length are kept for the
+ *		records, and a field that is mapped makes a field
+ *		information entry of the transfer item
+ * PASS:	col the number of the field in the file
+ * RETURN:	0 not mapped, 1 mapped, or -TransError
+ ***********************************************************************/
+static int
+ImportGetFieldDescriptor(DB3Import *di, word col)
+{
+    ImpexStackFrame *f = &di->f;
+    DBFieldInfoBlock fib;
+    word ch, i, mcol, length;
+    byte type, decimals;
+    SSMetaAddEntryFlags flag;
+
+    memset(&fib, 0, sizeof(fib));
+    fib.fieldNum = (byte) col;
+    for (i = 0; i < FIELD_NAME_SIZE; i++) {
+	if (InputCacheGetChar(f->cache, &ch))
+	    return -TE_FILE_ERROR;
+	fib.fieldName[i] = (char) ch;
+    }
+    if (InputCacheGetChar(f->cache, &ch))	/* ImportGetFieldType */
+	return -TE_FILE_ERROR;
+    type = (byte) ch;
+    f->fieldType = type;
+    switch (type) {
+    case 'C':
+    case 'L':
+    case 'M':
+	fib.fieldType = FDT_GENERAL_TEXT_;
+	break;
+    case 'N':
+	fib.fieldType = FDT_INTEGER_;
+	fib.minValue[8] = (byte) FP_NAN;
+	fib.minValue[9] = (byte) (FP_NAN >> 8);
+	fib.maxValue[8] = (byte) FP_NAN;
+	fib.maxValue[9] = (byte) (FP_NAN >> 8);
+	break;
+    case 'D':
+	fib.fieldType = FDT_DATE_;
+	fib.minValue[8] = (byte) FP_NAN;
+	fib.minValue[9] = (byte) (FP_NAN >> 8);
+	fib.maxValue[8] = (byte) FP_NAN;
+	fib.maxValue[9] = (byte) (FP_NAN >> 8);
+	break;
+    default:
+	return -TE_FILE_ERROR;		/* (the asm: carry, ax unset) */
+    }
+    if (ImportSkipBytes(di, FIELD_DATA_ADDR))
+	return -TE_FILE_ERROR;
+    if (InputCacheGetChar(f->cache, &ch))
+	return -TE_FILE_ERROR;
+    length = ch & 0xff;
+    f->fieldLength = length;
+    fib.fieldSize = type == 'L' ? LOGIC_FIELD_SIZE : length;
+    if (InputCacheGetChar(f->cache, &ch))
+	return -TE_FILE_ERROR;
+    decimals = (byte) ch;
+    if (type == 'N' && decimals != 0) {
+	fib.fieldType = FDT_REAL_;
+	f->fieldType = 'F';
+    }
+    if (ImportSkipBytes(di, RESERVED2))
+	return -TE_FILE_ERROR;
+    if (col >= MAX_NUM_FIELDS)
+	return -TE_INVALID_FORMAT;
+    /* (the asm kept the type and length in the field information block
+     * after this, whether the field was mapped or not) */
+    f->fieldInfo[col].type = f->fieldType;
+    f->fieldInfo[col].length = f->fieldLength;
+    mcol = col;
+    if (!GetMappedRowAndColNumber(&mcol, f->mapBlock, DB_IF_IMPORT))
+	return 0;
+    di->ss.SSMDAS_col = mcol;
+    di->ss.SSMDAS_row = 0;
+    di->ss.SSMDAS_dataArraySpecifier = DAS_FIELD;
+    flag = f->mapBlock ? SSMAEF_ADD_IN_ROW_ORDER : SSMETA_ADD_TO_END;
+    SSMetaDataArrayAddEntry(&di->ss, flag, sizeof(fib), &fib);
+    return 1;
+}
+
+/***********************************************************************
+ *		ImportParseHeader
+ ***********************************************************************
+ * SYNOPSIS:	The header of the file: version, size of the header, number
+ *		and size of the records, the field descriptors
+ * RETURN:	0 or the TransError
+ ***********************************************************************/
+static TransError
+ImportParseHeader(DB3Import *di)
+{
+    ImpexStackFrame *f = &di->f;
+    word ch, col = 0, lo, hi;
+
+    f->numFields = 0;
+    f->mappedNumFields = 0;
+    if (InputCacheGetChar(f->cache, &ch))	/* ImportCheckVersionNumber */
+	return TE_FILE_ERROR;
+    if ((ch & 0xff) != DBASE3_NO_MEMO && (ch & 0xff) != DBASE3_MEMO)
+	return TE_INVALID_FORMAT;
+    if (ImportSkipBytes(di, LAST_UPDATE))
+	return TE_FILE_ERROR;
+    if (GetWord(di, &lo) || GetWord(di, &hi))	/* ImportGetNumRecords */
+	return TE_FILE_ERROR;
+    f->numRecords = ((dword) hi << 16) | lo;
+    if (GetWord(di, &f->headerSize))		/* ImportGetHeaderSize */
+	return TE_FILE_ERROR;
+    f->curHeaderSize = f->headerSize;
+    if (GetWord(di, &f->recordSize))		/* ImportGetRecordSize */
+	return TE_FILE_ERROR;
+    if (ImportSkipBytes(di, RESERVED1))
+	return TE_FILE_ERROR;
+    if (f->curHeaderSize < DBASE_HEADER_SIZE)
+	return TE_FILE_ERROR;			/* size mismatch */
+    f->curHeaderSize -= DBASE_HEADER_SIZE;
+    memset(f->fieldInfo, 0, sizeof(f->fieldInfo));
+    for (;;) {
+	int r;
+
+	if (InputCacheGetChar(f->cache, &ch))
+	    return TE_FILE_ERROR;
+	if ((ch & 0xff) == CR)
+	    break;
+	InputCacheUnGetChar(f->cache);
+	if (f->curHeaderSize < FIELD_DESCRIPTOR_SIZE)
+	    return TE_FILE_ERROR;		/* size mismatch */
+	f->curHeaderSize -= FIELD_DESCRIPTOR_SIZE;
+	r = ImportGetFieldDescriptor(di, col);
+	if (r < 0)
+	    return (TransError) -r;
+	if (r)
+	    f->mappedNumFields++;
+	col++;
+    }
+    if (f->curHeaderSize == 0)
+	return TE_FILE_ERROR;			/* (the asm's dec; js) */
+    f->curHeaderSize--;
+    if (f->curHeaderSize && ImportSkipBytes(di, f->curHeaderSize))
+	return TE_FILE_ERROR;
+    f->numFields = col;
+    return TE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		ImportTextField, ImportNumericField, ImportLogicField,
+ *		ImportMemoField, ImportDateField
+ ***********************************************************************
+ * SYNOPSIS:	The data of a field of a record into the field block (a
+ *		cell: a CellCommon and the text or the FloatNum); the size
+ *		of the cell data (without the CellCommon) is
+ *		sizeFieldData, 1 for an empty field
+ * RETURN:	TRUE on an error
+ ***********************************************************************/
+static Boolean
+ImportTextField(DB3Import *di)
+{
+    ImpexStackFrame *f = &di->f;
+    byte *b = f->fieldBlock + CELL_COMMON_SIZE;
+    word i, ch, len = f->fieldLength;
+
+    f->fieldBlock[CC_TYPE_OFFSET] = CT_TEXT_;
+    for (i = 0; i < len; i++) {
+	if (InputCacheGetChar(f->cache, &ch))
+	    return TRUE;
+	b[i] = (byte) ch;
+    }
+    while (len && b[len - 1] == ' ')		/* the trailing spaces */
+	len--;
+    b[len] = 0;
+    f->sizeFieldData = len + 1;
+    return FALSE;
+}
+
+static Boolean
+ImportNumericField(DB3Import *di)
+{
+    ImpexStackFrame *f = &di->f;
+    byte text[256];
+    FloatNum num;
+    word i, ch, len = f->fieldLength;
+
+    f->fieldBlock[CC_TYPE_OFFSET] = CT_CONSTANT_;
+    for (i = 0; i < len; i++) {
+	if (InputCacheGetChar(f->cache, &ch))
+	    return TRUE;
+	text[i] = (byte) ch;
+    }
+    /* (the error of the conversion is not looked at, as in the asm) */
+    memset(&num, 0, sizeof(num));
+    FloatAsciiToFloat(FAF_STORE_NUMBER, len, (char *) text, &num);
+    memcpy(f->fieldBlock + CELL_COMMON_SIZE, &num, sizeof(FloatNum));
+    f->sizeFieldData = sizeof(FloatNum);
+    return FALSE;
+}
+
+static Boolean
+ImportLogicField(DB3Import *di)
+{
+    ImpexStackFrame *f = &di->f;
+    word ch;
+    optr str;
+    const char *s;
+
+    f->fieldBlock[CC_TYPE_OFFSET] = CT_TEXT_;
+    if (InputCacheGetChar(f->cache, &ch))
+	return TRUE;
+    switch (ch & 0xff) {
+    case ' ':
+	f->sizeFieldData = 1;			/* an empty field */
+	return FALSE;
+    case 'Y':
+	str = @ImportYesString;
+	break;
+    case 'N':
+	str = @ImportNoString;
+	break;
+    case 'T':
+	str = @ImportTrueString;
+	break;
+    case 'F':
+	str = @ImportFalseString;
+	break;
+    default:
+	return TRUE;
+    }
+    MemLock(OptrToHandle(str));
+    s = LMemDeref(str);
+    strcpy((char *) f->fieldBlock + CELL_COMMON_SIZE, s);
+    f->sizeFieldData = (word) strlen(s) + 1;
+    MemUnlock(OptrToHandle(str));
+    return FALSE;
+}
+
+static Boolean
+ImportMemoField(DB3Import *di)
+{
+    ImpexStackFrame *f = &di->f;
+    word i, ch;
+
+    for (i = 0; i < f->fieldLength; i++)
+	if (InputCacheGetChar(f->cache, &ch))
+	    return TRUE;
+    f->sizeFieldData = 1;			/* an empty field */
+    return FALSE;
+}
+
+/* the digits of a date: n characters of the file to a number; the
+ * error of the conversion is returned in *bad */
+static Boolean
+DateDigits(DB3Import *di, word n, sdword *value, Boolean *bad)
+{
+    ImpexStackFrame *f = &di->f;
+    char s[8];
+    word i, ch;
+
+    for (i = 0; i < n; i++) {
+	if (InputCacheGetChar(f->cache, &ch))
+	    return TRUE;
+	s[i] = (char) ch;
+    }
+    s[n] = 0;
+    *bad = UtilAsciiToHex32(s, value) != 0;
+    return FALSE;
+}
+
+static Boolean
+ImportDateField(DB3Import *di)
+{
+    ImpexStackFrame *f = &di->f;
+    sdword year, month, day;
+    Boolean bad;
+    FloatNum num;
+    word ch, i;
+
+    f->fieldBlock[CC_TYPE_OFFSET] = CT_CONSTANT_;
+    FloatInit(FP_DEFAULT_STACK_SIZE, FLOAT_STACK_GROW);
+    f->sizeFieldData = 1;			/* an empty field unless ... */
+    if (DateDigits(di, DATE_YEAR_SIZE, &year, &bad))
+	goto fileError;
+    if (bad) {					/* (error1: skip the rest) */
+	for (i = 0; i < 4; i++)
+	    if (InputCacheGetChar(f->cache, &ch))
+		goto fileError;
+	goto done;
+    }
+    if (DateDigits(di, 2, &month, &bad))
+	goto fileError;
+    if (bad) {					/* (error2) */
+	for (i = 0; i < 2; i++)
+	    if (InputCacheGetChar(f->cache, &ch))
+		goto fileError;
+	goto done;
+    }
+    if (DateDigits(di, 2, &day, &bad))
+	goto fileError;
+    if (bad)
+	goto done;				/* (error3) */
+    if (FloatGetDateNumber((word) year, (byte) month, (byte) day))
+	goto done;
+    memset(&num, 0, sizeof(num));
+    FloatPopNumber(&num);
+    memcpy(f->fieldBlock + CELL_COMMON_SIZE, &num, sizeof(FloatNum));
+    f->sizeFieldData = sizeof(FloatNum);
+done:
+    FloatExit();
+    return FALSE;
+fileError:
+    FloatExit();
+    return TRUE;
+}
+
+/***********************************************************************
+ *		ImportGetFieldData
+ ***********************************************************************
+ * RETURN:	TRUE on an error
+ ***********************************************************************/
+static Boolean
+ImportGetFieldData(DB3Import *di)
+{
+    ImpexStackFrame *f = &di->f;
+
+    memset(f->fieldBlock, 0, CELL_COMMON_SIZE);
+    switch (f->fieldType) {
+    case 'C':
+	return ImportTextField(di);
+    case 'N':
+    case 'F':
+	return ImportNumericField(di);
+    case 'L':
+	return ImportLogicField(di);
+    case 'M':
+	return ImportMemoField(di);
+    case 'D':
+	return ImportDateField(di);
+    }
+    return TRUE;
+}
+
+/***********************************************************************
+ *		ImportAddFieldToArray
+ ***********************************************************************
+ * SYNOPSIS:	The field into the cell data array of the transfer item
+ *		(an empty field makes no cell, a column that is not
+ *		mapped none)
+ ***********************************************************************/
+static void
+ImportAddFieldToArray(DB3Import *di)
+{
+    ImpexStackFrame *f = &di->f;
+    word col = f->curNumFields;
+    SSMetaAddEntryFlags flag = SSMETA_ADD_TO_END;
+
+    if (f->sizeFieldData == 1)
+	return;
+    if (!GetMappedRowAndColNumber(&col, f->mapBlock, DB_IF_IMPORT))
+	return;
+    di->ss.SSMDAS_col = col;
+    di->ss.SSMDAS_row = f->curRecord;
+    di->ss.SSMDAS_dataArraySpecifier = DAS_CELL;
+    if (f->mapBlock) {
+	di->ss.SSMDAS_entryPos = f->entryPos;
+	flag = SSMAEF_ENTRY_POS_PASSED;
+    }
+    SSMetaDataArrayAddEntry(&di->ss, flag,
+			    f->sizeFieldData + CELL_COMMON_SIZE,
+			    f->fieldBlock);
+}
+
+/***********************************************************************
+ *		ImportParseData
+ ***********************************************************************
+ * SYNOPSIS:	The records: a record of a space is kept, one of an
+ *		asterisk or a zero is deleted (skipped), anything else is
+ *		an error; each field of a record is a cell
+ * RETURN:	0 or the TransError
+ ***********************************************************************/
+static TransError
+ImportParseData(DB3Import *di)
+{
+    ImpexStackFrame *f = &di->f;
+    word records = (word) f->numRecords, ch, i;
+    TransError err = TE_NO_ERROR;
+
+    di->ss.SSMDAS_entryPos = 0;
+    f->fieldBlock = malloc(FIELD_BLOCK_SIZE);
+    if (!f->fieldBlock)
+	return TE_OUT_OF_MEMORY;
+    f->curRecord = 0;
+    do {
+	f->entryPos = di->ss.SSMDAS_entryPos;
+	f->curNumFields = 0;
+	f->curRecSize = f->recordSize;
+	if (InputCacheGetChar(f->cache, &ch))
+	    goto fileError;
+	f->curRecSize--;
+	ch &= 0xff;
+	if (ch == SPACE) {
+	    /* (the asm's loop runs at least once: no field is an error) */
+	    i = 0;
+	    do {
+		if (i >= f->numFields)
+		    goto fileError;
+		f->fieldLength = f->fieldInfo[i].length;
+		f->fieldType = f->fieldInfo[i].type;
+		if (ImportGetFieldData(di))
+		    goto fileError;
+		ImportAddFieldToArray(di);
+		f->curNumFields++;
+		f->curRecSize -= f->fieldLength;
+		i++;
+	    } while (i < f->numFields);
+	    if (f->curRecSize != 0)
+		goto fileError;
+	    f->curRecord++;
+	} else if (ch == ASTERISK || ch == 0) {
+	    if (ImportSkipBytes(di, f->curRecSize))
+		goto fileError;
+	} else {
+	    goto fileError;
+	}
+    } while (--records);
+    goto done;
+fileError:
+    err = TE_FILE_ERROR;
+done:
+    free(f->fieldBlock);
+    f->fieldBlock = NULL;
+    return err;
+}
+
+/***********************************************************************
+ *		TransImport
+ ***********************************************************************
+ * SYNOPSIS:	Import a dBase III file into a spreadsheet transfer item
+ * RETURN:	the TransError; result its chain (CIF_SPREADSHEET)
+ ***********************************************************************/
+TransError
+TransImport(ImportFrame *frame, TransImportResult *result)
+{
+    DB3Import *di;
+    TransError err;
+
+    di = calloc(1, sizeof(DB3Import));
+    if (!di)
+	return TE_OUT_OF_MEMORY;
+    di->f.cache = InputCacheAttach(frame->IF_sourceFile);
+    if (!di->f.cache) {
+	free(di);
+	return TE_OUT_OF_MEMORY;
+    }
+    di->f.mapBlock = frame->IF_importOptions;
+    SSMetaInitForStorage(&di->ss, frame->IF_transferVMFile, NullOptr);
+    err = ImportParseHeader(di);
+    if (!err)
+	err = ImportParseData(di);
+    InputCacheDestroy(di->f.cache);
+    if (!err) {
+	SSMetaSetScrapSize(&di->ss, di->f.curRecord, di->f.numFields);
+	result->TIR_transferVMChain =
+	    VMCHAIN_MAKE_FROM_VM_BLOCK(di->ss.SSMDAS_hdrBlkVMHan);
+	result->TIR_clipboardFormat = CIF_SPREADSHEET;
+	result->TIR_manufacturerID = MANUFACTURER_ID_GEOWORKS;
+	result->TIR_customMsg = 0;
+    }
+    free(di);
+    return err;
+}

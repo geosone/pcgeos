@@ -800,3 +800,13 @@ if(TARGET geode_csv)
   set_source_files_properties(test_csv.c PROPERTIES
                               COMPILE_OPTIONS -fno-builtin)
 endif()
+
+# the dBase III translation library (Library/Trans/Database/DBase3,
+# Port32/ABI.md 13ex) on ssmeta and impex: a dBase III file written out
+# by hand into a spreadsheet transfer item and back
+if(TARGET geode_dbase3)
+  geos_test_program(test_dbase3 EMBED dbase3 ssmeta ui impex dib ansic math vidmem)
+  geos_add_test(library.dbase3 test_dbase3)
+  set_source_files_properties(test_dbase3.c PROPERTIES
+                              COMPILE_OPTIONS -fno-builtin)
+endif()
