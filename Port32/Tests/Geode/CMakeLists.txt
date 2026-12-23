@@ -538,3 +538,10 @@ if(TARGET geode_htmlimpx)
   geos_geode(htmltest GP htmltest.gp GOC htmltest.goc)
   geos_geode_depends(htmltest geode_htmlimpx)
 endif()
+# the driver of app.sclock: it looks at SysTray Clock, clicks the clock
+if(TARGET geode_sclock)
+  geos_geode(sctest GP sctest.gp GOC sctest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/SysTray/SClock
+                      ${CMAKE_BINARY_DIR}/Appl/SysTray/SClock/goc/sclock32)
+  geos_geode_depends(sctest geode_sclock)
+endif()

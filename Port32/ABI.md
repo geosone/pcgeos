@@ -16961,6 +16961,77 @@ the trigger pressed starts Book Reader. When Book Reader quits (the one
 application a user can use) the UI goes with TrayApps (its close message
 destroys the items). 11 checks, 20 of 20 runs on amd64.
 
-SClock (`Appl/SysTray/SClock`, asm with its own `.ui`) is not ported yet.
+SClock followed in 13fd.
+
+Run on amd64 only.
+
+## 13fd. SysTray Clock (`Appl/SysTray/SClock`, sclock.geo), and the timer message of TrayApps
+
+`sclock.asm` in `sclock.goc` (one C per asm file), the UI of `sclock.ui` by
+`uic -g` (`sclockObjs`, the class statement of `ClockApplication` is the
+instance data of `ClockApplicationClass` in `sclockInt.goh`);
+`sclock32.gp` has the parameters (`library ansic` for the strings), the
+16-bit build keeps `sclock.gp`. `ClockClass` (a `GenGlyph`, the clock) is
+exported: the express menu makes the object from it (`CEMCIP_class`). The
+application asks the express menu (the GCN list of the express menu
+objects) for an item of the system tray, starts a one-shot timer of three
+seconds and quits when none was made; it sets the new clock usable and
+destroys it when it is detached. The clock sets `GA_NOTIFY_VISIBILITY` and
+the visibility message and destination at the build; visible, a continual
+timer every minute on the minute and the GCN list of date and time changes
+set the moniker to the time (`DTF_HM`); a click sends the process the
+messages that open (the date in the moniker of the calendar trigger, the
+menu, the focus) and close the menu, a lost focus closes it. The two
+triggers start the calendar and the Preferences' date and time module by
+IACP (the first server only, closed at once).
+
+Where the port differs from the asm:
+
+- The asm sends the menu messages to "handle 0", the process of its own
+  geode. The clock is an object of the UI thread, so `GeodeGetProcessHandle()`
+  there is the UI's process (the first try sent the messages to the UI,
+  `UserClass`, in the UI thread: SIGSEGV). The process stores itself in a
+  static when the application opens (`clockProcess`). And a variable named
+  `process` in a goc method is the process of the current thread (`@send
+  process::` is the keyword): it is `clockProc`.
+- `MSG_CLOCK_UPDATE_TIME` and `MSG_NOTIFY_DATE_TIME_CHANGE` are two
+  methods (one `@method` cannot have messages of two classes: the
+  dispatcher is typed by the class) over one routine.
+- The asm stops the timer without looking at the handle when the clock
+  becomes invisible; `TimerStop` of a zero handle is not done here.
+
+**The message of an event timer has the tick count and the ID.** The kernel
+sends `{ dword tick; word id }` (cx:dx and bp); the dispatcher of a goc
+method reads its parameters from the start of the block in the order they
+are declared, so a message declared with `word timerID = bp` alone got the
+low word of the tick. SClock declares `(dword tickCount = cx:dx, word
+timerID = bp)`. TrayApps (13fc) declared it the 16-bit way: its timer of
+three seconds never ended it when the express menu made no tray
+interaction. Fixed in `trayapps.goc` for Port32 only (`@ifdef
+GEOS_PORT32` in the class: goc does not see `#ifdef` there); the 16-bit goc
+output differs only in blank lines.
+
+Test `app.sclock` (DISPLAY, driver `Geode/sctest.goc`, host
+`Tests/Appl/test_sclock.c`; "[ui] execOnStartup = sclock", the task bar of
+the Motif UI is on): the clock the express menu made (its class, the
+application's `CAI_clock` and `CAI_emc`, the attach timer gone, usable,
+realized, `GA_NOTIFY_VISIBILITY`, the visibility vardata, the minute timer
+running, the menu closed, the moniker the time of this minute or the
+minute before: the driver formats the time itself); the moniker replaced,
+`MSG_NOTIFY_DATE_TIME_CHANGE` and `MSG_CLOCK_UPDATE_TIME` bring the time
+back; a click (`MSG_META_START_SELECT`): processed, the menu open, the
+moniker of the calendar trigger the long date, the menu realized with its
+two triggers, "Adjust Time/Date"; the second click: closed, not realized;
+a click and `MSG_META_LOST_FOCUS_EXCL` of the application: closed; the
+calendar and the preferences started with no such application (the clock
+lives on) and a timeout message with a wrong timer ID (nothing); quit: the
+clock destroyed, the geode gone. 41 checks, 10 of 10 runs on amd64. The
+clock is not an application a user can use, so the UI does not end with it:
+the test shuts the system down.
+
+Test `app.sclock.notray` (the same program with the argument `notray`: no
+task bar, `expressOptions = 0`): the express menu makes no clock and the
+application ends by itself after its timer; the same test for TrayApps is
+`app.trayapps.notray`.
 
 Run on amd64 only.

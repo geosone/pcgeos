@@ -332,6 +332,9 @@ if(TARGET geode_trayapps AND TARGET geode_reader)
                           spool math ansic compress conview reader trayapps
                           traytest berkeley)
   geos_add_test(app.trayapps test_trayapps DISPLAY)
+  # without a task bar (no system tray) TrayApps ends by itself after the
+  # timer of three seconds
+  geos_add_test(app.trayapps.notray test_trayapps DISPLAY notray)
 endif()
 # Book Reader (Appl/Reader) the same way, driven by rdtest: the view and
 # controllers up, the token of the book files, a book of two pages loaded,
@@ -854,4 +857,15 @@ if(TARGET geode_resedit AND TARGET geode_restest)
   # the shortcuts of the objects of TEdit (the 16-bit geode and its loc file)
   # through the ATF
   geos_add_test(app.resedit.objects test_resedit objects DISPLAY)
+endif()
+# SysTray Clock (Appl/SysTray/SClock): the clock the express menu makes in
+# the system tray, driven by sctest: the moniker, a click that opens the menu
+# with the date, the focus, quit; with "notray" (no task bar) the application
+# ends by itself after its timer of three seconds
+if(TARGET geode_sclock)
+  geos_test_program(test_sclock
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic compress sclock sctest berkeley)
+  geos_add_test(app.sclock test_sclock DISPLAY)
+  geos_add_test(app.sclock.notray test_sclock DISPLAY notray)
 endif()

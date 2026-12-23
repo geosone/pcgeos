@@ -1,0 +1,356 @@
+/*
+ * sctest.goc -- the driver of the app.sclock test
+ * (Port32/Tests/Appl/test_sclock.c): a process of its own that looks at
+ * SysTray Clock (Appl/SysTray/SClock, started by the UI through "[ui]
+ * execOnStartup = sclock"): the clock the express menu made in the tray
+ * (its class, usable, realized, the moniker the time of this minute),
+ * the date and time notification, the click that opens the menu with the
+ * date and a second one that closes it, the lost focus that closes it,
+ * and the launch of the calendar and of the preferences (no such
+ * application here: the clock must live on).  The classes of the clock
+ * are those of sclockInt.goh, its objects are found by their resource and
+ * chunk (sclock32_res.h and sclock32_objs.h of its build directory).  The
+ * checks made here count in sctState, the test prints them.
+ */
+@include <stdapp.goh>
+@include "sclockInt.goh"
+#include "sclock32_res.h"
+#include "sclock32_objs.h"
+#include <string.h>
+#include <timedate.h>
+#include <localize.h>
+
+typedef struct {
+    GeodeHandle	SCTS_process;
+    word	SCTS_attached;
+    word	SCTS_checks, SCTS_fails, SCTS_failLine;
+    word	SCTS_failLines[24];
+    word	SCTS_vals[16];		/* of the last step, to print */
+} SCTState;
+
+SCTState sctState;
+
+#define CHECK(c) \
+    do { sctState.SCTS_checks++; if (!(c)) { \
+	if (sctState.SCTS_fails < 24) \
+	    sctState.SCTS_failLines[sctState.SCTS_fails] = __LINE__; \
+	sctState.SCTS_fails++; \
+	if (!sctState.SCTS_failLine) sctState.SCTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(sctState.SCTS_vals[i] = (word) (v))
+
+@class SCTProcessClass, GenProcessClass;
+    @message void MSG_SCT_STEP(word step);
+@endc
+@classdecl SCTProcessClass, neverSaved;
+
+/* SysTray Clock's geode and application object */
+static GeodeHandle sc;
+static optr app;
+
+/* an object of the clock's by its name in sclock.ui */
+#define SC(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(sc, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method SCTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    sctState.SCTS_process = GeodeGetProcessHandle();
+    sctState.SCTS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the text of the moniker of an object */
+static void MonikerText(optr o, char *buf, word size)
+{
+    ChunkHandle ch;
+    VisMoniker *m;
+
+    buf[0] = 0;
+    ch = @call o::MSG_GEN_GET_VIS_MONIKER();
+    if (!ch)
+	return;
+    ObjLockObjBlock(OptrToHandle(o));
+    m = LMemDeref(ConstructOptr(OptrToHandle(o), ch));
+    strncpy(buf, (char *) m + VMWT_text, size - 1);
+    buf[size - 1] = 0;
+    MemUnlock(OptrToHandle(o));
+}
+
+static optr Clock(void)
+{
+    optr c;
+
+    ObjLockObjBlock(OptrToHandle(app));
+    c = ((ClockApplicationInstance *) ObjDerefGen(app))->CAI_clock;
+    MemUnlock(OptrToHandle(app));
+    return c;
+}
+
+/* the time as the clock formats it, now and a minute ago (the minute
+ * can change between the clock's update and this look) */
+static void TimeText(char *now, char *before)
+{
+    TimerDateAndTime dt;
+
+    TimerGetDateAndTime(&dt);
+    LocalFormatDateTime(now, DTF_HM, &dt);
+    if (dt.TDAT_minutes) {
+	dt.TDAT_minutes--;
+    } else {
+	dt.TDAT_minutes = 59;
+	dt.TDAT_hours = dt.TDAT_hours ? dt.TDAT_hours - 1 : 23;
+    }
+    LocalFormatDateTime(before, DTF_HM, &dt);
+}
+
+/* ---------------------------------------------------------------------
+ * Steps
+ * ------------------------------------------------------------------- */
+
+/* 1. the clock the express menu made */
+static void Step1(void)
+{
+    optr clock;
+    char text[64], now[DATE_TIME_BUFFER_SIZE], before[DATE_TIME_BUFFER_SIZE];
+    ClockApplicationInstance *a;
+    ClockInstance *c;
+
+    sc = GeodeFind("sclock  ", GEODE_NAME_SIZE, 0, 0);
+    CHECK(sc != 0);
+    if (!sc)
+	return;
+    app = GeodeGetAppObject(sc);
+    ObjLockObjBlock(OptrToHandle(app));
+    a = ObjDerefGen(app);
+    VAL(1, OptrToHandle(a->CAI_clock) != 0);
+    VAL(2, OptrToHandle(a->CAI_emc) != 0);
+    VAL(3, a->CAI_attachTimerHan == 0 && a->CAI_attachTimerID == 0);
+    clock = a->CAI_clock;
+    MemUnlock(OptrToHandle(app));
+    CHECK(OptrToHandle(clock) != 0);
+    CHECK(sctState.SCTS_vals[2]);
+    CHECK(sctState.SCTS_vals[3]);
+    if (!OptrToHandle(clock))
+	return;
+    VAL(4, ObjIsObjectInClass(clock, (ClassStruct *) ProcGetLibraryEntry(sc, 0)));
+    CHECK(sctState.SCTS_vals[4]);
+    VAL(5, @call clock::MSG_GEN_GET_USABLE());
+    VAL(6, Realized(clock));
+    CHECK(sctState.SCTS_vals[5]);
+    CHECK(sctState.SCTS_vals[6]);
+    /* GA_NOTIFY_VISIBILITY: set at the initialization, the visibility
+     * message and its destination were added when the clock was built */
+    ObjLockObjBlock(OptrToHandle(clock));
+    c = ObjDerefGen(clock);
+    VAL(7, (c->GI_attrs & GA_NOTIFY_VISIBILITY) != 0);
+    VAL(8, ObjVarFindData(clock, ATTR_GEN_VISIBILITY_MESSAGE) != NULL &&
+	   ObjVarFindData(clock, ATTR_GEN_VISIBILITY_DESTINATION) != NULL);
+    /* visible: the minute timer runs */
+    VAL(9, c->CI_timerHan != 0);
+    VAL(10, c->CI_isMenuOpen == FALSE);
+    MemUnlock(OptrToHandle(clock));
+    CHECK(sctState.SCTS_vals[7]);
+    CHECK(sctState.SCTS_vals[8]);
+    CHECK(sctState.SCTS_vals[9]);
+    CHECK(sctState.SCTS_vals[10]);
+    /* the moniker is the time of this minute */
+    MonikerText(clock, text, sizeof(text));
+    TimeText(now, before);
+    VAL(11, strcmp(text, now) == 0 || strcmp(text, before) == 0);
+    CHECK(sctState.SCTS_vals[11]);
+}
+
+/* 2. the date and time notification: the moniker changed, the message
+ * sets the time again */
+static void Step2(void)
+{
+    optr clock = Clock();
+    char text[64], now[DATE_TIME_BUFFER_SIZE], before[DATE_TIME_BUFFER_SIZE];
+
+    if (!OptrToHandle(clock))
+	return;
+    @call clock::MSG_GEN_REPLACE_VIS_MONIKER_TEXT("0:00 test", VUM_NOW);
+    MonikerText(clock, text, sizeof(text));
+    VAL(1, strcmp(text, "0:00 test") == 0);
+    CHECK(sctState.SCTS_vals[1]);
+    @call clock::MSG_NOTIFY_DATE_TIME_CHANGE();
+    MonikerText(clock, text, sizeof(text));
+    TimeText(now, before);
+    VAL(2, strcmp(text, now) == 0 || strcmp(text, before) == 0);
+    CHECK(sctState.SCTS_vals[2]);
+    /* and the update message the timer sends */
+    @call clock::MSG_GEN_REPLACE_VIS_MONIKER_TEXT("0:00 test", VUM_NOW);
+    @call clock::MSG_CLOCK_UPDATE_TIME();
+    MonikerText(clock, text, sizeof(text));
+    TimeText(now, before);
+    VAL(3, strcmp(text, now) == 0 || strcmp(text, before) == 0);
+    CHECK(sctState.SCTS_vals[3]);
+}
+
+static word MenuOpen(void)
+{
+    optr clock = Clock();
+    word open;
+
+    ObjLockObjBlock(OptrToHandle(clock));
+    open = ((ClockInstance *) ObjDerefGen(clock))->CI_isMenuOpen;
+    MemUnlock(OptrToHandle(clock));
+    return open;
+}
+
+/* 3. a click opens the menu: the date is the moniker of the calendar
+ * trigger */
+static void Step3(void)
+{
+    optr clock = Clock();
+    MouseReturnParams r;
+
+    if (!OptrToHandle(clock))
+	return;
+    @call clock::MSG_META_START_SELECT(&r, 2, 2, 0);
+    VAL(1, r.flags & MRF_PROCESSED);
+    VAL(2, MenuOpen() != FALSE);
+    CHECK(sctState.SCTS_vals[1]);
+    CHECK(sctState.SCTS_vals[2]);
+}
+
+/* 4. the menu is up (a moment later): the date, the triggers */
+static void Step4(void)
+{
+    TimerDateAndTime dt;
+    char date[DATE_TIME_BUFFER_SIZE], text[96];
+    optr menu = SC(ClockMenu);
+
+    TimerGetDateAndTime(&dt);
+    LocalFormatDateTime(date, DTF_LONG, &dt);
+    MonikerText(SC(CalendarTrigger), text, sizeof(text));
+    VAL(1, strcmp(text, date) == 0);
+    CHECK(sctState.SCTS_vals[1]);
+    VAL(2, Realized(menu));
+    CHECK(sctState.SCTS_vals[2]);
+    VAL(3, (word) @call menu::MSG_GEN_COUNT_CHILDREN() == 2);
+    CHECK(sctState.SCTS_vals[3]);
+    MonikerText(SC(AdjustTime), text, sizeof(text));
+    VAL(4, strcmp(text, "Adjust Time/Date") == 0);
+    CHECK(sctState.SCTS_vals[4]);
+}
+
+/* 5. the second click closes it */
+static void Step5(void)
+{
+    optr clock = Clock();
+    MouseReturnParams r;
+
+    @call clock::MSG_META_START_SELECT(&r, 2, 2, 0);
+    VAL(1, MenuOpen() == FALSE);
+    CHECK(sctState.SCTS_vals[1]);
+}
+
+/* 6. the menu is down */
+static void Step6(void)
+{
+    VAL(1, !Realized(SC(ClockMenu)));
+    CHECK(sctState.SCTS_vals[1]);
+}
+
+/* 7. open again, then the application loses the focus: the menu is
+ * closed and the clock knows */
+static void Step7(void)
+{
+    optr clock = Clock();
+    MouseReturnParams r;
+
+    @call clock::MSG_META_START_SELECT(&r, 2, 2, 0);
+    VAL(1, MenuOpen() != FALSE);
+    CHECK(sctState.SCTS_vals[1]);
+}
+
+static void Step8(void)
+{
+    VAL(1, Realized(SC(ClockMenu)));
+    CHECK(sctState.SCTS_vals[1]);
+    @call app::MSG_META_LOST_FOCUS_EXCL();
+}
+
+static void Step9(void)
+{
+    VAL(1, MenuOpen() == FALSE);
+    VAL(2, !Realized(SC(ClockMenu)));
+    CHECK(sctState.SCTS_vals[1]);
+    CHECK(sctState.SCTS_vals[2]);
+}
+
+/* 10. the calendar and the preferences: nothing there to start; the
+ * clock must live on, a timer message for no timer does nothing */
+static void Step10(void)
+{
+    @call app::MSG_CLOCK_APP_LAUNCH_CALENDAR();
+    @call app::MSG_CLOCK_APP_ADJUST_TIME_DATE();
+    @call app::MSG_CLOCK_APP_ATTACH_TIMEOUT(0, 12345);
+    VAL(1, GeodeFind("sclock  ", GEODE_NAME_SIZE, 0, 0) != 0);
+    VAL(2, OptrToHandle(Clock()) != 0);
+    CHECK(sctState.SCTS_vals[1]);
+    CHECK(sctState.SCTS_vals[2]);
+}
+
+/* 11. what the application holds: the clock, the express menu, the
+ * attach timer (the notray run) */
+static void Step11(void)
+{
+    ClockApplicationInstance *a;
+
+    sc = GeodeFind("sclock  ", GEODE_NAME_SIZE, 0, 0);
+    if (!sc)
+	return;
+    app = GeodeGetAppObject(sc);
+    ObjLockObjBlock(OptrToHandle(app));
+    a = ObjDerefGen(app);
+    VAL(1, OptrToHandle(a->CAI_clock) != 0);
+    VAL(2, OptrToHandle(a->CAI_emc) != 0);
+    VAL(3, a->CAI_attachTimerHan != 0);
+    VAL(4, a->CAI_attachTimerID);
+    MemUnlock(OptrToHandle(app));
+}
+
+@method SCTProcessClass, MSG_SCT_STEP
+{
+    VAL(0, step);
+    switch (step) {
+    case 1: Step1(); break;
+    case 2: Step2(); break;
+    case 3: Step3(); break;
+    case 4: Step4(); break;
+    case 5: Step5(); break;
+    case 6: Step6(); break;
+    case 7: Step7(); break;
+    case 8: Step8(); break;
+    case 9: Step9(); break;
+    case 10: Step10(); break;
+    case 11: Step11(); break;
+    }
+}
+
+void SCTStep(word step)
+{
+    @call ConstructOptr(sctState.SCTS_process, 0)::MSG_SCT_STEP(step);
+}

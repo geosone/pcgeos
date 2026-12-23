@@ -1,0 +1,384 @@
+/***********************************************************************
+ * sclock.goc -- after sclock.asm: SysTray Clock.  The application asks
+ * the express menu for an item of the system tray (the clock,
+ * ClockClass: a GenGlyph whose moniker is the time, every minute on the
+ * minute while it is visible, and at a change of the date or time of
+ * the GCN list); a click on the clock opens a menu with the date, a
+ * trigger for the calendar and one for the date and time of the
+ * preferences.  It ends if the express menu makes no clock in three
+ * seconds, and it takes the clock down with it.  The UI is sclock.ui
+ * (uic -g).  Port32/ABI.md 13fd.
+ ***********************************************************************/
+@include "sclockInt.goh"
+@include "sclockObjs.goh"	/* the UI's objects (uic -g) */
+
+#include <timedate.h>
+#include <localize.h>
+#include <string.h>
+
+
+@classdecl ClockClass, neverSaved;
+@classdecl ClockProcessClass, neverSaved;
+@classdecl ClockApplicationClass;
+
+/* the process of the application (the asm's "handle 0"): the clock, an
+ * object of the UI thread, sends it the messages of the menu; set when the
+ * application opens */
+static optr clockProcess;
+
+/*------------------------------------------------------------------------
+ *			  ClockProcessClass
+ *----------------------------------------------------------------------*/
+
+/***********************************************************************
+ *		MSG_GEN_PROCESS_OPEN_APPLICATION
+ ***********************************************************************
+ * SYNOPSIS:	Record the message to all express menu controllers that
+ *		asks them to create a clock in the system tray, send it
+ *		to the GCN list of the express menu objects and start the
+ *		timer that ends the application if there is none.
+ ***********************************************************************/
+@method ClockProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    CreateExpressMenuControlItemParams cemcip;
+    EventHandle event;
+    clockProcess = ConstructOptr(GeodeGetProcessHandle(), 0);
+
+    cemcip.CEMCIP_feature = CEMCIF_SYSTEM_TRAY;
+    cemcip.CEMCIP_class = &ClockClass;
+    cemcip.CEMCIP_itemPriority = CEMCIP_STANDARD_PRIORITY;
+    /* tell us when the thing is created, to destroy it later */
+    cemcip.CEMCIP_responseMessage = MSG_CLOCK_APP_CLOCK_CREATED;
+    cemcip.CEMCIP_responseDestination = GeodeGetAppObject(0);
+    cemcip.CEMCIP_responseData = 0;
+    cemcip.CEMCIP_field = NullOptr;	/* the field does not matter */
+    event = @record ExpressMenuControlClass::
+		MSG_EXPRESS_MENU_CONTROL_CREATE_ITEM(cemcip);
+    GCNListSend(MANUFACTURER_ID_GEOWORKS, GCNSLT_EXPRESS_MENU_OBJECTS,
+		event, 0, 0);
+    @call ClockApp::MSG_CLOCK_APP_START_ATTACH_TIMER();
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_GEN_PROCESS_CREATE_NEW_STATE_FILE
+ ***********************************************************************
+ * SYNOPSIS:	Never a state file: the systray clock is always loaded.
+ ***********************************************************************/
+@method ClockProcessClass, MSG_GEN_PROCESS_CREATE_NEW_STATE_FILE
+{
+    return 0;
+}
+
+/***********************************************************************
+ *		MSG_CLOCK_PROCESS_BRING_UP_MENU
+ ***********************************************************************
+ * SYNOPSIS:	The date (the long format) is the moniker of the calendar
+ *		trigger; the menu comes up and the application takes the
+ *		focus (a lost focus brings the menu down).
+ ***********************************************************************/
+@method ClockProcessClass, MSG_CLOCK_PROCESS_BRING_UP_MENU
+{
+    char dateBuf[DATE_TIME_BUFFER_SIZE];
+    TimerDateAndTime dt;
+
+    TimerGetDateAndTime(&dt);
+    LocalFormatDateTime(dateBuf, DTF_LONG, &dt);
+    @call CalendarTrigger::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(dateBuf, VUM_NOW);
+    @send ClockMenu::MSG_GEN_INTERACTION_INITIATE();
+    @send ClockApp::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+@method ClockProcessClass, MSG_CLOCK_PROCESS_BRING_DOWN_MENU
+{
+    @send ClockMenu::MSG_GEN_GUP_INTERACTION_COMMAND(IC_INTERACTION_COMPLETE);
+}
+
+/*------------------------------------------------------------------------
+ *			ClockApplicationClass
+ *----------------------------------------------------------------------*/
+
+/***********************************************************************
+ *		MSG_CLOCK_APP_START_ATTACH_TIMER
+ ***********************************************************************
+ * SYNOPSIS:	A one-shot timer to quit if no systray clock is created.
+ ***********************************************************************/
+@method ClockApplicationClass, MSG_CLOCK_APP_START_ATTACH_TIMER
+{
+    TimerHandle th;
+    word id = 0;
+
+    th = TimerStart(TIMER_EVENT_ONE_SHOT, oself, CLOCK_ATTACH_TIMEOUT,
+		    MSG_CLOCK_APP_ATTACH_TIMEOUT, 0, &id);
+    pself = ObjDerefGen(oself);
+    pself->CAI_attachTimerHan = th;
+    pself->CAI_attachTimerID = id;
+}
+
+/***********************************************************************
+ *		MSG_CLOCK_APP_CLOCK_CREATED
+ ***********************************************************************
+ * SYNOPSIS:	Record the clock's creation (and the express menu that
+ *		made it) to destroy it later, stop the timer, and set the
+ *		new clock usable: it has set itself up without any help.
+ ***********************************************************************/
+@method ClockApplicationClass, MSG_CLOCK_APP_CLOCK_CREATED
+{
+    TimerHandle th;
+    word id;
+    optr clock = response->CEMCIRP_newItem;
+
+    th = pself->CAI_attachTimerHan;
+    id = pself->CAI_attachTimerID;
+    pself->CAI_attachTimerHan = 0;
+    pself->CAI_attachTimerID = 0;
+    if (th)
+	(void) TimerStop(th, id);
+    pself = ObjDerefGen(oself);
+    pself->CAI_clock = clock;
+    pself->CAI_emc = response->CEMCIRP_expressMenuControl;
+    @send clock::MSG_GEN_SET_USABLE(VUM_NOW);
+}
+
+/***********************************************************************
+ *		MSG_CLOCK_APP_ATTACH_TIMEOUT
+ ***********************************************************************
+ * SYNOPSIS:	Quit if the systray clock was never created.
+ ***********************************************************************/
+@method ClockApplicationClass, MSG_CLOCK_APP_ATTACH_TIMEOUT
+{
+    if (timerID != pself->CAI_attachTimerID)
+	return;
+    pself->CAI_attachTimerHan = 0;
+    pself->CAI_attachTimerID = 0;
+    if (OptrToHandle(pself->CAI_clock))
+	return;
+    @call oself::MSG_META_QUIT();
+}
+
+/***********************************************************************
+ *		MSG_META_DETACH
+ ***********************************************************************
+ * SYNOPSIS:	Destroy our clock before we exit.
+ ***********************************************************************/
+@method ClockApplicationClass, MSG_META_DETACH
+{
+    TimerHandle th = pself->CAI_attachTimerHan;
+    word id = pself->CAI_attachTimerID;
+    optr emc = pself->CAI_emc, clock = pself->CAI_clock;
+
+    pself->CAI_attachTimerHan = 0;
+    pself->CAI_attachTimerID = 0;
+    if (th)
+	(void) TimerStop(th, id);
+    if (OptrToHandle(emc)) {
+	pself->CAI_emc = NullOptr;
+	pself->CAI_clock = NullOptr;
+	@send emc::MSG_EXPRESS_MENU_CONTROL_DESTROY_CREATED_ITEM(clock,
+								 VUM_NOW);
+    }
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_CLOCK_APP_ADJUST_TIME_DATE
+ *		MSG_CLOCK_APP_LAUNCH_CALENDAR
+ ***********************************************************************
+ * SYNOPSIS:	Bring up the Preferences application with its date and
+ *		time module / the calendar: an IACP connection (the
+ *		first server only, the user can use it), closed at once.
+ ***********************************************************************/
+static void
+ClockLaunch(const GeodeToken *token, const char *app, const char *module)
+{
+    MemHandle alb;
+    AppLaunchBlock *albP;
+    IACPConnection conn;
+    word servers;
+
+    alb = IACPCreateDefaultLaunchBlock(MSG_GEN_PROCESS_OPEN_APPLICATION);
+    if (!alb)
+	return;
+    if (app || module) {
+	albP = MemLock(alb);
+	if (app)
+	    strcpy(albP->ALB_appRef.AIR_fileName, app);
+	if (module)
+	    strcpy(albP->ALB_dataFile, module);
+	MemUnlock(alb);
+    }
+    conn = IACPConnect((GeodeToken *) token,
+		       IACPCF_FIRST_ONLY | IACPSM_USER_INTERACTIBLE, alb,
+		       NullOptr, &servers);
+    if (conn)
+	IACPShutdown(conn, NullOptr);
+}
+
+@method ClockApplicationClass, MSG_CLOCK_APP_ADJUST_TIME_DATE
+{
+    static const GeodeToken pmgrToken = { "PMGR", MANUFACTURER_ID_GEOWORKS };
+    char *app, *module;
+    char appBuf[FILE_LONGNAME_BUFFER_SIZE], moduleBuf[FILE_LONGNAME_BUFFER_SIZE];
+
+    /* the strings of the UI (the file name of the application and the
+     * data file: the module) */
+    MemLock(OptrToHandle(@dtApp));
+    app = LMemDeref(@dtApp);
+    strncpy(appBuf, app, sizeof(appBuf) - 1);
+    appBuf[sizeof(appBuf) - 1] = 0;
+    module = LMemDeref(@dtModule);
+    strncpy(moduleBuf, module, sizeof(moduleBuf) - 1);
+    moduleBuf[sizeof(moduleBuf) - 1] = 0;
+    MemUnlock(OptrToHandle(@dtApp));
+    ClockLaunch(&pmgrToken, appBuf, moduleBuf);
+}
+
+@method ClockApplicationClass, MSG_CLOCK_APP_LAUNCH_CALENDAR
+{
+    static const GeodeToken cldrToken = { "PLNR", MANUFACTURER_ID_GEOWORKS };
+
+    ClockLaunch(&cldrToken, NULL, NULL);
+}
+
+/***********************************************************************
+ *		MSG_META_LOST_FOCUS_EXCL
+ ***********************************************************************
+ * SYNOPSIS:	Make sure our menu is closed: the clock is told the new
+ *		state and the process brings the menu down.
+ ***********************************************************************/
+@method ClockApplicationClass, MSG_META_LOST_FOCUS_EXCL
+{
+    optr clock;
+
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    clock = pself->CAI_clock;
+    if (!OptrToHandle(clock))
+	return;
+    @send clock::MSG_CLOCK_SET_MENU_STATE(FALSE);
+    @send clockProcess::
+		MSG_CLOCK_PROCESS_BRING_DOWN_MENU();
+}
+
+/*------------------------------------------------------------------------
+ *			     ClockClass
+ *----------------------------------------------------------------------*/
+
+/***********************************************************************
+ *		MSG_META_INITIALIZE
+ ***********************************************************************
+ * SYNOPSIS:	Forcibly set GA_NOTIFY_VISIBILITY.
+ ***********************************************************************/
+@method ClockClass, MSG_META_INITIALIZE
+{
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->GI_attrs |= GA_NOTIFY_VISIBILITY;
+}
+
+/***********************************************************************
+ *		MSG_SPEC_BUILD
+ ***********************************************************************
+ * SYNOPSIS:	The message to send when we become visible or not and
+ *		where to send it (to us).
+ ***********************************************************************/
+@method ClockClass, MSG_SPEC_BUILD
+{
+    Message *msg;
+    optr *dest;
+
+    msg = ObjVarAddData(oself, ATTR_GEN_VISIBILITY_MESSAGE, sizeof(Message));
+    *msg = MSG_CLOCK_NOTIFY_VISIBILITY;
+    dest = ObjVarAddData(oself, ATTR_GEN_VISIBILITY_DESTINATION,
+			 sizeof(optr));
+    *dest = oself;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_CLOCK_NOTIFY_VISIBILITY
+ ***********************************************************************
+ * SYNOPSIS:	Visible: a continual timer every minute on the minute
+ *		sends us the update, the time is shown now, and the GCN
+ *		list of date and time changes tells us of a new time.
+ *		Not visible: the timer and the list entry go.
+ ***********************************************************************/
+@method ClockClass, MSG_CLOCK_NOTIFY_VISIBILITY
+{
+    TimerDateAndTime dt;
+    TimerHandle th;
+    word id = 0;
+
+    if (opening) {
+	TimerGetDateAndTime(&dt);
+	/* the seconds until the next minute, in ticks */
+	th = TimerStart(TIMER_EVENT_CONTINUAL, oself,
+			(60 - dt.TDAT_seconds) * 60, MSG_CLOCK_UPDATE_TIME,
+			60 * 60, &id);
+	pself = ObjDerefGen(oself);
+	pself->CI_timerHan = th;
+	pself->CI_timerID = id;
+	@send, forceQueue oself::MSG_CLOCK_UPDATE_TIME();
+	(void) GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS, GCNSLT_DATE_TIME);
+    } else {
+	th = pself->CI_timerHan;
+	id = pself->CI_timerID;
+	pself->CI_timerHan = 0;
+	if (th)
+	    (void) TimerStop(th, id);
+	(void) GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS,
+			     GCNSLT_DATE_TIME);
+    }
+}
+
+/***********************************************************************
+ *		MSG_CLOCK_UPDATE_TIME
+ *		MSG_NOTIFY_DATE_TIME_CHANGE
+ ***********************************************************************
+ * SYNOPSIS:	The moniker is the current time (H:M).
+ ***********************************************************************/
+static void
+ClockShowTime(optr oself)
+{
+    char buf[DATE_TIME_BUFFER_SIZE];
+    TimerDateAndTime dt;
+
+    TimerGetDateAndTime(&dt);
+    LocalFormatDateTime(buf, DTF_HM, &dt);
+    @call oself::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(buf, VUM_NOW);
+}
+
+@method ClockClass, MSG_CLOCK_UPDATE_TIME
+{
+    ClockShowTime(oself);
+}
+
+@method ClockClass, MSG_NOTIFY_DATE_TIME_CHANGE
+{
+    ClockShowTime(oself);
+}
+/***********************************************************************
+ *		MSG_META_START_SELECT
+ ***********************************************************************
+ * SYNOPSIS:	A click opens the menu, a second one closes it.
+ ***********************************************************************/
+@method ClockClass, MSG_META_START_SELECT
+{
+    optr clockProc = clockProcess;
+    word open = pself->CI_isMenuOpen;
+
+    if (open == (word) TRUE) {
+	@send clockProc::MSG_CLOCK_PROCESS_BRING_DOWN_MENU();
+	open = FALSE;
+    } else {
+	@send clockProc::MSG_CLOCK_PROCESS_BRING_UP_MENU();
+	open = TRUE;
+    }
+    @call oself::MSG_CLOCK_SET_MENU_STATE(open);
+    retVal->flags = MRF_PROCESSED;
+}
+
+@method ClockClass, MSG_CLOCK_SET_MENU_STATE
+{
+    pself->CI_isMenuOpen = state;
+}

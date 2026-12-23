@@ -149,7 +149,7 @@ includes geodes that are obsolete for Port32 by design (marked *obsolete*).
 | msweep | Appl/Games/Mine | 2442 (done, 13cs) | game |
 | geoladde | Appl/Games/GeoLadder | 0 / 9596 C | sound |
 | launcher | Appl/Launcher | 2332 | the DOS program launcher (GeoManager "no DOS launchers yet"); dos32 |
-| sclock, trayapps | Appl/SysTray/* | 972 / 1852 C (trayapps: C port, 13fc; app.trayapps; sclock not yet) | |
+| sclock, trayapps | Appl/SysTray/* | 972 / 1852 C (C ports: trayapps 13fc, app.trayapps; sclock 13fd, app.sclock) | |
 | reader | Appl/Reader | 440 (C port, 13fb; app.reader) | conview |
 | swarm, worms (+ options) | Appl/Saver/* | 3111 | saver |
 | maze | Appl/Breadbox/FunPak/Maze | 0 / 6904 C | game, sound |
@@ -185,7 +185,7 @@ NView, palmview, radio}`, `coop/FreeCell`, `dil/bbxmail`,
 `Install/{Instc, Instf}`, `Launcher`, `NinFnt`, `NTaker`, `PDFViewer`,
 `Safari2`, `SafBuild`, `Saver/Album`, `Saver/Letter/LetterPrefVM`,
 `Slides`, `Startup/{BStartup, IStartup, JStartup, RStartup, Welcome,
-WinDemo}`, `SysTray/SClock` (TrayApps: ABI.md 13fc), `Test/{KernelErrorTest, WebServ}`,
+WinDemo}`, `Test/{KernelErrorTest, WebServ}`,
 `Tools/ProtoBiffer`, `WClock`. Most of them are rated in the sources
 section below (A to E); the ones that are new to it: `Slides` (6.3k asm),
 `WClock` (12.7k asm),
