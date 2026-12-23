@@ -1,5 +1,5 @@
 # The C kernel (Library/Kernel).
-foreach(_t heap thread lmem region gstate transform file fileenum link
+foreach(_t heap thread lmem region gstate gstring transform file fileenum link
         initfile stdpath shutdown vm carray local timer sys)
   geos_test_program(test_kernel_${_t})
   geos_add_test(kernel.${_t} test_kernel_${_t})
