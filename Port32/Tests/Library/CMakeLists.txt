@@ -336,6 +336,14 @@ geos_test_program(test_minizip EMBED minizip zlib ansic math ui)
 geos_add_test(library.minizip test_minizip)
 geos_test_program(test_svglib EMBED svglib ansic math ui)
 geos_add_test(library.svglib test_svglib)
+
+# the translation library over it (Library/Trans/Graphics/Vector/Svg,
+# Port32/ABI.md 13ew): an SVG file into a graphics string and back through
+# impex's routines
+if(TARGET geode_svg)
+  geos_test_program(test_svg EMBED svg svglib ui impex dib ansic math vidmem)
+  geos_add_test(library.svg test_svg)
+endif()
 geos_test_program(test_pnglib EMBED pnglib zlib extgraph dib ui impex ansic math vidmem)
 geos_add_test(library.pnglib test_pnglib)
 geos_test_program(test_png EMBED png pnglib zlib extgraph color dib ui impex ansic math vidmem)
