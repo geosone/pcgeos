@@ -19,16 +19,26 @@ Re-create the lists with the commands at the end of this file.
 
 ## Summary
 
-| Class | Shipped | Built in C | Missing |
-|---|---|---|---|
-| Applications (`Appl`) | 91 | 33 + 17 saver options modules | 58 |
-| Libraries (`Library`) | 128 | 48 (+ the C kernel) | 80 |
-| Drivers (`Driver`) | 73 | 46 | 27 |
-| Keyboard layouts | 28 | all but the 5 Toshiba DBCS maps | 5 |
+The shipped/built/missing columns of the earlier tables counted geodes
+by name and have not been kept up. The audit of 2026-12-23 (ABI.md 13ew)
+counts source directories with a `.gp` file instead, and asks CMake: a
+directory counts as built if the `add_subdirectory` chain from the
+top-level `CMakeLists.txt` reaches it (or its parent's CMake file names it).
 
-These are not all ported in Port32's sense. 22 C files still have
-"Port32: no …" stubs (list below). Missing also includes geodes that
-are obsolete for Port32 by design (marked *obsolete*).
+| Class | `.gp` directories | Not built | of those: SDK samples, test programs, backups | Real candidates |
+|---|---|---|---|---|
+| Applications (`Appl`) | 402 | 208 | 165 | 43 |
+| Libraries (`Library`) | 187 | 49 | 4 | 45 |
+| Drivers (`Driver`) | 210 | 69 | 0 | 69 |
+
+The candidates are listed in "Audit of 2026-12-23" below; the 69 drivers
+are almost all the hardware, DOS and obsolete groups (D of the sources
+section). The per-geode tables that follow are older and still give the
+dependencies of what was ported late; the "Missing" counts in their
+headings are out of date.
+
+22 C files still have "Port32: no …" stubs (list below). Missing also
+includes geodes that are obsolete for Port32 by design (marked *obsolete*).
 
 ## Libraries (80 missing)
 
@@ -154,6 +164,66 @@ are obsolete for Port32 by design (marked *obsolete*).
 | Breadbox internet: bbxbrow, newsread, bbxchat, ftpc, webbox, bbxmail | Appl/Breadbox/*, Appl/dil | ≈ 2000 / 122000 C | the networking libraries above |
 | Breadbox other: bnkr30, bbxcd (ported, 13eh), hmbase, geozip, hinv10, graphvwr, bbgrmt, row4, vacman, munch, snake, battle, column, frcell, ffind, dirlist, macror | Appl/Breadbox/* | ≈ 500 / 125000 C | game, sound, cards, extui, minizip, svglib … |
 | EduApps: fontmgck, laserl, oliner, xwm | Appl/EduApps/* | 31 / 24418 C | gsol, basicdb, treplib, compress |
+
+## Audit of 2026-12-23: directories with a `.gp` that CMake does not build
+
+How it was made (commands at the end of this file): the `.gp` directories
+(`find Appl Library Driver -name '*.gp'`, directory of each) against the
+directories reached by `add_subdirectory` from the top-level
+`CMakeLists.txt` (commented lines ignored, `foreach` lists followed), and a
+directory whose name no uncommented line of a parent `CMakeLists.txt`
+mentions. The SDK samples (`Appl/SDK_Asm`, `Appl/SDK_C`, `Library/SDK_C`),
+the Breadbox test programs (`Appl/Breadbox/testapps`) and the backup
+copies (`Hop.bak`, `old_LastWords`, the `Template` samples) are left out.
+The three translators ported in the same round (ABI.md 13ew: Webp, Svg,
+HtmlImpx) are not in the lists any more.
+
+**Applications (43).** `Bindery`, `Breadbox/{babase, BIM, Bnkr30, GPCBnkr,
+NView, palmview, radio}`, `coop/FreeCell`, `dil/bbxmail`,
+`FileMgrs2/ISDesk`, `GClient`, `GeoFile`, `GeoPoint`, `GPCMail`,
+`GrafCalc`, `GServer`, `Installers/{ftpinst, gzipinst}`,
+`Install/{Instc, Instf}`, `Launcher`, `NinFnt`, `NTaker`, `PDFViewer`,
+`Reader`, `Safari2`, `SafBuild`, `Saver/Album`, `Saver/Letter/LetterPrefVM`,
+`Slides`, `Startup/{BStartup, IStartup, JStartup, RStartup, Welcome,
+WinDemo}`, `SysTray/{SClock, TrayApps}`, `Test/{KernelErrorTest, WebServ}`,
+`Tools/ProtoBiffer`, `WClock`. Most of them are rated in the sources
+section below (A to E); the ones that are new to it: `Slides` (6.3k asm),
+`WClock` (12.7k asm),
+`NinFnt` (9.6k asm), `NTaker` (13.7k asm),
+`Bindery`, `SafBuild`, `Safari2`, `GPCMail`.
+
+**Libraries (45).** `Breadbox/{Impex/RTF, ImpGraph, NViewLib, radiolib,
+X10DRVR}`, `CoProcessor/{Int8087, Intx87}`, `DHCP`, `dil/bbxmail`,
+`FlatFile`, `GDI/GenPC`, `Gopher`, `Hash`, `HostIf`, `Hyperlink`, `Inkfix`,
+`Irlmp`, `Mailbox`, `Mail/{MailPOP3, MailSMTP}`, `MapHeap`,
+`Math/Compiler/{BorlandC, WatcomC}`, `ModemC`, `Navigate`, `Net`, `PCCom`,
+`Pref/{PrefAppl, Preffax, Preffax2, PrefPM, Prefsock, Prefspui, Prefui,
+Prefuic}`, `ProfPnt`, `Safari`, `SpecUI/BBoxUI`, `Swap`,
+`Trans/Database/{CSV, DBase3, DBase4}`, `Trans/Graphics/Bitmap/Pcx/Redwood`,
+`Trans/Graphics/Vector/Wmf`, `Trans/SSheet/Lotus123`. The next ones that
+need only what is built already: `Trans/Database/{CSV, DBase3, DBase4}`
+and `Trans/SSheet/Lotus123` (Impex translators, `ssmeta` is built),
+`Trans/Graphics/Vector/Wmf` (4.4k asm over Impex and the graphics system),
+`Hash` (2.2k asm, `HashTable*`, `MiniHeap*`; the kernel has its own copy
+for the init file), `MapHeap` (1k asm, a heap in a mapped block),
+`Hyperlink` (6k asm over the text library), `ProfPnt` (0.2k goc, a profile
+point tool that writes a file). `Mailbox`, `Net`, `DHCP`, `Irlmp`,
+`Navigate`, `Gopher`, `Mail/*` need the unbuilt networking and mail layers
+(B in the sources section).
+
+**Drivers (69).** Obsolete or hardware nobody can run (D in the sources
+section): `Font/{Bitstream, Nimbus}`, `IFS/DOS/*` (CDROM, DRI, MS3, MS4,
+MS7, MSLF, MSNet, NetWare, NTFat, OS2: HostFS stays, DOS drivers come when
+wanted), `IFS/GEOS/{CVGFS, MegaFile, PGFS}`, `IFS/RFSD`, `Keyboard/GDI`,
+`Keyboard/Toshiba/*` (5), `Mailbox/{Data/FileDD, Data/VMTree,
+Transport/SpoolTD}` (need the mailbox library), `Mouse/{AbsGen, GDIPointer,
+KBMouse, LogiBus, MSBus}`, `Net/{Comm, NW, Standalone}`, the blocked
+printers (CanonRGB, Escp2, Gemini9, Iwriter9, Nike56, Red64, PSB: ABI.md
+13ev), `Printer/Fax/*` (4), `Socket/{EtherLink, EtherODI, EtherPKT,
+HstTCPIP, IRLAP, SLIP}`, `Sound/{Tandy, WinNT}`, `Stream/{IrCOMM, IRPort,
+Netstr}`, `Swap/{Disk, EMS/EMM, EMS/HWEMS, ExtMem, XMS}`, `Task/{BNF,
+DOS5, NonTS, TaskMax}`, `Video/Dumb/{Null, Simp2Bit, Simp2or4,
+Simp4Bit}`, `Video/VGAlike/Cyber16`.
 
 ## Partial ports ("Port32: no …" markers)
 
@@ -399,6 +469,18 @@ cd Local/gbuild/localpc/ensemble && find . -iname '*.geo'      # shipped
 grep -r -m1 '^GEODE' Installed --include=Makefile              # name -> source dir
 find build-amd64 build-djgpp -name '*.geo' -not -path '*/Tests/*'  # built
 grep -r 'Port32: no' --include=*.c --include=*.goc Library Driver Appl
+
+# the audit of 2026-12-23: .gp directories no CMake file reaches
+find Appl Library Driver -name '*.gp' | sed 's|/[^/]*$||' | sort -u > gpdirs.txt
+# R.txt: the directories reached from ./CMakeLists.txt by add_subdirectory
+# (lines starting with # skipped; the words of a foreach() that are
+# directories followed), one loop of a shell script
+comm -23 gpdirs.txt R.txt | while read d; do   # not reached:
+  b=$(basename $d); dd=$(dirname $d); hit=0   # and not named by a parent
+  while [ $dd != . ]; do grep -v '^\s*#' $dd/CMakeLists.txt 2>/dev/null \
+    | grep -qwF $b && hit=1; dd=$(dirname $dd); done
+  [ $hit = 0 ] && echo $d
+done | grep -v 'SDK_\|testapps\|\.bak\|old_\|Template'
 ```
 
 ## External libs (J5, 2026-12-15)

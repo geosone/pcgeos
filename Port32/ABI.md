@@ -16577,3 +16577,75 @@ not) and decodes the PCL like `driver.deskjet`.
 
 `Gemini9`, `Iwriter9` and `Escp2` stay open as before (their `citoh9*`,
 `epson24*` and `printcomStarSGCursor.asm` includes are not in the tree).
+
+## 13ew. Audit of the unbuilt directories; the translators Webp, Svg and HtmlImpx
+
+**Audit.** The summary tables of Port-Inventory.md (Applications 58, Libraries
+80, Drivers 27 missing) counted geodes by name and were out of date. The new
+count is by source directory with a `.gp` file and by CMake reachability
+(commands at the end of Port-Inventory.md): 799 directories, of them 323 not
+reached, 166 of those SDK samples, test programs or backups, which leaves 43
+applications, 45 libraries and 69 drivers; the lists and what each group
+needs are in "Audit of 2026-12-23" there. The drivers are the hardware, DOS
+and obsolete groups. The first batch is three Impex translation libraries
+whose decoder or converter was built already.
+
+**Webp** (`Library/Trans/Graphics/Bitmap/Webp`, `webp.geo`, test
+`library.webp`): `API/apiManager.asm` is `API/apiManager.goc` (the entry
+points `TransImport`, `TransExport`, `TransGetFormat`, the format table
+"WebP" / `*.web`, import only, in a `FormatStrings` LMem resource and the
+`TransLibraryHeader` that impex finds by name, as xjpeg and ico); `Xlat/imp.c`
+is the C of the 16-bit build, unchanged, on `webplib`. The routines without
+options UI are `TransCommon/transUI.c`, the entry and the semaphore
+`transSemaphore.c`. `TransExport` returns `TE_EXPORT_NOT_SUPPORTED` as the asm
+did. The test imports the 17 images of the webplib test (embedded, the same
+`test_webplib_data.h`) through impex's routines and compares the CRC-32 of the
+bitmap lines with libwebp's reference pixels (the dau image has none and
+imports to its size), checks the format (a RIFF of another type, a JPEG, a file
+shorter than the header, an empty file), a header with no chunks and half of an
+image (an error, no crash, the next import good) and the refused export.
+
+**Svg** (`Library/Trans/Graphics/Vector/Svg`, `svg.geo`, test `library.svg`):
+`svgManager.asm` is `svgManager.goc` as above (import and export, format
+"SVG" / `*.svg`, `IDC_GRAPHICS`); `svgAdapter.goc` is the file of the 16-bit
+build, on `svglib`. The test imports an SVG with shapes, a path and a
+transform into a graphics string (the clipboard format is
+`CIF_GRAPHICS_STRING`, not a bitmap: its own import and export calls, not
+those of `test_xlatbitmap.h`), exports it, checks the drawing elements, that
+the exported file passes the format check and imports again, and what is
+refused (a format number other than 0 on import and on export, a bitmap on
+export, a truncated file) with the library going on.
+
+**HtmlImpx** (`Library/Trans/Web/HtmlImpx`, `htmlimpx.geo`, test
+`app.htmltest` with the driver `Port32/Tests/Geode/htmltest.goc`):
+`htmlimpt/htmlimptManager.asm` and `htmlimpt.ui` are
+`htmlimpt/htmlimptManager.goc` (the entry points, the format "HTML (Hypertext
+Markup Language)" / `*.htm` with the import options UI `ImportSettings`, and
+`TransGetImportOptions`, which returns the word of the selected booleans of
+the duplicated UI); `imptproc/` and `exptroc/` are the goc of the 16-bit
+build on html4par and the text library. The umlaut in the author's name in
+the UI is spelled out ("Grueber"): goc reads the byte 0xFC of a moniker as
+the first byte of a Shift-JIS character. The test, an application as
+`app.wwtest`, writes an HTML file, loads the library as impex does, checks
+the format (a file with blanks before `<HTML>`; three that are no HTML),
+imports twice (the second time with the fast mode option), reads the text of
+the item (the words, no tags, a page layout), exports the item and checks that
+the file is HTML again by the format check. Two port bugs came out:
+- `ParseHTMLFile` did not reset the allocation limit of the document
+  (`G_hitAllocLimit`; `ParseAnyFile` does for its callers), so a second import
+  through the translator was empty: the reset is in
+  `ParseHTMLFileWithImageSources` (`GEOS_PORT32` only);
+- `TT_RelocateGraphics` (`MSG_VIS_TEXT_REPLACE_WITH_TEXT_TRANSFER_FORMAT`)
+  locked the graphic element array of a transfer item that html4par made
+  (`VMChainifyLMemBlock`: no `HF_LMEM`, handle word 0) and ended with
+  `NOT_LMEM_HANDLE`; it makes the block an LMem block while it works, as
+  `ElementArrayLock` in `TextAttr/taElement.goc` does.
+
+The three tests pass on amd64, i686, arm64, armhf and djgpp (dos32 builds none
+of the three). Not ported from this round, and why: `Hash`
+(the kernel has its own copy for the init file; nothing else calls it),
+`ProfPnt` (a tool that writes timings into a file, no user), the Impex
+translators `CSV`, `DBase3`, `DBase4`, `Lotus123` and `Wmf` (12k to 4k asm
+each with their own import and export code over the spreadsheet or graphics
+libraries: the next batch).
+
