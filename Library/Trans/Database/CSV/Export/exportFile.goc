@@ -1,0 +1,314 @@
+/*
+ * exportFile.goc -- after exportFile.asm: the export of the CSV
+ * translation library: TransExport (a spreadsheet transfer item into a
+ * comma separated file) with its parts (FileExportComma,
+ * WriteExportFile, WriteExportRecord, WriteTextField,
+ * CheckForQuoteAndComma, WriteOutCRAndLF, WriteOutEndOfFile,
+ * WriteOutOneChar, WriteOutQuote, WriteOutComma).
+ *
+ * Without a map of the fields the cells are written in the order of the
+ * transfer item (WriteExportFile: empty fields for the cells that are
+ * not there, one record per row, no end of file mark); with a map
+ * record by record, field by field (WriteExportRecord) and the end of
+ * file mark ^Z at the end.  A text field with a quote, a comma or a CR
+ * is put in quotes (the quotes in it doubled), one that starts with an
+ * apostrophe is put in quotes without it.
+ */
+@include <stdapp.goh>
+@include <impex.goh>
+#include <geoworks.h>
+#include <ssmeta.h>
+#include <stdlib.h>
+#include <string.h>
+#include "transCommonGlobal.h"
+#include "csvConstant.h"
+
+typedef struct {
+    ImpexStackFrame	f;
+    SSMetaStruc		ss;
+} CsvExport;
+
+static Boolean
+WriteOutCRAndLF(CsvExport *ce)
+{
+    static const byte crAndLF[] = { CR, LF };
+
+    return OutputCacheWrite(ce->f.cache, crAndLF, 2);
+}
+
+static Boolean
+WriteOutEndOfFile(CsvExport *ce)
+{
+    static const byte endOF[] = { ENDFILE };
+
+    return OutputCacheWrite(ce->f.cache, endOF, 1);
+}
+
+static Boolean
+WriteOutQuote(CsvExport *ce)
+{
+    return OutputCacheWrite(ce->f.cache, "\"", 1);
+}
+
+static Boolean
+WriteOutComma(CsvExport *ce)
+{
+    return OutputCacheWrite(ce->f.cache, ",", 1);
+}
+
+/***********************************************************************
+ *		CheckForQuoteAndComma
+ ***********************************************************************
+ * SYNOPSIS:	Does the text have a quote, a comma or a CR?
+ * RETURN:	the number of characters before the first of them, or
+ *		of the text; *quoteFlag
+ ***********************************************************************/
+static word
+CheckForQuoteAndComma(const char *s, byte *quoteFlag)
+{
+    word n = 0;
+
+    *quoteFlag = FALSE;
+    for (; *s; s++, n++) {
+	if (*s == '"' || *s == ',' || *s == CR) {
+	    *quoteFlag = TRUE;
+	    return n;
+	}
+    }
+    return n;
+}
+
+/***********************************************************************
+ *		WriteTextField
+ ***********************************************************************
+ * SYNOPSIS:	Write a text (null terminated) as a field
+ * RETURN:	TRUE if the write failed
+ ***********************************************************************/
+static Boolean
+WriteTextField(CsvExport *ce, const char *s)
+{
+    byte quoteFlag;
+    word n;
+
+    if (*s == '\'') {
+	s++;				/* quote the rest of the string */
+    } else {
+	n = CheckForQuoteAndComma(s, &quoteFlag);
+	if (!quoteFlag) {
+	    /* the field as it is (the asm's count: the characters up to
+	     * the null) */
+	    return OutputCacheWrite(ce->f.cache, s, n);
+	}
+    }
+    if (WriteOutQuote(ce))
+	return TRUE;
+    for (; *s; s++) {
+	if (*s == '"' && OutputCacheWrite(ce->f.cache, "\"", 1))
+	    return TRUE;		/* the quote doubled */
+	if (OutputCacheWrite(ce->f.cache, s, 1))
+	    return TRUE;
+    }
+    return WriteOutQuote(ce);
+}
+
+/***********************************************************************
+ *		WriteExportFile
+ ***********************************************************************
+ * SYNOPSIS:	Write the cells in the order of the transfer item
+ * RETURN:	TRUE if the write failed
+ ***********************************************************************/
+static Boolean
+WriteExportFile(CsvExport *ce)
+{
+    ImpexStackFrame *f = &ce->f;
+    SSMetaEntry *e = NULL;
+    Boolean haveEntry;
+
+    f->colNumber = 0;
+    f->rowNumber = 0;
+    f->endOfFile = FALSE;
+    ce->ss.SSMDAS_dataArraySpecifier = DAS_CELL;
+    SSMetaDataArrayResetEntryPointer(&ce->ss);
+fieldLoop:
+    e = SSMetaDataArrayGetNextEntry(&ce->ss);
+    if (!e) {
+	f->endOfFile = TRUE;
+	goto checkRec;
+    }
+locked:
+    if (f->rowNumber == e->SSME_coordRow)
+	goto skip;
+    if (f->rowNumber > e->SSME_coordRow)
+	goto fieldLoop;			/* bogus cell data: the next one */
+checkRec:
+    /* the empty fields to the end of the record */
+    while (f->colNumber != f->numSourceFields) {
+	if (f->colNumber && WriteOutComma(ce))
+	    return TRUE;
+	f->colNumber++;
+    }
+    if (WriteOutCRAndLF(ce))
+	return TRUE;
+    if (f->endOfFile)
+	goto done;
+    f->rowNumber++;
+    f->colNumber = 0;
+    goto locked;
+skip:
+    /* the empty fields up to the column of the cell */
+    while (f->colNumber < e->SSME_coordCol) {
+	if (f->colNumber && WriteOutComma(ce))
+	    return TRUE;
+	f->colNumber++;
+    }
+    if (f->colNumber > e->SSME_coordCol)
+	goto fieldLoop;			/* bogus cell data */
+    {
+	MemHandle mh = 0;
+	word len = 0;
+	char *text;
+
+	text = SSMetaFormatCellText(&ce->ss, e,
+				    ce->ss.SSMDAS_cellEntry.SSMED_size,
+				    &mh, &len);
+	haveEntry = text != NULL;
+	if (f->colNumber && WriteOutComma(ce))
+	    return TRUE;
+	if (haveEntry && WriteTextField(ce, text))
+	    return TRUE;
+	f->colNumber++;
+	if (mh)
+	    MemFree(mh);
+    }
+    goto fieldLoop;
+done:
+    SSMetaDataArrayUnlock(&ce->ss);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		WriteExportRecord
+ ***********************************************************************
+ * SYNOPSIS:	Write the fields of a record in the order of the map:
+ *		the columns of the file are mapped to those of the
+ *		spreadsheet, an empty field for a cell that is not
+ *		there, a comma between the fields
+ * RETURN:	TRUE if the write failed
+ ***********************************************************************/
+static Boolean
+WriteExportRecord(CsvExport *ce, word row)
+{
+    ImpexStackFrame *f = &ce->f;
+    word col, dx;
+
+    f->curField = 0;
+    ce->ss.SSMDAS_row = row;
+mainLoop:
+    col = f->curField;
+    if (GetMappedRowAndColNumber(&col, f->mapBlock, DB_IF_EXPORT)) {
+	SSMetaEntry *e;
+
+	ce->ss.SSMDAS_dataArraySpecifier = DAS_CELL;
+	ce->ss.SSMDAS_col = col;
+	e = SSMetaDataArrayGetEntryByCoord(&ce->ss);
+	if (e) {
+	    MemHandle mh = 0;
+	    word len = 0;
+	    char *text = SSMetaFormatCellText(&ce->ss, e,
+				ce->ss.SSMDAS_cellEntry.SSMED_size, &mh, &len);
+	    Boolean err = FALSE;
+
+	    if (text)
+		err = WriteTextField(ce, text);
+	    SSMetaDataRecordFieldUnlock(&ce->ss, mh);
+	    if (err)
+		return TRUE;
+	}
+	f->curField++;
+	dx = f->curField;
+	if (dx == f->numSourceFields)
+	    return FALSE;
+	/* the next mapped column: a comma, then that field */
+	for (;;) {
+	    col = dx;
+	    if (GetMappedRowAndColNumber(&col, f->mapBlock, DB_IF_EXPORT)) {
+		if (WriteOutComma(ce))
+		    return TRUE;
+		goto mainLoop;
+	    }
+	    dx++;
+	    if (dx == f->numSourceFields)
+		return FALSE;
+	}
+    }
+    f->curField++;
+    if (f->curField != f->numSourceFields)
+	goto mainLoop;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		FileExportComma
+ ***********************************************************************
+ * RETURN:	TRUE if the write failed
+ ***********************************************************************/
+static Boolean
+FileExportComma(CsvExport *ce)
+{
+    ImpexStackFrame *f = &ce->f;
+    word row;
+
+    if (!f->mapBlock) {
+	if (WriteExportFile(ce))
+	    return TRUE;
+    } else {
+	/* (the asm's loop runs at least once: a transfer item without
+	 * rows would make 65536 records) */
+	for (row = 0; row < f->numRecords; row++) {
+	    if (WriteExportRecord(ce, row) || WriteOutCRAndLF(ce))
+		return TRUE;
+	}
+    }
+    WriteOutEndOfFile(ce);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		TransExport
+ ***********************************************************************
+ * SYNOPSIS:	Export a spreadsheet transfer item into a CSV file
+ * RETURN:	the TransError
+ ***********************************************************************/
+TransError
+TransExport(ExportFrame *frame, MemHandle *customMsg)
+{
+    CsvExport *ce;
+    TransError err = TE_NO_ERROR;
+    Boolean failed;
+
+    *customMsg = 0;
+    if (frame->EF_clipboardFormat != CIF_SPREADSHEET ||
+	frame->EF_manufacturerID != MANUFACTURER_ID_GEOWORKS)
+	return TE_EXPORT_INVALID_CLIPBOARD_FORMAT;
+    if (!frame->EF_transferVMChain)
+	return TE_EXPORT_FILE_EMPTY;
+    ce = calloc(1, sizeof(CsvExport));
+    if (!ce)
+	return TE_OUT_OF_MEMORY;
+    ce->f.cache = OutputCacheAttach(frame->EF_outputFile);
+    if (!ce->f.cache) {
+	free(ce);
+	return TE_OUT_OF_MEMORY;
+    }
+    ce->f.mapBlock = frame->EF_exportOptions;
+    SSMetaInitForRetrieval(&ce->ss, frame->EF_transferVMFile,
+			   VMCHAIN_GET_VM_BLOCK(frame->EF_transferVMChain));
+    ce->f.numRecords = ce->ss.SSMDAS_scrapRows;
+    ce->f.numSourceFields = ce->ss.SSMDAS_scrapCols;
+    failed = FileExportComma(ce);
+    if (OutputCacheFlush(ce->f.cache) || failed)
+	err = TE_FILE_ERROR;
+    OutputCacheDestroy(ce->f.cache);
+    free(ce);
+    return err;
+}

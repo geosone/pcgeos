@@ -1,0 +1,546 @@
+/*
+ * importFile.goc -- after importFile.asm: the import of the CSV
+ * translation library: TransGetFormat (is it a text file of the right
+ * characters), TransImport (a comma separated file into a spreadsheet
+ * transfer item: each field a cell, text or, if it reads as a number, a
+ * constant) with its parts (ImportTransferFile, CheckForEndOfFile,
+ * GetCSField, CheckForNumberField, SkipWhitespace, ResizeFieldBlock,
+ * HandleQuoteString, AddFieldToArray, UpdateFieldSizeBlock,
+ * CreateFieldInfoBlock).
+ *
+ * The state the asm routines shared in the stack frame of TransImport
+ * (ImpexStackFrame, .enter inherit) is the ImpexStackFrame of
+ * csvConstant.h, the SSMetaStruc (TI_SSMeta) the one of the import.
+ * Where the asm's characters are bytes, a byte 0xff in the data is the
+ * end of the file (its EOF), as in the asm.
+ */
+@include <stdapp.goh>
+@include <impex.goh>
+#include <geoworks.h>
+#include <ssmeta.h>
+#include <float.h>
+#include <localize.h>
+#include <ctype.h>
+#include <stdlib.h>
+#include <string.h>
+#include "transCommonGlobal.h"
+#include "csvConstant.h"
+
+typedef struct {
+    ImpexStackFrame	f;
+    SSMetaStruc		ss;
+} CsvImport;
+
+/***********************************************************************
+ *		TransGetFormat
+ ***********************************************************************
+ * SYNOPSIS:	Is it a CSV file?  The first 4000 bytes of a text file:
+ *		no control characters but tab, line feed and CR, and
+ *		the end of file mark (^Z) at the very end of what was
+ *		read; an empty file is not one
+ * RETURN:	TE_NO_ERROR; *formatNumber 0 or NO_IDEA_FORMAT
+ ***********************************************************************/
+TransError
+TransGetFormat(FileHandle file, word *formatNumber)
+{
+    byte *buf;
+    word count, i, err;
+
+    *formatNumber = NO_IDEA_FORMAT;
+    buf = malloc(READ_WRITE_BLOCK_SIZE);
+    if (!buf)
+	return TE_NO_ERROR;
+    count = FileRead(file, buf, READ_WRITE_BLOCK_SIZE, FALSE);
+    err = ThreadGetError();
+    if (err && err != ERROR_SHORT_READ_WRITE) {
+	free(buf);
+	return TE_NO_ERROR;
+    }
+    if (count == 0) {
+	free(buf);
+	return TE_NO_ERROR;
+    }
+    for (i = 0; i < count; i++) {
+	byte c = buf[i];
+
+	if (c >= 0x20 || c == C_TAB || c == C_LINEFEED || c == C_ENTER)
+	    continue;
+	if (i != count - 1 || c != C_CTRL_Z) {
+	    free(buf);
+	    return TE_NO_ERROR;
+	}
+    }
+    free(buf);
+    *formatNumber = 0;
+    return TE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		ResizeFieldBlock
+ ***********************************************************************
+ * SYNOPSIS:	Make the field block 1K larger (a block of the heap
+ *		does not grow beyond 64K)
+ * RETURN:	TRUE if there is no memory
+ ***********************************************************************/
+static Boolean
+ResizeFieldBlock(CsvImport *ci)
+{
+    byte *nb;
+    dword size = (dword) ci->f.fieldBlockSize + FIELD_BLOCK_SIZE;
+
+    if (size > 0xffff)
+	return TRUE;
+    nb = realloc(ci->f.fieldBlock, size);
+    if (!nb)
+	return TRUE;
+    ci->f.fieldBlock = nb;
+    ci->f.fieldBlockSize = size;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		HandleQuoteString
+ ***********************************************************************
+ * SYNOPSIS:	The rest of a field after its first quote: a quote
+ *		inside is a doubled one, the field ends at a comma
+ *		after an even number of quotes, a CR LF inside is one CR
+ * PASS:	*di the end of the data in the field block (it grows),
+ *		*quotes the number of quotes read in the field
+ * RETURN:	0, or the TransError; the end of file and the end of
+ *		line flags are set
+ ***********************************************************************/
+static TransError
+HandleQuoteString(CsvImport *ci, word *di, word *quotes)
+{
+    ImpexStackFrame *f = &ci->f;
+    word ch, c2;
+
+    for (;;) {
+	if (InputCacheGetChar(f->cache, &ch)) {
+error:
+	    if ((ch & 0xff) == DB_EOF) {
+		f->endOfFile = TRUE;
+		return TE_NO_ERROR;
+	    }
+	    return TE_FILE_ERROR;
+	}
+	ch &= 0xff;
+	if (ch == ',') {
+	    if (*quotes & 1)
+		goto putChar;		/* part of the field data */
+	    return TE_NO_ERROR;		/* the field delimiter */
+	}
+	if (ch == DB_EOF) {
+	    f->endOfFile = TRUE;
+	    return TE_NO_ERROR;
+	}
+	if (ch == CR) {
+	    if (InputCacheGetChar(f->cache, &c2))
+		goto errorC2;
+	    if ((c2 & 0xff) != LF)
+		InputCacheUnGetChar(f->cache);
+	    ch = CR;
+	    goto putChar;
+	}
+	if (ch == '"') {
+	    (*quotes)++;
+	    if (InputCacheGetChar(f->cache, &c2))
+		goto errorC2;
+	    c2 &= 0xff;
+	    if (c2 == '"') {		/* "" is a quote of the data */
+		(*quotes)++;
+		goto putChar;
+	    }
+	    if (c2 == ',')
+		return TE_NO_ERROR;
+	    if (c2 == DB_EOF) {
+		f->endOfFile = TRUE;
+		return TE_NO_ERROR;
+	    }
+	    if (c2 == CR) {
+		f->endOfLine = TRUE;
+		if (InputCacheGetChar(f->cache, &c2))	/* the LF */
+		    goto errorC2;
+		return TE_NO_ERROR;
+	    }
+	    InputCacheUnGetChar(f->cache);
+	    ch = '"';			/* the quote alone is data */
+	}
+putChar:
+	f->fieldBlock[(*di)++] = (byte) ch;
+	if (*di == f->fieldBlockSize && ResizeFieldBlock(ci))
+	    return TE_OUT_OF_MEMORY;
+	continue;
+errorC2:
+	ch = c2;
+	goto error;
+    }
+}
+
+/***********************************************************************
+ *		SkipWhitespace
+ ***********************************************************************
+ * SYNOPSIS:	The position of the first character that is no space
+ ***********************************************************************/
+static word
+SkipWhitespace(const byte *b, word si)
+{
+    while (isspace(b[si]))
+	si++;
+    return si;
+}
+
+/***********************************************************************
+ *		CheckForNumberField
+ ***********************************************************************
+ * SYNOPSIS:	A field that reads as a number (a dollar sign, a sign,
+ *		digits with the thousands separator of the locale, one
+ *		decimal separator, an exponent) is a constant: its
+ *		cell becomes CT_CONSTANT with the FloatNum; the
+ *		others stay text.  An empty field is not looked at.
+ *		A conversion that fails keeps the text (the asm
+ *		stored what the conversion made of it).
+ ***********************************************************************/
+static void
+CheckForNumberField(CsvImport *ci)
+{
+    ImpexStackFrame *f = &ci->f;
+    byte *b = f->fieldBlock;
+    LocalNumericFormat nf;
+    word si, start;
+    byte thou, dec, dl = 0, dh = 0;
+    word len;
+    FloatNum num;
+
+    if (f->sizeFieldData == 1)
+	return;
+    LocalGetNumericFormat(&nf);
+    thou = (byte) nf.thousandsSeparator;
+    dec = (byte) nf.decimalSeparator;
+
+    si = SkipWhitespace(b, CSV_CELL_COMMON_SIZE);
+    if (b[si] == '$')
+	si++;
+    start = si;
+    /* a sign */
+    if (b[si] == '+' || b[si] == '-')
+	si++;
+    for (;;) {
+	byte c;
+
+	si = SkipWhitespace(b, si);
+	c = b[si++];
+	if (c == 0)
+	    break;			/* isGood */
+	if (isdigit(c)) {
+	    dh = 1;
+	    continue;
+	}
+	if (dl > 1)
+	    return;			/* only digits after the exponent */
+	if (c == thou)
+	    continue;
+	if (c == 'E' || c == 'e') {
+	    if (!dh)
+		return;			/* no digit seen yet */
+	    dh = 0;			/* another digit has to come */
+	    dl = 2;
+	    si = SkipWhitespace(b, si);
+	    if (b[si] == '+' || b[si] == '-')
+		si++;
+	    continue;
+	}
+	if (dl > 0)
+	    return;			/* the decimal separator was there */
+	if (c != dec)
+	    return;
+	dl = 1;
+    }
+    if (!dh)
+	return;
+    /* the string from the start of the number (with its null) */
+    len = f->sizeFieldData + (start - CSV_CELL_COMMON_SIZE);
+    memset(&num, 0, sizeof(num));
+    if (FloatAsciiToFloat(FAF_STORE_NUMBER, len, b + start, &num))
+	return;				/* conversion error: it stays text */
+    memcpy(b + CSV_CELL_COMMON_SIZE, &num, sizeof(FloatNum));
+    b[CSV_CC_TYPE] = CSV_CT_CONSTANT;
+    f->sizeFieldData = sizeof(FloatNum);
+}
+
+/***********************************************************************
+ *		GetCSField
+ ***********************************************************************
+ * SYNOPSIS:	Read the next field into the field block: a CellCommon
+ *		(CT_TEXT) and its text with the null
+ * RETURN:	0 or the TransError
+ ***********************************************************************/
+static TransError
+GetCSField(CsvImport *ci)
+{
+    ImpexStackFrame *f = &ci->f;
+    word di, quotes = 0, ch;
+    TransError err;
+
+    f->endOfFile = FALSE;
+    f->endOfLine = FALSE;
+    memset(f->fieldBlock, 0, CSV_CELL_COMMON_SIZE);
+    f->fieldBlock[CSV_CC_TYPE] = CSV_CT_TEXT;
+    di = CSV_CELL_COMMON_SIZE;
+    for (;;) {
+	if (InputCacheGetChar(f->cache, &ch)) {
+	    if ((ch & 0xff) != DB_EOF)
+		return TE_FILE_ERROR;
+	    goto handleEOF;
+	}
+	ch &= 0xff;
+	if (ch == 0)
+	    return TE_INVALID_FORMAT;
+	if (ch == '"') {
+	    quotes++;
+	    err = HandleQuoteString(ci, &di, &quotes);
+	    if (err)
+		return err;
+	    break;
+	}
+	if (ch == ',')
+	    break;
+	if (ch == CR) {
+	    f->endOfLine = TRUE;
+	    if (InputCacheGetChar(f->cache, &ch)) {	/* the LF */
+		if ((ch & 0xff) != DB_EOF)
+		    return TE_FILE_ERROR;
+		goto handleEOF;
+	    }
+	    if ((ch & 0xff) != LF)
+		InputCacheUnGetChar(f->cache);
+	    break;
+	}
+	if (ch == ENDFILE || ch == DB_EOF)
+	    goto handleEOF;
+	f->fieldBlock[di++] = (byte) ch;
+	if (di == MAX_TEXT_FIELD_LENGTH)
+	    return TE_INVALID_FORMAT;
+	if (di == f->fieldBlockSize && ResizeFieldBlock(ci))
+	    return TE_OUT_OF_MEMORY;
+	continue;
+handleEOF:
+	f->endOfLine = TRUE;
+	f->endOfFile = TRUE;
+	break;
+    }
+    f->fieldBlock[di++] = 0;		/* null terminate the data */
+    if (di == f->fieldBlockSize && ResizeFieldBlock(ci))
+	return TE_OUT_OF_MEMORY;
+    f->sizeFieldData = di - CSV_CELL_COMMON_SIZE;
+    CheckForNumberField(ci);
+    return TE_NO_ERROR;
+}
+
+/***********************************************************************
+ *		UpdateFieldSizeBlock
+ ***********************************************************************
+ * SYNOPSIS:	The largest size of the data of the column
+ ***********************************************************************/
+static void
+UpdateFieldSizeBlock(CsvImport *ci, word col)
+{
+    ImpexStackFrame *f = &ci->f;
+
+    if (col >= f->numFieldSizes) {
+	word n = col + 1;
+	word *p = realloc(f->fieldSizes, n * sizeof(word));
+
+	if (!p)
+	    return;
+	memset(p + f->numFieldSizes, 0, (n - f->numFieldSizes) * sizeof(word));
+	f->fieldSizes = p;
+	f->numFieldSizes = n;
+    }
+    if (f->sizeFieldData > f->fieldSizes[col])
+	f->fieldSizes[col] = f->sizeFieldData;
+}
+
+/***********************************************************************
+ *		AddFieldToArray
+ ***********************************************************************
+ * SYNOPSIS:	The field into the cell data array of the transfer item
+ *		(an empty field makes no cell, a column that is not
+ *		mapped none)
+ ***********************************************************************/
+static void
+AddFieldToArray(CsvImport *ci)
+{
+    ImpexStackFrame *f = &ci->f;
+    word col = f->curNumFields;
+    SSMetaAddEntryFlags flag = SSMETA_ADD_TO_END;
+
+    if (f->sizeFieldData == 1)
+	return;				/* an empty field */
+    if (!GetMappedRowAndColNumber(&col, f->mapBlock, DB_IF_IMPORT))
+	return;				/* not mapped */
+    ci->ss.SSMDAS_col = col;
+    ci->ss.SSMDAS_row = f->numRecords;
+    UpdateFieldSizeBlock(ci, col);
+    ci->ss.SSMDAS_dataArraySpecifier = DAS_CELL;
+    if (f->mapBlock) {
+	ci->ss.SSMDAS_entryPos = f->entryPos;
+	flag = SSMAEF_ENTRY_POS_PASSED;
+    }
+    SSMetaDataArrayAddEntry(&ci->ss, flag,
+			    f->sizeFieldData + CSV_CELL_COMMON_SIZE,
+			    f->fieldBlock);
+}
+
+/***********************************************************************
+ *		CheckForEndOfFile
+ ***********************************************************************
+ * RETURN:	0 more data, 1 the end of the file (the end, a byte 0xff
+ *		or ^Z), -1 a file error (the character is given back)
+ ***********************************************************************/
+static int
+CheckForEndOfFile(CsvImport *ci)
+{
+    word ch;
+
+    if (InputCacheGetChar(ci->f.cache, &ch))
+	return (ch & 0xff) == DB_EOF ? 1 : -1;
+    ch &= 0xff;
+    if (ch == DB_EOF || ch == ENDFILE)
+	return 1;
+    InputCacheUnGetChar(ci->f.cache);
+    return 0;
+}
+
+/***********************************************************************
+ *		ImportTransferFile
+ ***********************************************************************
+ * SYNOPSIS:	Read the CSV file into the transfer item: record after
+ *		record, field after field
+ * RETURN:	0 or the TransError
+ ***********************************************************************/
+static TransError
+ImportTransferFile(CsvImport *ci)
+{
+    ImpexStackFrame *f = &ci->f;
+    TransError err = TE_NO_ERROR;
+    Boolean first = TRUE;
+
+    f->numRecords = 0;
+    ci->ss.SSMDAS_entryPos = 0;
+    f->entryPos = 0;
+    f->fieldBlockSize = FIELD_BLOCK_SIZE;
+    f->fieldBlock = malloc(f->fieldBlockSize);
+    if (!f->fieldBlock)
+	return TE_OUT_OF_MEMORY;
+    f->highestNumFields = 0;
+    for (;;) {
+	int eof;
+
+	if (!first)
+	    f->entryPos = ci->ss.SSMDAS_entryPos;
+	first = FALSE;
+	eof = CheckForEndOfFile(ci);
+	if (eof < 0) {
+	    err = TE_FILE_ERROR;
+	    break;
+	}
+	if (eof)
+	    break;
+	f->curNumFields = 0;
+	do {
+	    err = GetCSField(ci);
+	    if (err)
+		goto done;
+	    AddFieldToArray(ci);
+	    f->curNumFields++;
+	    if (f->curNumFields > f->highestNumFields)
+		f->highestNumFields++;
+	} while (f->endOfLine != TRUE);
+	f->numRecords++;
+	if (f->endOfFile == TRUE)
+	    break;
+    }
+done:
+    free(f->fieldBlock);
+    f->fieldBlock = NULL;
+    return err;
+}
+
+/***********************************************************************
+ *		CreateFieldInfoBlock
+ ***********************************************************************
+ * SYNOPSIS:	The field descriptions of the transfer item: a text field
+ *		with the largest size of its data and the default name
+ *		for each mapped column
+ ***********************************************************************/
+static void
+CreateFieldInfoBlock(CsvImport *ci)
+{
+    ImpexStackFrame *f = &ci->f;
+    word i;
+    SSMetaAddEntryFlags flag = f->mapBlock ? SSMAEF_ADD_IN_ROW_ORDER
+					   : SSMETA_ADD_TO_END;
+
+    for (i = 0; i < f->highestNumFields; i++) {
+	CSVFieldInfoBlock fib;
+	word col = i;
+
+	if (!GetMappedRowAndColNumber(&col, f->mapBlock, DB_IF_IMPORT))
+	    continue;
+	memset(&fib, 0, sizeof(fib));
+	fib.fieldType = 0;		/* FDT_GENERAL_TEXT */
+	fib.fieldSize = col < f->numFieldSizes ? f->fieldSizes[col] : 0;
+	GetDefaultFieldName(fib.fieldName, CSV_MAX_FIELD_NAME_LENGTH, col);
+	ci->ss.SSMDAS_dataArraySpecifier = DAS_FIELD;
+	ci->ss.SSMDAS_row = 0;
+	ci->ss.SSMDAS_col = col;
+	SSMetaDataArrayAddEntry(&ci->ss, flag, sizeof(fib), &fib);
+    }
+}
+
+/***********************************************************************
+ *		TransImport
+ ***********************************************************************
+ * SYNOPSIS:	Import a CSV file into a spreadsheet transfer item
+ * RETURN:	the TransError; result its chain (CIF_SPREADSHEET)
+ ***********************************************************************/
+TransError
+TransImport(ImportFrame *frame, TransImportResult *result)
+{
+    CsvImport *ci;
+    TransError err;
+
+    ci = calloc(1, sizeof(CsvImport));
+    if (!ci)
+	return TE_OUT_OF_MEMORY;
+    ci->f.cache = InputCacheAttach(frame->IF_sourceFile);
+    if (!ci->f.cache) {
+	free(ci);
+	return TE_OUT_OF_MEMORY;
+    }
+    ci->f.mapBlock = frame->IF_importOptions;
+    SSMetaInitForStorage(&ci->ss, frame->IF_transferVMFile, NullOptr);
+    ci->f.numFieldSizes = SIZE_FIELD_SIZE_BLOCK / sizeof(word);
+    ci->f.fieldSizes = calloc(ci->f.numFieldSizes, sizeof(word));
+    if (!ci->f.fieldSizes) {
+	InputCacheDestroy(ci->f.cache);
+	free(ci);
+	return TE_OUT_OF_MEMORY;
+    }
+    err = ImportTransferFile(ci);
+    if (!err)
+	CreateFieldInfoBlock(ci);
+    InputCacheDestroy(ci->f.cache);
+    if (!err) {
+	SSMetaSetScrapSize(&ci->ss, ci->f.numRecords, ci->f.highestNumFields);
+	result->TIR_transferVMChain =
+	    VMCHAIN_MAKE_FROM_VM_BLOCK(ci->ss.SSMDAS_hdrBlkVMHan);
+	result->TIR_clipboardFormat = CIF_SPREADSHEET;
+	result->TIR_manufacturerID = MANUFACTURER_ID_GEOWORKS;
+	result->TIR_customMsg = 0;
+    }
+    free(ci->f.fieldSizes);
+    free(ci);
+    return err;
+}

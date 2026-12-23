@@ -1,0 +1,247 @@
+/*
+ * libMain.goc -- after libMain.asm, libMain.ui, libImport.ui and
+ * libExport.ui: the options of the CSV translation library: the UI of the
+ * import and of the export (the map of the fields, an ImpexMapControl in
+ * a GenInteraction), TransGetImportOptions and TransGetExportOptions (the
+ * map list block of that UI), the class that has the file selection of
+ * the import dialog (ImpexMappingControlClass: it counts the fields of the
+ * selected file and tells the map control, ImportGetFileInfo), and the
+ * default field name (the Strings resource).  What the asm took of
+ * TransCommon (transUI.asm with MAP_CONTROL_EXIST: TransGetImportUI,
+ * TransGetExportUI) is here as well.
+ */
+@include <stdapp.goh>
+@include <impex.goh>
+@include <Objects/gProcC.goh>
+#include <geoworks.h>
+#include <string.h>
+#include "transCommonGlobal.h"
+#include "csvConstant.h"
+
+@start Strings, data;
+@chunk TCHAR DefaultFieldName[] = "Field     ";
+@end Strings;
+
+@start ImportUI;
+
+@object GenInteractionClass ImportOptionsGroup = {
+    GI_states = @default & ~GS_USABLE;
+    GI_comp = @ImportOptions;
+    GII_visibility = GIV_SUB_GROUP;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+    HINT_CENTER_CHILDREN_HORIZONTALLY;
+}
+
+@object ImpexMapControlClass ImportOptions = {
+    GI_visMoniker = "Map Import Fields";
+    GII_visibility = GIV_DIALOG;
+    GII_attrs = @default | GIA_MODAL;
+    IMCI_flags = IMF_IMPORT;
+}
+
+@end ImportUI;
+
+@start ExportUI;
+
+@object GenInteractionClass ExportOptionsGroup = {
+    GI_states = @default & ~GS_USABLE;
+    GI_comp = @ExportOptions;
+    GII_visibility = GIV_SUB_GROUP;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+    HINT_CENTER_CHILDREN_HORIZONTALLY;
+}
+
+@object ImpexMapControlClass ExportOptions = {
+    GI_visMoniker = "Map Export Fields";
+    GII_visibility = GIV_DIALOG;
+    GII_attrs = @default | GIA_MODAL;
+    IMCI_flags = IMF_EXPORT;
+}
+
+@end ExportUI;
+
+/* the class of the import dialog's variant superclass: GenControl, a
+ * master class (libFormat.asm: idata ImpexMappingControlClass) */
+@class ImpexMappingControlClass, GenControlClass, master;
+/* it handles the message of ImportExportClass sent to it as its variant
+ * superclass: a friendly class for goc */
+@uses ImportExportClass;
+@endc
+
+@classdecl ImpexMappingControlClass;
+
+/***********************************************************************
+ *		TransGetImportUI, TransGetExportUI
+ ***********************************************************************
+ * SYNOPSIS:	The UI of the format (the interaction with the map
+ *		control) and the class impex puts above its controller
+ *		(transUI.asm: GetImportSpecificUI; the export has no
+ *		class: GetSpecificUI)
+ ***********************************************************************/
+optr
+TransGetImportUI(word formatNumber, ClassStruct **superclass)
+{
+    (void) formatNumber;
+    *superclass = (ClassStruct *) &ImpexMappingControlClass;
+    return @ImportOptionsGroup;
+}
+
+optr
+TransGetExportUI(word formatNumber, ClassStruct **superclass)
+{
+    (void) formatNumber;
+    *superclass = NULL;
+    return @ExportOptionsGroup;
+}
+
+/***********************************************************************
+ *		TransGetExportOptions, TransGetImportOptions
+ ***********************************************************************
+ * SYNOPSIS:	The handle of the map list block of the map control in
+ *		the block of the duplicated UI
+ * PASS:	ui the block (0: default options, the identity map)
+ * RETURN:	the map list block, 0 if none
+ ***********************************************************************/
+MemHandle
+TransGetExportOptions(word formatNumber, MemHandle ui)
+{
+    (void) formatNumber;
+    if (!ui)
+	return 0;
+    return @call ConstructOptr(ui, OptrToChunk(@ExportOptions))::
+	MSG_IMC_MAP_GET_MAP_DATA();
+}
+
+MemHandle
+TransGetImportOptions(word formatNumber, MemHandle ui)
+{
+    (void) formatNumber;
+    if (!ui)
+	return 0;
+    return @call ConstructOptr(ui, OptrToChunk(@ImportOptions))::
+	MSG_IMC_MAP_GET_MAP_DATA();
+}
+
+/***********************************************************************
+ *		CreateDataBlock, SendNotificationDataBlock
+ ***********************************************************************/
+
+/* a block with the number of fields (an ImpexMapFileInfoHeader), no
+ * names for the fields */
+static MemHandle
+CreateDataBlock(word numFields)
+{
+    MemHandle mh;
+    ImpexMapFileInfoHeader *h;
+
+    mh = MemAllocLMem(LMEM_TYPE_GENERAL, sizeof(ImpexMapFileInfoHeader));
+    MemModifyFlags(mh, HF_SHARABLE, 0);
+    h = MemLock(mh);
+    h->IMFIH_fieldChunk = 0;		/* no field names for this lib. */
+    h->IMFIH_numFields = numFields;
+    MemUnlock(mh);
+    return mh;
+}
+
+/* the notification GWNT_MAP_LIBRARY_CHANGE to the application's GCN list
+ * GAGCNLT_APP_TARGET_NOTIFY_LIBRARY_CHANGE (the map control listens) */
+static void
+SendNotificationDataBlock(MemHandle block)
+{
+    EventHandle ev;
+
+    ev = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+				MANUFACTURER_ID_GEOWORKS,
+				GWNT_MAP_LIBRARY_CHANGE, block);
+    @send ConstructOptr(GeodeGetProcessHandle(), 0)::
+	MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST(GCNLSF_SET_STATUS, ev, block,
+					     GAGCNLT_APP_TARGET_NOTIFY_LIBRARY_CHANGE,
+					     MANUFACTURER_ID_GEOWORKS);
+}
+
+/***********************************************************************
+ *		MSG_IMPORT_EXPORT_FILE_SELECTION_INFO
+ ***********************************************************************
+ * SYNOPSIS:	A file was selected in the import dialog: count the
+ *		fields of its biggest record (the quotes before a comma
+ *		or a CR make it part of the field) and send the number
+ *		to the map control
+ *		A selection that is no file, or one that cannot be
+ *		read, sends nothing / 0 fields.  A record that is cut
+ *		(the end of the file before its CR) does not count
+ *		(the asm's `jc error' at the end of the file).
+ ***********************************************************************/
+@method ImportGetFileInfo, ImpexMappingControlClass,
+	MSG_IMPORT_EXPORT_FILE_SELECTION_INFO
+{
+    word numFields = 0;
+    FileHandle file;
+    DBCache *cache;
+    MemHandle block;
+
+    if ((fileSelInfo->IFSD_type & GFSEF_TYPE) !=
+	(GFSET_FILE << GFSEF_TYPE_OFFSET))
+	return;
+    FilePushDir();
+    if (FileSetCurrentPath(fileSelInfo->IFSD_disk, fileSelInfo->IFSD_path)) {
+	FilePopDir();
+	goto send;
+    }
+    file = FileOpen(fileSelInfo->IFSD_selection,
+		    FILE_ACCESS_R | FILE_DENY_W);
+    if (!file) {
+	FilePopDir();
+	goto send;
+    }
+    cache = InputCacheAttach(file);
+    if (cache) {
+	for (;;) {
+	    word quotes = 0, fields = 0, fieldLength = 0, ch;
+	    Boolean recordDone = FALSE;
+
+	    /* a record */
+	    while (!recordDone) {
+		if (fieldLength == MAX_TEXT_FIELD_LENGTH)
+		    goto scanned;		/* too big */
+		if (InputCacheGetChar(cache, &ch))
+		    goto scanned;		/* error or the end */
+		fieldLength++;
+		if ((ch & 0xff) == 0)
+		    goto scanned;		/* a null character */
+		switch (ch & 0xff) {
+		case '"':
+		    quotes++;
+		    break;
+		case ',':
+		    if (quotes & 1)
+			break;
+		    fields++;
+		    quotes = 0;
+		    fieldLength = 0;
+		    break;
+		case CR:
+		    if (quotes & 1)
+			break;
+		    fields++;
+		    if (fields > numFields)
+			numFields = fields;
+		    recordDone = TRUE;
+		    break;
+		case DB_EOF:
+		    fields++;
+		    if (fields > numFields)
+			numFields = fields;
+		    goto scanned;
+		}
+	    }
+	}
+scanned:
+	InputCacheDestroy(cache);
+    }
+    FileClose(file, FALSE);
+    FilePopDir();
+send:
+    block = CreateDataBlock(numFields);
+    MemInitRefCount(block, 1);
+    SendNotificationDataBlock(block);
+}

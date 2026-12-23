@@ -1,0 +1,322 @@
+/*
+ * dbCommonUtil.goc -- after dbCommonUtil.asm: what the database
+ * translation libraries (CSV, DBase3, DBase4) share: the output and the
+ * input cache of a file (GetDiskClusterSize, AllocateCacheBlock,
+ * OutputCacheAttach/Write/Flush/Destroy, InputCacheAttach/GetChar/
+ * UnGetChar/Destroy), the field map (GetMappedRowAndColNumber with its two
+ * callbacks of ChunkArraySort and ChunkArrayEnum) and the default field
+ * names (GetDefaultFieldName, ConvertWordToAscii).  The DBCS parts of the
+ * asm (SJIS conversion of the caches) are not here.
+ *
+ * The libraries' Strings resource has the chunk DefaultFieldName.
+ */
+@include <stdapp.goh>
+@include <impex.goh>
+#include <disk.h>
+#include <chunkarr.h>
+#include <string.h>
+#include <stdlib.h>
+#include "dbCommon.h"
+
+@extern chunk DefaultFieldName;
+
+/***********************************************************************
+ *		GetDiskClusterSize
+ ***********************************************************************
+ * SYNOPSIS:	The size of a block of the disk of the file, at most
+ *		MAX_CACHE_SIZE
+ ***********************************************************************/
+static word
+GetDiskClusterSize(FileHandle file)
+{
+    DiskInfoStruct volumeInfo;
+    word size;
+
+    memset(&volumeInfo, 0, sizeof(volumeInfo));
+    if (DiskGetVolumeInfo(FileGetDiskHandle(file), &volumeInfo))
+	return DB_MAX_CACHE_SIZE;	/* (the asm: a fatal error in EC) */
+    size = volumeInfo.DIS_blockSize;
+    if (size == 0 || size > DB_MAX_CACHE_SIZE)
+	size = DB_MAX_CACHE_SIZE;
+    return size;
+}
+
+/***********************************************************************
+ *		AllocateCacheBlock
+ ***********************************************************************
+ * RETURN:	the cache, NULL if there is no memory
+ ***********************************************************************/
+static DBCache *
+AllocateCacheBlock(FileHandle file)
+{
+    DBCache *c;
+    word size = GetDiskClusterSize(file);
+
+    c = malloc(sizeof(DBCache));
+    if (!c)
+	return NULL;
+    c->buf = malloc(size);
+    if (!c->buf) {
+	free(c);
+	return NULL;
+    }
+    c->file = file;
+    c->size = c->block = size;
+    c->offset = 0;
+    c->eof = FALSE;
+    return c;
+}
+
+/***********************************************************************
+ *		OutputCacheAttach
+ ***********************************************************************
+ * SYNOPSIS:	Create the output cache of a file
+ ***********************************************************************/
+DBCache *
+OutputCacheAttach(FileHandle file)
+{
+    return AllocateCacheBlock(file);
+}
+
+/***********************************************************************
+ *		OutputCacheWrite
+ ***********************************************************************
+ * SYNOPSIS:	Write bytes into the cache, the cache is flushed when it
+ *		is full
+ * RETURN:	TRUE if the flush failed (the file is closed for the
+ *		cache then: the asm's EC check)
+ ***********************************************************************/
+Boolean
+OutputCacheWrite(DBCache *c, const void *data, word bytes)
+{
+    const byte *src = data;
+
+    while (bytes) {
+	word room = c->size - c->offset;
+
+	if (room > bytes) {		/* it all fits */
+	    memcpy(c->buf + c->offset, src, bytes);
+	    c->offset += bytes;
+	    return FALSE;
+	}
+	/* fill the cache up, flush it, go on with the rest */
+	memcpy(c->buf + c->offset, src, room);
+	c->offset += room;
+	src += room;
+	bytes -= room;
+	if (OutputCacheFlush(c))
+	    return TRUE;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		OutputCacheFlush
+ ***********************************************************************
+ * SYNOPSIS:	Write the cache to the file
+ * RETURN:	TRUE if the write failed
+ ***********************************************************************/
+Boolean
+OutputCacheFlush(DBCache *c)
+{
+    word count = c->offset;
+
+    if (!count)
+	return FALSE;
+    if (FileWrite(c->file, c->buf, count, FALSE) != count ||
+	ThreadGetError()) {
+	c->file = 0;			/* no more calls after an error */
+	return TRUE;
+    }
+    c->offset = 0;
+    return FALSE;
+}
+
+/***********************************************************************
+ *		OutputCacheDestroy
+ ***********************************************************************/
+void
+OutputCacheDestroy(DBCache *c)
+{
+    if (!c)
+	return;
+    free(c->buf);
+    free(c);
+}
+
+/***********************************************************************
+ *		InputCacheAttach
+ ***********************************************************************
+ * SYNOPSIS:	Create the input cache of a file: empty, the first
+ *		character read fills it
+ ***********************************************************************/
+DBCache *
+InputCacheAttach(FileHandle file)
+{
+    DBCache *c = AllocateCacheBlock(file);
+
+    if (c) {
+	c->eof = FALSE;
+	c->offset = c->size;		/* all read: the next one reads */
+    }
+    return c;
+}
+
+/***********************************************************************
+ *		InputCacheGetChar
+ ***********************************************************************
+ * SYNOPSIS:	The next character of the file
+ * RETURN:	TRUE at the end of the file (*ch is DB_EOF) and after a
+ *		read error (ThreadGetError has it)
+ ***********************************************************************/
+Boolean
+InputCacheGetChar(DBCache *c, word *ch)
+{
+    for (;;) {
+	word cnt, err;
+
+	if (c->offset != c->size) {
+	    *ch = c->buf[c->offset++];
+	    return FALSE;
+	}
+	*ch = DB_EOF;
+	if (c->eof)
+	    return TRUE;
+	/* read the next block (the cache holds the block size in `size'
+	 * until a short read) */
+	cnt = FileRead(c->file, c->buf, c->block, FALSE);
+	err = ThreadGetError();
+	c->offset = 0;
+	if (!err) {
+	    c->size = c->block;		/* a whole block */
+	    continue;
+	}
+	c->size = cnt;
+	c->eof = TRUE;
+	if (err == ERROR_SHORT_READ_WRITE)
+	    continue;			/* what came before the end */
+	return TRUE;			/* some kind of disk error */
+    }
+}
+
+/***********************************************************************
+ *		InputCacheUnGetChar
+ ***********************************************************************
+ * SYNOPSIS:	Give the last character back (not across a block)
+ ***********************************************************************/
+void
+InputCacheUnGetChar(DBCache *c)
+{
+    c->offset--;
+}
+
+/***********************************************************************
+ *		InputCacheDestroy
+ ***********************************************************************/
+void
+InputCacheDestroy(DBCache *c)
+{
+    OutputCacheDestroy(c);
+}
+
+/***********************************************************************
+ *		GetMappedRowAndColNumber
+ ***********************************************************************
+ * SYNOPSIS:	Map a column through the map list block of the options
+ * PASS:	*col the number to map; mapBlock the map list block (0:
+ *		the identity); impexFlag DB_IF_IMPORT (the number is a
+ *		source field, the result its destination) or DB_IF_EXPORT
+ * RETURN:	TRUE if the field is mapped, *col is the mapped number
+ ***********************************************************************/
+static sword
+CompareDestFields(void *el1, void *el2, word valueForCallback)
+{
+    (void) valueForCallback;
+    return (sword) ((ChunkMapList *) el1)->CML_dest -
+	   (sword) ((ChunkMapList *) el2)->CML_dest;
+}
+
+typedef struct {
+    word	number;
+    word	result;
+    byte	flag;
+} MapFind;
+
+static Boolean
+FindMapEntry(void *element, void *enumData)
+{
+    ChunkMapList *m = element;
+    MapFind *f = enumData;
+
+    if (f->flag & DB_IF_IMPORT) {
+	if (f->number != m->CML_source)
+	    return FALSE;
+	f->result = m->CML_dest;
+    } else {
+	if (f->number != m->CML_dest)
+	    return FALSE;
+	f->result = m->CML_source;
+    }
+    return TRUE;
+}
+
+Boolean
+GetMappedRowAndColNumber(word *col, MemHandle mapBlock, byte impexFlag)
+{
+    MapListBlockHeader *h;
+    optr arr;
+    MapFind find;
+    Boolean mapped;
+
+    if (!mapBlock)
+	return TRUE;			/* the default mapping */
+    h = MemLock(mapBlock);
+    arr = ConstructOptr(mapBlock, h->MLBH_chunk1);
+    ChunkArraySort(arr, 0, CompareDestFields);
+    find.number = *col;
+    find.flag = impexFlag;
+    find.result = 0;
+    mapped = ChunkArrayEnum(arr, &find, FindMapEntry);
+    MemUnlock(mapBlock);
+    if (mapped)
+	*col = find.result;
+    return mapped;
+}
+
+/***********************************************************************
+ *		GetDefaultFieldName
+ ***********************************************************************
+ * SYNOPSIS:	The name of field n of the library's Strings resource
+ *		("Field     "): the text up to and with the first space and the
+ *		number n + 1 (four digits of it at most), cut to max
+ ***********************************************************************/
+void
+GetDefaultFieldName(char *dest, word max, word n)
+{
+    const char *s;
+    char name[64];
+    word len, count, nd, v = n + 1;
+    char tmp[4];
+
+    MemLock(OptrToHandle(@DefaultFieldName));
+    s = LMemDeref(@DefaultFieldName);
+    /* the text up to and with the first space */
+    len = 0;
+    while (s[len] && s[len] != ' ')
+	len++;
+    if (s[len] == ' ')
+	len++;
+    memcpy(name, s, len);
+    MemUnlock(OptrToHandle(@DefaultFieldName));
+    /* ConvertWordToAscii: the four lowest digits of the number */
+    nd = 0;
+    do {
+	tmp[nd++] = (char) ('0' + v % 10);
+	v /= 10;
+    } while (v && nd < 4);
+    while (nd)
+	name[len++] = tmp[--nd];
+    count = len > max ? max : len;
+    memcpy(dest, name, count);
+    dest[count] = 0;
+}

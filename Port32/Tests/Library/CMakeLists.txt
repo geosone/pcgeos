@@ -789,3 +789,14 @@ if(TARGET geode_vcimpex)
                     grobj math ansic meta impex vcimpex berkeley vidmem)
   geos_add_test(library.vcimpex test_vcimpex)
 endif()
+
+# the CSV translation library (Library/Trans/Database/CSV, Port32/ABI.md
+# 13ex) on ssmeta and impex: a comma separated file into a spreadsheet
+# transfer item (cells, number fields, the field infos, a map of the
+# fields) and back, the bytes of the files against files written out by hand
+if(TARGET geode_csv)
+  geos_test_program(test_csv EMBED csv ssmeta ui impex dib ansic math vidmem)
+  geos_add_test(library.csv test_csv)
+  set_source_files_properties(test_csv.c PROPERTIES
+                              COMPILE_OPTIONS -fno-builtin)
+endif()
