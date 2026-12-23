@@ -225,7 +225,7 @@ foreach(_f nromre nrombo nsansre nsansri nmonore)
   geos_test_embed(${_f} ${PROJECT_SOURCE_DIR}/FontData/Ttf/${_f}.ttf ${_f}_ttf)
 endforeach()
 geos_test_program(test_spool
-  EMBED spool ui filestr tport eps pscript epson9 epson24 deskjet pcl4
+  EMBED spool ui filestr tport eps pscript epson9 epson24 deskjet pcl4 testprdr
         ${_dotmatrix} ${_color} vidmem berkeley truetype cooper pdf pdfdrv
         ansic math nromre nrombo nsansre nsansri nmonore
   INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
@@ -255,6 +255,8 @@ if(GEOS_HOST STREQUAL "linux")
 endif()
 # the DeskJet driver (Driver/Printer/HP/Deskjet) through the spooler
 geos_add_test(driver.deskjet test_spool deskjet)
+# the HP Test Printer driver (Driver/Printer/HP/Test)
+geos_add_test(driver.testprdr test_spool testprdr)
 foreach(_d ${_color})
   geos_add_test(driver.${_d} test_spool color ${_d})
 endforeach()

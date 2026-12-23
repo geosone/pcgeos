@@ -100,6 +100,8 @@ extern const unsigned char epson9_geode[];
 extern const unsigned long epson9_geode_size;
 extern const unsigned char deskjet_geode[];
 extern const unsigned long deskjet_geode_size;
+extern const unsigned char testprdr_geode[];
+extern const unsigned long testprdr_geode_size;
 extern const unsigned char pcl4_geode[];
 extern const unsigned long pcl4_geode_size;
 #define NINEPIN(n) \
@@ -3136,6 +3138,8 @@ int main(int argc, char **argv)
 	"device = Epson FX-85 (Epson Mode)\r\n"
 	"[Epson24 File]\r\ndriver = epson24.geo\r\n"
 	"device = Epson LQ-800\r\n"
+	"[Test File]\r\ndriver = testprdr.geo\r\n"
+	"device = Test Printer (DeskJet)\r\n"
 	"[DeskJet File]\r\ndriver = deskjet.geo\r\n"
 	"device = HP DeskJet 500\r\n"
 	"[DeskJet CMY File]\r\ndriver = dj500c.geo\r\n"
@@ -3288,6 +3292,7 @@ int main(int argc, char **argv)
     Put("SYSTEM/PRINTER/epson9.geo", epson9_geode, epson9_geode_size);
     Put("SYSTEM/PRINTER/epson24.geo", epson24_geode, epson24_geode_size);
     Put("SYSTEM/PRINTER/deskjet.geo", deskjet_geode, deskjet_geode_size);
+    Put("SYSTEM/PRINTER/testprdr.geo", testprdr_geode, testprdr_geode_size);
     Put("SYSTEM/PRINTER/pcl4.geo", pcl4_geode, pcl4_geode_size);
     Put("SYSTEM/PRINTER/epmx9.geo", epmx9_geode, epmx9_geode_size);
     Put("SYSTEM/PRINTER/eplx9.geo", eplx9_geode, eplx9_geode_size);
@@ -3401,6 +3406,17 @@ int main(int argc, char **argv)
 	TestDeskjet(30, 1);
 	TestDeskjet(33, 0);
 	TestDeskjetText("out36.pcl");
+	GeodeFreeLibrary(spool);
+	printf("%s: %d failure(s)\n", fails ? "FAILED" : "OK", fails);
+	return fails != 0;
+    }
+    /* "test_spool testprdr": the HP Test Printer driver (a DeskJet with
+     * its own driver name and device, driver.testprdr) */
+    if (argc > 1 && !strcmp(argv[1], "testprdr")) {
+	TestPclRaster(250, 1, "Test File", "Test Printer (DeskJet)", 1, 0, 0,
+		      pclRes);
+	TestPclRaster(253, 0, "Test File", "Test Printer (DeskJet)", 1, 0, 0,
+		      pclRes);
 	GeodeFreeLibrary(spool);
 	printf("%s: %d failure(s)\n", fails ? "FAILED" : "OK", fails);
 	return fails != 0;

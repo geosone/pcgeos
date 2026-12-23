@@ -16518,4 +16518,62 @@ DISTAPPL fallback of WORLD paths, the creation of the destination directories).
 
 **13eu. ResEdit tests, more (and three port bugs).** `kernel.gstring` pins down the GString walk the port shares with the 16-bit kernel: `GrGetGStringElement` does not move past the element (a walk needs `GrSetGStringPos(GSSPT_SKIP_1)`), a `GrParseGString` callback returns FALSE to go on, and it is called only for the elements its flags select; the same drawing in `GST_CHUNK`, `GST_VMEM` and `GST_PTR` strings gives the same elements. The ATF import records the *original* DOS byte of an unmappable character (not the `_` it was converted to), as `DIEReadAgainCarefully` does. Update has a test with an added and a deleted chunk (CS_ADDED, CS_DELETED). `app.resedit.objects` opens a real 16-bit geode with object chunks (the ScrapBk geode, `Data/scrapbk16.geo`: GenTriggers with `kbdAccelerator`), exports and re-imports a changed shortcut. It found: (1) the Gen part of a 16-bit object is at `Gen_offset` = word 6 (class 4, `Vis_offset` 2), not 4; (2) the objects' class is the entry number in the *16-bit* UI library: `CheckIfSubclassEntries` maps it to the port's entry by the class name (`ui16entries.h`, generated from `Library/User/ui.gp` and `ui32.gp` by `ui16entries.cmake`); (3) the import and export tables of the geode were never read (`DHS_importTable`/`DHS_exportTable`), so `CheckLibraryEntry` could not tell the UI library. `CopyLocToTransCallback` unlocked DB items by stale pointers after the arrays grew (now through the VM handle).
 
-**13eu. ResEdit tests, more (and three port bugs).** `kernel.gstring` pins down the GString walk the port shares with the 16-bit kernel: `GrGetGStringElement` does not move past the element (a walk needs `GrSetGStringPos(GSSPT_SKIP_1)`), a `GrParseGString` callback returns FALSE to go on and is called only for the elements its flags select; the same drawing in `GST_CHUNK`, `GST_VMEM` and `GST_PTR` strings gives the same elements. The ATF import records the *original* DOS byte of an unmappable character (not the `_` it was converted to), as `DIEReadAgainCarefully` does. Update has a test with an added and a deleted chunk (CS_ADDED, CS_DELETED). `app.resedit.objects` opens a real 16-bit geode with object chunks (`Data/scrapbk16.geo/.vm`: the ScrapBk geode and its `loc` file, built by the 16-bit build from the repo sources `Appl/ScrapBk`, like `banner16.*`; no commercial files; GenTriggers with `kbdAccelerator`), exports, changes a shortcut in the ATF and imports it. It found: (1) the Gen part of a 16-bit object is at `Gen_offset` = word 6 (class 4, `Vis_offset` 2), not 4; (2) the class of an object is the entry number in the *16-bit* UI library: `CheckIfSubclassEntries` maps it to the port's entry by the class name (`ui16entries.h`, generated from `Library/User/ui.gp` and `ui32.gp` by `ui16entries.cmake`); (3) the import and export tables of the geode were never read (`DHS_importTable`/`DHS_exportTable`), so `CheckLibraryEntry` could not tell the UI library. `CopyLocToTransCallback` unlocked DB items by stale pointers after the arrays grew (now through the VM handle).
+## 13ev. The rest of `Driver/Printer`: HP Test driver ported, CanonRGB, Nike56, Red64 and PSB blocked
+
+**`Driver/Printer/HP/Test` (`testprdr.geo`, "Test Printer Driver", GeoWorks
+1994)** is a DeskJet: its manager includes the PrintCom group of the DeskJet
+(the PCL job, page, cursor, text, styles, stream and buffer, the TIFF
+raster), its control codes are the DeskJet's (the same bytes after the
+comments), its constants are the DeskJet's plus the two UI classes, and
+`testInfo.asm` differs from `deskjetdjInfo.asm` only in the header. It is
+built with `geos_dotmatrix_variant(deskjet testprdr ...)` like the Zoomer
+DeskJet: its own `test.gp` name and long name, its own DriverInfo and
+device ("Test Printer (DeskJet)"), the code of `deskjet.geo`. What the
+asm adds (`testUI.asm`, `test.ui`: `TestTextClass` and `TestControlClass`, a
+page type controller; `PrintEvalUI` and `PrintStuffUI` are empty) is the
+print UI, which no driver of the port has (Port32/PLAN.md, the device info
+has no UI trees), so it is not built; the .gp's `export` lines of the two
+classes go with it. The HP/Test directory is not in the 16-bit build
+(`Installed/Driver/Printer/HP` has no Test). `library.spool` embeds it, and
+`driver.testprdr` (`test_spool testprdr`) prints the spool file of
+`MakeSpoolFile` through it in the three resolutions (TIFF compressed and
+not) and decodes the PCL like `driver.deskjet`.
+
+**Blocked, with the reason (nothing is stubbed):**
+
+- **`DotMatrix/CanonRGB`** (Canon BJC-1000/2000 for the GlobalPC machine,
+  1999): `canonRGBColor.asm` calls the `rgb2cmyk` library (`CMYKColorLib*`:
+  `CMYKColorLibInitialize` pushes the printer model BJD_PM_BJC1000 or
+  BJC2000, the ink type and the media type to it and steps its color
+  tables; the driver's .gp has `library rgb2cmyk`). Only the interface,
+  `Include/rgb2cmyk.def`, is in the tree; the library's sources are in no
+  state of the repository (`git log --all` has no other file of it). The
+  conversion tables are Canon's, so no replacement can give the same dots.
+  The rest of the driver (the job, the page, the Canon BJC cursor and
+  color, the RGB graphics and buffer; 1.3k lines) would be ported the same
+  way as `canonbjc.geo`; it waits for the library.
+- **`DotMatrix/Red64`** (the Canon Redwood printer, `red64`): the driver
+  does not use the stream driver. `jobStartRedwood.asm`,
+  `streamControlByteOutRedwood.asm`, `streamGetStatusRedwood.asm`,
+  `streamSendCodeOutRedwood.asm`, `streamStatusPacketInRedwood.asm` and
+  `red64Escapes.asm` read and write the I/O ports of the printer's gate
+  array (base from `[printer] ioAddress`, default 0x2a0, plus the HCM2,
+  status, data and HST1 registers) and the output buffer in the machine's
+  shared RAM (`PR_OUTPUT_BUFFER_START_SEG`). No emulator of the machine
+  exists (qemu has no such gate array), so nothing of it can be run; a
+  mock of the gate array that only repeats what the port assumes would
+  test nothing. Open until a model of the device exists.
+- **`DotMatrix/Nike56`** (the Brother 56-pin printer, `nike56`): the stream
+  is the printer BIOS (`int 17h` with Brother's DMA extension and its busy
+  flag, `nike56Stream.asm`, `PrinterBIOS`), not the stream driver; no BIOS
+  or emulator has that extension (the plain `int 17h` of the DOS image
+  knows AH 0 to 2 only). Open for the same reason.
+- **`HP/PSB`**: its manager includes the aggregate files of the 1.x
+  printer driver architecture, `printcomCursor.asm`, `printcomGraphics.asm`
+  and `printcomVariable.def`, which are in no state of the repository
+  (`git log --all` has them nowhere; every other driver uses the split
+  files `Cursor/*.asm`, `Graphics/*.asm`); the PostScript code of the
+  driver (`psbPSCode.asm`, `psbProlog.asm`) was written against them. Open.
+
+`Gemini9`, `Iwriter9` and `Escp2` stay open as before (their `citoh9*`,
+`epson24*` and `printcomStarSGCursor.asm` includes are not in the tree).
