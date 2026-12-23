@@ -1,0 +1,635 @@
+/*
+ * sltest.goc -- the driver of the app.slides test
+ * (Port32/Tests/Appl/test_slides.c): a process of its own that sends
+ * the Slide Show's objects (Appl/Slides, the application of "[ui]
+ * execOnStartup") what the user would, as sbtest.goc does the
+ * Scrapbook's: a slide (a graphics string, then text) pasted, the show
+ * started, the keys of the show (space, arrows, Escape) sent through the
+ * input manager so that the keyboard monitor sees them, the transitions
+ * and the background color.  The Slide Show's objects are found by their
+ * resource and chunk (the constants of its uic and goc output,
+ * slides32_res.h and slides32_objs.h of its build directory); its
+ * document's slides are read from the document's map block.  The checks
+ * made here count in sltState, the test prints them; the pixels of the
+ * screen are the test's to look at.
+ */
+@include <stdapp.goh>
+#include <Internal/im.h>
+#include <input.h>
+#include <char.h>
+@include "slidesInt.goh"
+#include "slides32_res.h"
+#include "slides32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	SLTS_process;
+    word	SLTS_attached;
+    word	SLTS_checks, SLTS_fails, SLTS_failLine;
+    word	SLTS_failLines[32];
+    word	SLTS_vals[16];		/* of the last step, to print */
+    char	SLTS_text[64];		/* of the last step, to print */
+} SLTState;
+
+SLTState sltState;
+
+#define CHECK(c) \
+    do { sltState.SLTS_checks++; if (!(c)) { \
+	if (sltState.SLTS_fails < 32) \
+	    sltState.SLTS_failLines[sltState.SLTS_fails] = __LINE__; \
+	sltState.SLTS_fails++; \
+	if (!sltState.SLTS_failLine) sltState.SLTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(sltState.SLTS_vals[i] = (word) (v))
+
+@class SLTProcessClass, GenProcessClass;
+    @message void MSG_SLT_STEP(word step);
+@endc
+@classdecl SLTProcessClass, neverSaved;
+
+/* the Slide Show's geode */
+static GeodeHandle sb;
+
+/* an object of the Scrapbook's by its name in slides.ui */
+#define SL(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(sb, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method SLTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    sltState.SLTS_process = GeodeGetProcessHandle();
+    sltState.SLTS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+static Boolean StrIs(const char *a, const char *b)
+{
+    while (*a && *a == *b)
+	a++, b++;
+    return *a == *b;
+}
+
+/* the open document (0: none) */
+static optr Doc(void)
+{
+    if (!@call SL(ScrapAppDocControl)::MSG_GEN_COUNT_CHILDREN())
+	return 0;
+    return @call SL(ScrapAppDocControl)::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+}
+
+/* the document's file (0: none) */
+static VMFileHandle DocFile(void)
+{
+    optr doc = Doc();
+    VMFileHandle fh;
+
+    if (!doc)
+	return 0;
+    (void) ObjLockObjBlock(OptrToHandle(doc));
+    fh = ((GenDocumentInstance *) ObjDerefGen(doc))->GDI_fileHandle;
+    MemUnlock(OptrToHandle(doc));
+    return fh;
+}
+
+/* the document's number of scraps (0xffff: no map block) */
+static word NumScraps(void)
+{
+    VMFileHandle fh = DocFile();
+    ScrapBookIndexHeader *h;
+    MemHandle mh;
+    word n;
+
+    if (!fh || !VMGetMapBlock(fh))
+	return 0xffff;
+    h = VMLock(fh, VMGetMapBlock(fh), &mh);
+    n = h->SBIH_numScraps;
+    VMUnlock(mh);
+    return n;
+}
+
+/* scrap i's name (its ClipboardItemHeader's) in sltState.SLTS_text;
+ * its number of formats */
+static word ScrapName(word i)
+{
+    VMFileHandle fh = DocFile();
+    ScrapBookIndexHeader *h;
+    ClipboardItemHeader *cih;
+    MemHandle mh;
+    VMBlockHandle b;
+    word n;
+
+    sltState.SLTS_text[0] = 0;
+    if (!fh || i >= NumScraps())
+	return 0;
+    h = VMLock(fh, VMGetMapBlock(fh), &mh);
+    b = ((ScrapBookIndexEntry *) (h + 1))[i].SBIE_vmBlock;
+    VMUnlock(mh);
+    cih = VMLock(fh, b, &mh);
+    strncpy(sltState.SLTS_text, cih->CIH_name,
+	    sizeof(sltState.SLTS_text) - 1);
+    n = cih->CIH_formatCount;
+    VMUnlock(mh);
+    return n;
+}
+
+/* a text object's text (its first 63 characters) in sltState.SLTS_text,
+ * its size */
+static word Text(optr o)
+{
+    static char buf[1024];
+    word n;
+
+    sltState.SLTS_text[0] = 0;
+    n = (word) @call o::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    if (n >= sizeof(buf))
+	return n;
+    buf[0] = 0;
+    (void) @call o::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    strncpy(sltState.SLTS_text, buf, sizeof(sltState.SLTS_text) - 1);
+    sltState.SLTS_text[sizeof(sltState.SLTS_text) - 1] = 0;
+    return n;
+}
+
+/* the Scrapbook's queues worked off: its UI thread (the application
+ * object) and its process thread (the document group) */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call SL(ScrapBookApp)::MSG_GEN_APPLICATION_GET_STATE();
+	(void) @call SL(ScrapAppDocControl)::MSG_GEN_COUNT_CHILDREN();
+	TimerSleep(2);
+    }
+}
+
+/* the text as the normal clipboard item, named */
+static void ToClipboard(const char *text, const char *name)
+{
+    optr t = TextAllocClipboardObject(0, 0, 0);
+
+    @call t::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+    (void) TextFinishWithClipboardObject(t, TCO_COPY,
+				ConstructOptr(GeodeGetProcessHandle(), 0),
+				name);
+}
+
+/* a trigger of the Scrapbook's pressed (when enabled) */
+static Boolean Press(optr trigger)
+{
+    if (!@call trigger::MSG_GEN_GET_ENABLED())
+	return FALSE;
+    @call trigger::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+    return TRUE;
+}
+
+
+/* the document's parameters: DOCUMENT\Default Slide Show */
+static void DocParams(DocumentCommonParams *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->DCP_diskHandle = SP_DOCUMENT;
+    strcpy(p->DCP_name, "Default Slide Show");
+}
+
+/* an event to the input manager: the key or the mouse as the drivers
+ * send it, through the monitors */
+static void ToIM(Message m, word cx, word dx, word bp)
+{
+    IMParams p;
+
+    p.IMP_cx = cx;
+    p.IMP_dx = dx;
+    p.IMP_bp = bp;
+    p.IMP_si = 0;
+    CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(ImInfoInputProcess(), 0), m,
+		 &p, sizeof(p), NULL, 0);
+}
+
+/* a press and a release of a key */
+static void Key(word cx)
+{
+    ToIM(MSG_META_KBD_CHAR, cx, CF_FIRST_PRESS, 0);
+    ToIM(MSG_META_KBD_CHAR, cx, CF_RELEASE, 0);
+}
+
+#define KEY_SPACE	((CS_BSW << 8) | C_SPACE)
+#define KEY_ESCAPE	((CS_CONTROL << 8) | VC_ESCAPE)
+#define KEY_LEFT	((CS_CONTROL << 8) | VC_LEFT)
+#define KEY_RIGHT	((CS_CONTROL << 8) | VC_RIGHT)
+#define KEY_DOWN	((CS_CONTROL << 8) | VC_DOWN)
+
+/* the slide show's window (0: no show) and the object's transition */
+static WindowHandle ShowWindow(word *trans)
+{
+    optr o = SL(SlideControl);
+    SlideShowInstance *si;
+    WindowHandle w;
+
+    (void) ObjLockObjBlock(OptrToHandle(o));
+    si = (SlideShowInstance *) ObjDerefVis(o);
+    w = si->SSI_window;
+    if (trans)
+	*trans = si->SSI_trans;
+    MemUnlock(OptrToHandle(o));
+    return w;
+}
+
+/* a graphics string, a red rectangle (20, 30) to (120, 90) in RGB, as
+ * the normal clipboard item, named; it is the slide's picture: shown
+ * moved by the top left of its bounds, at 0, 0 to 100, 60 */
+static void GStringToClipboard(const char *name)
+{
+    VMFileHandle f;
+    VMBlockHandle h, blk;
+    ClipboardItemHeader *ih;
+    GStateHandle gs;
+    MemHandle mh;
+
+    CHECK(ClipboardOpenClipboardFile() == 0);
+    f = ClipboardGetClipboardFile();
+    gs = GrCreateGString(f, GST_VMEM, &blk);
+    GrSetAreaColor(gs, CF_RGB, 255, 0, 0);
+    GrFillRect(gs, 20, 30, 120, 90);
+    (void) GrEndGString(gs);
+    GrDestroyGString(gs, 0, GSKT_LEAVE_DATA);
+    h = VMAlloc(f, sizeof(ClipboardItemHeader), 0);
+    ih = VMLock(f, h, &mh);
+    memset(ih, 0, sizeof(*ih));
+    ih->CIH_owner = ConstructOptr(GeodeGetProcessHandle(), 0);
+    ih->CIH_formatCount = 1;
+    ih->CIH_formats[0].CIFI_format =
+	FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
+					CIF_GRAPHICS_STRING);
+    ih->CIH_formats[0].CIFI_vmChain = VMCHAIN_MAKE_FROM_VM_BLOCK(blk);
+    strncpy(ih->CIH_name, name, sizeof(ih->CIH_name) - 1);
+    VMDirty(mh);
+    VMUnlock(mh);
+    CHECK(!ClipboardRegisterItem(BlockIDFromFileAndBlock(f, h), TIF_NORMAL));
+}
+
+static const char text2[] = "The second slide.";
+
+/* the size of the document's map block (0: none) */
+static word MapSize(void)
+{
+    VMFileHandle fh = DocFile();
+    VMInfoStruct vi;
+
+    if (!fh || !VMGetMapBlock(fh))
+	return 0;
+    if (!VMInfo(fh, VMGetMapBlock(fh), &vi))
+	return 0;
+    return vi.size;
+}
+
+@method SLTProcessClass, MSG_SLT_STEP
+{
+    memset(sltState.SLTS_vals, 0, sizeof(sltState.SLTS_vals));
+    sltState.SLTS_text[0] = 0;
+    if (!sb)
+	sb = GeodeFind("slides  ", GEODE_NAME_SIZE, 0, 0);
+    if (!sb) {
+	CHECK(sb != 0);
+	return;
+    }
+    switch (step) {
+    case 1:
+	/* (polled) up: the primary on the screen, the default document
+	 * open (new: no slides), "Empty Slide Show" */
+	VAL(0, @call SL(ScrapBookApp)::MSG_GEN_APPLICATION_GET_STATE());
+	VAL(1, @call SL(ScrapAppDocControl)::MSG_GEN_COUNT_CHILDREN());
+	VAL(2, Realized(SL(ScrapBookPrimary)));
+	VAL(3, NumScraps());
+	VAL(4, Text(SL(ScrapNumber)));
+	VAL(5, StrIs(sltState.SLTS_text, "Empty Slide Show"));
+	break;
+    case 2:
+	/* the threads and the triggers off; the show is not on */
+	CHECK(GeodeGetUIThread(sb) != 0 &&
+	      GeodeGetUIThread(sb) != ProcInfo(sb));
+	CHECK((ThreadHandle) MemGetInfo(OptrToHandle(SL(ScrapBookPrimary)),
+					MGIT_OTHER_INFO) ==
+	      GeodeGetUIThread(sb));
+	CHECK((ThreadHandle) MemGetInfo(OptrToHandle(
+					    SL(ScrapAppDocControl)),
+					MGIT_OTHER_INFO) == ProcInfo(sb));
+	VAL(0, @call SL(CutTrigger)::MSG_GEN_GET_ENABLED());
+	VAL(1, @call SL(CopyTrigger)::MSG_GEN_GET_ENABLED());
+	CHECK(!sltState.SLTS_vals[0] && !sltState.SLTS_vals[1]);
+	VAL(2, ShowWindow(NULL));
+	CHECK(!sltState.SLTS_vals[2]);
+	break;
+    case 3:
+	/* the picture to the clipboard: the paste triggers come on */
+	GStringToClipboard("Red");
+	break;
+    case 4:
+	/* (polled) the paste triggers enabled */
+	VAL(0, @call SL(PasteTrigger)::MSG_GEN_GET_ENABLED());
+	VAL(1, @call SL(PasteAtEndTrigger)::MSG_GEN_GET_ENABLED());
+	break;
+    case 5:
+	/* Edit > Paste: the first slide */
+	VAL(0, Press(SL(PasteTrigger)));
+	CHECK(sltState.SLTS_vals[0]);
+	Sync();
+	break;
+    case 6: {
+	/* (polled) one slide, a gstring of one format, named "Red",
+	 * "Page 1 of 1"; the document's map block has the three words of
+	 * an entry, the two last zero */
+	VMFileHandle fh = DocFile();
+	word size = 0;
+	VMBlockHandle map = fh ? VMGetMapBlock(fh) : 0;
+	ScrapBookIndexHeader *h;
+	MemHandle mh;
+	word extra = 0xffff;
+
+	VAL(0, NumScraps());
+	VAL(1, ScrapName(0));
+	VAL(2, StrIs(sltState.SLTS_text, "Red"));
+	VAL(3, Text(SL(ScrapNumber)));
+	VAL(4, StrIs(sltState.SLTS_text, "Page 1 of 1"));
+	if (map) {
+	    size = MapSize();
+	    h = VMLock(fh, map, &mh);
+	    if (h->SBIH_numScraps)
+		extra = ((ScrapBookIndexEntry *) (h + 1))[0].SBIE_extra1 |
+		    ((ScrapBookIndexEntry *) (h + 1))[0].SBIE_extra2;
+	    VMUnlock(mh);
+	}
+	VAL(5, size == sizeof(ScrapBookIndexHeader) + 6);
+	VAL(6, extra == 0);
+	break;
+    }
+    case 7:
+	/* the text of the second slide, Edit > Paste at End */
+	ToClipboard(text2, "Second");
+	Sync();
+	VAL(0, Press(SL(PasteAtEndTrigger)));
+	CHECK(sltState.SLTS_vals[0]);
+	Sync();
+	break;
+    case 8: {
+	/* (polled) two slides, the first shown ("Page 1 of 2"), next on;
+	 * the entries of 6 bytes */
+	VMFileHandle fh = DocFile();
+	word size = 0;
+
+	VAL(0, NumScraps());
+	VAL(1, Text(SL(ScrapNumber)));
+	VAL(2, StrIs(sltState.SLTS_text, "Page 1 of 2"));
+	VAL(3, @call SL(ScrapNext)::MSG_GEN_GET_ENABLED());
+	if (fh)
+	    size = MapSize();
+	VAL(4, size == sizeof(ScrapBookIndexHeader) + 2 * 6);
+	break;
+    }
+    case 9: {
+	/* the background dark blue (what the color selector sends),
+	 * then the show: Slide Show > Start Slide Show */
+	ColorQuad c;
+
+	c.CQ_redOrIndex = 0;
+	c.CQ_info = CF_RGB;
+	c.CQ_green = 0;
+	c.CQ_blue = 128;
+	@call SL(SlideControl)::MSG_META_COLORED_OBJECT_SET_COLOR(c);
+	VAL(5, Press(SL(ViewFullScreen)));
+	CHECK(sltState.SLTS_vals[5]);
+	break;
+    }
+    case 10: {
+	/* (polled) the window open: the size of the screen, 640 x 480 of
+	 * the configuration; the first slide still the current one */
+	Rectangle b;
+	WindowHandle w = ShowWindow(NULL);
+
+	VAL(0, w != 0);
+	if (w) {
+	    WinGetWinScreenBounds(w, &b);
+	    VAL(1, b.R_left == 0 && b.R_top == 0 && b.R_right == 639 &&
+		   b.R_bottom == 479);
+	}
+	VAL(2, Text(SL(ScrapNumber)));
+	VAL(3, StrIs(sltState.SLTS_text, "Page 1 of 2"));
+	break;
+    }
+    case 11:
+	/* a second start does nothing: the same window */
+	{
+	    WindowHandle w = ShowWindow(NULL);
+
+	    VAL(5, Press(SL(ViewFullScreen)));
+	    Sync();
+	    VAL(1, ShowWindow(NULL) == w && w != 0);
+	    CHECK(sltState.SLTS_vals[1]);
+	}
+	break;
+    case 12:
+	/* the space bar, through the input manager: the next slide */
+	Key(KEY_SPACE);
+	break;
+    case 13:
+	/* (polled) the second slide shown, the window still open */
+	VAL(0, Text(SL(ScrapNumber)));
+	VAL(1, StrIs(sltState.SLTS_text, "Page 2 of 2"));
+	VAL(2, ShowWindow(NULL) != 0);
+	break;
+    case 14:
+	/* the left arrow: the previous slide */
+	Key(KEY_LEFT);
+	break;
+    case 15:
+	/* (polled) the first slide again */
+	VAL(0, Text(SL(ScrapNumber)));
+	VAL(1, StrIs(sltState.SLTS_text, "Page 1 of 2"));
+	break;
+    case 16:
+	/* the corner wipe, the next slide (the message of the mouse) */
+	@call SL(SlideControl)::MSG_SLIDE_SHOW_SET_TRANSITION(
+							SSTT_CORNER_WIPE);
+	@send SL(SlideControl)::MSG_SLIDE_SHOW_NEXT();
+	break;
+    case 17: {
+	word trans;
+
+	/* (polled) the second slide shown with the transition set */
+	(void) ShowWindow(&trans);
+	VAL(0, Text(SL(ScrapNumber)));
+	VAL(1, StrIs(sltState.SLTS_text, "Page 2 of 2"));
+	VAL(2, trans == SSTT_CORNER_WIPE);
+	break;
+    }
+    case 18:
+	/* the edge wipe, the previous slide */
+	@call SL(SlideControl)::MSG_SLIDE_SHOW_SET_TRANSITION(
+							SSTT_EDGE_WIPE);
+	@send SL(SlideControl)::MSG_SLIDE_SHOW_PREVIOUS();
+	break;
+    case 19:
+	/* (polled) the first slide shown */
+	VAL(0, Text(SL(ScrapNumber)));
+	VAL(1, StrIs(sltState.SLTS_text, "Page 1 of 2"));
+	break;
+    case 20:
+	/* the fade, the right arrow: the second slide */
+	@call SL(SlideControl)::MSG_SLIDE_SHOW_SET_TRANSITION(SSTT_FADE);
+	Key(KEY_RIGHT);
+	break;
+    case 21:
+	/* (polled) the second slide shown */
+	VAL(0, Text(SL(ScrapNumber)));
+	VAL(1, StrIs(sltState.SLTS_text, "Page 2 of 2"));
+	break;
+    case 22:
+	/* the clear again, back to the first slide for the test's last
+	 * look at the screen */
+	@call SL(SlideControl)::MSG_SLIDE_SHOW_SET_TRANSITION(SSTT_CLEAR);
+	Key(KEY_LEFT);
+	break;
+    case 23:
+	/* (polled) the first slide shown */
+	VAL(0, Text(SL(ScrapNumber)));
+	VAL(1, StrIs(sltState.SLTS_text, "Page 1 of 2"));
+	break;
+    case 24:
+	/* Escape: the show ends (the monitor sends the end message) */
+	Key(KEY_ESCAPE);
+	break;
+    case 25:
+	/* (polled) no window; a key now reaches the application: the
+	 * monitor is gone (the space bar next would end up in the
+	 * Scrapbook's view, not as a slide change) */
+	VAL(0, ShowWindow(NULL) == 0);
+	break;
+    case 26:
+	Key(KEY_SPACE);
+	Sync();
+	TimerSleep(10);
+	Sync();
+	VAL(0, Text(SL(ScrapNumber)));
+	VAL(1, StrIs(sltState.SLTS_text, "Page 1 of 2"));
+	break;
+    case 27:
+	/* a show once more, ended by the down arrow */
+	VAL(5, Press(SL(ViewFullScreen)));
+	break;
+    case 28:
+	/* (polled) the window open */
+	VAL(0, ShowWindow(NULL) != 0);
+	break;
+    case 29:
+	Key(KEY_DOWN);
+	break;
+    case 30:
+	/* (polled) the window gone */
+	VAL(0, ShowWindow(NULL) == 0);
+	break;
+    case 31:
+	/* next, a slide's name typed anew, then previous: the name saved
+	 * (as the Scrapbook) */
+	VAL(0, Press(SL(ScrapNext)));
+	CHECK(sltState.SLTS_vals[0]);
+	Sync();
+	break;
+    case 32:
+	@call SL(ScrapName)::MSG_VIS_TEXT_REPLACE_ALL_PTR("Renamed", 0);
+	@call SL(ScrapName)::MSG_VIS_TEXT_SET_USER_MODIFIED();
+	VAL(0, Press(SL(ScrapPrevious)));
+	CHECK(sltState.SLTS_vals[0]);
+	Sync();
+	break;
+    case 33:
+	/* (polled) the name in the second slide, the first shown */
+	(void) ScrapName(1);
+	VAL(0, StrIs(sltState.SLTS_text, "Renamed"));
+	VAL(1, Text(SL(ScrapNumber)));
+	VAL(2, StrIs(sltState.SLTS_text, "Page 1 of 2"));
+	break;
+    case 34:
+	/* Edit > Delete: the first slide gone, the second shown */
+	VAL(0, Press(SL(DeleteTrigger)));
+	CHECK(sltState.SLTS_vals[0]);
+	Sync();
+	break;
+    case 35:
+	/* (polled) one slide, the second's text, next off */
+	VAL(0, NumScraps());
+	VAL(1, Text(SL(ScrapText)));
+	VAL(2, StrIs(sltState.SLTS_text, text2));
+	VAL(3, Text(SL(ScrapNumber)));
+	VAL(4, StrIs(sltState.SLTS_text, "Page 1 of 1"));
+	VAL(5, @call SL(ScrapNext)::MSG_GEN_GET_ENABLED());
+	break;
+    case 36: {
+	/* saved and closed: no document */
+	optr doc = Doc();
+
+	CHECK(doc != 0);
+	if (!doc)
+	    break;
+	VAL(0, !@call doc::MSG_GEN_DOCUMENT_SAVE());
+	Sync();
+	VAL(1, @call doc::MSG_GEN_DOCUMENT_GET_ATTRS());
+	CHECK(!(sltState.SLTS_vals[1] & GDA_DIRTY));
+	VAL(2, @call doc::MSG_GEN_DOCUMENT_CLOSE(0));
+	CHECK(sltState.SLTS_vals[2] == DQS_OK);
+	Sync();
+	VAL(3, @call SL(ScrapAppDocControl)::MSG_GEN_COUNT_CHILDREN());
+	CHECK(sltState.SLTS_vals[3] == 0);
+	break;
+    }
+    case 37: {
+	/* opened again */
+	DocumentCommonParams p;
+	optr doc;
+
+	DocParams(&p);
+	doc = @call SL(ScrapAppDocControl)::
+	    MSG_GEN_DOCUMENT_GROUP_OPEN_DOC(&p);
+	CHECK(doc != 0);
+	Sync();
+	break;
+    }
+    case 38:
+	/* (polled) the reopened document shown, the slide as it was */
+	VAL(0, NumScraps());
+	VAL(1, Text(SL(ScrapText)));
+	VAL(2, StrIs(sltState.SLTS_text, text2));
+	(void) ScrapName(0);
+	VAL(3, StrIs(sltState.SLTS_text, "Renamed"));
+	break;
+    case 40:
+	/* quit (File > Exit): the options saved, the application goes */
+	@send SL(ScrapBookApp)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* a step on the process thread, from the test (MF_CALL) */
+void SLTStep(word step)
+{
+    @call ConstructOptr(sltState.SLTS_process, 0)::MSG_SLT_STEP(step);
+}

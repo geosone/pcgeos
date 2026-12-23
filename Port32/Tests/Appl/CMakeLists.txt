@@ -55,6 +55,19 @@ if(TARGET geode_scrapbk)
   geos_add_test(app.scrapbook test_scrapbook DISPLAY)
 endif()
 
+# the Slide Show (Appl/Slides) the same way, driven by sltest: a picture and
+# a text pasted as slides, the show started (the window over the screen,
+# its pixels read back), the keys of the show through the input manager,
+# the transitions, a slide renamed and deleted, saved, closed, opened, quit
+if(TARGET geode_slides)
+  geos_test_program(test_slides
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math impex ansic saver slides sltest
+                          compress convert berkeley
+                    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(app.slides test_slides DISPLAY)
+endif()
+
 # GeoManager (Appl/FileMgrs2/GeoManager) the same way, driven by gmtest:
 # up, quit
 if(TARGET geode_manager)

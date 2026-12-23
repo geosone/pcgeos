@@ -165,6 +165,13 @@ if(TARGET geode_scrapbk)
                       ${CMAKE_BINARY_DIR}/Appl/ScrapBk/goc/scrapbk32)
   geos_geode_depends(sbtest geode_scrapbk)
 endif()
+# the driver of app.slides, as sbtest: the Slide Show (Appl/Slides)
+if(TARGET geode_slides)
+  geos_geode(sltest GP sltest.gp GOC sltest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Slides
+                      ${CMAKE_BINARY_DIR}/Appl/Slides/goc/slides32)
+  geos_geode_depends(sltest geode_slides)
+endif()
 # the driver of app.geodex, as sbtest the Scrapbook's
 if(TARGET geode_geodex)
   geos_geode(dextest GP dextest.gp GOC dextest.goc
