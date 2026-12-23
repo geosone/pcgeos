@@ -16731,6 +16731,61 @@ Not ported of the batch: `Lotus123` (11.7k asm; own worksheet cell and
 formula conversion) and `Wmf` (3.8k asm of record decoding into a graphics
 string), left for the next round.
 
+## 13ey. The Lotus 1-2-3 translator lot123ss
+
+`Library/Trans/SSheet/Lotus123` (11.7k asm) is ported to C as `lot123ss`
+(`lot123ss.geo`, an Impex translation library on `ssmeta` and `math`), one C
+file per asm file: `Shared/sharedCache.c` (the input cache, the same as the
+one of DBCommon), `Import/{import,importCell,importUtils,
+importPostfixToInfix,importTraverseTree}.c`, `Export/{export,exportExport,
+exportHeader,exportUtils,exportInfixToPostfix}.c`, `transLibEntry.c` and
+`transUI.c` of TransCommon (no options UI). Formats: 1-2-3 1.0/1A (`*.WKS`,
+BOF 0x0404/0x0405) and 2.0-2.3 (`*.WK1`, 0x0406), both import and export.
+Dead asm not ported: `sharedDataChain.asm` and `sharedFile.asm` (unused,
+`if 0` in the asm), `ExportTranslateName`/`ImportTranslateFormat` (`if 0`).
+
+**Kept as the asm has it.** The postfix to infix conversion by a tree
+(`ImportFormulaBuildTree`, the traversal result is swallowed, an overflow
+becomes the function ERR); the unary NOT is the negation; the return type of
+every formula is RT_VALUE; at most 255 tokens; a record of a fixed length
+with another length is TE_INVALID_FORMAT; a file without EOF record is
+TE_FILE_READ; the cell format byte is ignored; the label's first byte
+(`' " ^`, import also `| \`) is the first byte of the cell's text, and the
+export maps it back (a text without one gets `'`); NAME records are written
+as 24 zero bytes, and the BOF version is 0x0406 for both formats; the
+export of a formula converts the infix tokens with the algorithm of Kruse
+(operator stack, function arguments, AND/OR as N-1 operators, the argument
+count after SUM, AVG, COUNT, MAX, MIN, STD, VAR, CHOOSE); a formula that has
+no Lotus equivalent (percent, modulo, `&`, a function Lotus has not) is
+written as the function ERR. `TransGetFormat` can return 2 (1-2-3 3, a BOF
+record of 0x1a bytes), which is beyond the two formats of the table, as in
+the asm. The header of an export is the 1390 byte template
+(`LotusFileHeader`, checked by a static assert) with the range patched in.
+
+**What the port decides** (the asm read what followed or ignored errors):
+a record shorter than its cell header, or a formula that reads past its
+record or leaves the node stack empty, is TE_INVALID_FORMAT or
+TE_IMPORT_ERROR; tokens 7 and outside 0x1f..0x79 are TE_IMPORT_ERROR, the
+add-in functions (0x9c, 0xce, 0xff) are functions with a count byte that
+become ERR; `FloatInit`/`FloatExit` are done in TransImport and TransExport
+(the asm used the caller's float stack); the export checks its writes
+(TE_FILE_WRITE); GEOS `free(NULL)` is a fatal error, so the record buffer
+is freed only when there is one.
+
+**Test** `library.lotus123` (`Port32/Tests/Library/test_lotus123.c`, all
+expected bytes written by hand): the format numbers for the versions and
+garbage; a file with INTEGER, NUMBER, LABEL and FORMULA records and skipped
+records imported and every cell compared (numbers against 80 bit floats,
+formulas as GeoCalc tokens: `+`, `SUM(A1:B1)`, `A1*7`, negation, AND, ABS
+with a number); every prefix of the file with an EOF record imports;
+refusals (wrong length, no EOF, unknown opcode); an export of cells (labels
+with all justifications, number, blank, formulas incl. parentheses, a range,
+a string, a percent that becomes ERR) compared byte for byte with the file
+written by hand; the round trip of the export; export of a bitmap and of
+nothing refused. Open: relative cell references (the QPro sign rules of
+`ImportTranslateCellReference`) and the characters above 0x7f of
+`ImportTable`/`ExportTable` have no test of their own yet.
+
 ## 13ez. The Windows metafile library Wmf
 
 `Library/Trans/Graphics/Vector/Wmf` (3.8k asm, `wmf.geo`): a WMF file into a

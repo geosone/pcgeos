@@ -827,3 +827,14 @@ if(TARGET geode_wmf)
   geos_test_program(test_wmf EMBED wmf dib ui impex ansic math vidmem)
   geos_add_test(library.wmf test_wmf)
 endif()
+
+# the Lotus 1-2-3 translation library (Library/Trans/SSheet/Lotus123,
+# Port32/ABI.md 13ey) on ssmeta and impex: a Lotus file written out by hand
+# into a spreadsheet transfer item and back, the formulas in both
+# directions, the bytes of the export against bytes written out by hand
+if(TARGET geode_lot123ss)
+  geos_test_program(test_lotus123 EMBED lot123ss ssmeta ui impex dib ansic math vidmem)
+  geos_add_test(library.lotus123 test_lotus123)
+  set_source_files_properties(test_lotus123.c PROPERTIES
+                              COMPILE_OPTIONS -fno-builtin)
+endif()

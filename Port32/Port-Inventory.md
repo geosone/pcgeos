@@ -88,7 +88,7 @@ includes geodes that are obsolete for Port32 by design (marked *obsolete*).
 
 | Geode | Source | Size |
 |---|---|---|
-| lot123ss | Library/Trans/SSheet/Lotus123 | 12720 |
+| lot123ss | Library/Trans/SSheet/Lotus123 | ported (ABI.md 13ey) |
 | csv, dbase3, dbase4 | Library/Trans/Database/* | ported (ABI.md 13ex) |
 | dib | Library/Trans/Graphics/Bitmap/Dib | 2968 |
 | bmp, pcx, clp, ico, tif, webp | Library/Trans/Graphics/Bitmap/* | 4440 / 31907 C |
@@ -176,7 +176,7 @@ mentions. The SDK samples (`Appl/SDK_Asm`, `Appl/SDK_C`, `Library/SDK_C`),
 the Breadbox test programs (`Appl/Breadbox/testapps`) and the backup
 copies (`Hop.bak`, `old_LastWords`, the `Template` samples) are left out.
 The translators ported in the same rounds (ABI.md 13ew: Webp, Svg,
-HtmlImpx; 13ex: CSV, DBase3, DBase4; 13ez: Wmf) are not in the lists any more.
+HtmlImpx; 13ex: CSV, DBase3, DBase4; 13ey: Lotus123; 13ez: Wmf) are not in the lists any more.
 
 **Applications (43).** `Bindery`, `Breadbox/{babase, BIM, Bnkr30, GPCBnkr,
 NView, palmview, radio}`, `coop/FreeCell`, `dil/bbxmail`,
@@ -199,10 +199,8 @@ X10DRVR}`, `CoProcessor/{Int8087, Intx87}`, `DHCP`, `dil/bbxmail`,
 `Math/Compiler/{BorlandC, WatcomC}`, `ModemC`, `Navigate`, `Net`, `PCCom`,
 `Pref/{PrefAppl, Preffax, Preffax2, PrefPM, Prefsock, Prefspui, Prefui,
 Prefuic}`, `ProfPnt`, `Safari`, `SpecUI/BBoxUI`, `Swap`,
-`Trans/Graphics/Bitmap/Pcx/Redwood`,
-`Trans/SSheet/Lotus123`. (Wmf is ported, ABI.md 13ez.) The next ones that
+`Trans/Graphics/Bitmap/Pcx/Redwood`. (Wmf and Lotus123 are ported, ABI.md 13ez and 13ey.) The next ones that
 need only what is built already: (CSV, DBase3 and DBase4 are ported, ABI.md 13ex)
-`Trans/SSheet/Lotus123` (12k asm, an Impex translator, `ssmeta` is built),
 `Hash` (2.2k asm, `HashTable*`, `MiniHeap*`; the kernel has its own copy
 for the init file), `MapHeap` (1k asm, a heap in a mapped block),
 `Hyperlink` (6k asm over the text library), `ProfPnt` (0.2k goc, a profile
@@ -275,7 +273,7 @@ gaps among them.
    3k asm for the savers. The 26 layouts only need their build entries,
    since `kmapgen` already makes the maps.
 3. **Impex translators:**
-   - asm: `lot123ss`, `dbase3`, `dbase4`, `csv`, `dib`;
+   - asm: `dbase3`, `dbase4`, `csv`, `dib`;
    - C already there: `bmp`, `pcx`, `clp`, `ico`, `tif`, `gif`, `jpeg`,
      `png`, `rtf`, `winword8` and the rest.
 
