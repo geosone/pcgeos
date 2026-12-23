@@ -16846,7 +16846,7 @@ check.
 
 Run on amd64 only. Not ported of the batch: `Lotus123` (another round).
 
-## 13ew. One-off test failures: causes found, one not reproduced
+## 13fa. One-off test failures: causes found, one not reproduced
 
 Runs on the worktree at 5a15e40cc, each with `ctest --repeat until-fail:N`:
 
