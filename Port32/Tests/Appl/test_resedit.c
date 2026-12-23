@@ -44,7 +44,7 @@ typedef struct {
     word	RETS_checks, RETS_fails, RETS_failLine;
     word	RETS_failLines[32];
     word	RETS_vals[16];
-    char	RETS_text[2][96];
+    char	RETS_text[6][96];
 } RETState;
 /* memmem is not in every libc (djgpp has none) */
 static unsigned char *FindBytes(unsigned char *h, unsigned long hn, const char *n, unsigned long nn)
@@ -548,6 +548,9 @@ int main(int argc, char **argv)
 	   V(2));
 
     /* the ASCII translation file */
+    /* a translation with a character the DOS code page lacks (GEOS 0xAD) */
+    step(51);
+    CHECK(V(0));
     step(11);
     {
 	static unsigned char atf[200000];
@@ -586,6 +589,14 @@ int main(int argc, char **argv)
 	    CHECK(nMnem == chunks && nShort == chunks && nLoc == chunks);
 	    CHECK(nRes == V(2) && nEnd == V(2));
 	    CHECK(nZed == 1);
+	    /* the one character that is not in the DOS code page: _ in the
+	     * file, the string in the list of the unmapped */
+	    printf("export unmapped: %u chars, first bytes %02x %02x %02x\n", V(3),
+		   (unsigned char) st->RETS_text[0][0], (unsigned char) st->RETS_text[0][1],
+		   (unsigned char) st->RETS_text[0][2]);
+	    CHECK(strstr((const char *) atf, "{Q_}") != NULL);
+	    CHECK(V(3) == 3 && st->RETS_text[0][0] == 'Q' && st->RETS_text[0][2] == '\r' &&
+		  (unsigned char) st->RETS_text[0][1] == 0xAD);
 	    p = strstr((const char *) atf, "[************ BODY");
 	    if (p)
 		printf("---- header ----\n%.*s\n", (int) (p - (const char *) atf),
@@ -620,6 +631,7 @@ int main(int argc, char **argv)
 		elen = elen + tl - fl; \
 	    }
 	    EDIT("{Zed!}", "{Top {{x}} !}");
+	    EDIT("{Q_}", "{R\xB3}");	/* 0xB3 is not in the GEOS code page */
 	    EDIT("[translated] {Edit}\r\n[mnemonic  ] E",
 		 "[translated] {Bearbeiten}\r\n[mnemonic  ] B");
 	    EDIT("[translated] {Fonts}\r\n[mnemonic  ] n",
@@ -656,6 +668,12 @@ int main(int argc, char **argv)
     printf("imported: untouched \"%s\"; missing items (%u chars): %s\n",
 	   st->RETS_text[4], V(7), st->RETS_text[5]);
 
+    /* the import could not map 0xB3: it is in the unmapped list */
+    step(52);
+    printf("unmapped by the import: %u chars, first 0x%02x\n", V(0),
+	   (unsigned char) st->RETS_text[0][0]);
+    CHECK(V(0) == 9 && (unsigned char) st->RETS_text[0][0] == 0xB3 &&
+	  st->RETS_text[0][1] == '}' && st->RETS_text[0][8] == '\r');
     Shot(19);
     /* the geode has a new version (a string changed): Update */
     {
