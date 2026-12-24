@@ -196,7 +196,7 @@ section below (A to E); the ones that are new to it:
 X10DRVR}`, `CoProcessor/{Int8087, Intx87}`, `dil/bbxmail`,
 `GDI/GenPC`, `Hash`, `HostIf`, `Hyperlink`, `Inkfix`,
 `Irlmp`, `Mailbox`, `MapHeap`,
-`Math/Compiler/{BorlandC, WatcomC}`, `ModemC`, `Navigate`, `Net`, `PCCom`,
+`Math/Compiler/{BorlandC, WatcomC}`, `ModemC`, `Net`, `PCCom`,
 `Pref/{PrefAppl, Preffax, Preffax2, PrefPM, Prefsock, Prefspui, Prefui,
 Prefuic}`, `ProfPnt`, `Safari`, `SpecUI/BBoxUI`, `Swap`,
 `Trans/Graphics/Bitmap/Pcx/Redwood`. (Wmf and Lotus123 are ported, ABI.md 13ez and 13ey.) The next ones that
