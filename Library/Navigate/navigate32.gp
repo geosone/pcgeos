@@ -7,6 +7,7 @@ name navigate.lib
 
 library	geos
 library	ui
+library	ansic
 
 type	library, single
 

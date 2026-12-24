@@ -1,0 +1,274 @@
+/*
+ * navtest.goc -- a process geode for the library.navigate test
+ * (Port32/Tests/Library/test_navigate.c): a NavigateControl object in an
+ * application, its output the process itself, which keeps what the
+ * controller sends it.  Port32/ABI.md 13fm.
+ *
+ * The steps:
+ *   1. Three entries are inserted (MSG_NC_INSERT_ENTRY): the history has
+ *      them, the index is the last, the main page trigger and the go back
+ *      trigger are enabled, go forward is not.
+ *   2. Go back twice: the output is told to show the entries (their text
+ *      and selector), the index is 0; go forward once.
+ *   3. An entry inserted after going back drops the entries after the one
+ *      shown, the output is told of the one dropped.
+ *   4. The page requests reach the output (next page, previous page),
+ *      the page triggers follow MSG_NC_SET_PREV_NEXT_TRIGGERS_STATE.
+ *   5. The state block and its copy (MSG_META_ATTACH_OBJECT), a history
+ *      that is freed.
+ */
+@include <stdapp.goh>
+@include <navigate.goh>
+#include <string.h>
+#include <chunkarr.h>
+
+typedef struct {
+    GeodeHandle	NTS_process;
+    word	NTS_attached;
+    word	NTS_checks, NTS_fails, NTS_failLine;
+    word	NTS_failLines[8];
+    word	NTS_info[12];		/* of the last step, to print */
+} NTState;
+
+NTState ntState;
+
+/* as Library/Navigate/navigateInt.goh: an entry of the history */
+typedef struct {
+    word	NLE_selector;
+    ChunkHandle	NLE_moniker;
+} NavigateListElement;
+
+#define NTCHECK(c) \
+    do { ntState.NTS_checks++; if (!(c)) { \
+	if (ntState.NTS_fails < 8) \
+	    ntState.NTS_failLines[ntState.NTS_fails] = __LINE__; \
+	ntState.NTS_fails++; \
+	if (!ntState.NTS_failLine) ntState.NTS_failLine = __LINE__; } \
+    } while (0)
+
+@class NTProcessClass, GenProcessClass;
+@endc
+@classdecl NTProcessClass, neverSaved;
+
+/* what the output was told */
+static word shownCount, deletedCount, pageRequests, lastRequest;
+static word lastShownSelector, lastDeletedSelector;
+static char lastShown[NAV_ENTRY_BUFFER_SIZE], lastDeleted[NAV_ENTRY_BUFFER_SIZE];
+
+@start AppResource;
+@object GenApplicationClass NTApp = {
+    GI_visMoniker = "Navigate Test";
+    GI_comp = @NTPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, GAGCNLT_WINDOWS) = @NTPrimary;
+    gcnList(MANUFACTURER_ID_GEOWORKS, MGCNLT_ACTIVE_LIST) = @NTNav;
+}
+@end AppResource;
+
+@start NTObjects;
+@object GenPrimaryClass NTPrimary = {
+    GI_comp = @NTNav;
+    HINT_SIZE_WINDOW_AS_DESIRED;
+}
+@object NavigateControlClass NTNav = {
+    GCI_output = process;
+}
+@end NTObjects;
+
+@method NTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    @callsuper();
+    ntState.NTS_process = GeodeGetProcessHandle();
+    ntState.NTS_attached++;
+}
+
+@method NTProcessClass, MSG_META_NOTIFY
+{
+    if (notificationType == GWNT_NAVIGATE_ENTRY_CHANGE) {
+	pageRequests++;
+	lastRequest = data;
+    } else
+	@callsuper();
+}
+
+@method NTProcessClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    if (notificationType == GWNT_NAVIGATE_ENTRY_CHANGE ||
+	notificationType == GWNT_NAVIGATE_DELETE_ENTRY) {
+	NavigateHistoryListInfo *i = (NavigateHistoryListInfo *) MemDeref(data);
+
+	if (notificationType == GWNT_NAVIGATE_ENTRY_CHANGE) {
+	    shownCount++;
+	    lastShownSelector = i->NHLI_selector;
+	    strcpy(lastShown, i->NHLI_moniker);
+	} else {
+	    deletedCount++;
+	    lastDeletedSelector = i->NHLI_selector;
+	    strcpy(lastDeleted, i->NHLI_moniker);
+	}
+	MemFree(data);
+    } else
+	@callsuper();
+}
+
+/* the controller's history: the entries high, the index low (0xffff:
+ * none) */
+static word NavState(void)
+{
+    NavigateControlInstance *c;
+    word r;
+
+    ObjLockObjBlock(OptrToHandle(@NTNav));
+    c = (NavigateControlInstance *) ObjDerefGen(@NTNav);
+    if (c->NCI_historyList) {
+	MemHandle h = c->NCI_historyList;
+	word count;
+
+	MemLock(h);
+	count = ChunkArrayGetCount(ConstructOptr(h, sizeof(LMemBlockHeader)));
+	MemUnlock(h);
+	r = (count << 8) | (c->NCI_index & 0xff);
+    } else
+	r = c->NCI_index & 0xff;
+    MemUnlock(OptrToHandle(@NTNav));
+    return r;
+}
+
+/* the text of an entry of the history */
+static const char *EntryText(word index, char *buf)
+{
+    NavigateControlInstance *c;
+    MemHandle h;
+    NavigateListElement *e;
+    optr array;
+
+    ObjLockObjBlock(OptrToHandle(@NTNav));
+    c = (NavigateControlInstance *) ObjDerefGen(@NTNav);
+    h = c->NCI_historyList;
+    MemUnlock(OptrToHandle(@NTNav));
+    buf[0] = 0;
+    if (!h)
+	return buf;
+    MemLock(h);
+    array = ConstructOptr(h, sizeof(LMemBlockHeader));
+    e = (NavigateListElement *) ChunkArrayElementToPtr(array, index, NULL);
+    strcpy(buf, (char *) LMemDeref(ConstructOptr(h, e->NLE_moniker)));
+    MemUnlock(h);
+    return buf;
+}
+
+
+static MemHandle navState;
+
+static void Insert(const char *text, word sel)
+{
+    @call NTNav::MSG_NC_INSERT_ENTRY((char *) text, sel);
+}
+
+void NTStep(word step)
+{
+    char buf[NAV_ENTRY_BUFFER_SIZE];
+
+    ntState.NTS_info[0] = step;
+    switch (step) {
+    case 10:				/* no history yet */
+	NTCHECK(NavState() == 0x00ff);
+	Insert("Home", 11);
+	break;
+    case 11:
+	Insert("Second", 22);
+	break;
+    case 12:
+	Insert("Third", 33);
+	break;
+    case 13:
+	ntState.NTS_info[1] = NavState();
+	NTCHECK(NavState() == 0x0302);
+	NTCHECK(!strcmp(EntryText(0, buf), "Home"));
+	NTCHECK(!strcmp(EntryText(2, buf), "Third"));
+	break;
+    case 20:				/* back: the second entry */
+	@call NTNav::MSG_NC_GO_BACK();
+	break;
+    case 21:
+	ntState.NTS_info[1] = NavState();
+	ntState.NTS_info[2] = shownCount;
+	NTCHECK(NavState() == 0x0301);
+	NTCHECK(shownCount == 1);
+	NTCHECK(lastShownSelector == 22 && !strcmp(lastShown, "Second"));
+	@call NTNav::MSG_NC_GO_BACK();
+	break;
+    case 22:
+	NTCHECK(NavState() == 0x0300);
+	NTCHECK(shownCount == 2);
+	NTCHECK(lastShownSelector == 11 && !strcmp(lastShown, "Home"));
+	@call NTNav::MSG_NC_GO_FORWARD();
+	break;
+    case 23:
+	NTCHECK(NavState() == 0x0301);
+	NTCHECK(shownCount == 3 && lastShownSelector == 22);
+	/* a request that has nowhere to go is not answered: forward from
+	 * the last entry */
+	@call NTNav::MSG_NC_GO_FORWARD();
+	break;
+    case 24:
+	NTCHECK(NavState() == 0x0302);
+	@call NTNav::MSG_NC_GO_FORWARD();
+	break;
+    case 25:
+	NTCHECK(NavState() == 0x0302 && shownCount == 4);
+	@call NTNav::MSG_NC_GOTO_HOME_PAGE();
+	break;
+    case 26:
+	ntState.NTS_info[1] = NavState();
+	NTCHECK(NavState() == 0x0300);
+	NTCHECK(shownCount == 5 && lastShownSelector == 11);
+	break;
+    case 30:				/* a new entry after going forward */
+	@call NTNav::MSG_NC_GO_FORWARD();
+	break;
+    case 31:
+	NTCHECK(NavState() == 0x0301);
+	Insert("Fourth", 44);
+	break;
+    case 32:
+	/* the third entry went, the fourth is the last of three */
+	ntState.NTS_info[1] = NavState();
+	ntState.NTS_info[2] = deletedCount;
+	NTCHECK(NavState() == 0x0302);
+	NTCHECK(deletedCount == 1);
+	NTCHECK(lastDeletedSelector == 33 && !strcmp(lastDeleted, "Third"));
+	NTCHECK(!strcmp(EntryText(2, buf), "Fourth"));
+	NTCHECK(!strcmp(EntryText(1, buf), "Second"));
+	break;
+    case 40:				/* page requests */
+	@call NTNav::MSG_NC_NEXT_PAGE();
+	break;
+    case 41:
+	NTCHECK(pageRequests == 1 && lastRequest == 1);
+	@call NTNav::MSG_NC_PREVIOUS_PAGE();
+	break;
+    case 42:
+	NTCHECK(pageRequests == 2 && lastRequest == 0);
+	@call NTNav::MSG_NC_SET_PREV_NEXT_TRIGGERS_STATE(NPTST_DISABLE,
+							  NNTST_ENABLE);
+	break;
+    case 43:
+	NTCHECK(NavState() == 0x0302);
+	break;
+    case 50:				/* the state of the application */
+	navState = @call NTNav::MSG_NC_GET_STATE_BLOCK();
+	NTCHECK(navState != 0);
+	NTCHECK(NavState() == 0x0002);
+	@call NTNav::MSG_META_ATTACH_OBJECT(0, 0, navState);
+	break;
+    case 51:
+	ntState.NTS_info[1] = NavState();
+	NTCHECK(NavState() == 0x0302);
+	NTCHECK(!strcmp(EntryText(0, buf), "Home"));
+	if (navState)
+	    MemFree(navState);
+	@call NTNav::MSG_NC_FREE_HISTORY_LIST();
+	NTCHECK(NavState() == 0x00ff);
+	break;
+    }
+}

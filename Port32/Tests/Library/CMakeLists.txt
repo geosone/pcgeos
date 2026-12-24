@@ -745,6 +745,16 @@ geos_test_program(test_conview
                            ${GEOS_TESTS_SRC}/Geode)
 geos_add_test(library.conview test_conview DISPLAY)
 
+# the navigation library (Library/Navigate): its controller in an application
+if(TARGET geode_navigate AND TARGET geode_navtest)
+  geos_test_program(test_navigate
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          ansic math navigate navtest berkeley
+                    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
+                             ${GEOS_TESTS_SRC}/Geode)
+  geos_add_test(library.navigate test_navigate DISPLAY)
+endif()
+
 # the WebP library (Library/WebpLib, Port32/ABI.md 13ec): the lossy images
 # of Library/WebpLib/tests/images (embedded) decoded row by row, against the
 # CRC-32 of the reference pixels libwebp made
