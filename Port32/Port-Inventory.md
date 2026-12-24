@@ -101,7 +101,7 @@ includes geodes that are obsolete for Port32 by design (marked *obsolete*).
 | Geode | Source | Size | Note |
 |---|---|---|---|
 | conview | Library/ConView | 22488 | content viewer (Reader, help books) |
-| ffile | Library/FlatFile | 154 / 47933 C | GeoFile |
+| ffile | Library/FlatFile | 154 / 47933 C | ported: ABI.md 13fi |
 | isui | Library/SpecUI/ISUI | 3329 | second specific UI (ISDesk) |
 | hostif | Library/HostIf | 1027 | basebox host interface; check what Port32 needs |
 | mapheap | Library/MapHeap | 987 | |
@@ -154,7 +154,7 @@ includes geodes that are obsolete for Port32 by design (marked *obsolete*).
 | swarm, worms (+ options) | Appl/Saver/* | 3111 | saver |
 | maze | Appl/Breadbox/FunPak/Maze | 0 / 6904 C | game, sound |
 | idialup | Appl/IDialup | 605 / 6094 C | socket, accpnt |
-| geofile | Appl/GeoFile | 554 / 21948 C | ffile, parse, cell, spline, ssheet |
+| geofile | Appl/GeoFile | 554 / 21948 C | ported: ABI.md 13fj |
 | pdfvu | Appl/PDFViewer | 91 / 33956 C | zlib, ijgjpeg |
 | grafcalc | Appl/GrafCalc | 7811 C (built as it is, 13ff; app.grafcalc, a smoke test) | |
 | geopoint | Appl/GeoPoint | 6433 C (built as it is, 13fe; app.geopoint, a smoke test) | |
@@ -186,15 +186,15 @@ NView, palmview, radio}`, `coop/FreeCell`, `dil/bbxmail`,
 `Safari2`, `SafBuild`, `Saver/Album`, `Saver/Letter/LetterPrefVM`,
 `Startup/{BStartup, IStartup, JStartup, RStartup, Welcome,
 WinDemo}`, `Test/{KernelErrorTest, WebServ}`,
-`Tools/ProtoBiffer`. (`WClock` is ported: ABI.md 13fg; `Slides`: ABI.md 13fh.) Most of them are rated in the sources
+`Tools/ProtoBiffer`. (`WClock` is ported: ABI.md 13fg; `Slides`: ABI.md 13fh; `GeoFile`: ABI.md 13fj.) Most of them are rated in the sources
 section below (A to E); the ones that are new to it: 
 `WClock` (12.7k asm),
 `NinFnt` (9.6k asm), `NTaker` (13.7k asm),
 `Bindery`, `SafBuild`, `Safari2`, `GPCMail`.
 
 **Libraries (45).** `Breadbox/{Impex/RTF, ImpGraph, NViewLib, radiolib,
-X10DRVR}`, `CoProcessor/{Int8087, Intx87}`, `DHCP`, `dil/bbxmail`,
-`FlatFile`, `GDI/GenPC`, `Gopher`, `Hash`, `HostIf`, `Hyperlink`, `Inkfix`,
+X10DRVR}`, `CoProcessor/{Int8087, Intx87}`, `dil/bbxmail`,
+`GDI/GenPC`, `Hash`, `HostIf`, `Hyperlink`, `Inkfix`,
 `Irlmp`, `Mailbox`, `MapHeap`,
 `Math/Compiler/{BorlandC, WatcomC}`, `ModemC`, `Navigate`, `Net`, `PCCom`,
 `Pref/{PrefAppl, Preffax, Preffax2, PrefPM, Prefsock, Prefspui, Prefui,
@@ -278,7 +278,7 @@ gaps among them.
      `png`, `rtf`, `winword8` and the rest.
 
    GeoWrite, GeoCalc and GeoDraw import and export through them.
-4. **`conview` and Reader** (22k asm). After that, GeoFile with `ffile`
+4. **`conview` and Reader** (22k asm). GeoFile with `ffile`
    (C).
 5. **dos32 system gaps:**
    - `DosExec` and `launcher` (`DiskFormat` and `DiskCopy` are done for floppies);

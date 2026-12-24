@@ -17380,3 +17380,88 @@ afterwards. 9 of 9 runs on amd64.
 
 Not covered: the timeouts (the first takes 8 seconds), the busy answer, a
 broken broadcast address in the init file (255.255.255.255 stays).
+## 13fi. Flat file library (`Library/FlatFile`, ffile.geo)
+
+The database library under GeoFile: `FlatFileDatabaseClass` (a spreadsheet
+subclass whose rows are records: field and layout descriptions in rows
+above the data), the field text and label guardians, the expression
+builder, the field properties, record control and treasure chest
+controllers, the page layout rectangle, the grobj body of the layouts.
+26 `.goc` files, built as they are (`Library/FlatFile/CMakeLists.txt`,
+`ffile32.gp`; `FFManager/ffmanagerManager.goc` is the entry, which has
+nothing to do). `ffPort32.h` holds the macros of the port; the 16-bit
+text stays under `#else`.
+
+* **grobj calls**: `GrObjBodyProcessSelectedGrObjsCommon` /
+  `...AllGrObjsInDrawOrderCommon` and `GrObjMessageToBody` take the
+  message's parameter structure (`FF_SEL`, `FF_ALL` wrappers) instead of
+  registers; `FFGrObjBodyClass`'s multi-message `@method`s (paste, clone,
+  duplicate) are three methods and a helper, under `@ifdef GEOS_PORT32`
+  (goc does not process `#ifdef` around `@method`).
+* **pointers**: the cell parameters (`FF_CELLPARAMS`), the float address of
+  `MSG_FFD_CHECK_FIELD_DATA_TYPE` and `CheckNumber`/`CheckDateTime` (`FF_ADDR`),
+  `GOVGI_class` (a `ClassStruct *`), the moniker source (`FF_MONIKER_SRC`),
+  `GTP_id`'s VM block (`FF_ID_BLOCK`) are pointers or 32-bit blocks, not
+  dwords.
+* **optrs**: the static error tables (`FFDErrorTextTable`, ...) are
+  unrelocated optrs, resolved where used (`FF_RESOLVE`); the controllers'
+  feature tables use the chunk of `@X` (`FF_CHUNK`).
+* `MSG_FFD_GET_DISPLAY_ARRAY_ELEMENT` and `MSG_FFTFG_...` take a structure
+  pointer; `FFTextClass`'s gstate method is `MSG_VIS_VUP_CREATE_GSTATE` itself
+  returning the GState (the 16-bit alias returns it in `bp` and the carry).
+* `FlatFileInitFile` is exported by its C name (the 16-bit gp exports the
+  pascal name); `InsertSortedFieldArray` calls its callback directly (no
+  `ProcCallFixedOrMovable_pascal`).
+* The original writes through a null pointer in
+  `FFDCreateMultiRecordLayoutDontDisplay` (the cell does not exist; segment 0
+  of the 16-bit machine took it): left out, the layout mode is set by
+  `FFDInitMultiRecordLayoutStruct`.
+* Kernel: `ECCheckOD` for the geodes (`lmemErrorCheck.c`, the check the
+  object blocks' outputs have).
+
+Test: through `app.geofile` (13fj), which uses the library as GeoFile does.
+Not covered: the expression builder and computed fields, import/export of
+the records, the field properties dialog (the fields are created by
+message), the layouts (multi-record, a second layout), the clipboard of
+fields and records, printing.
+
+## 13fj. GeoFile (`Appl/GeoFile`, geofile.geo)
+
+The flat file database application, its `.goc` files as they are
+(`geofile32.gp`; `CMakeLists.txt`). `DocAsm/docButtn.goc` is `docButtn.asm`:
+`TitledGenItemSpecBuild` makes the titled button's moniker, a gstring with
+the bitmap (drawn by optr, 8 bytes in the port's gstring), the font, the
+title and the end, from the bitmap of the display scheme (CGA, monochrome,
+colour); the supercall is `CObjCallSuperP`. The bitmaps are the asm's
+`Art/*LRS*.ui` data chunks as `Art/titledMonikers.goh` (`@chunk byte`, the
+bitmap header words and the packed rows). The titled buttons are not used by
+GeoFile's UI (their instances are commented out in `uiMain.goc`); the class
+is exported as in the gp. The custom filter chunk of the quick mark text is
+`OptrToChunk(@QMMTFilterData)`.
+
+Test `app.geofile` (`Tests/Appl/test_geofile.c`, driver `Tests/Geode/gftest.goc`):
+GeoFile started by the UI (`execOnStartup`): the primary on the screen; a
+new document (`MSG_GEN_DOCUMENT_GROUP_NEW_DOC`) with its database object (the
+block `GFDI_spreadsheet` of the document, the chunk of `@TemplateFlatFile`),
+one layout, design mode; three fields (text, integer, text; no limits:
+`FP_NAN` exponents) created and put in the layout; three records entered
+(`MSG_FFD_EDIT_NEW_RECORD`, each field's text through
+`MSG_FFD_VALIDATE_SCREEN_FIELD`, the commit) and read back from the
+database's own cells (text cells, the integer as a `FloatNum`): 9 of 9
+right; sorted by name and by age descending (the key is the field's index in
+the alphabetical list, the direction argument is "ascending"), the rows in
+order; the marks (all, none, inverted); a record deleted; the document saved
+as another name, closed, opened again (3 fields, 2 records, the cells as
+they were); saved, closed, quit. The text objects the database calls are
+of the document's thread (`MemModifyOtherInfo`): one of the test's thread
+deadlocks the call. 25 of 25 runs on amd64.
+
+Found while porting: `MSG_FFD_STORE_FIELD_DATA_IN_TEMP_ROW_CELL` alone does
+not make a record dirty (the field's validation does); the reopened
+document is dirty (its attach changes the file; the test saves it before the
+close, which asks otherwise).
+
+Not covered: the dialogs (field properties, sort, subset, layouts), the
+modes switched by the UI, the second layout types, the record and field
+navigation by keys, printing, export, the other configs (the matrix runs
+them), a comparison with the 16-bit build.

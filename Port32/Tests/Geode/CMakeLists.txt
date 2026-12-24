@@ -571,6 +571,7 @@ endif()
 # for the DHCP library's test: an access point and a DHCP server thread
 if(TARGET geode_dhcp)
   geos_geode(dhtest GP dhtest.gp GOC dhtest.goc)
+endif()
 # the driver of app.geofile: GeoFile's objects by the resource and chunk
 # constants of its build directory, its document's class by its header
 if(TARGET geode_geofile)
