@@ -690,7 +690,7 @@ Built: socket, loopback, tcpip (+ DHCP lease), hsttcpip, accpnt, net,
 netutils, resolver, ppp, modem, mailhub, mailpop3, mailsmtp.
 
 Done after this analysis (13fl): `Library/Gopher` (goc, about 5.1k
-lines) and `Appl/GServer`; `Library/Navigate` (13fm) and `Appl/GClient` (13fn) followed. Next: `Library/DHCP` (small asm, written
+lines) and `Appl/GServer`; `Library/Navigate` (13fm), `Appl/GClient` (13fn) and `Library/DHCP` (13fo) followed. (`Library/DHCP` was small, written
 for the dos32 context; check what a Linux host needs of it).
 
 Needs a larger design or hardware first: `Library/Mailbox` (83k asm, then

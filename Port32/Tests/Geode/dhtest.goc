@@ -1,0 +1,202 @@
+/*
+ * dhtest.goc -- a process geode for the library.dhcp test
+ * (Port32/Tests/Library/test_dhcpcfg.c).  An access point and a DHCP server
+ * thread on the socket library (port 67 of the 16-bit port space, over the
+ * TCP/IP driver and the test's mirror link: every packet comes back with
+ * the addresses swapped, so the request that goes to the broadcast address
+ * meets the server and the answer, sent to the same address, the client's
+ * socket on port 68).  DHCPConfigure is called for the access point; the
+ * server's first answer is a NAK, the second one has the wrong transaction
+ * id, the third is the ACK with the subnet mask, a router (not asked
+ * for), two name servers and an option the library does not know.  The
+ * properties of the access point are the result.  Port32/ABI.md 13fo.
+ */
+@include <stdapp.goh>
+@include <socket.goh>
+@include <accpnt.goh>
+#include <sockmisc.h>
+#include <thread.h>
+#include <timer.h>
+#include <string.h>
+
+extern word _pascal DHCPConfigure(dword localIp, word accessPoint);
+
+#define AP_STD(x)	((char *) (unsigned long) (x))
+
+typedef struct {
+    word	DTS_attached, DTS_done;
+    word	DTS_result;		/* what DHCPConfigure returned */
+    word	DTS_requests;		/* the server's */
+    word	DTS_reqOk;		/* the fields of the request checked */
+    word	DTS_reqSize;
+    byte	DTS_srcAddr[12];	/* the request's source address: the size, then the bytes */
+    char	DTS_mask[20], DTS_dns1[20], DTS_dns2[20];
+    word	DTS_gets;		/* the properties read: errors */
+    word	DTS_medium;		/* SocketOpenDomainMedium: an error */
+} DTState;
+
+DTState dtState;
+
+@class DTProcessClass, ProcessClass;
+@message void MSG_DT_START();
+@endc
+@classdecl DTProcessClass, neverSaved;
+
+@start DTObjects;
+@object MetaClass DTProcObj = {
+}
+@end DTObjects;
+
+static word accessPoint;
+static volatile word serverReady;
+
+#define LINK_DATA_SIZE	3
+
+static void Wr16(byte *p, word v) { p[0] = (byte) v; p[1] = (byte) (v >> 8); }
+
+/* the answer: a reply of the request's transaction id (xorXid flips it) */
+static word
+Reply(byte *out, const byte *req, byte type, Boolean full, byte xorXid)
+{
+    byte *o;
+
+    memset(out, 0, 300);
+    out[0] = 2;				/* BO_REPLY */
+    out[1] = req[1];
+    out[2] = req[2];
+    memcpy(out + 4, req + 4, 4);
+    out[4] ^= xorXid;
+    memcpy(out + 16, req + 16, 4);	/* yiaddr: the host's address */
+    o = out + 236;
+    o[0] = 99; o[1] = 130; o[2] = 83; o[3] = 99;
+    o += 4;
+    *o++ = 53; *o++ = 1; *o++ = type;
+    if (full) {
+	*o++ = 1; *o++ = 4; *o++ = 255; *o++ = 255; *o++ = 255; *o++ = 0;
+	*o++ = 3; *o++ = 4; *o++ = 10; *o++ = 0; *o++ = 0; *o++ = 254;
+	*o++ = 42; *o++ = 2; *o++ = 7; *o++ = 7;
+	*o++ = 0;			/* a pad */
+	*o++ = 6; *o++ = 8; *o++ = 10; *o++ = 1; *o++ = 2; *o++ = 3;
+	*o++ = 10; *o++ = 1; *o++ = 2; *o++ = 4;
+    }
+    *o++ = 255;
+    return (word) (o - out);
+}
+
+static word
+ServerThread(word arg)
+{
+    struct {
+	SocketAddress	sa;
+	byte		addr[9];
+    } src, dst;
+    char domain[16];
+    SocketPort port;
+    Socket s;
+    byte req[600], out[300];
+    int n, round = 0;
+
+    (void) arg;
+    s = SocketCreate(SDT_DATAGRAM);
+    port.SP_port = 67;
+    port.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+    SocketBind(s, port, 0);
+    serverReady = 1;
+    for (;;) {
+	word len;
+
+	memset(&src, 0, sizeof(src));
+	src.sa.SA_domain = domain;
+	src.sa.SA_domainSize = sizeof(domain);
+	src.sa.SA_addressSize = sizeof(src.addr);
+	n = SocketRecv(s, req, sizeof(req), 3000, SRF_ADDRESS, &src.sa);
+	if (n <= 0)
+	    break;			/* nothing more (or the end) */
+	dtState.DTS_requests++;
+	dtState.DTS_reqSize = (word) n;
+	dtState.DTS_srcAddr[0] = (byte) src.sa.SA_addressSize;
+	memcpy(dtState.DTS_srcAddr + 1, src.addr, 9);
+	if (n == 300 && req[0] == 1 && req[1] == 0x14 && req[2] == 6 &&
+	    req[12] == 10 && req[13] == 0 && req[14] == 0 && req[15] == 1 &&
+	    !memcmp(req + 16, req + 12, 4) && !memcmp(req + 28, req + 12, 4) &&
+	    !memcmp(req + 236, "\x63\x82\x53\x63", 4) &&
+	    req[240] == 53 && req[241] == 1 && req[242] == 3 &&
+	    req[243] == 55 && req[244] == 1 && req[245] == 6 && req[246] == 255)
+	    dtState.DTS_reqOk++;
+	round++;
+	len = round == 1 ? Reply(out, req, 6, FALSE, 0) :
+	      round == 2 ? Reply(out, req, 5, TRUE, 0x55) :
+			   Reply(out, req, 5, TRUE, 0);
+	/* to the broadcast address of the access point, port 68 */
+	memset(&dst, 0, sizeof(dst));
+	dst.sa.SA_port.SP_port = 68;
+	dst.sa.SA_port.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+	dst.sa.SA_domainSize = 6;
+	dst.sa.SA_domain = (TCHAR *) "tcpip";
+	dst.sa.SA_addressSize = 9;
+	Wr16(dst.addr, LINK_DATA_SIZE);
+	dst.addr[2] = LT_ID;
+	Wr16(dst.addr + 3, accessPoint);
+	memcpy(dst.addr + 5, src.addr, 4);	/* the IP address comes first */
+	SocketSend(s, out, len, SSF_ADDRESS, &dst.sa);
+	if (round == 3)
+	    break;
+    }
+    SocketClose(s);
+    return 0;
+}
+
+@method DTProcessClass, MSG_META_ATTACH
+{
+    dtState.DTS_attached = 1;
+    @callsuper();
+    @send, forceQueue process::MSG_DT_START();
+}
+
+static void
+GetProp(word prop, char *buf)
+{
+    int len = 20;
+
+    buf[0] = 0;
+    if (AccessPointGetStringPropertyBuffer(accessPoint,
+					   AP_STD(prop | APSP_AUTOMATIC), buf,
+					   &len))
+	dtState.DTS_gets++;
+}
+
+@method DTProcessClass, MSG_DT_START
+{
+    int i;
+
+    accessPoint = AccessPointCreateEntry(0, APT_INTERNET);
+    AccessPointSetStringProperty(accessPoint, AP_STD(APSP_NAME), "DHCP ISP");
+    AccessPointSetStringProperty(accessPoint, AP_STD(APSP_ADDRESS), "10.0.0.1");
+    /* the link of the access point is up before DHCP runs (as the
+     * resolver opens it): the medium of the TCP/IP domain */
+    {
+	struct {
+	    SocketAddress sa;
+	    byte	  addr[9];
+	} a;
+
+	memset(&a, 0, sizeof(a));
+	a.sa.SA_domainSize = 6;
+	a.sa.SA_domain = (TCHAR *) "tcpip";
+	a.sa.SA_addressSize = 9;
+	Wr16(a.addr, LINK_DATA_SIZE);
+	a.addr[2] = LT_ID;
+	Wr16(a.addr + 3, accessPoint);
+	dtState.DTS_medium = (word) SocketOpenDomainMedium(&a.sa, 600);
+    }
+    ThreadCreate(PRIORITY_STANDARD, 0, ServerThread, 8192,
+		 GeodeGetProcessHandle());
+    for (i = 0; i < 200 && !serverReady; i++)
+	TimerSleep(3);
+    /* the host's address 10.0.0.1 (the first byte is the low byte) */
+    dtState.DTS_result = DHCPConfigure(0x0100000aUL, accessPoint);
+    GetProp(APSP_MASK, dtState.DTS_mask);
+    GetProp(APSP_DNS1, dtState.DTS_dns1);
+    GetProp(APSP_DNS2, dtState.DTS_dns2);
+    dtState.DTS_done = 1;
+}

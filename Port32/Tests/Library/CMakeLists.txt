@@ -879,3 +879,12 @@ if(TARGET geode_gclient AND TARGET geode_tcpip)
                     INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
   geos_add_test(app.gclient test_gclient DISPLAY)
 endif()
+
+# the DHCP library (Library/DHCP, Port32/ABI.md 13fo) over the mirror link:
+# a DHCP server thread answers the request of DHCPConfigure
+if(TARGET geode_dhcp AND TARGET geode_tcpip AND TARGET geode_dhtest)
+  geos_test_program(test_dhcpcfg
+                    EMBED socket netutils tcpip resolver accpnt ansic math ui
+                          config color dhcp dhtest lnkdrv)
+  geos_add_test(library.dhcpcfg test_dhcpcfg)
+endif()

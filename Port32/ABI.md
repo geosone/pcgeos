@@ -17339,3 +17339,44 @@ port 3 (the library listens, the server connects); the test is the server,
 connects, then ends the connection and sends the quit. 7 of 7 runs on
 amd64. Not covered: the menus, the connection list and its edit dialogs,
 bookmarks (the library's parser is in `library.gopher`).
+
+## 13fo. DHCP library (`Library/DHCP`)
+
+`dhcp.geo` in C after `dhcpMain.asm`, `dhcpUtils.asm` and
+`dhcpManager.asm` (`dhcpMain.goc`, `dhcpUtils.goc`, `dhcpManager.goc`,
+`dhcpInt.goh` for `dhcpConstant.def`), `dhcp32.gp`. `DHCPConfigure(dword
+localIp, word accessPoint)` broadcasts a DHCPREQUEST that has the host's
+address (client and your address, a serial link hardware address made of
+the IP address, a random transaction id; options: message type and a
+parameter request for the DNS) on port 67 over the TCP/IP domain to the
+access point's link (address: link data `LT_ID` + the id, then the
+broadcast address 255.255.255.255 or the init file's `[DHCP] broadcast
+address`, read when the library attaches), waits for the answer (8 seconds
+and a random second, doubled for each retry up to 64 seconds) and puts the
+subnet mask and the name servers of an ACK on the access point as the
+automatic properties `APSP_MASK`, `APSP_DNS1` and `APSP_DNS2`. An answer
+that is no reply, has another transaction id, no cookie, is cut off, is no
+ACK or has no name server is not taken and the request is sent again.
+
+Differences from the asm, deliberate: the result is a `DHCPError` (the asm
+gave the carry flag, and `DE_BUSY` with the carry clear); an answer that
+has a name server option before it is cut off or turns out to be a NAK is
+rejected (the asm took it); the busy flag is a plain flag (the geode
+threads switch at blocking calls only; the asm had a semaphore); the
+random seed the asm entry set was never used (netutils seeds its own).
+Nothing calls `DHCPConfigure` in the tree: the resolver's `RunDHCP` is
+`if 0` in the asm.
+
+Test `library.dhcpcfg` (driver `dhtest`, host test `test_dhcpcfg.c`):
+TCP/IP over the mirror link driver, an access point with the address
+10.0.0.1, `[DHCP] broadcast address = 10.0.0.255`, and a DHCP server
+thread on port 67 that answers the request three times: a NAK, an ACK with
+another transaction id, then the real ACK (mask 255.255.255.0, a router, an
+unknown option, a pad, two name servers). The server checks the fields of
+each request (300 bytes, op, htype/hlen, the addresses, cookie, options) and
+that it came from the init file's broadcast address (the mirror makes it
+the source). The access point has the mask and the two servers as text
+afterwards. 9 of 9 runs on amd64.
+
+Not covered: the timeouts (the first takes 8 seconds), the busy answer, a
+broken broadcast address in the init file (255.255.255.255 stays).

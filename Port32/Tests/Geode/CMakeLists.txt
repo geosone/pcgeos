@@ -568,3 +568,7 @@ endif()
 if(TARGET geode_gopher)
   geos_geode(gophtest GP gophtest.gp GOC gophtest.goc)
 endif()
+# for the DHCP library's test: an access point and a DHCP server thread
+if(TARGET geode_dhcp)
+  geos_geode(dhtest GP dhtest.gp GOC dhtest.goc)
+endif()

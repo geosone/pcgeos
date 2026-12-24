@@ -1,0 +1,267 @@
+/***********************************************************************
+ * dhcpMain.goc -- after dhcpMain.asm: DHCPConfigure asks the DHCP
+ * servers of the network (a broadcast of a DHCPREQUEST that has the
+ * address of the host already) for the subnet mask and the name servers
+ * and puts what the answer has on the access point (automatic
+ * properties APSP_MASK, APSP_DNS1 and APSP_DNS2).  Port32/ABI.md 13fo.
+ ***********************************************************************/
+@include "dhcpInt.goh"
+
+/* where the requests go: the broadcast address over an access point
+ * (the address that the TCP/IP driver takes: the link data, the access
+ * point's id, then the four bytes of the IP address) */
+#define LINK_DATA_SIZE	3
+#define TCPIP_ADDR_SIZE	9
+
+byte dhcpBroadcast[4] = { 255, 255, 255, 255 };
+
+/* one configuration at a time (the threads of the geodes take turns at
+ * blocking calls only, so the flag needs no semaphore) */
+static Boolean configuring;
+
+static void
+Wr16(byte *p, word v)
+{
+    p[0] = (byte) v;
+    p[1] = (byte) (v >> 8);
+}
+
+static void
+Wr32(byte *p, dword v)
+{
+    Wr16(p, (word) v);
+    Wr16(p + 2, (word) (v >> 16));
+}
+
+/***********************************************************************
+ *		DHCPBuildRequest
+ ***********************************************************************
+ * SYNOPSIS:	A DHCPREQUEST of SIZEOF_DMT_REQUEST bytes: a serial link
+ *		hardware address of the six bytes (the IP address and a
+ *		zero word), the host's IP address as client and your
+ *		address, a transaction id, and the options: the message
+ *		type and a parameter request for the name servers.
+ ***********************************************************************/
+static void
+BuildRequest(byte *msg, dword ip, dword xid)
+{
+    DHCPMessage *m = (DHCPMessage *) msg;
+    byte *o;
+
+    memset(msg, 0, SIZEOF_DMT_REQUEST);
+    m->DM_op = BO_REQUEST;
+    m->DM_htype = HTYPE_SERIAL;
+    m->DM_hlen = HTYPE_SERIAL_SIZE;
+    Wr32(m->DM_xid, xid);
+    Wr32(m->DM_ciaddr, ip);
+    Wr32(m->DM_yiaddr, ip);
+    Wr32(m->DM_chaddr, ip);
+    o = msg + sizeof(DHCPMessage);
+    memcpy(o, dhcpCookie, DHCP_COOKIE_SIZE);
+    o += DHCP_COOKIE_SIZE;
+    *o++ = DMO_DHCP_MESSAGE_TYPE;
+    *o++ = 1;
+    *o++ = DMT_REQUEST;
+    *o++ = DMO_PARAMETER_REQUEST;
+    *o++ = 1;
+    *o++ = DMO_DNS;
+    *o++ = DMO_END;
+}
+
+/***********************************************************************
+ *		DHCPConvertAndSave
+ ***********************************************************************
+ * SYNOPSIS:	An address of the answer as text, an automatic property
+ *		of the access point.
+ ***********************************************************************/
+static void
+ConvertAndSave(const byte *ip, word accessPoint, word property)
+{
+    char text[MAX_IP_DECIMAL_ADDR_LENGTH_ZT];
+
+    DHCPUnparseIPAddr(ip, text);
+    AccessPointSetStringProperty(accessPoint, AP_STD(property | APSP_AUTOMATIC),
+				 text);
+}
+
+/***********************************************************************
+ *		DHCPParseAck
+ ***********************************************************************
+ * SYNOPSIS:	The answer: a reply with the transaction id of the
+ *		request and the cookie, its options: the subnet mask and
+ *		the name servers are saved on the access point, the
+ *		message type must be an ACK (a message of no type is taken
+ *		as one).
+ * RETURN:	*info what the answer had (DHCPInfo); TRUE: the answer
+ *		is not one that is taken (not an ack, cut off, odd sizes).
+ *		(The asm took an answer that had a name server before it
+ *		was cut off; here it is rejected.)
+ ***********************************************************************/
+static Boolean
+ParseAck(const byte *b, word size, dword xid, word accessPoint, word *info)
+{
+    const DHCPMessage *m = (const DHCPMessage *) b;
+    byte x[4];
+    word i;
+
+    *info = 0;
+    if (size < SIZEOF_DHCP_MINIMAL_MESSAGE || m->DM_op != BO_REPLY)
+	return TRUE;
+    Wr32(x, xid);
+    if (memcmp(m->DM_xid, x, 4) != 0)
+	return TRUE;
+    i = sizeof(DHCPMessage);
+    if (memcmp(b + i, dhcpCookie, DHCP_COOKIE_SIZE) != 0)
+	return TRUE;
+    i += DHCP_COOKIE_SIZE;
+    for (;;) {
+	byte code, len;
+
+	if (i >= size)
+	    return TRUE;			/* no end of the options */
+	code = b[i++];
+	if (code == DMO_END)
+	    return FALSE;
+	if (code == DMO_PAD)
+	    continue;
+	if (i >= size)
+	    return TRUE;
+	len = b[i++];
+	if (i + len > size)
+	    return TRUE;
+	switch (code) {
+	case DMO_DHCP_MESSAGE_TYPE:
+	    if (!len || b[i] != DMT_ACK)
+		return TRUE;
+	    break;
+	case DMO_SUBNET_MASK:
+	    *info |= DI_NETMASK;
+	    if (len != 4)
+		return TRUE;
+	    ConvertAndSave(b + i, accessPoint, APSP_MASK);
+	    break;
+	case DMO_DNS:
+	    *info |= DI_NAMESERVER;
+	    if (len < 4 || (len & 3))
+		return TRUE;
+	    ConvertAndSave(b + i, accessPoint, APSP_DNS1);
+	    if (len >= 8)
+		ConvertAndSave(b + i + 4, accessPoint, APSP_DNS2);
+	    break;
+	}
+	i += len;
+    }
+}
+
+/***********************************************************************
+ *		DHCPQueryNet
+ ***********************************************************************
+ * SYNOPSIS:	A datagram socket on the client port; the request goes to
+ *		the broadcast address and the answer is waited for (8
+ *		seconds and a random second; the wait doubles for every
+ *		request that was not answered or not answered with a
+ *		name server, up to 64 seconds).
+ * RETURN:	DE_NORMAL, or DE_TIMEOUT: no answer that had name servers
+ *		(the asm told that by the carry flag only)
+ ***********************************************************************/
+static word
+QueryNet(dword ip, word accessPoint)
+{
+    struct {
+	SocketAddress	sa;
+	byte		addr[TCPIP_ADDR_SIZE];
+    } server;
+    SocketPort port;
+    Socket s;
+    byte request[SIZEOF_DMT_REQUEST];
+    dword xid;
+    word timeout;
+    word result = DE_TIMEOUT;
+
+    s = SocketCreate(SDT_DATAGRAM);
+    if (!s)
+	return DE_TIMEOUT;
+    port.SP_port = DHCP_CLIENT_PORT;
+    port.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+    if (SocketBind(s, port, 0) != SE_NORMAL) {
+	SocketClose(s);
+	return DE_TIMEOUT;
+    }
+    xid = (dword) NetGenerateRandom32();
+    BuildRequest(request, ip, xid);
+    timeout = (word) (DHCP_QUERY_TIMEOUT_BASE +
+		      NetGenerateRandom8(DHCP_QUERY_TIMEOUT_DELTA));
+
+    memset(&server, 0, sizeof(server));
+    server.sa.SA_port.SP_port = DHCP_SERVER_PORT;
+    server.sa.SA_port.SP_manuf = MANUFACTURER_ID_SOCKET_16BIT_PORT;
+    server.sa.SA_domainSize = 6;
+    server.sa.SA_domain = (TCHAR *) "tcpip";
+    server.sa.SA_addressSize = TCPIP_ADDR_SIZE;
+    Wr16(server.addr, LINK_DATA_SIZE);
+    server.addr[2] = LT_ID;
+    Wr16(server.addr + 3, accessPoint);
+    memcpy(server.addr + 5, dhcpBroadcast, 4);
+
+    for (;;) {
+	int n;
+	SocketError err;
+
+	err = SocketSend(s, request, SIZEOF_DMT_REQUEST, SSF_ADDRESS,
+			 &server.sa);
+	if (err != SE_NORMAL)
+	    break;
+	n = SocketRecv(s, NULL, 0, timeout, SRF_PEEK, NULL);
+	if (n || ThreadGetError() == SE_NORMAL) {
+	    /* a packet: the answer is read and taken apart */
+	    byte *buf = n ? (byte *) malloc((size_t) n) : NULL;
+
+	    if (buf) {
+		int got = SocketRecv(s, buf, n, timeout, 0, NULL);
+		word info;
+		Boolean rejected = TRUE;
+
+		if (got == n)
+		    rejected = ParseAck(buf, (word) n, xid, accessPoint, &info);
+		free(buf);
+		if (got == n && !rejected && (info & DI_NAMESERVER)) {
+		    result = DE_NORMAL;
+		    break;
+		}
+	    }
+	} else if (ThreadGetError() != SE_TIMED_OUT)
+	    break;			/* not a timeout: give up */
+	/* no answer or none that had a name server: again, twice as long */
+	timeout = (word) (timeout << 1);
+	if (timeout > DHCP_QUERY_TIMEOUT_MAX || timeout < DHCP_QUERY_TIMEOUT_BASE)
+	    break;
+    }
+    SocketClose(s);
+    return result;
+}
+
+/***********************************************************************
+ *		DHCPConfigure
+ ***********************************************************************
+ * SYNOPSIS:	The name servers and the subnet mask for the host of the
+ *		address, by the DHCP servers of the access point's
+ *		network; they are properties of the access point.
+ * PASS:	localIp	the host's IP address, the first byte in the low
+ *			byte (as a dword in memory the bytes are the address)
+ *		accessPoint	the access point
+ * RETURN:	DE_NORMAL; DE_BUSY: another thread configures; DE_TIMEOUT:
+ *		the network did not answer.  (The asm returned the error as
+ *		the carry flag and DE_BUSY with the carry clear.)
+ ***********************************************************************/
+word _pascal
+DHCPConfigure(dword localIp, word accessPoint)
+{
+    word r;
+
+    if (configuring)
+	return DE_BUSY;
+    configuring = TRUE;
+    r = QueryNet(localIp, accessPoint);
+    configuring = FALSE;
+    return r;
+}

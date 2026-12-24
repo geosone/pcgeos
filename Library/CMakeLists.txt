@@ -55,6 +55,7 @@ add_subdirectory(Mail)
 add_subdirectory(Gopher)
 add_subdirectory(Socket)
 add_subdirectory(Resolver)
+add_subdirectory(DHCP)
 add_subdirectory(Cookies)
 add_subdirectory(Pref)
 
