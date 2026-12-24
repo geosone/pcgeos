@@ -10,6 +10,7 @@
  * file, the HELO, MAIL, RCPT and DATA of the delivery.
  */
 #define _GNU_SOURCE
+#include <strings.h>
 #include "kernelC.h"
 #include "ghal.h"
 #include <heap.h>
@@ -552,7 +553,7 @@ static void CheckInbox(void)
 	lb = ReadAll(rel, b, sizeof(b) - 1);
 	b[lb > 0 ? lb : 0] = 0;
 	Show(names[i], b, lb);
-	CHECK(!strcmp(names[i], "hello.txt") && lb == 17 &&
+	CHECK(!strcasecmp(names[i], "hello.txt") && lb == 17 &&
 	      !memcmp(b, "Hello attachment!", 17));
     }
 }

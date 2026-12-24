@@ -292,7 +292,13 @@ UdpInput (optr dataBuffer, word iphlen)
       * to send an ICMP message in response.  Get the flags, too.
       * Also save DatagramHeader.
       */
+#ifdef GEOS_PORT32
+    /* the IP header can sit at an odd address; a struct copy would be an
+     * LDM, which traps on ARM */
+    memcpy(&save_ip, iphdr, sizeof(save_ip));
+#else
     save_ip = *iphdr;
+#endif
     flags = d->DH_common.MH_flags;
     domain = d->DH_common.MH_domain;
 
