@@ -1323,6 +1323,26 @@ EspData(const char *in, int *count, int bytes)
 			}
 		    }
 		}
+		if (WordIs(word, wlen, "gssetfont")) {
+		    /* GSSetFont id, size, fraction (Esp's WBFixed as two
+		     * values): gstring.h takes the size as one number */
+		    char *c1 = memchr(a.text, ',', a.len);
+		    char *c2 = c1 ? memchr(c1 + 1, ',',
+					   a.len - (c1 + 1 - a.text)) : NULL;
+
+		    if (c2) {
+			Str w = {NULL, 0, 0};
+
+			StrAdd(&w, a.text, c1 + 1 - a.text);
+			StrAdd(&w, " (", 2);
+			StrAdd(&w, c1 + 1, c2 - (c1 + 1));
+			StrAdd(&w, ") + (", 5);
+			StrAdd(&w, c2 + 1, a.len - (c2 + 1 - a.text));
+			StrAdd(&w, ") / 256.0", 9);
+			free(a.text);
+			a = w;
+		    }
+		}
 		StrAdd(&s, a.text, a.len);
 		if (WordIs(word, wlen, "gssetlinestyle") &&
 		    memchr(a.text, ',', a.len) == NULL) {

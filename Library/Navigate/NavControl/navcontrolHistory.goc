@@ -1,0 +1,481 @@
+/***********************************************************************
+ * navcontrolHistory.goc -- after navcontrolHistory.asm: the history
+ * list of the navigation controller.  The entries seen are an element
+ * array (NavigateListElement: the selector chunk of the application and
+ * the chunk of the text) in an LMem block of its own, NCI_historyList,
+ * that is made when the first entry is recorded, the app's state when
+ * it is saved, a copy of it when the app is restored.  NCI_index is the
+ * entry that is shown (-1: none); an entry that is recorded after going
+ * back drops the entries after the shown one.  The list of the dialog
+ * shows the entries last first.  The output of the controller (the
+ * application) is told by MSG_META_NOTIFY (page requests) and
+ * MSG_META_NOTIFY_WITH_DATA_BLOCK (an entry to show, an entry that is
+ * dropped: a NavigateHistoryListInfo block that the output frees).
+ * Port32/ABI.md 13fm.
+ ***********************************************************************/
+@include "navigateInt.goh"
+@include "navUI.goh"
+
+#define NC(o)	((NavigateControlInstance *) ObjDerefGen(o))
+
+/* the array is the first chunk of its block */
+#define NAVIGATE_HISTORY_LIST_CHUNK	((ChunkHandle) sizeof(LMemBlockHeader))
+
+#define NAV_NO_INDEX	((word) -1)
+
+/***********************************************************************
+ *		NCLockHistoryArray, NCUnlockHistoryArray
+ ***********************************************************************
+ * SYNOPSIS:	The history array locked (made if there is none); its
+ *		optr.
+ ***********************************************************************/
+static optr
+LockHistoryArray(optr nav)
+{
+    MemHandle mh = NC(nav)->NCI_historyList;
+
+    if (!mh) {
+	mh = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+	NC(nav)->NCI_historyList = mh;
+	MemLock(mh);
+	(void) ChunkArrayCreate(mh, sizeof(NavigateListElement), 0,
+				OCF_DIRTY);
+    } else
+	MemLock(mh);
+    return ConstructOptr(mh, NAVIGATE_HISTORY_LIST_CHUNK);
+}
+
+static void
+UnlockHistoryArray(optr array)
+{
+    MemUnlock(OptrToHandle(array));
+}
+
+/***********************************************************************
+ *		NCGetIndex, NCSetIndex
+ ***********************************************************************/
+word
+NCGetIndex(optr nav)
+{
+    return NC(nav)->NCI_index;
+}
+
+void
+NCSetIndex(optr nav, word index)
+{
+    NC(nav)->NCI_index = index;
+}
+
+/***********************************************************************
+ *		NCFreeHistoryArray
+ ***********************************************************************/
+void
+NCFreeHistoryArray(optr nav)
+{
+    MemHandle mh = NC(nav)->NCI_historyList;
+
+    NC(nav)->NCI_historyList = 0;
+    if (mh)
+	MemFree(mh);
+}
+
+word
+NCGetHistoryCount(optr nav)
+{
+    optr array = LockHistoryArray(nav);
+    word count = ChunkArrayGetCount(array);
+
+    UnlockHistoryArray(array);
+    return count;
+}
+
+/* the controller's history dialog (null if there is none) */
+static optr
+HistoryObject(optr nav, ChunkHandle chunk)
+{
+    MemHandle block = NC(nav)->NCI_historyBlock;
+
+    return block ? ConstructOptr(block, chunk) : 0;
+}
+
+/***********************************************************************
+ *		NCGetHistoryEntry
+ ***********************************************************************
+ * SYNOPSIS:	The text and the selector chunk of an entry, in the
+ *		locals.
+ ***********************************************************************/
+static void
+GetHistoryEntry(optr nav, word index, NavLocals *l)
+{
+    optr array = LockHistoryArray(nav);
+    NavigateListElement *e = (NavigateListElement *)
+	ChunkArrayElementToPtr(array, index, NULL);
+
+    if (e->NLE_moniker)
+	strcpy(l->moniker, (char *) LMemDeref(ConstructOptr(
+				OptrToHandle(array), e->NLE_moniker)));
+    l->selector = e->NLE_selector;
+    UnlockHistoryArray(array);
+}
+
+/***********************************************************************
+ *		NCSendDisplayToOutput, NCSendDeleteToOutput
+ ***********************************************************************
+ * SYNOPSIS:	The output is told to show the entry (the text and the
+ *		selector chunk in a block that it frees), or that the
+ *		entry is dropped (so that it frees its chunk).
+ ***********************************************************************/
+static MemHandle
+AllocInfoBlock(const char *moniker, word selector)
+{
+    MemHandle block = MemAlloc(sizeof(NavigateHistoryListInfo), HF_DYNAMIC,
+			       HAF_ZERO_INIT | HAF_NO_ERR | HAF_LOCK);
+    NavigateHistoryListInfo *i = (NavigateHistoryListInfo *) MemDeref(block);
+
+    strcpy(i->NHLI_moniker, moniker);
+    i->NHLI_selector = selector;
+    return block;			/* stays locked: the output derefs it */
+}
+
+static void
+SendDisplayToOutput(optr nav, NavLocals *l)
+{
+    NCSendToOutput(nav, NSTOT_BLOCK, GWNT_NAVIGATE_ENTRY_CHANGE,
+		   AllocInfoBlock(l->moniker, l->selector));
+}
+
+static void
+SendDeleteToOutput(optr nav, const char *moniker, word selector)
+{
+    NCSendToOutput(nav, NSTOT_BLOCK, GWNT_NAVIGATE_DELETE_ENTRY,
+		   AllocInfoBlock(moniker, selector));
+}
+
+static void
+GotoHistoryEntry(optr nav, word index, NavLocals *l)
+{
+    GetHistoryEntry(nav, index, l);
+    SendDisplayToOutput(nav, l);
+}
+
+/***********************************************************************
+ *		MSG_NC_GOTO_HISTORY
+ ***********************************************************************
+ * SYNOPSIS:	The entry that is selected in the dialog's list is shown
+ *		and is the entry that is shown from now on.
+ ***********************************************************************/
+@extern method NavigateControlClass, MSG_NC_GOTO_HISTORY
+{
+    NavLocals l;
+    optr list, group;
+    word sel, count, index;
+
+    (void) position;
+
+    if (!pself->NCI_historyBlock)
+	return;
+    memset(&l, 0, sizeof(l));
+    list = HistoryObject(oself, OptrToChunk(@NavigateHistoryList));
+    group = HistoryObject(oself, OptrToChunk(@NavigateHistoryGroup));
+    sel = @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    @send group::MSG_META_RELEASE_FOCUS_EXCL();
+    count = NCGetHistoryCount(oself);
+    if (sel >= count)			/* nothing selected */
+	return;
+    index = count - 1 - sel;		/* the list has the last first */
+    GotoHistoryEntry(oself, index, &l);
+    NCSetIndex(oself, index);
+    NavigateSendNotification(oself, index == 0 ? NNCCF_displayMain : 0,
+			     NULL, 0);
+}
+
+/***********************************************************************
+ *		MSG_NC_GOTO_HOME_PAGE
+ ***********************************************************************
+ * SYNOPSIS:	The first entry is shown.
+ ***********************************************************************/
+@extern method NavigateControlClass, MSG_NC_GOTO_HOME_PAGE
+{
+    NavLocals l;
+
+    (void) pself;
+    if (!NCGetHistoryCount(oself))
+	return;
+    memset(&l, 0, sizeof(l));
+    GotoHistoryEntry(oself, 0, &l);
+    NCSetIndex(oself, 0);
+    NavigateSendNotification(oself, NNCCF_displayMain, NULL, 0);
+}
+
+/***********************************************************************
+ *		MSG_NC_PREVIOUS_PAGE, MSG_NC_NEXT_PAGE
+ ***********************************************************************
+ * SYNOPSIS:	The output is asked to show the page before (after) the
+ *		page that is shown; it tells of the page it shows with a
+ *		notification.  (The asm's next page asks for the page
+ *		before as well: a mistake, the next page is asked for
+ *		here.)
+ ***********************************************************************/
+/* the main page is shown when the first entry is */
+static word
+CheckMainPage(optr nav, word flags)
+{
+    if (NCGetIndex(nav) == 0)
+	flags |= NNCCF_displayMain;
+    return flags;
+}
+
+@extern method NavigateControlClass, MSG_NC_PREVIOUS_PAGE
+{
+    (void) pself;
+    NCSendToOutput(oself, NSTOT_DATA, GWNT_NAVIGATE_ENTRY_CHANGE,
+		   NCGPT_PREVIOUS_PAGE);
+    NavigateSendNotification(oself, CheckMainPage(oself, 0), NULL, 0);
+}
+
+@extern method NavigateControlClass, MSG_NC_NEXT_PAGE
+{
+    (void) pself;
+    NCSendToOutput(oself, NSTOT_DATA, GWNT_NAVIGATE_ENTRY_CHANGE,
+		   NCGPT_NEXT_PAGE);
+    NavigateSendNotification(oself, CheckMainPage(oself, 0), NULL, 0);
+}
+
+/***********************************************************************
+ *		MSG_NC_SET_PREV_NEXT_TRIGGERS_STATE
+ ***********************************************************************
+ * SYNOPSIS:	The page triggers are enabled or not, by a notification
+ *		that says that they changed.
+ ***********************************************************************/
+@extern method NavigateControlClass, MSG_NC_SET_PREV_NEXT_TRIGGERS_STATE
+{
+    word flags = CheckMainPage(oself, 0);
+
+    (void) pself;
+    if (prevState == NPTST_ENABLE)
+	flags |= NNCCF_prevEnabled;
+    if (nextState == NNTST_ENABLE)
+	flags |= NNCCF_nextEnabled;
+    flags |= NNCCF_pageTriggerStateChanged;
+    NavigateSendNotification(oself, flags, NULL, 0);
+}
+
+/***********************************************************************
+ *		MSG_NC_INIT_HISTORY_LIST
+ ***********************************************************************/
+@extern method NavigateControlClass, MSG_NC_INIT_HISTORY_LIST
+{
+    if (pself->NCI_historyBlock)
+	@send ConstructOptr(pself->NCI_historyBlock,
+			    OptrToChunk(@NavigateHistoryGroup))::
+	    MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *		MSG_NC_FREE_HISTORY_LIST
+ ***********************************************************************
+ * SYNOPSIS:	The history is gone and so is the index.
+ ***********************************************************************/
+@extern method NavigateControlClass, MSG_NC_FREE_HISTORY_LIST
+{
+    (void) pself;
+    NCSetIndex(oself, NAV_NO_INDEX);
+    NCFreeHistoryArray(oself);
+}
+
+/***********************************************************************
+ *		MSG_NC_INSERT_ENTRY
+ ***********************************************************************
+ * SYNOPSIS:	A new entry: a notification with its text and selector
+ *		chunk that has the history updated (the controller is on
+ *		the list and sees it).  The first entry is the main page.
+ ***********************************************************************/
+@extern method NavigateControlClass, MSG_NC_INSERT_ENTRY
+{
+    word flags = NNCCF_updateHistory;
+
+    if (pself->NCI_index == NAV_NO_INDEX)
+	flags |= NNCCF_displayMain;
+    NavigateSendNotification(oself, flags, text, selectorChunk);
+}
+
+/***********************************************************************
+ *		MSG_NC_GET_STATE_BLOCK
+ ***********************************************************************
+ * SYNOPSIS:	The history array for the app's state (it is needed when
+ *		the app is closed to DOS); the controller lets go of it,
+ *		so that it does not come back with a handle that is gone.
+ ***********************************************************************/
+@extern method NavigateControlClass, MSG_NC_GET_STATE_BLOCK
+{
+    MemHandle mh = pself->NCI_historyList;
+
+    pself->NCI_historyList = 0;
+    return mh;
+}
+
+/***********************************************************************
+ *		MSG_NC_GO_BACK, MSG_NC_GO_FORWARD
+ ***********************************************************************
+ * SYNOPSIS:	The entry before (after) the one that is shown is shown.
+ *		The triggers are not enabled without one; a request that
+ *		comes without is not answered.
+ ***********************************************************************/
+static void
+IndexMoveRequest(optr nav, int delta)
+{
+    NavLocals l;
+    word index = NCGetIndex(nav);
+    int to;
+
+    to = (int) (short) index + delta;
+    if (to < 0 || to >= (int) NCGetHistoryCount(nav))
+	return;
+    memset(&l, 0, sizeof(l));
+    NCSetIndex(nav, (word) to);
+    GotoHistoryEntry(nav, (word) to, &l);
+    NavigateSendNotification(nav, to == 0 ? NNCCF_displayMain : 0, NULL, 0);
+}
+
+@extern method NavigateControlClass, MSG_NC_GO_BACK
+{
+    (void) pself;
+    IndexMoveRequest(oself, -1);
+}
+
+@extern method NavigateControlClass, MSG_NC_GO_FORWARD
+{
+    (void) pself;
+    IndexMoveRequest(oself, 1);
+}
+
+/***********************************************************************
+ *		MSG_NC_GET_HISTORY_LIST_MONIKER
+ ***********************************************************************
+ * SYNOPSIS:	The text of an entry of the list: the entry of that
+ *		position from the end (the latest is on top).  A list
+ *		of a history that is gone asks for entries that are not.
+ ***********************************************************************/
+@extern method NavigateControlClass, MSG_NC_GET_HISTORY_LIST_MONIKER
+{
+    optr array = LockHistoryArray(oself);
+    int index = (int) ChunkArrayGetCount(array) - 1 - (int) position;
+
+    (void) pself;
+    if (index >= 0) {
+	NavigateListElement *e = (NavigateListElement *)
+	    ChunkArrayElementToPtr(array, (word) index, NULL);
+	char *text = (char *) LMemDeref(ConstructOptr(OptrToHandle(array),
+						      e->NLE_moniker));
+
+	@call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(position, text);
+    }
+    UnlockHistoryArray(array);
+}
+
+/***********************************************************************
+ *		NCDeleteHistory
+ ***********************************************************************
+ * SYNOPSIS:	If the entry that is shown is not the last of the
+ *		history (the user went back), the entries after it go,
+ *		the last first, each told to the output; if the history
+ *		is full the last entry goes to make room.  The dialog's
+ *		list loses as many items.
+ ***********************************************************************/
+static void
+DeleteHistory(optr nav)
+{
+    word index = NCGetIndex(nav);
+    optr array = LockHistoryArray(nav);
+    MemHandle mh = OptrToHandle(array);
+    word count = ChunkArrayGetCount(array);
+    word deleted = 0;
+
+    if (count) {
+	word last = count - 1, n = 0, at = last;
+
+	if (index == last) {
+	    if (last >= MAXIMUM_HISTORY_ENTRIES - 1)
+		n = 1;			/* the list is full */
+	} else if (index < last)
+	    n = last - index;
+	deleted = n;
+	while (n--) {
+	    NavigateListElement *e = (NavigateListElement *)
+		ChunkArrayElementToPtr(array, at, NULL);
+	    char moniker[NAV_ENTRY_BUFFER_SIZE];
+	    word selector = e->NLE_selector, chunk = e->NLE_moniker;
+
+	    moniker[0] = 0;
+	    if (chunk)
+		strcpy(moniker, (char *) LMemDeref(ConstructOptr(mh, chunk)));
+	    SendDeleteToOutput(nav, moniker, selector);
+	    if (chunk)
+		LMemFree(ConstructOptr(mh, chunk));
+	    e = (NavigateListElement *) ChunkArrayElementToPtr(array, at,
+							       NULL);
+	    ChunkArrayDelete(array, e);
+	    at--;
+	}
+    }
+    UnlockHistoryArray(array);
+    if (deleted) {
+	optr list = HistoryObject(nav, OptrToChunk(@NavigateHistoryList));
+
+	if (list)
+	    @send list::MSG_GEN_DYNAMIC_LIST_REMOVE_ITEMS(GDLP_FIRST, deleted);
+    }
+}
+
+/***********************************************************************
+ *		NCRecordHistory, NCUpdateHistoryForLink
+ ***********************************************************************
+ * SYNOPSIS:	The text and the selector of the locals are a new last
+ *		entry (room made first); it is the entry that is shown.
+ ***********************************************************************/
+void
+NCUpdateHistoryForLink(optr nav, NavLocals *l)
+{
+    optr array;
+    MemHandle mh;
+    word entry;
+    ChunkHandle text;
+    NavigateListElement *e;
+
+    DeleteHistory(nav);
+    array = LockHistoryArray(nav);
+    mh = OptrToHandle(array);
+    e = (NavigateListElement *)
+	ChunkArrayAppend(array, sizeof(NavigateListElement));
+    entry = ChunkArrayPtrToElement(array, e);
+    text = LMemAlloc(mh, strlen(l->moniker) + 1);
+    strcpy((char *) LMemDeref(ConstructOptr(mh, text)), l->moniker);
+    e = (NavigateListElement *) ChunkArrayElementToPtr(array, entry, NULL);
+    e->NLE_moniker = text;
+    e->NLE_selector = l->selector;
+    UnlockHistoryArray(array);
+    NCSetIndex(nav, entry);
+}
+
+/***********************************************************************
+ *		NCRedrawHistoryList
+ ***********************************************************************
+ * SYNOPSIS:	The dialog's list has the entries (at most as many as
+ *		it shows) and the entry that is shown selected.
+ ***********************************************************************/
+void
+NCRedrawHistoryList(optr nav)
+{
+    word count = NCGetHistoryCount(nav);
+    word index = NCGetIndex(nav);
+    optr list = HistoryObject(nav, OptrToChunk(@NavigateHistoryList));
+
+    if (!list)
+	return;
+    @send list::MSG_GEN_DYNAMIC_LIST_INITIALIZE(
+		count > MAXIMUM_HISTORY_ENTRIES ? MAXIMUM_HISTORY_ENTRIES
+						: count);
+    if (index != NAV_NO_INDEX)
+	@send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+		count - index - 1, FALSE);
+}
