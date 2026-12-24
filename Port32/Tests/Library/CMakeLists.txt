@@ -868,3 +868,14 @@ if(TARGET geode_gopher AND TARGET geode_tcpip AND TARGET geode_gophtest)
                           config color streamc gopher gophtest lnkdrv)
   geos_add_test(library.gopher test_gopher)
 endif()
+
+# the Gopher client (Appl/GClient, Port32/ABI.md 13fn) started by the UI
+if(TARGET geode_gclient AND TARGET geode_tcpip)
+  geos_test_program(test_gclient
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          ansic math streamc netutils socket tcpip resolver accpnt
+                          config lnkdrv gopher navigate
+                          gclient berkeley
+                    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(app.gclient test_gclient DISPLAY)
+endif()

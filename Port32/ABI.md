@@ -17279,3 +17279,63 @@ server). The listener is the library, not the server.
 
 Not covered: the serial class, Gopher+ attributes, the display messages
 (they need a UI), the other configs (the matrix runs them).
+
+## 13fm. Navigation library (`Library/Navigate`)
+
+`navigate.geo`: `NavigateControlClass`, the controller with the go back,
+go forward, begin, history and previous/next page triggers (features and
+tools). It is the asm's `NavControl/navcontrol*.asm` in
+`navcontrol.goc`, `navcontrolHistory.goc`, `navcontrolUtils.goc`,
+`navcontrolNotify.goc` and `navcontrolManager.goc` (class declaration and
+the `@extern method` declarations: `@method` is only allowed in the file of
+the `@classdecl`), the UI by `uic -g` from `navcontrolManager.ui` and the
+pictures of `Art`, `navigate32.gp` (the 16-bit `navigate.gp` is kept; the
+C code needs `ansic`).
+
+As in the other ported controllers (ConView's `NavControl` is the model):
+the `GenControlBuildInfo` tables hold chunks of the UI resources and are
+filled in at run time in `MSG_GEN_CONTROL_GET_INFO`; the notification of the
+history is a `MemInitRefCount` block sent to the application's GCN list.
+`NCI_historyList` is a `MemHandle` under `GEOS_PORT32` (CInclude/navigate.goh:
+a `ChunkHandle` is 16 bits there). `uic -g` writes `GSSetFont id, size,
+fraction` (Esp's WBFixed as two values) as one number for gstring.h.
+
+Test `library.navigate` (driver `navtest`, host test `test_navigate.c`, in
+the UI on the host video driver): a `NavigateControl` whose output is the
+process: three entries inserted (`MSG_NC_INSERT_ENTRY`), the history array
+and its texts, back, back, forward, forward, home page (the output gets the
+entry to show with its text and selector, the index follows), an entry
+inserted after going back drops the entries after the one shown (the output
+is told of the one dropped), next and previous page requests reach the
+output, the prev/next trigger state message, the state block
+(`MSG_NC_GET_STATE_BLOCK` hands the history over, `MSG_META_ATTACH_OBJECT`
+with it makes a copy) and `MSG_NC_FREE_HISTORY_LIST`. 7 of 7 runs on amd64.
+
+Differences from the asm, deliberate: `MSG_NC_NEXT_PAGE` asks the output
+for the next page (the asm sent `NCGPT_PREVIOUS_PAGE` for both, so the next
+page button went back). Kept: a full history (30 entries) loses its LAST
+entry when a new one is added (ConView's list loses the oldest), and
+`MSG_META_DETACH` destroys the history dialog without freeing its block.
+
+Not covered: the dialog's list (items, selection, `MSG_NC_GOTO_HISTORY`
+from the list), the enabled state of the triggers, the monochrome
+monikers.
+
+## 13fn. Gopher client (`Appl/GClient`)
+
+`gclient.geo` from the goc sources (`process.goc`, `ui.goc`,
+`gClientC.goc`, `gClientHistory.goc`, `gClientUtil.goc`) with
+`gclient32.gp` (the `.gp` of 16 bits plus a header comment). Port changes
+(`GEOS_PORT32`): the missing prototype of `GCFillTextObjWithDefaults`
+(gClientC.goh) and `GCEditConnectionItem` wrote the end of a string through
+an `itemString` pointer that had no value yet (a removed item): it points at
+an empty string.
+
+Test `app.gclient` (host test `test_gclient.c`, no driver geode): the app
+started by the UI (`execOnStartup`), with gopher, navigate and the socket
+library with the TCP/IP driver over the loopback. As in the original the
+app's thread waits in `MSG_GOPHER_INITIALIZE` for the server to connect to
+port 3 (the library listens, the server connects); the test is the server,
+connects, then ends the connection and sends the quit. 7 of 7 runs on
+amd64. Not covered: the menus, the connection list and its edit dialogs,
+bookmarks (the library's parser is in `library.gopher`).
