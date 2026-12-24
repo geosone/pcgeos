@@ -898,3 +898,17 @@ if(TARGET geode_wclock AND TARGET geode_wctest)
                           worldwcm)
   geos_add_test(app.wclock test_wclock DISPLAY)
 endif()
+
+# GeoFile (Appl/GeoFile) with the FlatFile library under it, driven by
+# gftest: up, a document with its database object, fields created,
+# records entered and read back, sort, search, saved, closed and opened
+# again, quit
+if(TARGET geode_geofile)
+  geos_test_program(test_geofile
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math cell parse ssmeta ssheet spline bitmap
+                          grobj chart impex ansic ffile geofile gftest
+                          pscript filestr eps compress convert berkeley
+                    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(app.geofile test_geofile DISPLAY)
+endif()

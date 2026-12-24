@@ -243,6 +243,12 @@ static void LMCheckOD(optr od)
     ECCheckHandleType(hd, HT_MEM, FALSE);	/* process or object block */
 }
 
+/* ECCheckOD for the geodes (ec.h): the same check, the handle's type */
+void ECCheckOD(optr od)
+{
+    LMCheckOD(od);
+}
+
 /* LMValidateFlags: the output of an object block, and the flags chunk
  * (if any) of a relocated block: only ObjChunkFlags bits, and a valid
  * class for each object */

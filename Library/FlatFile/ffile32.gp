@@ -44,4 +44,5 @@ export  FFGrObjBodyClass
 export  FFEdgeControllerClass
 export  FFRCPValueClass
 export  FFFPFieldTextClass
-export FLATFILEINITFILE
+export FlatFileInitFile
+
