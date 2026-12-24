@@ -257,6 +257,20 @@ int main(int argc, char **argv)
 	   "%u, layouts %u, mode %u\n", V(0), V(1), V(2), V(3), V(4), V(5));
     CHECK(V(0) == 1 && V(1) && !V(2) && !V(3));
     Shot(3);
+    /* 4. three fields: Name, Age, City */
+    step(4);
+    printf("fields: columns %u %u %u, number of fields %u\n", V(0), V(1),
+	   V(2), V(3));
+    CHECK(V(3) == 3);
+    /* 5.-6. three records entered and read back */
+    step(5);
+    printf("records: commit results %u %u %u, number of records %u, validation %#x\n", V(0),
+	   V(1), V(2), V(3), V(4));
+    CHECK(V(3) == 3);
+    step(6);
+    printf("read back: %u of 9 fields right (first wrong \"%s\")\n", V(0),
+	   st->GFTS_text);
+    CHECK(V(0) == 9);
 
     printf("geode checks: %u, failed %u (first at gftest.goc line %u)\n",
 	   st->GFTS_checks, st->GFTS_fails, st->GFTS_failLine);

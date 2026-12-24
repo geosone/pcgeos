@@ -15,5 +15,10 @@ library geos
 library ui
 library text
 library ansic
+library math
+library cell
+library parse
+library ssheet
+library ffile
 export gftState
 export GFTStep

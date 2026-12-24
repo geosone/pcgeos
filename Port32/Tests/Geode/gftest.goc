@@ -47,6 +47,8 @@ GFTState gftState;
 
 /* GeoFile's geode */
 static GeodeHandle gf;
+/* the columns of the created fields */
+static FieldID colNums[3];
 
 /* an object of GeoFile's by its name in its UI */
 #define GF(name) \
@@ -123,6 +125,45 @@ static void Sync(void)
     }
 }
 
+/* the cell of the database (row, column): its text (a text cell) or its
+ * number (a constant, as a long); FALSE: none */
+static Boolean ReadCell(optr db, word row, word col, char *text, long *num)
+{
+    FlatFileDatabaseInstance *p;
+    CellCommon *c;
+    Boolean ok = FALSE;
+
+    text[0] = 0;
+    *num = 0;
+    (void) ObjLockObjBlock(OptrToHandle(db));
+    p = (FlatFileDatabaseInstance *) ObjDerefGen(db);
+    c = CellLock(&p->SSI_cellParams, row, col);
+    if (c) {
+	if (c->CC_type == CT_TEXT) {
+	    strncpy(text, (char *) c + sizeof(CellText), 60);
+	    text[60] = 0;
+	    ok = TRUE;
+	} else if (c->CC_type == CT_CONSTANT) {
+	    FloatPushNumber(&((CellConstant *) c)->CC_current);
+	    *num = FloatFloatToDword();
+	    ok = TRUE;
+	}
+	CellUnlock(c);
+    }
+    MemUnlock(OptrToHandle(db));
+    return ok;
+}
+
+/* a text object run by the thread of the document (the database object
+ * calls the field's text object while the test waits for it) */
+static optr DbText(void)
+{
+    optr t = TextAllocClipboardObject(0, 0, 0);
+
+    MemModifyOtherInfo(OptrToHandle(t), ProcInfo(gf));
+    return t;
+}
+
 @method GFTProcessClass, MSG_GFT_STEP
 {
     optr db;
@@ -168,6 +209,109 @@ static void Sync(void)
 	    VAL(5, @call db::MSG_FFD_GET_CURRENT_MODE());
 	}
 	break;
+    case 4: {
+	/* three fields created: Name (text), Age (integer), City (text) */
+	static const char *names[3] = { "Name", "Age", "City" };
+	static const byte types[3] = { FDT_GENERAL_TEXT, FDT_INTEGER,
+				       FDT_GENERAL_TEXT };
+	word i;
+
+	db = Database();
+	for (i = 0; i < 3; i++) {
+	    MemHandle mh = MemAlloc(sizeof(FFFieldPropertiesMessageBlock),
+				    HF_SWAPABLE, HAF_ZERO_INIT | HAF_LOCK);
+	    FFFieldPropertiesMessageBlock *fp = MemDeref(mh);
+	    FieldID col = 0xff;
+	    Boolean ok;
+
+	    strcpy(fp->fieldName, names[i]);
+	    fp->dataType = types[i];
+	    fp->maxNumCharsAllowedInThisTextField = 20;
+	    FLOAT_EXPONENT(&fp->minValue) = FP_NAN;	/* no limits */
+	    FLOAT_EXPONENT(&fp->maxValue) = FP_NAN;
+	    MemUnlock(mh);
+	    ok = @call db::MSG_FFD_CREATE_NEW_FIELD(mh, &col);
+	    CHECK(ok);
+	    colNums[i] = col;
+	    @call db::MSG_FFD_ADD_NAME_TO_LAYOUT_LIST(col, 0);
+	    VAL(i, col);
+	}
+	VAL(3, @call db::MSG_FFD_GET_NUM_FIELDS());
+	CHECK(gftState.GFTS_vals[3] == 3);
+	for (i = 0; i < 3; i++) {
+	    char buf[40];
+	    FieldDataTypesFlags fl;
+
+	    buf[0] = 0;
+	    (void) @call db::MSG_FFD_GET_COLUMN_FIELD_NAME(colNums[i], buf);
+	    CHECK(StrIs(buf, names[i]));
+	    CHECK(@call db::MSG_FFD_GET_DATA_TYPE_AND_FLAGS(colNums[i], &fl)
+		  == types[i]);
+	}
+	break;
+    }
+    case 5: {
+	/* three records entered */
+	static const char *data[3][3] = {
+	    { "Meier", "42", "Bonn" },
+	    { "Adams", "7", "Ulm" },
+	    { "Zorn", "19", "Kiel" } };
+	word r, c;
+	optr t;
+	byte fv[3];
+	db = Database();
+	@call db::MSG_FFD_SET_CURRENT_MODE_TO_DATA_ENTRY();
+	t = DbText();
+	for (r = 0; r < 3; r++) {
+	    @call db::MSG_FFD_EDIT_NEW_RECORD(FALSE, NRT_REGULAR, FALSE);
+	    for (c = 0; c < 3; c++) {
+		@call t::MSG_VIS_TEXT_REPLACE_ALL_PTR(data[r][c], 0);
+		@call t::MSG_VIS_TEXT_SET_USER_MODIFIED();
+		fv[c] = @call db::MSG_FFD_VALIDATE_SCREEN_FIELD(t,
+							colNums[c], FALSE);
+	    }
+	    VAL(r, @call db::MSG_FFD_COMMIT_TEMP_DATA_ROW_TO_DATABASE(
+						FALSE, CRT_REGULAR_COMMIT));
+	}
+	VAL(4, fv[0] + fv[1] * 16 + fv[2] * 256);
+	VAL(3, @call db::MSG_FFD_GET_NUM_RECORDS());
+	CHECK(gftState.GFTS_vals[3] == 3);
+	break;
+    }
+    case 6: {
+	/* the records read back from the database's cells: record r in row
+	 * r, the field of column c (text, or an integer as a FloatNum) */
+	static const char *data[3][3] = {
+	    { "Meier", "42", "Bonn" },
+	    { "Adams", "7", "Ulm" },
+	    { "Zorn", "19", "Kiel" } };
+	word r, c, ok = 0;
+	char buf[64];
+	long num;
+
+	db = Database();
+	for (r = 0; r < 3; r++) {
+	    for (c = 0; c < 3; c++) {
+		if (!ReadCell(db, r, colNums[c], buf, &num)) {
+		    continue;
+		}
+		if (c == 1 ? (num == (data[r][c][1] ?
+				(data[r][c][0] - '0') * 10 +
+				(data[r][c][1] - '0') : data[r][c][0] - '0'))
+			   : StrIs(buf, data[r][c])) {
+		    ok++;
+		} else if (!gftState.GFTS_text[0]) {
+		    strncpy(gftState.GFTS_text, buf, 20);
+		    VAL(1, r);
+		    VAL(2, c);
+		    VAL(3, num);
+		}
+	    }
+	}
+	VAL(0, ok);
+	CHECK(ok == 9);
+	break;
+    }
     }
     (void) StrIs;
     (void) Sync;
