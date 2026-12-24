@@ -65,7 +65,7 @@ includes geodes that are obsolete for Port32 by design (marked *obsolete*).
 | streamc | Library/StreamC | 4386 | both |
 | ssl | Library/SSL | 54299 C (SSLeay 0.9.0b, client; 13el) | both (amd64, arm64, djgpp tested) |
 | cookies | Library/Cookies | 1834 C | 13du, amd64 + djgpp |
-| mailhub, mailpop3, mailsmtp | Library/Mail/* | mailhub ported (13dz) / 9377 C | both |
+| mailhub, mailpop3, mailsmtp | Library/Mail/* | 9377 C | mailhub (13dz); mailpop3 + mailsmtp (13fk): POP3/SMTP over the TCP/IP loopback, amd64 tested (the matrix runs the rest) |
 | inetmsg | Library/Breadbox/INetMsg | 3900 C | 13dq, amd64 + djgpp |
 | urldrv (wmg3ext, wmg3ftp, wmg3http) | Library/Breadbox/UrlDrv | ~7500 C | 13dr (ftp: amd64, djgpp download open), 13du (http: amd64 + djgpp), 13el (https over ssl.lib) |
 | tlounge | Appl/EduApps/TLounge | 2900 C | 13dt, amd64 + djgpp |
@@ -195,7 +195,7 @@ section below (A to E); the ones that are new to it:
 **Libraries (45).** `Breadbox/{Impex/RTF, ImpGraph, NViewLib, radiolib,
 X10DRVR}`, `CoProcessor/{Int8087, Intx87}`, `DHCP`, `dil/bbxmail`,
 `FlatFile`, `GDI/GenPC`, `Gopher`, `Hash`, `HostIf`, `Hyperlink`, `Inkfix`,
-`Irlmp`, `Mailbox`, `Mail/{MailPOP3, MailSMTP}`, `MapHeap`,
+`Irlmp`, `Mailbox`, `MapHeap`,
 `Math/Compiler/{BorlandC, WatcomC}`, `ModemC`, `Navigate`, `Net`, `PCCom`,
 `Pref/{PrefAppl, Preffax, Preffax2, PrefPM, Prefsock, Prefspui, Prefui,
 Prefuic}`, `ProfPnt`, `Safari`, `SpecUI/BBoxUI`, `Swap`,
@@ -683,3 +683,17 @@ on Unix; "@start x, data" makes a plain LMem resource even if the .gp says
 - Breadbox apps built with smoke tests (ABI.md 13dy addendum): snake, DirList (dirls11), FFind, GeoZip, HomeBase (hmbase), Home Inventory (hinv10), Startbar (sbarp). GeoCon3 passes everywhere (the arm failure was a test-side race, fixed in apptest.goc). Also built with smoke tests (13dy addendum 2): flllib, sitelist, ftpc, BbxChat, Webbox. idialc ported with `app.idialctest`; NewsRead, mailhub (`app.mhtest`) and BbxBrow/WebMagick have smoke tests (13dz). VConvert and VCImpex are ported (`app.vconvert`, `library.vcimpex`, 13ek; Meta and MacroR 13ej). Blocked: GPCBnkr/Bnkr30 (bnkrdraw), radio (radiolib). ftpc has a server-driven test (`app.ftpc.server`) and the Word Matcher is ported with `app.wordmat` (13eb). NewsRead has an NNTP test (`app.newsread.nntp`, 13eg). Graphvwr and webplib ported with `app.graphvwr.pictures` and `library.webplib` (13ec). PPP manual login with GeoComm as the login server: `app.term.login` (13ed); PAD/ECI (Penelope only) stay open.
 
 Breadbox CD Player (bbxcd) with the CD audio library and the CDADOS driver ported on a file-backed mock drive: `library.cdaudio`, `app.bbxcd` (13eh). The CDPlayer (Appl/Calendar) is still compared with nothing: no 16-bit original of it runs in the ensemble build.
+
+### Networking: what is left (analysis of 2026-12-24)
+
+Built: socket, loopback, tcpip (+ DHCP lease), hsttcpip, accpnt, net,
+netutils, resolver, ppp, modem, mailhub, mailpop3, mailsmtp.
+
+Feasible next, over the socket stack: `Library/Gopher` (goc, about 5.1k
+lines) with `Appl/GClient` and `GServer`; `Library/DHCP` (small asm, written
+for the dos32 context; check what a Linux host needs of it).
+
+Needs a larger design or hardware first: `Library/Mailbox` (83k asm, then
+`Driver/Mailbox/*`), `Library/Irlmp` (24k asm, infrared hardware; the state
+machine could be tested in software), `Library/Navigate` (needs the ISDesk /
+Startup design decision), `Library/PCCom` (22k asm).

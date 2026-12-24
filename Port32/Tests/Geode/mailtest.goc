@@ -1,0 +1,162 @@
+/*
+ * mailtest.goc -- a process geode for the mail libraries test
+ * (Port32/Tests/Library/test_mailnet.c): MSG_META_ATTACH runs on the
+ * process thread and calls the POP3 library (Library/Mail/MailPOP3) and
+ * the SMTP library (Library/Mail/MailSMTP) as a mail client does, against
+ * the small POP3 and SMTP servers the test runs on the TCP/IP stack's
+ * loopback.  What the calls return is recorded in mlState, which the test
+ * reads through ProcGetLibraryEntry.
+ */
+@include <stdapp.goh>
+@include <socket.goh>
+@include <mailhub.goh>
+@include <mailpop3.goh>
+@include <mailsmtp.goh>
+#include <file.h>
+#include <string.h>
+#include <stdio.h>
+
+typedef struct {
+    word	MLS_attached, MLS_done;
+    word	MLS_checks, MLS_fails, MLS_failLines[16];
+    /* POP3 */
+    word	MLS_openErr, MLS_count, MLS_sizeErr;
+    dword	MLS_size, MLS_size2;
+    word	MLS_uidlErr;
+    char	MLS_uidl[48];
+    word	MLS_getErr, MLS_get2Err;
+    dword	MLS_msgSize, MLS_msg2Size;
+    char	MLS_from[64], MLS_subject[64];
+    char	MLS_file[40];		/* the file of the message (Inbox) */
+    word	MLS_badLogin;		/* the open with the wrong password */
+    word	MLS_noUidl;		/* UIDL of a server without it */
+    /* SMTP */
+    word	MLS_smtpOpen, MLS_loadErr, MLS_sendErr, MLS_send2Err;
+    char	MLS_loadFrom[64], MLS_loadTo[64], MLS_loadSubject[64];
+    word	MLS_rejectErr;
+} MlState;
+
+MlState mlState;
+
+#define MLCHECK(c) \
+    do { mlState.MLS_checks++; if (!(c)) { \
+	if (mlState.MLS_fails < 16) \
+	    mlState.MLS_failLines[mlState.MLS_fails] = __LINE__; \
+	mlState.MLS_fails++; } } while (0)
+
+@class MlTestProcessClass, ProcessClass;
+@endc
+@classdecl MlTestProcessClass, neverSaved;
+
+@start MlObjects;
+@object MetaClass MlObj = {
+}
+@end MlObjects;
+
+/* a chunk of a message's storage block as a string, copied out */
+static void ChunkText(MailMessage *msg, ChunkHandle ch, char *to, word size)
+{
+    char *p;
+
+    to[0] = 0;
+    if (!msg->MM_storageBlock || !ch)
+	return;
+    MemLock(msg->MM_storageBlock);
+    p = LMemDerefHandles(msg->MM_storageBlock, ch);
+    if (p) {
+	strncpy(to, p, size - 1);
+	to[size - 1] = 0;
+    }
+    MemUnlock(msg->MM_storageBlock);
+}
+
+static void Pop3Part(void)
+{
+    INBOX box;
+    word count = 0;
+    dword size = 0;
+    MailMessage msg;
+    MailError e;
+    TCHAR uidl[MAIL_MAX_UIDL_LEN + 1];
+
+    /* a wrong password is refused */
+    e = MailinOpen("127.0.0.1", IB_PROTOCOL_POP3, "tester", "wrong",
+		   "MAILT", &box, 0);
+    mlState.MLS_badLogin = e;
+    MLCHECK(e == ME_LOGIN_FAILED);
+    if (e == ME_NONE || e == ME_LOGIN_FAILED)
+	MailinCloseFast(box);
+
+    /* the session: count, size, UIDL, the message, delete, quit */
+    e = MailinOpen("127.0.0.1", IB_PROTOCOL_POP3, "tester", "secret",
+		   "MAILT", &box, 0);
+    mlState.MLS_openErr = e;
+    MLCHECK(e == ME_NONE);
+    if (e != ME_NONE)
+	return;
+    e = MailinGetMessageCount(box, &count);
+    MLCHECK(e == ME_NONE);
+    mlState.MLS_count = count;
+    e = MailinGetMessageSize(box, 1, &size);
+    mlState.MLS_sizeErr = e;
+    mlState.MLS_size = size;
+    MLCHECK(e == ME_NONE);
+    e = MailinGetUIDL(box, 1, uidl);
+    mlState.MLS_uidlErr = e;
+    strncpy(mlState.MLS_uidl, uidl, sizeof(mlState.MLS_uidl) - 1);
+    MLCHECK(e == ME_NONE);
+
+    /* the plain message, then the MIME message (text and an attachment) */
+    MailMessageInit(&msg);
+    e = MailinGetMessage(box, 0, &msg);
+    mlState.MLS_getErr = e;
+    MLCHECK(e == ME_NONE);
+    mlState.MLS_msgSize = msg.MM_size;
+    ChunkText(&msg, msg.MM_fileName, mlState.MLS_file,
+	      sizeof(mlState.MLS_file));
+    MailMessageClose(&msg);
+    MailMessageInit(&msg);
+    e = MailinGetMessage(box, 1, &msg);
+    mlState.MLS_get2Err = e;
+    MLCHECK(e == ME_NONE);
+    mlState.MLS_msg2Size = msg.MM_size;
+    MailMessageClose(&msg);
+
+    MailinMessageDelete(box, 1);
+    MailinClose(box);
+}
+
+static void SmtpPart(void)
+{
+    OUTBOX box;
+    MailMessage msg;
+    MailError e;
+    SocketError se;
+
+    se = MailoutOpen("127.0.0.1", OUTB_PROTOCOL_ESMTP, "tester", &box, 0);
+    mlState.MLS_smtpOpen = se;
+    MLCHECK(se == SE_NORMAL);
+    if (se != SE_NORMAL)
+	return;
+    /* the message file of the test, in PRIVDATA */
+    MailMessageInit(&msg);
+    FilePushDir();
+    FileSetCurrentPath(SP_PRIVATE_DATA, ".");
+    e = MailoutLoadHeader(&msg, "mailout.txt");
+    FilePopDir();
+    mlState.MLS_loadErr = e;
+    MLCHECK(e == ME_NONE);
+    se = MailoutSendMail(box, &msg);
+    mlState.MLS_sendErr = se;
+    MLCHECK(se == SE_NORMAL);
+    MailMessageClose(&msg);
+    MailoutClose(box);
+}
+
+@method MlTestProcessClass, MSG_META_ATTACH
+{
+    mlState.MLS_attached = 1;
+    Pop3Part();
+    SmtpPart();
+    mlState.MLS_done = 1;
+}

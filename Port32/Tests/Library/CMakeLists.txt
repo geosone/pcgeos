@@ -679,6 +679,17 @@ if(TARGET geode_ftplib AND TARGET geode_tcpip)
   geos_add_test(library.ftplib test_ftplib)
 endif()
 
+# the mail client libraries (Library/Mail/MailPOP3, MailSMTP) against small
+# POP3 and SMTP servers on the loopback
+if(TARGET geode_mailpop3 AND TARGET geode_mailsmtp AND TARGET geode_tcpip
+   AND TARGET geode_mailtest)
+  geos_test_program(test_mailnet
+                    EMBED socket netutils tcpip resolver accpnt ansic math ui
+                          config color mailhub mailpop3 mailsmtp mailtest
+                          lnkdrv)
+  geos_add_test(library.mailnet test_mailnet)
+endif()
+
 # Crossword's engine (Appl/Games/CWord): a puzzle read from a source
 # document the test builds, called through the entries of cword.geo
 # (Port32/ABI.md 13dj)

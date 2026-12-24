@@ -17206,3 +17206,43 @@ Not covered: the mouse of the show (the buttons and the window's pixels
 under the transitions' intermediate steps), the options dialog's
 `ColorSelector`, the other configs (the matrix runs them), a comparison of
 the screen with the 16-bit build.
+
+## 13fk. Mail transports (`Library/Mail/MailPOP3`, `MailSMTP`)
+
+`mailpop3.geo` (POP3 client: `MailinOpen`, `MailinGetMessageCount`,
+`MailinGetMessageSize`, `MailinGetUIDL`, `MailinGetMessage`,
+`MailinMessageDelete`, `MailinClose`, `MailinCloseFast`; MIME parser and
+attachments) and `mailsmtp.geo` (`MailoutOpen`, `MailoutLoadHeader`,
+`MailoutSendMail`, `MailoutClose`) are ported from the goc sources with
+`mailpop332.gp` / `mailsmtp32.gp` (exports under their C names; the fast
+close as `MailinCloseFast` / `MailoutCloseFast`). Both depend on `mailhub`.
+
+Port32 changes, all in `#ifdef GEOS_PORT32`: `NULL` is `0` where the sources
+use it as an integer; the progress callback is called through a macro
+instead of the not exported `ProcCallFixedOrMovable_pascal`; the array
+arguments are passed as the array (`uidl`, `lastThree`), not as a pointer to
+it; the base64 / UU line check of the error-checking build accepts a block
+shorter than a full one (the last line of an attachment).
+
+Test `library.mailnet` (driver `mailtest`, host test `test_mailnet.c`): a
+POP3 and an SMTP server in host threads over the socket driver's function
+table, the library on the TCP/IP loopback with the test link driver. POP3:
+a wrong password gives `ME_LOGIN_FAILED` (0xea03) and the quick close; the
+good session sees USER PASS STAT LIST UIDL RETR DELE QUIT in that order,
+count 2, the size and UIDL of message 2, and downloads both messages into
+`PRIVDATA/MAILT/Inbox`: the plain one byte for byte (CR line ends, an
+`X-UIDL:` header added), the MIME one (quoted-printable text, "Caf=E9"
+becomes 0x8e of the GEOS character set, soft line break joined; the base64
+attachment `hello.txt` = "Hello attachment!" in `Inbox/ATTACH`, listed in an
+`X-Mail-Tools-Attachment:` header). SMTP: HELO MAIL RCPT DATA QUIT, the
+envelope addresses from the header file, the data with the MIME headers
+added. 15 of 15 runs on amd64.
+
+Original behaviour kept, documented: the plain body path does not undo the
+dot stuffing (`..a line` stays doubled; only the MIME path does); the SMTP
+side escapes only the sequence CRLF.CRLF, not every leading dot, so a line
+`.dotted line` arrives with one dot less at an RFC server, and a lone `.`
+line ends the data early.
+
+Not covered: the other configs (the matrix runs them), ESMTP authentication
+variants, a server that does not know UIDL.

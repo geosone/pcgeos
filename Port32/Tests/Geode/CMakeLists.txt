@@ -558,3 +558,7 @@ if(TARGET geode_wclock)
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/WClock/goc/wclock32)
   geos_geode_depends(wctest geode_wclock)
 endif()
+# for the mail libraries' test: a process that calls POP3 and SMTP
+if(TARGET geode_mailpop3 AND TARGET geode_mailsmtp)
+  geos_geode(mailtest GP mailtest.gp GOC mailtest.goc)
+endif()
