@@ -16,11 +16,12 @@
  *	$Id: extern.h,v 1.1 97/04/04 18:03:26 newdeal Exp $
  *
  ***********************************************************************/
+#include <ffPort32.h>
 
 extern Boolean CheckNumber(FieldDataType dataType, MemHandle textBlock, 
-		    dword floatAddress);
+		    FF_ADDR floatAddress);
 
 extern Boolean CheckDateTime(FieldDataType dataType, MemHandle textBlock, 
-	      dword floatAddress);
+	      FF_ADDR floatAddress);
 
 extern void DisplayUserError(optr errorMessageChunk);
