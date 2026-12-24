@@ -271,6 +271,35 @@ int main(int argc, char **argv)
     printf("read back: %u of 9 fields right (first wrong \"%s\")\n", V(0),
 	   st->GFTS_text);
     CHECK(V(0) == 9);
+    /* 7.-8. sorted: by Name, then by Age descending */
+    step(7);
+    printf("sort by name: %u of 3 rows in order (add %u, sort %d, first letters %.3s)\n", V(0), V(1), (short) V(2), st->GFTS_text);
+    CHECK(V(0) == 3);
+    step(8);
+    printf("sort by age descending: %u of 3 rows in order\n", V(0));
+    CHECK(V(0) == 3);
+    /* 9. the marks */
+    step(9);
+    printf("marks: all %u, none %u, inverted %u\n", V(0), V(1), V(2));
+    CHECK(V(0) == 3 && !V(1) && V(2) == 3);
+    /* 10. a record deleted */
+    step(10);
+    printf("delete: records %u\n", V(0));
+    CHECK(V(0) == 2);
+    /* 11.-13. saved, closed, opened again */
+    step(11);
+    printf("save: saved %u, attrs %#x\n", V(0), V(1));
+    step(12);
+    printf("close: result %u, documents %u\n", V(0), V(1));
+    step(13);
+    printf("reopen: attrs %#x, database %u, fields %u, records %u, ages %u %u, name %u\n", V(6),
+	   V(0), V(1), V(2), V(3), V(4), V(5));
+    Shot(13);
+    /* 14. quit (File > Exit): GeoFile goes */
+    step(14);
+    WAIT_FOR(!Find("geofile "));
+    printf("quit: GeoFile gone %u\n", !Find("geofile "));
+    CHECK(!Find("geofile "));
 
     printf("geode checks: %u, failed %u (first at gftest.goc line %u)\n",
 	   st->GFTS_checks, st->GFTS_fails, st->GFTS_failLine);
