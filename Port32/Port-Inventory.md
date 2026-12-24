@@ -337,7 +337,7 @@ Ratings for them:
   - the `Appl/Saver` leftovers `Album` and `Template` (about 1.7k asm
     each; `Template` is a sample, `Album` needs the PicAlbum format).
 - **B, needs a dependency first:**
-  - `Appl/GClient`, `Appl/GServer`, `Library/Gopher` (7k C): need the
+  - `Appl/GClient` (needs `Library/Navigate`); `Appl/GServer` and `Library/Gopher` (7k C, ported 13fl) need the
     socket stack;
   - `Library/Navigate` (3.7k asm) and `Appl/Startup/{IStartup,JStartup,
     RStartup}`: need the ISDesk/Startup design decision;
@@ -689,8 +689,8 @@ Breadbox CD Player (bbxcd) with the CD audio library and the CDADOS driver porte
 Built: socket, loopback, tcpip (+ DHCP lease), hsttcpip, accpnt, net,
 netutils, resolver, ppp, modem, mailhub, mailpop3, mailsmtp.
 
-Feasible next, over the socket stack: `Library/Gopher` (goc, about 5.1k
-lines) with `Appl/GClient` and `GServer`; `Library/DHCP` (small asm, written
+Done after this analysis (13fl): `Library/Gopher` (goc, about 5.1k
+lines) and `Appl/GServer`; `Appl/GClient` waits for `Library/Navigate`. Next: `Library/DHCP` (small asm, written
 for the dos32 context; check what a Linux host needs of it).
 
 Needs a larger design or hardware first: `Library/Mailbox` (83k asm, then

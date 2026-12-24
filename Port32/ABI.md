@@ -17246,3 +17246,36 @@ line ends the data early.
 
 Not covered: the other configs (the matrix runs them), ESMTP authentication
 variants, a server that does not know UIDL.
+
+## 13fl. Gopher library and server (`Library/Gopher`, `Appl/GServer`)
+
+`gopher.geo` (GopherClass with the parser and display messages,
+GopherSerialClass, GopherSocketClass and its event-thread class, the cache
+file helpers) and `gserver.geo` (the test server application of the
+library) build from the goc sources unchanged, with `gopher32.gp` and
+`gserver32.gp` (the 16-bit `.gp` files, no changes). `Appl/GClient` needs
+`Library/Navigate` and waits for it.
+
+Test `library.gopher` (driver `gophtest`, host test `test_gopher.c`): a
+`GopherSocketClass` object is set up as the library's clients do (an event
+thread of `GopherSocketThreadClass`, `MSG_GOPHER_INITIALIZE`). The library
+is the side that listens (port 3 of the 16-bit port space, the thread
+`MSG_GOPHER_SOCKET_THREAD_LISTEN` accepts); the test connects as the
+server over the TCP/IP loopback and sends a directory of three items. The
+received data runs through `MSG_GOPHER_RECV_DATA`, the cache file and
+`MSG_GOPHER_PARSE_ITEM`; the test reads the menu items the parser made
+(type, name, selector, host, port: "Documents" /docs gopher.test.net 70,
+"Read me" /readme.txt gopher.test.net 7070, "Games" with an empty selector
+at other.host.org) and the language-name utility. 10 of 10 runs on amd64.
+The test geode's process does not wait in a handler: the object's calls
+from the library thread are answered when the process thread is back in
+its event loop (`MSG_GT_POLL` queues itself).
+
+Original behaviour kept, documented: the library turns every line feed
+into a carriage return and parses lines that end in one CR, so a server
+that ends lines in CRLF as RFC 1436 says gives items with empty fields; the
+test sends LF-terminated lines (the library was written against such a
+server). The listener is the library, not the server.
+
+Not covered: the serial class, Gopher+ attributes, the display messages
+(they need a UI), the other configs (the matrix runs them).

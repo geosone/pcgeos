@@ -849,3 +849,12 @@ if(TARGET geode_lot123ss)
   set_source_files_properties(test_lotus123.c PROPERTIES
                               COMPILE_OPTIONS -fno-builtin)
 endif()
+
+# The Gopher library (Library/Gopher): a GopherSocketClass object listens,
+# the test connects as the server and sends a directory (ABI.md 13fl)
+if(TARGET geode_gopher AND TARGET geode_tcpip AND TARGET geode_gophtest)
+  geos_test_program(test_gopher
+                    EMBED socket netutils tcpip resolver accpnt ansic math ui
+                          config color streamc gopher gophtest lnkdrv)
+  geos_add_test(library.gopher test_gopher)
+endif()

@@ -1,0 +1,137 @@
+/*
+ * gophtest.goc -- a process geode for the Gopher library test
+ * (Port32/Tests/Library/test_gopher.c).  A GopherSocketClass object is set
+ * up as the library's clients do (an event thread of GopherSocketThreadClass,
+ * MSG_GOPHER_INITIALIZE: the thread listens on port 3 and waits for the
+ * server's connection, the received data runs through the parser); the
+ * menu items the parser makes are copied into gtState for the test.
+ */
+@include <stdapp.goh>
+@include <socket.goh>
+@include <gopherSocketC.goh>
+#include <string.h>
+
+#define GT_MAX_ITEMS 4
+
+typedef struct {
+    word	GTS_attached, GTS_done;
+    word	GTS_count;
+    word	GTS_type[GT_MAX_ITEMS], GTS_port[GT_MAX_ITEMS];
+    char	GTS_name[GT_MAX_ITEMS][32], GTS_selector[GT_MAX_ITEMS][32],
+		GTS_host[GT_MAX_ITEMS][32];
+    word	GTS_cacheFiles;
+    char	GTS_cacheName[40];
+    word	GTS_langOk;
+    word	GTS_utilOk;
+
+} GtState;
+
+GtState gtState;
+
+@class GtProcessClass, ProcessClass;
+@message void MSG_GT_POLL();
+@message void MSG_GT_START();
+@endc
+@classdecl GtProcessClass, neverSaved;
+
+@class GtClass, GopherSocketClass;
+@endc
+@classdecl GtClass;
+
+@start GtObjects;
+@object GtClass GtObj = {
+}
+@object MetaClass GtProcObj = {
+}
+@end GtObjects;
+
+static void CopyChunk(MemHandle blk, ChunkHandle ch, char *to, word size)
+{
+    char *p;
+
+    to[0] = 0;
+    if (!ch)
+	return;
+    p = LMemDerefHandles(blk, ch);
+    if (p) {
+	strncpy(to, p, size - 1);
+	to[size - 1] = 0;
+    }
+}
+
+static void CollectItems(void)
+{
+    MemHandle blk;
+    ChunkHandle arr, cache;
+    word n, i;
+    GopherItem *it;
+
+    blk = @call GtObj::MSG_GOPHER_GET_INFO_BLOCK();
+    MemLock(blk);
+    arr = @call GtObj::MSG_GOPHER_GET_MENU_ITEM_ARRAY_CHUNK();
+    n = ChunkArrayGetCountHandles(blk, arr);
+    gtState.GTS_count = n;
+    for (i = 0; i < n && i < GT_MAX_ITEMS; i++) {
+	it = ChunkArrayElementToPtrHandles(blk, arr, i, 0);
+	gtState.GTS_type[i] = it->GI_type;
+	gtState.GTS_port[i] = it->GI_portNumber;
+	CopyChunk(blk, it->GI_userVisibleName, gtState.GTS_name[i], 32);
+	CopyChunk(blk, it->GI_selectorString, gtState.GTS_selector[i], 32);
+	CopyChunk(blk, it->GI_hostname, gtState.GTS_host[i], 32);
+    }
+    cache = @call GtObj::MSG_GOPHER_GET_CUR_CACHE_FILE_NAME_CHUNK();
+    CopyChunk(blk, cache, gtState.GTS_cacheName, sizeof(gtState.GTS_cacheName));
+    MemUnlock(blk);
+}
+
+/* The object's calls from the library's thread (the socket data, the
+ * parsed data) are answered by this thread when it is back in its event
+ * loop: the waiting is a message to itself, not a loop in one handler. */
+static word polls;
+
+@method GtProcessClass, MSG_META_ATTACH
+{
+    gtState.GTS_attached = 1;
+    @callsuper();
+    @send, forceQueue process::MSG_GT_START();
+}
+
+@method GtProcessClass, MSG_GT_START
+{
+    ThreadHandle thread;
+
+    gtState.GTS_attached = 1;
+    @call process::MSG_PROCESS_CREATE_EVENT_THREAD
+	(&thread, &GopherSocketThreadClass, 2048);
+    @call GtObj::MSG_GOPHER_SOCKET_SET_THREAD_HANDLE(thread);
+    /* the thread listens and waits for the server's connection */
+    @call GtObj::MSG_GOPHER_INITIALIZE();
+    @send, forceQueue process::MSG_GT_POLL();
+}
+
+@method GtProcessClass, MSG_GT_POLL
+{
+    MemHandle blk;
+    ChunkHandle arr;
+    word n;
+    GopherLanguageType lang;
+    char langName[40];
+
+    blk = @call GtObj::MSG_GOPHER_GET_INFO_BLOCK();
+    MemLock(blk);
+    arr = @call GtObj::MSG_GOPHER_GET_MENU_ITEM_ARRAY_CHUNK();
+    n = ChunkArrayGetCountHandles(blk, arr);
+    MemUnlock(blk);
+    if (n < 3 && ++polls < 500) {
+	TimerSleep(10);
+	@send, forceQueue process::MSG_GT_POLL();
+	return;
+    }
+    CollectItems();
+    /* a language name through the library's utility */
+    lang = @call GtObj::MSG_GOPHER_GET_LANGUAGE();
+    GopherLanguageMapToString(lang, langName);
+    gtState.GTS_langOk = langName[0] != 0;
+    @call GtObj::MSG_GOPHER_SHUT_DOWN();
+    gtState.GTS_done = 1;
+}
