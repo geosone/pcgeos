@@ -428,6 +428,19 @@ int main(int argc, char **argv)
 		    break;
 		}
 	    }
+	    /* a pair dealt in a game whose boxes are answered yes is split
+	     * (the box asks, the answer is yes): the second hand is played
+	     * too, or the game waits for it and the dealer never plays */
+	    if (played && G[game].play != 4) {
+		for (tries = 0; tries < 60; tries++) {
+		    LSNAP();
+		    if (STATUS == 0 || !(V(19) & 2))
+			break;
+		    if (STATUS == 1 || STATUS == 2)
+			step(7);
+		    TimerSleep(40);
+		}
+	    }
 	    /* the end of the game: Deal Me! and the status waiting; the
 	     * dealer plays on after the hand shows "Deal Me!": the game is
 	     * over when the line is not the dealer's and the money stays */
