@@ -278,6 +278,32 @@ int main(int argc, char **argv)
 	       st->NTKS_text, first || V(0));
 	CHECK(first || V(0));
     }
+    /* 10.-22. a topic, a card moved into it, down into it, search by the
+     * keyword, delete */
+    step(10);
+    step(11);
+    printf("topic: notes %u, topics %u, first child a topic %u\n", V(0), V(1), V(2));
+    CHECK(V(0) == 2 && V(1) == 1 && V(2));
+    step(12);
+    step(13);
+    step(14);
+    step(15);
+    printf("moved: head notes %u topics %u, the topic has %u, the note in it %u\n", V(0), V(1), V(2), V(3));
+    CHECK(V(0) == 1 && V(1) == 1 && V(2) == 1 && V(3));
+    step(16);
+    step(17);
+    printf("down: not the head folder %u, a folder %u\n", V(0), V(1));
+    CHECK(V(0) && V(1));
+    step(18);
+    step(19);
+    printf("search: found %u, closed %u\n", V(0), V(1));
+    CHECK(V(0) && V(1));
+    step(21);
+    step(22);
+    printf("delete: notes %u, topics %u\n", V(0), V(1));
+    CHECK(V(0) == 1);
+    step(23);
+    CHECK(V(0));
     Shot(7);
     step(20);
     WAIT_FOR(!Find("ntaker  "));

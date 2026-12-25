@@ -17202,9 +17202,10 @@ afterwards does not change the slide (the monitor is removed); then as the
 Scrapbook's test: a slide renamed and deleted, the document saved, closed
 and opened again, quit. 5 of 5 runs on amd64.
 
-Not covered: the mouse of the show (the buttons and the window's pixels
-under the transitions' intermediate steps), the options dialog's
-`ColorSelector`, the other configs (the matrix runs them), a comparison of
+Deepened: the background colour through the colour selector (the
+window's pixels), and the mouse of the show (left button next, right
+button previous, both end it).  Not covered: the pixels under the
+transitions' intermediate steps, the other configs (the matrix runs them), a comparison of
 the screen with the 16-bit build.
 
 ## 13fk. Mail transports (`Library/Mail/MailPOP3`, `MailSMTP`)
@@ -17461,6 +17462,10 @@ not make a record dirty (the field's validation does); the reopened
 document is dirty (its attach changes the file; the test saves it before the
 close, which asks otherwise).
 
+Deepened: the reopened document is dirty as the original makes it
+(`GFDSetUIForDocument` sends `MSG_FFD_SET_CURRENT_MODE_TO_DATA_ENTRY`,
+which writes the GrObject locks and the layout mode: checked with a
+breakpoint on `VMNotifyDirty`, not a port bug) and clean after the save.
 Not covered: the dialogs (field properties, sort, subset, layouts), the
 modes switched by the UI, the second layout types, the record and field
 navigation by keys, printing, export, the other configs (the matrix runs
@@ -17753,6 +17758,8 @@ Test: `app.ntaker` (`Port32/Tests/Appl/test_ntaker.c`, driver
 `Geode/ntktest.goc`): up with the default document (one note), a note
 made, text typed, saved, closed, opened again; the notes counted and the
 type and pages of the new one read through the Pen library, the text
-found again on a card; quit.  Not covered: ink notes (strokes), folders,
-search, move, printing, the user level dialog, the other configs and a
+found again on a card.  Deepened: a topic (folder) created, a card moved
+into it through the move box, down into the topic and back, search by
+keyword (result box, closed), the topic deleted; saved, quit.  Not
+covered: ink notes (strokes), printing, the user level dialog, the other configs and a
 comparison with the 16-bit build.
