@@ -43,6 +43,7 @@ typedef struct {
     unsigned short WCTS_checks, WCTS_fails, WCTS_failLine;
     char	WCTS_home[64], WCTS_dest[64], WCTS_zone[64];
     unsigned short WCTS_vals[16];
+    unsigned short WCTS_in[4];
 } WCTState;
 
 /* as wcInt.goh */
@@ -66,6 +67,12 @@ typedef struct {
     short destCityTimeZone;
     unsigned short destCityX, destCityY;
     short selectedTimeZone;
+    unsigned char citySummerTime, systemClockCity, citySelection, userCities;
+    short userCityTimeZone;
+    unsigned short userCityX, userCityY;
+    char userCityName[18 + 1 + 8];
+    unsigned char userCityMode, haveTitleBar, formfactor, uiMinimized;
+    unsigned short tempUserCityX, tempUserCityY, userSelectedCity;
 } SavedHead;
 #pragma pack(pop)
 
@@ -227,6 +234,53 @@ static int InPoly(const unsigned char *z, int px, int py)
 	}
     }
     return in;
+}
+
+/* the index of the first zone of the file that has the place, -1 if none */
+static int ZoneAt(int x, int y)
+{
+    unsigned z;
+
+    for (z = 0; z < F.nzones; z++)
+	if (InPoly(Zone(z), x, y))
+	    return (int) z;
+    return -1;
+}
+
+/* a zone's offset from UTC in minutes: the hours in the low byte (signed),
+ * the minutes in the high byte, with the sign of the hours */
+static int ZoneOffset(int tz)
+{
+    int h = (signed char) (tz & 0xff), m = (tz >> 8) & 0xff;
+
+    return h * 60 + (h < 0 ? -m : m);
+}
+
+/* the minute of the day of a clock text ("3:45 PM Mon ...", "15:45 ..."):
+ * -1 if there is no time in it */
+static int MonikerMinutes(const char *s)
+{
+    int h = -1, m = -1, i;
+
+    for (i = 0; s[i]; i++)
+	if (s[i] >= '0' && s[i] <= '9' && s[i + 1] != 0 &&
+	    (s[i + 1] == ':' || (s[i + 2] == ':' && s[i + 1] >= '0' &&
+				 s[i + 1] <= '9'))) {
+	    char *e;
+
+	    h = (int) strtol(s + i, &e, 10);
+	    if (*e == ':') {
+		m = (int) strtol(e + 1, &e, 10);
+		while (*e == ' ')
+		    e++;
+		if (!strncmp(e, "PM", 2) && h < 12)
+		    h += 12;
+		else if (!strncmp(e, "AM", 2) && h == 12)
+		    h = 0;
+		return h * 60 + m;
+	    }
+	}
+    return -1;
 }
 
 /* ---------------------------------------------------------------------
@@ -584,6 +638,106 @@ int main(int argc, char **argv)
     CHECK(strchr(st->WCTS_home, ':') && strchr(st->WCTS_dest, ':'));
     CHECK(strchr(st->WCTS_zone, ':'));
     CHECK(st->WCTS_vals[0] && st->WCTS_vals[1]);
+
+    /* 9. clicks on the map: the time zone under the click is selected, and
+     * the clock under it shows that zone's time (the home city's time
+     * plus the difference of the zones' offsets) */
+    {
+	SavedHead *sv = EXP(6);
+	unsigned z, found = 0;
+	int x, y;
+	int homeOff = ZoneOffset(sv->homeCityTimeZone);
+
+	printf("clicks: home zone %d (offset %d minutes)\n",
+	       sv->homeCityTimeZone, homeOff);
+	for (z = 0; z < F.nzones && found < 4; z += 7) {
+	    int tz, off, hm, zm, wantDiff, gotDiff;
+	    int ok = 0, px = 0, py = 0;
+
+	    /* a place well inside the zone: it and its neighbours at 3
+	     * pixels are in the same (first) zone of the file */
+	    for (y = 6; y < 130 && !ok; y += 2)
+		for (x = 6; x < 242 && !ok; x += 2) {
+		    unsigned a;
+
+		    if (ZoneAt(x, y) != (int) z)
+			continue;
+		    for (a = 0; a < 4; a++)
+			if (ZoneAt(x + (a & 1 ? 3 : -3),
+				   y + (a & 2 ? 3 : -3)) != (int) z)
+			    break;
+		    if (a == 4) {
+			ok = 1;
+			px = x;
+			py = y;
+			break;
+		    }
+		}
+	    if (!ok)
+		continue;
+	    tz = (short) rd(Zone(z));
+	    off = ZoneOffset(tz);
+	    st->WCTS_in[0] = px;
+	    st->WCTS_in[1] = py + 11;	/* (the daylight bar above the map) */
+	    step(2);
+	    TimerSleep(30);
+	    step(1);
+	    found++;
+	    printf("click %d,%d (zone %u): selected %d (want %d), \"%s\"\n",
+		   px, py, z, sv->selectedTimeZone, tz, st->WCTS_zone);
+	    CHECK(sv->selectedTimeZone == tz);
+	    hm = MonikerMinutes(st->WCTS_home);
+	    zm = MonikerMinutes(st->WCTS_zone);
+	    CHECK(hm >= 0 && zm >= 0);
+	    wantDiff = ((off - homeOff) % 1440 + 1440) % 1440;
+	    gotDiff = ((zm - hm) % 1440 + 1440) % 1440;
+	    printf("  the zone's clock is %d minutes from home (want %d)\n",
+		   gotDiff, wantDiff);
+	    CHECK(gotDiff == wantDiff);
+	}
+	CHECK(found >= 3);
+
+	/* a click on the daylight bar (above the map) changes nothing */
+	{
+	    short before = sv->selectedTimeZone;
+
+	    st->WCTS_in[0] = 100;
+	    st->WCTS_in[1] = 3;
+	    step(2);
+	    TimerSleep(10);
+	    CHECK(sv->selectedTimeZone == before);
+	}
+
+	/* 10. the user city: its place is picked on the map, its name typed,
+	 * the dialog applied */
+	CHECK(!sv->userCityMode);
+	step(3);
+	TimerSleep(30);
+	printf("user city mode: %u\n", sv->userCityMode);
+	CHECK(sv->userCityMode && sv->userCityMode != 2);	/* (TRUE) */
+	st->WCTS_in[0] = 120;
+	st->WCTS_in[1] = 60 + 11;
+	step(2);
+	TimerSleep(30);
+	printf("picked place %u,%u\n", sv->tempUserCityX, sv->tempUserCityY);
+	CHECK(sv->tempUserCityX == 120 && sv->tempUserCityY == 60);
+	step(4);
+	step(6);			/* the OK of the place dialog */
+	TimerSleep(60);
+	printf("user city mode after OK: %u\n", sv->userCityMode);
+	CHECK(!sv->userCityMode);
+	step(5);			/* applied: name and place kept */
+	TimerSleep(60);
+	printf("user city: \"%s\" at %u,%u zone %d\n", sv->userCityName,
+	       sv->userCityX, sv->userCityY, sv->userCityTimeZone);
+	CHECK(!strcmp(sv->userCityName, "Testville"));
+	CHECK(sv->userCityX == 120 && sv->userCityY == 60);
+	{
+	    int zi = ZoneAt(120, 60);
+
+	    CHECK(zi >= 0 && sv->userCityTimeZone == (short) rd(Zone(zi)));
+	}
+    }
 
     printf("geode checks: %u, failed %u\n", st->WCTS_checks, st->WCTS_fails);
     CHECK(!st->WCTS_fails);

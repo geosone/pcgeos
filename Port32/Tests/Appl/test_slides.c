@@ -412,6 +412,40 @@ int main(int argc, char **argv)
     POLL(30, V(0));
     printf("down: window gone %u\n", V(0));
     CHECK(V(0));
+    /* 41.-48. the background green through the color selector (the
+     * control of the dialog, it applies to the show), a show; the mouse:
+     * left next, right previous, both buttons end the show */
+    step(41);
+    printf("color selector: color applied %u\n", V(0));
+    CHECK(V(0));
+    POLL(42, V(0) && V(2));
+    printf("show 2: window %u, \"Page 1 of 2\" %u\n", V(0), V(2));
+    CHECK(V(0) && V(2));
+    TimerSleep(60);
+    {
+	unsigned long a = Pixel(50, 30), b = Pixel(300, 300);
+
+	printf("show 2: slide pixel %06lx, background pixel %06lx\n", a, b);
+	CHECK(IsRed(a) && PG(b) >= 0x90 && PR(b) <= 0x40 && PB(b) <= 0x40);
+    }
+    step(43);
+    printf("left button: processed %u\n", V(3));
+    CHECK(V(3));
+    POLL(44, V(0) && V(2));
+    printf("left button: \"Page 2 of 2\" %u\n", V(2));
+    CHECK(V(0) && V(2));
+    step(45);
+    printf("right button: processed %u\n", V(3));
+    CHECK(V(3));
+    POLL(46, V(0) && V(2));
+    printf("right button: \"Page 1 of 2\" %u\n", V(2));
+    CHECK(V(0) && V(2));
+    step(47);
+    printf("both buttons: processed %u\n", V(3));
+    CHECK(V(3));
+    POLL(48, V(0));
+    printf("both buttons: window gone %u\n", V(0));
+    CHECK(V(0));
     /* 31.-33. next, the name typed anew, previous: the name kept */
     step(31);
     step(32);
