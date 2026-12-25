@@ -364,7 +364,10 @@ int main(int argc, char **argv)
 		   "player %u cards (sum %u/%u), special %u, line \"%.50s\"\n",
 		   game + 1, G[game].name, STATUS, V(2), V(6), V(7), V(3),
 		   V(8), V(9), V(19), st->BJTS_line);
-	    CHECK(V(2) == 2 && V(3) >= 2 && V(6) == V(7) && V(8) == V(9));
+	    /* (two cards for the dealer at the start; when a box answered yes
+	     * doubled down the game has already gone on, the dealer plays) */
+	    CHECK((V(2) == 2 || (V(19) & 1)) && V(3) >= 2 &&
+		  V(6) == V(7) && V(8) == V(9));
 	    Shot(2 + game);
 	    if (STATUS == 1) {
 		played = 1;
