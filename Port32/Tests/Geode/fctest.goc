@@ -1,0 +1,581 @@
+/*
+ * fctest.goc -- the driver of the app.freecell test
+ * (Port32/Tests/Appl/test_freecell.c): a process of its own that sends
+ * FreeCell's objects (Appl/coop/FreeCell) what the user would: the drags
+ * of the top cards of the work spaces to the work spaces, the free cells
+ * and the foundations (the mouse events of the card and of the deck that
+ * holds the mouse), the Undo trigger, the Game menu's New Game and Redeal
+ * with their confirmation, the Options menu's sound and drag; and looks
+ * at the decks against its own model of the game: a card goes on a work
+ * space if it is of the other colour and one less, on an empty one
+ * anywhere; into a free cell if it is empty; on a foundation if it is
+ * the ace, or of the suit and one more.  The values of each step are in
+ * fctState, the test checks them.
+ */
+@include <stdapp.goh>
+@include "freecellInt.goh"
+@include <Objects/gCtrlC.goh>
+#include "freecell32_res.h"
+#include "freecell32_objs.h"
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct {
+    GeodeHandle	FCTS_process;
+    word	FCTS_attached;
+    word	FCTS_vals[16];		/* of the last step, to print */
+} FCTState;
+
+FCTState fctState;
+
+#define VAL(i, v)	(fctState.FCTS_vals[i] = (word) (v))
+
+@class FCTProcessClass, GenProcessClass;
+    @message void MSG_FCT_STEP(word step);
+@endc
+@classdecl FCTProcessClass, neverSaved;
+
+static GeodeHandle fc;
+
+/* an object of FreeCell's by its name in freecell.ui */
+#define FC(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(fc, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method FCTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    fctState.FCTS_process = GeodeGetProcessHandle();
+    fctState.FCTS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the queues of the application (the UI thread) and the game's process
+ * worked off */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call FC(FreeCellApp)::MSG_GEN_APPLICATION_GET_STATE();
+	(void) @call FC(FreeCellApp)::MSG_GEN_GET_ENABLED();
+	TimerSleep(2);
+    }
+}
+
+#define GAME	FC(MyPlayingTable)
+
+/* the children of the game, in the order of freecell.ui: the four
+ * foundations, the four free cells, the eight work spaces, the hand */
+#define FND(i)	(i)
+#define FRE(i)	(4 + (i))
+#define WS(i)	(8 + (i))
+#define HAND	16
+
+static optr Child(word n)
+{
+    return @call GAME::MSG_VIS_FIND_CHILD_AT_POSITION(n);
+}
+
+static word NCards(optr deck)
+{
+    return @call deck::MSG_DECK_GET_N_CARDS();
+}
+
+static CardAttrs TopAttrs(optr deck)
+{
+    return @call deck::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(0);
+}
+
+static CardAttrs NthAttrs(optr deck, word n)
+{
+    return @call deck::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(n);
+}
+
+#define RANK(a)	(((a) & CA_RANK) >> CA_RANK_OFFSET)
+#define SUIT(a)	(((a) & CA_SUIT) >> CA_SUIT_OFFSET)
+#define RED(a)	(SUIT(a) < 2)
+
+static FreeCellInstance *LockGame(void)
+{
+    ObjLockObjBlock(OptrToHandle(GAME));
+    return (FreeCellInstance *) ObjDeref2(GAME);
+}
+
+static void UnlockGame(void)
+{
+    MemUnlock(OptrToHandle(GAME));
+}
+
+typedef struct {
+    byte	gameAttrs, dragType;
+    word	soundMode, savedHandle, savedLength, cardWidth, cardHeight;
+} Game;
+
+static void GetGame(Game *g)
+{
+    FreeCellInstance *p = LockGame();
+
+    g->gameAttrs = p->GI_gameAttrs;
+    g->dragType = p->GI_dragType;
+    g->soundMode = p->FCI_soundMode;
+    g->savedHandle = p->FCI_savedStateHandle;
+    g->savedLength = p->FCI_savedStateLength;
+    g->cardWidth = p->GI_cardWidth;
+    g->cardHeight = p->GI_cardHeight;
+    UnlockGame();
+}
+
+static void Bounds(optr o, sword *l, sword *t)
+{
+    ObjLockObjBlock(OptrToHandle(o));
+    *l = ((VisInstance *) ObjDerefVis(o))->VI_bounds.R_left;
+    *t = ((VisInstance *) ObjDerefVis(o))->VI_bounds.R_top;
+    MemUnlock(OptrToHandle(o));
+}
+
+static void Trigger(optr t)
+{
+    @call t::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+    Sync();
+    Sync();
+}
+
+static Boolean Enabled(optr t)
+{
+    return @call t::MSG_GEN_GET_ENABLED();
+}
+
+/* the user drags the top card of a deck (the card under the mouse) to
+ * another deck: the card selected, the pointer moved so that the dragged
+ * card lies on the deck, the button let go (the deck holds the mouse) */
+static void Drag(optr src, optr dst)
+{
+    MouseReturnParams mr;
+    optr card = @call src::MSG_VIS_FIND_CHILD_AT_POSITION(0);
+    sword cl, ct, dl, dt;
+
+    Bounds(card, &cl, &ct);
+    Bounds(dst, &dl, &dt);
+    @call card::MSG_META_START_SELECT(&mr, cl + 5, ct + 5, 0);
+    Sync();
+    @call src::MSG_META_PTR(&mr, dl + 5, dt + 5, 0);
+    @call src::MSG_META_END_SELECT(&mr, dl + 5, dt + 5, 0);
+    Sync();
+    Sync();
+}
+
+/* the model: would the top card of src go on the deck dst */
+static Boolean Legal(optr src, word dstIdx)
+{
+    CardAttrs a = TopAttrs(src);
+    optr dst = Child(dstIdx);
+    CardAttrs b;
+
+    if (dst == src)
+	return FALSE;
+    if (dstIdx >= FRE(0) && dstIdx < WS(0))
+	return NCards(dst) == 0;
+    if (dstIdx < FRE(0)) {
+	if (!NCards(dst))
+	    return RANK(a) == CR_ACE;
+	b = TopAttrs(dst);
+	return SUIT(a) == SUIT(b) && RANK(a) == RANK(b) + 1;
+    }
+    if (!NCards(dst))
+	return TRUE;
+    b = TopAttrs(dst);
+    return RED(a) != RED(b) && RANK(a) + 1 == RANK(b);
+}
+
+/* the cards of all the decks, in the order of the decks and from the
+ * top of each (the layout of the game) */
+static word Layout(CardAttrs *out)
+{
+    word i, n = 0, c, k;
+
+    for (i = 0; i < HAND + 1; i++) {
+	optr d = Child(i);
+
+	c = NCards(d);
+	for (k = 0; k < c; k++)
+	    out[n++] = NthAttrs(d, k);
+    }
+    return n;
+}
+
+/* 52 different cards, each by suit and rank, face up or not */
+static word DistinctCards(void)
+{
+    CardAttrs all[60];
+    word n = Layout(all), i, seen[4] = {0, 0, 0, 0}, bad = 0;
+
+    for (i = 0; i < n; i++) {
+	word bit = 1 << RANK(all[i]);
+
+	if (RANK(all[i]) < CR_ACE || RANK(all[i]) > CR_KING ||
+	    (seen[SUIT(all[i])] & bit))
+	    bad++;
+	seen[SUIT(all[i])] |= bit;
+    }
+    return n == 52 && !bad;
+}
+
+/* a dialog of the application (a UserStandardDialog, its child) of the
+ * type: the user clicks the response */
+static Boolean AnswerDialog(word type, word response)
+{
+    optr app = GeodeGetAppObject(fc), child;
+    word n, i;
+    Boolean found = FALSE;
+
+    n = @call app::MSG_GEN_COUNT_CHILDREN();
+    for (i = 0; i < n; i++) {
+	child = @call app::MSG_GEN_FIND_CHILD_AT_POSITION(i);
+	if (OptrToHandle(child) &&
+	    ObjIsObjectInClass(child, &GenInteractionClass) &&
+	    Realized(child) &&
+	    @call child::MSG_GEN_INTERACTION_GET_TYPE() == type) {
+	    @send child::MSG_GEN_INTERACTION_ACTIVATE_COMMAND(response);
+	    found = TRUE;
+	}
+    }
+    return found;
+}
+
+/* the layout at the start of a game, for the redeal */
+static CardAttrs startLayout[60];
+static word startCount;
+static CardAttrs prevLayout[60];
+
+/* the decks' counts as the deal says: 7 cards for the first four work
+ * spaces, 6 for the others, nothing elsewhere */
+static Boolean DealtAsSaid(void)
+{
+    word i;
+
+    for (i = 0; i < 8; i++)
+	if (NCards(Child(WS(i))) != (i < 4 ? 7 : 6))
+	    return FALSE;
+    for (i = 0; i < 4; i++)
+	if (NCards(Child(FND(i))) || NCards(Child(FRE(i))))
+	    return FALSE;
+    return NCards(Child(HAND)) == 0;
+}
+
+static Boolean AllFaceUp(void)
+{
+    word i, k;
+
+    for (i = 0; i < 8; i++)
+	for (k = 0; k < NCards(Child(WS(i))); k++)
+	    if (!(NthAttrs(Child(WS(i)), k) & CA_FACE_UP))
+		return FALSE;
+    return TRUE;
+}
+
+@method FCTProcessClass, MSG_FCT_STEP
+{
+    Game g;
+    word i, j, n, bad, tried, did, undone;
+    CardAttrs all[60];
+    sword l, t, l2, t2;
+
+    memset(fctState.FCTS_vals, 0, sizeof(fctState.FCTS_vals));
+    if (!fc)
+	fc = GeodeFind("freecell", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* up: the deal (7, 7, 7, 7, 6, 6, 6, 6, the hand empty, the cards
+	 * face up, 52 different), Redeal enabled, Undo not */
+	VAL(0, Realized(FC(FreeCellPrimary)));
+	VAL(1, DealtAsSaid());
+	VAL(2, DistinctCards());
+	VAL(3, AllFaceUp());
+	VAL(4, Enabled(FC(RedealTrigger)));
+	VAL(5, Enabled(FC(UndoTrigger)));
+	GetGame(&g);
+	VAL(6, g.savedHandle != 0 && g.savedLength == 104);
+	VAL(7, (g.gameAttrs & GA_JUST_WON_A_GAME) == 0);
+	startCount = Layout(startLayout);
+	VAL(8, startCount);
+	break;
+    case 2:
+	/* the geometry: the hand off the table, the free cells from (2, 5),
+	 * the foundations from (320, 5), the work spaces from (9, card
+	 * height + 40), a card width and 5 apart */
+	GetGame(&g);
+	bad = 0;
+	Bounds(Child(HAND), &l, &t);
+	VAL(0, l == -100 && t == -100);
+	for (i = 0; i < 4; i++) {
+	    Bounds(Child(FRE(i)), &l, &t);
+	    if (l != 2 + (sword) i * (g.cardWidth + 5) || t != 5)
+		bad++;
+	    Bounds(Child(FND(i)), &l, &t);
+	    if (l != 320 + (sword) i * (g.cardWidth + 5) || t != 5)
+		bad++;
+	}
+	VAL(1, bad == 0);
+	bad = 0;
+	for (i = 0; i < 8; i++) {
+	    Bounds(Child(WS(i)), &l, &t);
+	    if (l != 9 + (sword) i * (g.cardWidth + 5) ||
+		t != (sword) g.cardHeight + 40)
+		bad++;
+	}
+	VAL(2, bad == 0);
+	VAL(3, g.cardWidth > 10 && g.cardHeight > 10);
+	break;
+    case 3:
+	/* a move to a free cell and the Undo: the card of work space 1
+	 * lies in the first free cell, Undo is on; a second card to the
+	 * same (occupied) free cell stays where it is; Undo puts the first
+	 * back and is off */
+	{
+	    CardAttrs a = TopAttrs(Child(WS(0))), b = TopAttrs(Child(WS(1)));
+	    word n0 = NCards(Child(WS(0)));
+
+	    Drag(Child(WS(0)), Child(FRE(0)));
+	    VAL(0, NCards(Child(FRE(0))) == 1 &&
+		   TopAttrs(Child(FRE(0))) == a);
+	    VAL(1, NCards(Child(WS(0))) == n0 - 1);
+	    VAL(2, Enabled(FC(UndoTrigger)));
+	    Drag(Child(WS(1)), Child(FRE(0)));
+	    VAL(3, NCards(Child(FRE(0))) == 1 && NCards(Child(WS(1))) == 7 &&
+		   TopAttrs(Child(WS(1))) == b);
+	    Trigger(FC(UndoTrigger));
+	    VAL(4, NCards(Child(FRE(0))) == 0 && NCards(Child(WS(0))) == n0 &&
+		   TopAttrs(Child(WS(0))) == a);
+	    VAL(5, !Enabled(FC(UndoTrigger)));
+	    VAL(6, DistinctCards());
+	}
+	break;
+    case 4:
+	/* every top card of a work space dragged to every other deck: it
+	 * goes where the model says, and nowhere else (the move undone each
+	 * time, the layout the same again) */
+	tried = did = undone = bad = 0;
+	for (i = 0; i < 8; i++) {
+	    for (j = 0; j < 16; j++) {
+		optr src = Child(WS(i));
+		CardAttrs before[60], after[60], top;
+		Boolean want;
+		word nb, na, ns, nd;
+
+		if (!NCards(src) || j == WS(i) || j >= HAND)
+		    continue;
+		want = Legal(src, j);
+		nb = Layout(before);
+		ns = NCards(src);
+		nd = NCards(Child(j));
+		top = TopAttrs(src);
+		Drag(src, Child(j));
+		tried++;
+		na = Layout(after);
+		if (want) {
+		    did++;
+		    /* the card moved: the source has one less, the deck one
+		     * more */
+		    if (NCards(src) != ns - 1 || NCards(Child(j)) != nd + 1 ||
+			TopAttrs(Child(j)) != top ||
+			!Enabled(FC(UndoTrigger)))
+			bad++;
+		    Trigger(FC(UndoTrigger));
+		    na = Layout(after);
+		    if (na == nb && !memcmp(before, after, nb * sizeof(CardAttrs)))
+			undone++;
+		    else
+			bad++;
+		} else if (na != nb || memcmp(before, after,
+					      nb * sizeof(CardAttrs))) {
+		    bad++;		/* an illegal move was made */
+		}
+	    }
+	}
+	VAL(0, tried);
+	VAL(1, did);
+	VAL(2, undone == did);
+	VAL(3, bad);
+	VAL(4, DistinctCards());
+	break;
+    case 5:
+	/* the sound on: the new game plays the deal (GEOS_AUDIO=null); the
+	 * deal is another one; Undo off, Redeal on */
+	prevLayout[0] = 0;
+	n = Layout(all);
+	memcpy(prevLayout, all, n * sizeof(CardAttrs));
+	@call FC(SoundItemGroup)::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+								TRUE, 0);
+	@call FC(SoundItemGroup)::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	@send FC(SoundItemGroup)::MSG_GEN_APPLY();
+	Sync();
+	Sync();
+	GetGame(&g);
+	VAL(0, g.soundMode != 0);
+	VAL(5, g.soundMode);
+	@call GAME::MSG_GAME_COLLECT_ALL_CARDS();
+	Sync();
+	@call GAME::MSG_FREECELL_NEW_GAME();
+	Sync();
+	Sync();
+	VAL(1, DealtAsSaid() && DistinctCards() && AllFaceUp());
+	n = Layout(all);
+	VAL(2, memcmp(prevLayout, all, n * sizeof(CardAttrs)) != 0);
+	VAL(3, !Enabled(FC(UndoTrigger)) && Enabled(FC(RedealTrigger)));
+	startCount = Layout(startLayout);
+	VAL(4, startCount == 52);
+	break;
+    case 6:
+	/* the drag option full: a move with the full cards, the Undo */
+	@call FC(DragItemGroup)::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+							DRAG_FULL, 0);
+	@call FC(DragItemGroup)::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	@send FC(DragItemGroup)::MSG_GEN_APPLY();
+	Sync();
+	Sync();
+	GetGame(&g);
+	VAL(0, g.dragType == DRAG_FULL);
+	{
+	    CardAttrs a = TopAttrs(Child(WS(2)));
+	    word n2 = NCards(Child(WS(2)));
+
+	    Drag(Child(WS(2)), Child(FRE(1)));
+	    VAL(1, NCards(Child(FRE(1))) == 1 &&
+		   TopAttrs(Child(FRE(1))) == a &&
+		   NCards(Child(WS(2))) == n2 - 1);
+	    Trigger(FC(UndoTrigger));
+	    VAL(2, NCards(Child(FRE(1))) == 0 && NCards(Child(WS(2))) == n2 &&
+		   TopAttrs(Child(WS(2))) == a);
+	}
+	@call FC(DragItemGroup)::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+							DRAG_OUTLINE, 0);
+	@call FC(DragItemGroup)::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	@send FC(DragItemGroup)::MSG_GEN_APPLY();
+	Sync();
+	Sync();
+	GetGame(&g);
+	VAL(3, g.dragType == DRAG_OUTLINE);
+	break;
+    case 7:
+	/* some moves, then Redeal: asked, answered No: nothing changes */
+	Drag(Child(WS(0)), Child(FRE(0)));
+	Drag(Child(WS(1)), Child(FRE(1)));
+	VAL(0, NCards(Child(FRE(0))) == 1 && NCards(Child(FRE(1))) == 1);
+	n = Layout(prevLayout);
+	@send FC(MyPlayingTable)::MSG_FREECELL_REDEAL_MENU_SELECT();
+	break;
+    case 8:
+	/* the confirmation of the Redeal: No */
+	VAL(0, AnswerDialog(GIT_AFFIRMATION, IC_NO));
+	break;
+    case 9:
+	/* nothing changed by the No; Redeal again, to be answered Yes */
+	Sync();
+	n = Layout(all);
+	VAL(0, n == 52 && NCards(Child(FRE(0))) == 1 &&
+	       NCards(Child(FRE(1))) == 1);
+	@send FC(MyPlayingTable)::MSG_FREECELL_REDEAL_MENU_SELECT();
+	break;
+    case 10:
+	VAL(0, AnswerDialog(GIT_AFFIRMATION, IC_YES));
+	break;
+    case 11:
+	/* the redeal: the first deal back, card for card (the order of the
+	 * decks and of the cards), Undo off, the free cells empty */
+	Sync();
+	n = Layout(all);
+	VAL(0, DealtAsSaid());
+	VAL(1, n == startCount && !memcmp(all, startLayout,
+					  n * sizeof(CardAttrs)));
+	VAL(2, !Enabled(FC(UndoTrigger)));
+	VAL(3, DistinctCards() && AllFaceUp());
+	break;
+    case 12:
+	/* a new game (the menu): asked, answered No, nothing changes */
+	n = Layout(prevLayout);
+	@send FC(MyPlayingTable)::MSG_FREECELL_NEW_GAME_MENU_SELECT();
+	break;
+    case 13:
+	VAL(0, AnswerDialog(GIT_AFFIRMATION, IC_NO));
+	break;
+    case 14:
+	Sync();
+	n = Layout(all);
+	VAL(0, n == 52 && !memcmp(all, prevLayout, n * sizeof(CardAttrs)));
+	/* the winning position: the cards of each suit in order on a
+	 * foundation (the game is told: the check for a winner) */
+	@call GAME::MSG_GAME_COLLECT_ALL_CARDS();
+	Sync();
+	for (;;) {
+	    optr card = @call Child(HAND)::MSG_DECK_POP_CARD();
+	    CardAttrs a;
+
+	    if (!card)
+		break;
+	    a = @call card::MSG_CARD_GET_ATTRIBUTES();
+	    @call Child(FND(SUIT(a)))::MSG_DECK_GET_DEALT(card);
+	}
+	Sync();
+	bad = 0;
+	for (i = 0; i < 4; i++)
+	    if (NCards(Child(FND(i))) != 13)
+		bad++;
+	VAL(1, bad == 0);
+	@send GAME::MSG_FREECELL_CHECK_FOR_WINNER();
+	break;
+    case 15:
+	/* the dialog of the win (FinishBox, "Congratulations!"): OK */
+	VAL(0, Realized(FC(FinishBox)));
+	if (Realized(FC(FinishBox)))
+	    @send FC(FinishBox)::MSG_GEN_GUP_INTERACTION_COMMAND(IC_OK);
+	break;
+    case 16:
+	/* after the win: marked as won, Undo and Redeal off; the New Game
+	 * of the menu asks nothing: a new deal */
+	Sync();
+	GetGame(&g);
+	VAL(0, (g.gameAttrs & GA_JUST_WON_A_GAME) != 0);
+	VAL(1, !Enabled(FC(UndoTrigger)) && !Enabled(FC(RedealTrigger)));
+	@send GAME::MSG_FREECELL_NEW_GAME_MENU_SELECT();
+	break;
+    case 17:
+	Sync();
+	Sync();
+	GetGame(&g);
+	VAL(0, DealtAsSaid() && DistinctCards() && AllFaceUp());
+	VAL(1, (g.gameAttrs & GA_JUST_WON_A_GAME) == 0);
+	VAL(2, Enabled(FC(RedealTrigger)) && !Enabled(FC(UndoTrigger)));
+	break;
+    case 18:
+	/* quit */
+	@send FC(FreeCellApp)::MSG_META_QUIT();
+	break;
+    default:
+	break;
+    }
+}
+
+/* the test's entry: run a step on the driver's thread */
+void FCTStep(word step)
+{
+    @call ConstructOptr(fctState.FCTS_process, 0)::MSG_FCT_STEP(step);
+}

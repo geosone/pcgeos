@@ -440,6 +440,13 @@ if(TARGET geode_pyramid)
                       ${CMAKE_BINARY_DIR}/Appl/Games/Pyramid/goc/pyramid32)
   geos_geode_depends(pyrtest geode_pyramid)
 endif()
+# the driver of app.freecell, the same way
+if(TARGET geode_freecell)
+  geos_geode(fctest GP fctest.gp GOC fctest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/coop/FreeCell
+                      ${CMAKE_BINARY_DIR}/Appl/coop/FreeCell/goc/freecell32)
+  geos_geode_depends(fctest geode_freecell)
+endif()
 # the driver of app.amateur, the same way
 if(TARGET geode_amateur)
   geos_geode(amatest GP amatest.gp GOC amatest.goc

@@ -178,15 +178,15 @@ copies (`Hop.bak`, `old_LastWords`, the `Template` samples) are left out.
 The translators ported in the same rounds (ABI.md 13ew: Webp, Svg,
 HtmlImpx; 13ex: CSV, DBase3, DBase4; 13ey: Lotus123; 13ez: Wmf) are not in the lists any more.
 
-**Applications (41, after Reader and TrayApps: ABI.md 13fb, 13fc).** `Bindery`, `Breadbox/{babase, BIM, Bnkr30, GPCBnkr,
-NView, palmview, radio}`, `coop/FreeCell`, `dil/bbxmail`,
+**Applications (40, after Reader and TrayApps: ABI.md 13fb, 13fc).** `Bindery`, `Breadbox/{babase, BIM, Bnkr30, GPCBnkr,
+NView, palmview, radio}`, `dil/bbxmail`,
 `FileMgrs2/ISDesk`, `GClient`, `GeoFile`, `GeoPoint`, `GPCMail`,
 `GrafCalc`, `GServer`, `Installers/{ftpinst, gzipinst}`,
 `Install/{Instc, Instf}`, `Launcher`, `NinFnt`, `NTaker`, `PDFViewer`,
 `Safari2`, `SafBuild`, `Saver/Album`, `Saver/Letter/LetterPrefVM`,
 `Startup/{BStartup, IStartup, JStartup, RStartup, Welcome,
 WinDemo}`, `Test/{KernelErrorTest, WebServ}`,
-`Tools/ProtoBiffer`. (`WClock` is ported: ABI.md 13fg; `Slides`: ABI.md 13fh; `GeoFile`: ABI.md 13fj.) Most of them are rated in the sources
+`Tools/ProtoBiffer`. (`WClock` is ported: ABI.md 13fg; `Slides`: ABI.md 13fh; `GeoFile`: ABI.md 13fj; `FreeCell`: ABI.md 13fs.) Most of them are rated in the sources
 section below (A to E); the ones that are new to it: 
 `WClock` (12.7k asm),
 `NinFnt` (9.6k asm), `NTaker` (13.7k asm),

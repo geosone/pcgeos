@@ -1,0 +1,373 @@
+/***********************************************************************
+ * freecellGame.goc -- after freecellGame.asm: FreeCellClass, the game:
+ * the setup (the sounds, the card back, the spreads, the 52 cards of
+ * the hand), the geometry of the 16 decks on the table (4 free cells, 4
+ * foundations, 8 work spaces), a new game and its deal, the redeal from
+ * the saved state, the undo, the check for a winner and the Options
+ * menu's sound and drag.  Port32/ABI.md 13fs.
+ ***********************************************************************/
+@include "freecellInt.goh"
+@include "freecellObjs.goh"
+
+/* the WorkSpace deck n (0 to 7) */
+static optr
+WorkSpaceDeck(word n)
+{
+    switch (n) {
+    case 0: return @WorkSpace1;
+    case 1: return @WorkSpace2;
+    case 2: return @WorkSpace3;
+    case 3: return @WorkSpace4;
+    case 4: return @WorkSpace5;
+    case 5: return @WorkSpace6;
+    case 6: return @WorkSpace7;
+    default: return @WorkSpace8;
+    }
+}
+
+/* the disabled Undo and Redeal triggers */
+static void
+SetUndoEnabled(Boolean on)
+{
+    if (on)
+	@call UndoTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@call UndoTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+static void
+SetRedealEnabled(Boolean on)
+{
+    if (on)
+	@call RedealTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@call RedealTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/***********************************************************************
+ *		FreeCellSetupStuff
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GAME_SETUP_STUFF: the superclass, the sounds, the
+ *		card back (design 3), the spreads (0, 20; the foundations
+ *		0, 0), the hand's 52 cards.
+ ***********************************************************************/
+@extern method FreeCellClass, MSG_GAME_SETUP_STUFF
+{
+    (void) pself;
+    @callsuper();
+    FreeCellSoundSetupSounds();
+    @call oself::MSG_GAME_SET_WHICH_BACK(3);
+    @call oself::MSG_GAME_SET_UP_SPREADS(0, 20);
+    @call oself::MSG_FREECELL_SET_FOUNDATION_SPREADS();
+    @call MyHand::MSG_HAND_MAKE_FULL_HAND();
+}
+
+/* FreeCellPositionDeck: a deck at x, y on the table */
+static void
+FreeCellPositionDeck(optr deck, word x, word y)
+{
+    @send deck::MSG_VIS_SET_POSITION(x, y);
+    @send deck::MSG_VIS_INVALIDATE();
+}
+
+/***********************************************************************
+ *		FreeCellSetupGeometry
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GAME_SETUP_GEOMETRY: the hand off the table (at
+ *		-100, -100), the free cells from (2, 5), the foundations
+ *		from (320, 5), the work spaces from (9, card height + 40),
+ *		each a card width and 5 to the right of the one before.
+ ***********************************************************************/
+@extern method FreeCellClass, MSG_GAME_SETUP_GEOMETRY
+{
+    word cw, chh, x, y, i;
+    optr freeCell[4], found[4];
+
+    (void) cardWidth;
+    (void) cardHeight;
+    @callsuper();
+    cw = pself->GI_cardWidth;
+    chh = pself->GI_cardHeight;
+    freeCell[0] = @FreeSpace1; freeCell[1] = @FreeSpace2;
+    freeCell[2] = @FreeSpace3; freeCell[3] = @FreeSpace4;
+    found[0] = @Foundation1; found[1] = @Foundation2;
+    found[2] = @Foundation3; found[3] = @Foundation4;
+
+    FreeCellPositionDeck(@MyHand, (word) MY_HAND_SPACING,
+			 (word) MY_HAND_SPACING);
+    x = FREE_SPACE_SPACING_LEFT;
+    for (i = 0; i < 4; i++, x += cw + STANDARD_SPACING)
+	FreeCellPositionDeck(freeCell[i], x, FREE_SPACE_SPACING_TOP);
+    x = FOUNDATION_SPACING_LEFT;
+    for (i = 0; i < 4; i++, x += cw + STANDARD_SPACING)
+	FreeCellPositionDeck(found[i], x, FOUNDATION_SPACING_TOP);
+    x = WORK_SPACE_SPACING_LEFT;
+    y = chh + WORK_SPACE_SPACING_TOP;
+    for (i = 0; i < 8; i++, x += cw + STANDARD_SPACING)
+	FreeCellPositionDeck(WorkSpaceDeck(i), x, y);
+}
+
+/***********************************************************************
+ *		FreeCellSetFoundationSpreads
+ ***********************************************************************
+ * SYNOPSIS:	MSG_FREECELL_SET_FOUNDATION_SPREADS: the four foundations
+ *		keep their cards on top of each other (spreads 0, 0).
+ ***********************************************************************/
+@extern method FreeCellClass, MSG_FREECELL_SET_FOUNDATION_SPREADS
+{
+    (void) pself;
+    @call Foundation1::MSG_DECK_SET_UP_SPREADS(0, 0);
+    @call Foundation2::MSG_DECK_SET_UP_SPREADS(0, 0);
+    @call Foundation3::MSG_DECK_SET_UP_SPREADS(0, 0);
+    @call Foundation4::MSG_DECK_SET_UP_SPREADS(0, 0);
+}
+
+/***********************************************************************
+ *		FreeCellNewGame
+ ***********************************************************************
+ * SYNOPSIS:	MSG_FREECELL_NEW_GAME: the hand shuffled, its state
+ *		saved (for Redeal), the cards dealt; Undo off, Redeal on.
+ ***********************************************************************/
+@extern method FreeCellClass, MSG_FREECELL_NEW_GAME
+{
+    dword state;
+
+    pself->GI_gameAttrs &= ~GA_JUST_WON_A_GAME;
+    @call MyHand::MSG_HAND_SHUFFLE();
+    state = @call oself::MSG_GAME_SAVE_STATE();
+    pself = FreeCellInstOf(oself);
+    pself->FCI_savedStateHandle = (word) GSS_GET_MEM_BLOCK(state);
+    pself->FCI_savedStateLength = GSS_GET_BYTES_WRITTEN(state);
+    if (pself->FCI_soundMode)
+	FreeCellSoundPlaySound(FCS_DEAL_CARDS);
+    @call oself::MSG_FREECELL_DEAL_CARDS();
+    @call oself::MSG_VIS_MARK_INVALID(VOF_GEOMETRY_INVALID | VOF_IMAGE_INVALID,
+				      VUM_NOW);
+    SetUndoEnabled(FALSE);
+    SetRedealEnabled(TRUE);
+}
+
+/* the confirmation of forfeiting the game; TRUE to go on */
+static Boolean
+ConfirmForfeit(void)
+{
+    return UserStandardDialogOptr(0, 0, 0, 0, @ConfirmString,
+		((CDT_WARNING << CDBF_DIALOG_TYPE_OFFSET) |
+		 (GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET)))
+	   != IC_NO;
+}
+
+/***********************************************************************
+ *		FreeCellNewGameMenuSelect
+ ***********************************************************************
+ * SYNOPSIS:	MSG_FREECELL_NEW_GAME_MENU_SELECT: after a won game at
+ *		once, else after the confirmation: the cards back to the
+ *		hand, a new game.
+ ***********************************************************************/
+@extern method FreeCellClass, MSG_FREECELL_NEW_GAME_MENU_SELECT
+{
+    if (!(pself->GI_gameAttrs & GA_JUST_WON_A_GAME) && !ConfirmForfeit())
+	return;
+    @call oself::MSG_GAME_COLLECT_ALL_CARDS();
+    @call oself::MSG_FREECELL_NEW_GAME();
+}
+
+/***********************************************************************
+ *		FreeCellRedeal
+ ***********************************************************************
+ * SYNOPSIS:	MSG_FREECELL_REDEAL: the cards of the hand get the saved
+ *		attributes in turn (the order of the saved state), face
+ *		up, and are dealt to the work spaces as at the start.
+ ***********************************************************************/
+@extern method FreeCellClass, MSG_FREECELL_REDEAL
+{
+    word *attrs;
+    word idx = 0, deck = FIRST_WORKSPACE_DECK;
+    MemHandle mh = pself->FCI_savedStateHandle;
+
+    attrs = MemLock(mh);
+    for (;;) {
+	optr card = @call MyHand::MSG_DECK_POP_CARD();
+
+	if (!card)
+	    break;
+	@call card::MSG_CARD_SET_ATTRIBUTES(attrs[idx++]);
+	@call card::MSG_CARD_TURN_FACE_UP();
+	@call WorkSpaceDeck(deck)::MSG_DECK_GET_DEALT(card);
+	if (++deck > LAST_WORKSPACE_DECK)
+	    deck = FIRST_WORKSPACE_DECK;
+    }
+    MemUnlock(mh);
+}
+
+/***********************************************************************
+ *		FreeCellRedealMenuSelect
+ ***********************************************************************
+ * SYNOPSIS:	MSG_FREECELL_REDEAL_MENU_SELECT: after the confirmation
+ *		the cards back to the hand and dealt again as saved;
+ *		Undo off.
+ ***********************************************************************/
+@extern method FreeCellClass, MSG_FREECELL_REDEAL_MENU_SELECT
+{
+    (void) pself;
+    if (!ConfirmForfeit())
+	return;
+    @call oself::MSG_GAME_COLLECT_ALL_CARDS();
+    @call oself::MSG_FREECELL_REDEAL();
+    @call oself::MSG_VIS_MARK_INVALID(VOF_GEOMETRY_INVALID | VOF_IMAGE_INVALID,
+				      VUM_NOW);
+    SetUndoEnabled(FALSE);
+}
+
+/***********************************************************************
+ *		FreeCellUndo
+ ***********************************************************************
+ * SYNOPSIS:	MSG_FREECELL_UNDO: the cards the last move took come
+ *		back from where they were taken (the last donor, once);
+ *		Undo off.
+ ***********************************************************************/
+@extern method FreeCellClass, MSG_FREECELL_UNDO
+{
+    optr donor = pself->GI_lastDonor;
+
+    if (!donor)
+	return;
+    pself->GI_lastDonor = 0;
+    @send donor::MSG_DECK_RETRIEVE_CARDS();
+    SetUndoEnabled(FALSE);
+}
+
+/***********************************************************************
+ *		FreeCellDealCards
+ ***********************************************************************
+ * SYNOPSIS:	MSG_FREECELL_DEAL_CARDS: the 52 cards of the hand, face
+ *		up, one after the other to the eight work spaces (the
+ *		first four get 7 cards, the others 6).
+ ***********************************************************************/
+@extern method FreeCellClass, MSG_FREECELL_DEAL_CARDS
+{
+    word deck = FIRST_WORKSPACE_DECK;
+
+    (void) pself;
+    for (;;) {
+	optr card = @call MyHand::MSG_DECK_POP_CARD();
+
+	if (!card)
+	    break;
+	@call card::MSG_CARD_TURN_FACE_UP();
+	@call WorkSpaceDeck(deck)::MSG_DECK_GET_DEALT(card);
+	if (++deck > LAST_WORKSPACE_DECK)
+	    deck = FIRST_WORKSPACE_DECK;
+    }
+}
+
+/***********************************************************************
+ *		FreeCellRegisterDrag
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GAME_REGISTER_DRAG: the superclass, then whether the
+ *		move won the game.
+ ***********************************************************************/
+@extern method FreeCellClass, MSG_GAME_REGISTER_DRAG
+{
+    (void) pself;
+    (void) deck;
+    @callsuper();
+    @call oself::MSG_FREECELL_CHECK_FOR_WINNER();
+}
+
+/***********************************************************************
+ *		FreeCellCheckForWinner
+ ***********************************************************************
+ * SYNOPSIS:	MSG_FREECELL_CHECK_FOR_WINNER: all four foundations
+ *		hold 13 cards: the game is marked as won, Undo and
+ *		Redeal are off, the end of the game is queued.
+ ***********************************************************************/
+@extern method FreeCellClass, MSG_FREECELL_CHECK_FOR_WINNER
+{
+    (void) pself;
+    if ((word) (@call Foundation1::MSG_DECK_GET_N_CARDS()) < FOUNDATION_FULL ||
+	(word) (@call Foundation2::MSG_DECK_GET_N_CARDS()) < FOUNDATION_FULL ||
+	(word) (@call Foundation3::MSG_DECK_GET_N_CARDS()) < FOUNDATION_FULL ||
+	(word) (@call Foundation4::MSG_DECK_GET_N_CARDS()) < FOUNDATION_FULL)
+	return;
+    pself = FreeCellInstOf(oself);
+    pself->GI_gameAttrs |= GA_JUST_WON_A_GAME;
+    SetUndoEnabled(FALSE);
+    SetRedealEnabled(FALSE);
+    @send,forceQueue oself::MSG_FREECELL_FINISH_GAME();
+}
+
+/***********************************************************************
+ *		FreeCellFinishGame
+ ***********************************************************************
+ * SYNOPSIS:	MSG_FREECELL_FINISH_GAME: the fanfare (if the sound is
+ *		on) and the dialog "Congratulations!".
+ ***********************************************************************/
+@extern method FreeCellClass, MSG_FREECELL_FINISH_GAME
+{
+    if (pself->FCI_soundMode)
+	FreeCellSoundPlaySound(FCS_WINNER);
+    UserDoDialog(@FinishBox);
+}
+
+/***********************************************************************
+ *		FreeCellSetSound, FreeCellSetDrag
+ ***********************************************************************
+ * SYNOPSIS:	The Sound item group's apply (the selection is TRUE or
+ *		FALSE) and the Drag item group's (DRAG_OUTLINE or
+ *		DRAG_FULL).
+ ***********************************************************************/
+@extern method FreeCellClass, MSG_FREECELL_SET_SOUND
+{
+    (void) numSelections;
+    (void) stateFlags;
+    pself->FCI_soundMode = selection;
+}
+
+@extern method FreeCellClass, MSG_FREECELL_SET_DRAG
+{
+    (void) numSelections;
+    (void) stateFlags;
+    pself->GI_dragType = (byte) selection;
+}
+
+/***********************************************************************
+ *		FreeCellSaveState
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GAME_SAVE_STATE: the attributes of the 52 cards of
+ *		the hand in a block of 53 words (the saved state of
+ *		Redeal; the block is made once and kept).  The
+ *		superclass is not called.
+ * RETURN:	the block's handle and the number of bytes in it (104)
+ ***********************************************************************/
+@extern method FreeCellClass, MSG_GAME_SAVE_STATE
+{
+    MemHandle mh = pself->FCI_savedStateHandle;
+    word *data;
+    word i;
+
+    if (mh) {
+	data = MemLock(mh);
+    } else {
+	mh = MemAlloc(53 * sizeof(word), HF_DYNAMIC, HAF_LOCK);
+	if (!mh)
+	    return 0;
+	data = MemDeref(mh);
+    }
+    for (i = 0; i < 52; i++)
+	data[i] = @call MyHand::MSG_DECK_GET_NTH_CARD_ATTRIBUTES(i);
+    MemUnlock(mh);
+    return ((dword) mh << 16) | (52 * sizeof(word));
+}
+
+/***********************************************************************
+ *		FreeCellShutDown
+ ***********************************************************************
+ * SYNOPSIS:	MSG_GAME_SHUTDOWN: the superclass, the sounds off.
+ ***********************************************************************/
+@extern method FreeCellClass, MSG_GAME_SHUTDOWN
+{
+    (void) pself;
+    @callsuper();
+    FreeCellSoundShutOffSounds();
+}

@@ -17628,3 +17628,45 @@ and for a domain with no driver.
 
 Not covered: a real NetWare server, `NetObjMessage`, the heartbeat of a
 socket (`SOCKET_HEARTBEAT`), several threads in the driver call.
+## 13fs. FreeCell (`Appl/coop/FreeCell`, freecell.geo)
+
+The solitaire game of the cards library, `freecell.asm` as `freecell.goc`
+(the process: attach sets the table up with `MSG_GAME_SETUP_STUFF` and deals,
+close shuts the game down), `freecellGame.asm` as `freecellGame.goc` (the
+game class: geometry, deal, redeal, undo, the winner check, the saved state),
+`freecellSound.asm` as `freecellSound.goc` (the two tunes of
+`sound.h`: the deal and the win). `freecell.ui` is compiled with `uic -g`
+(`freecellObjs`); the class, its messages and its constants are in
+`freecellInt.goh`; `freecell32.gp`; `CMakeLists.txt`.
+
+The game is the cards library's `GameClass` (`master`): the instance data is
+reached with `ObjDeref2` (`FreeCellInstOf`), and again after each call that
+can move the object block. The saved state is the 52 card attributes in a
+block of 53 words; `MSG_GAME_SAVE_STATE` returns the handle and the 104
+bytes in one dword (`GSS_GET_MEM_BLOCK`, `GSS_GET_BYTES_WRITTEN`).
+
+Test `app.freecell` (`Tests/Appl/test_freecell.c`, driver
+`Tests/Geode/fctest.goc`): FreeCell started by the UI (`execOnStartup`); the
+deal (7, 7, 7, 7, 6, 6, 6, 6 cards on the eight work spaces, all face up,
+52 different cards by suit and rank, the free cells, the foundations and the
+hand empty, Redeal on, Undo off, the saved state of 104 bytes); the geometry
+of the 17 decks (hand off the table, free cells from (2, 5), foundations from
+(320, 5), work spaces from (9, card height + 40), a card width and 5 apart); a
+move of a top card to a free cell by the mouse events of the Cards library
+(the card selected, the pointer moved, the button let go) and its Undo; a
+second card to the occupied cell stays where it is; then every top card of a
+work space dragged to every other deck (120 moves): each one goes where the
+test's own model of the rules says (a work space: the other colour and one
+less, or empty; a free cell: only empty; a foundation: the ace, then the
+suit and one more) and nowhere else, and the 35 legal ones are undone with
+the layout card for card as before; the sound option on (the new game plays
+the deal's tune, `GEOS_AUDIO=null`) and a new deal that is another one;
+the full drag option; Redeal (the confirmation answered No: nothing changes;
+Yes: the first deal card for card, Undo off); New Game answered No; the
+winning position (13 cards on each foundation, the check for a winner, the
+dialog answered, the game marked won and Undo and Redeal off); a new game
+after the win asks nothing; quit.
+
+Not covered: the saved state across a restart (the state file), the sound
+output itself, the hand-drawn card images, a comparison with the 16-bit
+build (the other configs: the matrix runs them).

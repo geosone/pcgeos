@@ -419,6 +419,17 @@ if(TARGET geode_pyramid AND TARGET geode_cards AND TARGET embed_deck)
                           pyrtest compress berkeley)
   geos_add_test(app.pyramid test_pyramid DISPLAY)
 endif()
+# FreeCell (Appl/coop/FreeCell) the same way, driven by fctest: the deal, the
+# geometry, every move by the rules of the game, the undo, the sound, the
+# full drag, Redeal and New Game with their questions, a win
+if(TARGET geode_freecell AND TARGET geode_cards AND TARGET embed_deck)
+  geos_test_program(test_freecell
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic game cards deck wav sound stream
+                          freecell
+                          fctest compress berkeley)
+  geos_add_test(app.freecell test_freecell DISPLAY)
+endif()
 # Uki (Appl/Games/Uki, Othello) the same way, driven by ukitest: the
 # position, moves by the mouse and keys against a model of Othello, the
 # hint, the computer, obstacles and board sizes, the end of the game,
