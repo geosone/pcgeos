@@ -18,6 +18,8 @@
 #include <driver.h>
 #include <lmem.h>
 #include <chunkarr.h>
+#include <dbase.h>
+#include <hugearr.h>
 #include <thread.h>
 #include <stddef.h>
 
@@ -251,6 +253,71 @@ extern void MailboxDoneWithVMFile(VMFileHandle file);
 /* Utils: the admin file onto the disk */
 extern void UtilUpdateAdminFile(void);
 
+/* ---------------------------------------------------------------------
+ * DBQ (DBQ/): queues of DB items in a VM file
+ * ------------------------------------------------------------------- */
+
+#define DBQ_NO_CLEANUP		0xffff
+#define DBQ_NO_ADD_ROUTINE	0xffff
+#define DBQ_MAGIC_NUMBER	0xadeb
+
+/* the header of a queue: after the huge array's directory */
+typedef struct GEOS_PACKED {
+    HugeArrayDirectory	DBQH_meta;
+    word		DBQH_itemSize;
+    word		DBQH_cleanup;
+    word		DBQH_addRoutine;
+    word		DBQH_magic;
+} DBQHeader;
+
+/* the start of every item of a queue */
+typedef struct {
+    word	DBQD_refCount;
+    word	DBQD_cleanup;	/* DBQ routine number, DBQ_NO_CLEANUP */
+} DBQData;
+
+/* the routines of a queue are named by numbers (they are stored in the VM
+ * file; the asm used the library's entry numbers); the library registers
+ * its routines under their numbers when it is attached */
+typedef void (*DBQCleanupRoutine)(VMFileHandle file, DBGroupAndItem item);
+typedef void (*DBQAddRoutine)(VMFileHandle file, VMBlockHandle queue,
+			      DBGroupAndItem item);
+extern void DBQRegisterRoutine(word number, void *routine);
+
+/* TRUE to stop; cx/dx/bp/es of the asm are the enumData */
+typedef Boolean (*DBQEnumCallback)(VMFileHandle file, DBGroupAndItem item,
+				   void *enumData);
+
+extern VMBlockHandle DBQCreate(VMFileHandle file, word itemSize, word cleanup,
+			       word addRoutine);
+extern DBGroupAndItem DBQAlloc(VMFileHandle file, VMBlockHandle queue);
+extern void DBQAdd(VMFileHandle file, VMBlockHandle queue, DBGroupAndItem item);
+extern Boolean DBQRemove(VMFileHandle file, VMBlockHandle queue,
+			 DBGroupAndItem item);
+extern void DBQFree(VMFileHandle file, DBGroupAndItem item);
+extern DBGroupAndItem DBQGetItem(VMFileHandle file, VMBlockHandle queue,
+				 dword index);
+extern DBGroupAndItem DBQGetItemNoRef(VMFileHandle file, VMBlockHandle queue,
+				      dword index);
+extern Boolean DBQEnum(VMFileHandle file, VMBlockHandle queue,
+		       DBQEnumCallback callback, void *enumData);
+extern VMBlockHandle DBQMatch(VMFileHandle file, VMBlockHandle queue,
+			      const void *buf, word size, word offset);
+extern void DBQDestroy(VMFileHandle file, VMBlockHandle queue);
+extern void DBQAddRef(VMFileHandle file, DBGroupAndItem item);
+extern void DBQDelRef(VMFileHandle file, DBGroupAndItem item);
+extern dword DBQGetCount(VMFileHandle file, VMBlockHandle queue);
+extern Boolean DBQCheckMember(VMFileHandle file, VMBlockHandle queue,
+			      DBGroupAndItem item);
+extern Boolean DBQGetIndex(VMFileHandle file, VMBlockHandle queue,
+			   DBGroupAndItem item, dword *index);
+extern Boolean DBQCheckIsDBQ(VMFileHandle file, VMBlockHandle block);
+
+#if ERROR_CHECK
+extern void DBQCheckQueue(VMFileHandle file, VMBlockHandle queue);
+extern void DBQCheckGroupAndItem(VMFileHandle file, DBGroupAndItem item);
+#endif
+
 /* the EC errors and warnings of the library's parts */
 enum {
     MAILBOX_ERROR_BASE = 0x7200,
@@ -279,7 +346,14 @@ enum {
     UNABLE_TO_DELETE_EXISTING_BAD_VMSTORE_FILE,
     UNABLE_TO_DELETE_EMPTY_VMSTORE_FILE,
     MISSING_CALL_TO_MailboxDoneWithVMFile,
-    ADMIN_FILE_CANT_BE_UPDATED
+    ADMIN_FILE_CANT_BE_UPDATED,
+    DBQ_REF_COUNT_OVERFLOW,
+    DBQ_REF_COUNT_UNDERFLOW,
+    INVALID_DBQ_HANDLE,
+    NOT_A_DBQ,
+    COMPARISON_OFFSET_BEYOND_BOUNDS_OF_ITEM,
+    ITEM_TOO_SMALL_FOR_COMPLETE_COMPARISON,
+    DBQ_ROUTINE_NOT_REGISTERED
 };
 
 #endif

@@ -955,3 +955,10 @@ geos_test_program(test_mbvmstore
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                   INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
 geos_add_test(library.mailbox.vmstore test_mbvmstore)
+
+# the Mailbox library's DBQ (Library/Mailbox/DBQ, ABI 13gb)
+geos_test_program(test_mbdbq
+                  SOURCES ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
+                  INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
+geos_add_test(library.mailbox.dbq test_mbdbq)

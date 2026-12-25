@@ -17886,3 +17886,34 @@ used again; the file with data survives its last user and is opened by name
 
 Not covered: a bad VM file in the store (the delete-and-make-again path), the
 `VMS_MAX_HANDLES` limit with a real full file, several threads.
+
+## 13gb. Mailbox library, DBQ (`Library/Mailbox/DBQ`)
+
+`DBQ/dbqCode.c` and `DBQ/dbqEC.c` after `dbqCode.asm`, `dbqEC.asm`: queues
+of DB items. A queue is a huge array of `DBGroupAndItem` whose directory
+block has a `DBQHeader` after it (item size, cleanup routine, add routine,
+`DBQ_MAGIC_NUMBER`); every item starts with a `DBQData` (reference count,
+the queue's cleanup routine). `DBQAlloc` makes an item with one reference,
+`DBQAdd` adds one for the queue (and tells the add routine), `DBQGetItem`
+adds one for the caller (`DBQGetItemNoRef` does not), `DBQRemove`,
+`DBQDestroy` and `DBQDelRef` drop them; the last one calls the cleanup
+routine and frees the item. `DBQMatch` makes a new queue of the items whose
+bytes at an offset equal a buffer. `DBQCheckIsDBQ` is the Init-resource test
+after a crash.
+
+Differences: the cleanup and add routines are stored in the VM file, so
+they are *numbers* (the asm used the library's entry numbers, 0xffff for
+none) that the library registers with `DBQRegisterRoutine(number, fn)` when
+it is attached (up to 16; the Message and Inbox/Outbox layers will do it).
+The routines are C: cleanup `(file, item)`, add `(file, queue, item)`. The
+enumeration callback gets `(file, item, enumData)` and returns TRUE to stop
+(the asm threaded cx/dx/bp/es through the calls); `DBQEnum` returns TRUE if
+stopped. Counts and indexes are `dword`; the not-found results are 0 or
+FALSE (the asm had carry flags). The EC checks (`DBQCheckQueue`,
+`DBQCheckGroupAndItem`) are in `dbqEC.c`.
+
+Test `library.mailbox.dbq` (`Tests/Library/test_mbdbq.c`): empty queue; items
+added with the add routine told; reference counts; get with and without a
+reference; index and membership; enumeration, stopped too; match with an
+offset; remove (cleanup when the last reference goes, an item somebody
+else keeps survives); destroy; a queue without routines.
