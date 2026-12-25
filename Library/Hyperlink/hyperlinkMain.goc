@@ -1,0 +1,746 @@
+/*
+ * hyperlinkMain.goc -- after hyperlinkMain.asm: HyperlinkControlClass,
+ * the hyperlink controller.  "Set Destination" sets a hyperlink to a
+ * page (a context) of a file on the selection of the application's
+ * target (or clears it) and defines new files and pages; "Manage
+ * Destinations" deletes and renames the pages and (a box of its own)
+ * the files; the triggers clear all hyperlinks of the document and
+ * follow the one at the selection, the option shows them boxed.
+ *
+ * The lists are dynamic: their counts and monikers come from the
+ * output (the text: MSG_VIS_TEXT_UPDATE_NAME_LIST,
+ * _GET_NAME_LIST_MONIKER(_FRAME)); the names are defined, renamed and
+ * deleted by it from the name fields.  A name notification brings the
+ * lists up to date, a type notification selects the hyperlink of the
+ * selection (and "Follow" for one into this file), a hyperlinkability
+ * notification enables "Set Destination", a document notification
+ * starts the files afresh.  The lists' selections go to them through
+ * the output so they come after the changes the output has queued.
+ * Port32/ABI.md 13fr.
+ */
+@include "hyperlinkInt.goh"
+@include "hyperlinkUI.goh"
+
+static const GCNListType hcLists[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_TEXT_NAME_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_TEXT_TYPE_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS,
+      GAGCNLT_APP_TARGET_NOTIFY_TEXT_HYPERLINKABILITY_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_PAGE_NAME_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_DOCUMENT_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS,
+      GAGCNLT_APP_TARGET_NOTIFY_HYPERLINK_STATUS_CHANGE }
+};
+
+static const NotificationType hcNotifyTypes[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_TEXT_NAME_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_TEXT_TYPE_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_TEXT_HYPERLINKABILITY_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_PAGE_NAME_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_DOCUMENT_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_HYPERLINK_STATUS_CHANGE }
+};
+
+static GenControlChildInfo hcChildren[5];
+static GenControlFeaturesInfo hcFeatures[5];		/* bit 0 first */
+
+static void
+InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    HC_SetChild(&hcChildren[0], @HyperlinkManageDestBox,
+		HCF_MANAGE_DESTINATIONS, GCCF_IS_DIRECTLY_A_FEATURE);
+    HC_SetChild(&hcChildren[1], @HyperlinkSetDestBox, HCF_SET_DESTINATION,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    HC_SetChild(&hcChildren[2], @HyperlinkClearAllHyperlinksTrigger,
+		HCF_CLEAR_ALL_HYPERLINKS, GCCF_IS_DIRECTLY_A_FEATURE);
+    HC_SetChild(&hcChildren[3], @HyperlinkFollowHyperlinkTrigger,
+		HCF_FOLLOW_HYPERLINK, GCCF_IS_DIRECTLY_A_FEATURE);
+    HC_SetChild(&hcChildren[4], @HyperlinkOptionsList,
+		HCF_HYPERLINK_OPTIONS, GCCF_IS_DIRECTLY_A_FEATURE);
+    HC_SetFeature(&hcFeatures[0], @HyperlinkManageDestBox,
+		  @ManageDestinationsName);
+    HC_SetFeature(&hcFeatures[1], @HyperlinkSetDestBox,
+		  @SetDestinationName);
+    HC_SetFeature(&hcFeatures[2], @HyperlinkClearAllHyperlinksTrigger,
+		  @ClearHyperlinksName);
+    HC_SetFeature(&hcFeatures[3], @HyperlinkFollowHyperlinkTrigger,
+		  @FollowHyperlinkName);
+    HC_SetFeature(&hcFeatures[4], @HyperlinkOptionsList,
+		  @ShowHyperlinksName);
+}
+
+@extern method HyperlinkControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_SUSPEND_ON_APPLY;
+    info->GCBI_initFileKey = "Hyperlink";
+    info->GCBI_gcnList = hcLists;
+    info->GCBI_gcnCount = ARRAY_LEN(hcLists, GCNListType);
+    info->GCBI_notificationList = hcNotifyTypes;
+    info->GCBI_notificationCount = ARRAY_LEN(hcNotifyTypes, NotificationType);
+    info->GCBI_controllerName = @HCName;
+    info->GCBI_dupBlock = OptrToHandle(@HyperlinkSetDestBox);
+    info->GCBI_childList = hcChildren;
+    info->GCBI_childCount = ARRAY_LEN(hcChildren, GenControlChildInfo);
+    info->GCBI_featuresList = hcFeatures;
+    info->GCBI_featuresCount = ARRAY_LEN(hcFeatures, GenControlFeaturesInfo);
+    info->GCBI_features = HYPERLINK_CONTROL_DEFAULT_FEATURES;
+    info->GCBI_toolFeatures = HYPERLINK_CONTROL_DEFAULT_TOOLBOX_FEATURES;
+}
+
+#define IN(b, res)	HC_In((b), (res))
+#define HCINST(o)	((HyperlinkControlInstance *) ObjDerefGen(o))
+
+/* ---------------------------------------------------------------------
+ * The selections of the lists (GetSetDestListSelections ...)
+ * ------------------------------------------------------------------- */
+
+static word
+SetDestFileSel(MemHandle b)
+{
+    return HC_GetListSelection(b, @SetDestFileList);
+}
+
+static word
+SetDestPageSel(MemHandle b)
+{
+    return HC_GetListSelection(b, @SetDestPageList);
+}
+
+static word
+ManageDestFileSel(MemHandle b)
+{
+    return HC_GetListSelection(b, @ManageDestCurrentFileList);
+}
+
+static word
+ManageDestPageSel(MemHandle b)
+{
+    return HC_GetListSelection(b, @ManageDestPageList);
+}
+
+static word
+ManageFilesFileSel(MemHandle b)
+{
+    return HC_GetListSelection(b, @ManageFilesFileList);
+}
+
+/* ---------------------------------------------------------------------
+ * Enabling and disabling
+ * ------------------------------------------------------------------- */
+
+/*
+ * UpdateSetHyperlinkTriggerLow: "Set Destination" enabled with a page
+ * selected, a hyperlinkable selection and nothing in the new file and
+ * page fields
+ */
+static void
+UpdateSetHyperlinkTriggerLow(MemHandle b, word page, word hyperlinkable)
+{
+    Boolean enable = page != GIGS_NONE && hyperlinkable &&
+	HC_NameFieldEmpty(IN(b, @SetDestAddFileText)) &&
+	HC_NameFieldEmpty(IN(b, @SetDestAddPageText));
+
+    HC_UpdateNow(IN(b, @SetDestSetHyperlinkTrigger), enable);
+}
+
+static void
+UpdateSetHyperlinkTrigger(optr o, MemHandle b, word page)
+{
+    UpdateSetHyperlinkTriggerLow(b, page, HCINST(o)->HCI_hyperlinkable);
+}
+
+/* UpdatePageDeleteAndRenameUI: the name of the selected page in the
+ * rename box (by the output), "Delete" and "Rename" with a selection */
+static void
+UpdatePageDeleteAndRenameUI(optr o, MemHandle b, word page, word file)
+{
+    if (page != GIGS_NONE)
+	HC_GetNameMonikerFrame(o, o, MSG_HYPERLINK_CONTROL_SET_RENAME_PAGE_TEXT,
+			       VTNT_CONTEXT, file, page, 0);
+    HC_EnableDisableBasedOnSelection(IN(b, @ManageDestDeletePageTrigger),
+				     page);
+    HC_EnableDisableBasedOnSelection(IN(b, @ManageDestRenamePageBox), page);
+}
+
+/* UpdateFileDeleteAndRenameUI: as for the pages, but the first file
+ * (the current one) cannot be deleted or renamed */
+static void
+UpdateFileDeleteAndRenameUI(optr o, MemHandle b, word file)
+{
+    word ed = file;
+
+    if (file != GIGS_NONE) {
+	HC_GetNameMonikerFrame(o, o, MSG_HYPERLINK_CONTROL_SET_RENAME_FILE_TEXT,
+			       VTNT_FILE, (word) -1, file, 0);
+	ed = file - 1;
+    }
+    HC_EnableDisableBasedOnSelection(IN(b, @ManageFilesDeleteFileTrigger),
+				     ed);
+    HC_EnableDisableBasedOnSelection(IN(b, @ManageFilesRenameFileBox), ed);
+}
+
+/* ---------------------------------------------------------------------
+ * Updating the UI
+ * ------------------------------------------------------------------- */
+
+/* UpdatePageListUI: the pages of the file (a changed file's: none
+ * selected) and the page selected (a changed page's); returns the
+ * selection */
+static word
+UpdatePageListUI(optr o, optr list, Boolean fileChange, word index,
+		 word fileIndex, word *file)
+{
+    word sel = fileChange ? GIGS_NONE : index;
+
+    *file = fileChange ? index : fileIndex;
+    HC_UpdateListLower(o, list, VTNT_CONTEXT, *file, sel);
+    return sel;
+}
+
+static void
+UpdateSetDestFileGroupUI(optr o, MemHandle b, word features, word index)
+{
+    if (!(features & HCF_SET_DESTINATION))
+	return;
+    HC_ClearNameField(IN(b, @SetDestAddFileText));
+    HC_UpdateFileListLow(o, IN(b, @SetDestFileList), index);
+}
+
+static void
+UpdateSetDestPageGroupUI(optr o, MemHandle b, word features,
+			 Boolean fileChange, word index, word fileIndex)
+{
+    word file;
+    word sel;
+
+    if (!(features & HCF_SET_DESTINATION))
+	return;
+    HC_ClearNameField(IN(b, @SetDestAddPageText));
+    sel = UpdatePageListUI(o, IN(b, @SetDestPageList), fileChange, index,
+			   fileIndex, &file);
+    UpdateSetHyperlinkTrigger(o, b, sel);
+}
+
+static void
+UpdateManageDestFileListUI(optr o, MemHandle b, word features, word index)
+{
+    if (features & HCF_MANAGE_DESTINATIONS)
+	HC_UpdateFileListLow(o, IN(b, @ManageDestCurrentFileList), index);
+}
+
+static void
+UpdateManageDestPageGroupUI(optr o, MemHandle b, word features,
+			    Boolean fileChange, word index, word fileIndex)
+{
+    word file;
+    word sel;
+
+    if (!(features & HCF_MANAGE_DESTINATIONS))
+	return;
+    HC_ClearNameField(IN(b, @ManageDestAddPageText));
+    HC_ClearNameField(IN(b, @ManageDestRenamePageText));
+    sel = UpdatePageListUI(o, IN(b, @ManageDestPageList), fileChange, index,
+			   fileIndex, &file);
+    UpdatePageDeleteAndRenameUI(o, b, sel, file);
+}
+
+static void
+UpdateManageFilesFileBoxUI(optr o, MemHandle b, word features, word index)
+{
+    if (!(features & HCF_MANAGE_DESTINATIONS))
+	return;
+    HC_ClearNameField(IN(b, @ManageFilesAddFileText));
+    HC_ClearNameField(IN(b, @ManageFilesRenameFileText));
+    HC_UpdateFileListLow(o, IN(b, @ManageFilesFileList), index);
+    UpdateFileDeleteAndRenameUI(o, b, index);
+}
+
+/*
+ * ForceUpdateUI: the Manage Destinations UI after a change of a name
+ * (no change: the files afresh; a removed file: the first selected);
+ * a renamed file leaves its pages as they are
+ */
+static void
+ForceUpdateUI(optr o, MemHandle b, word features, VisTextNameType type,
+	      VisTextNameChangeType changeType, word index, word fileIndex)
+{
+    if (changeType == VTNCT_NULL) {
+	type = VTNT_FILE;
+	changeType = VTNCT_REMOVE;
+    }
+    if (type == VTNT_FILE) {
+	if (changeType == VTNCT_REMOVE)
+	    index = 0;
+	UpdateManageFilesFileBoxUI(o, b, features, index);
+	UpdateManageDestFileListUI(o, b, features, index);
+	if (changeType == VTNCT_RENAME)
+	    return;
+    }
+    UpdateManageDestPageGroupUI(o, b, features, type == VTNT_FILE, index,
+				fileIndex);
+}
+
+/* ForceUpdateSetDestUI: the same for Set Destination */
+static void
+ForceUpdateSetDestUI(optr o, MemHandle b, word features, VisTextNameType type,
+		     VisTextNameChangeType changeType, word index,
+		     word fileIndex)
+{
+    if (type == VTNT_FILE) {
+	if (changeType == VTNCT_REMOVE)
+	    index = 0;
+	UpdateSetDestFileGroupUI(o, b, features, index);
+	if (changeType == VTNCT_RENAME)
+	    return;
+    }
+    UpdateSetDestPageGroupUI(o, b, features, type == VTNT_FILE, index,
+			     fileIndex);
+}
+
+/* GenerateTypeChangeNotifications: the text sends its type again, a
+ * null one first so that the controllers start afresh */
+static void
+GenerateTypeChangeNotifications(optr o)
+{
+    VisTextGenerateNotifyParams p;
+
+    memset(&p, 0, sizeof(p));
+    p.VTGNP_notificationTypes = VTNF_TYPE;
+    p.VTGNP_sendFlags = VTNSF_UPDATE_APP_TARGET_GCN_LISTS |
+			VTNSF_NULL_STATUS | VTNSF_SEND_AFTER_GENERATION;
+    HC_SendToOutput(o, @record VisTextClass::MSG_VIS_TEXT_GENERATE_NOTIFY(&p));
+    p.VTGNP_sendFlags = VTNSF_UPDATE_APP_TARGET_GCN_LISTS |
+			VTNSF_SEND_AFTER_GENERATION;
+    HC_SendToOutput(o, @record VisTextClass::MSG_VIS_TEXT_GENERATE_NOTIFY(&p));
+}
+
+/* UpdateListsForTypeChangeLow: the file selected, its pages with the
+ * page selected */
+static void
+UpdateListsForTypeChangeLow(optr o, optr fileList, optr pageList, word page,
+			    word file)
+{
+    HC_SetListSelectionNoIndeterminates(o, fileList, file);
+    HC_UpdateListLower(o, pageList, VTNT_CONTEXT, file, page);
+}
+
+/* UpdateListsForTypeChange: the hyperlink of the selection (a file and
+ * a page) selected in all the lists */
+static void
+UpdateListsForTypeChange(optr o, MemHandle b, word features, word page,
+			 word file)
+{
+    if (features & HCF_SET_DESTINATION)
+	UpdateListsForTypeChangeLow(o, IN(b, @SetDestFileList),
+				    IN(b, @SetDestPageList), page, file);
+    if (features & HCF_MANAGE_DESTINATIONS) {
+	UpdateListsForTypeChangeLow(o, IN(b, @ManageDestCurrentFileList),
+				    IN(b, @ManageDestPageList), page, file);
+	UpdatePageDeleteAndRenameUI(o, b, page, file);
+	HC_SetListSelectionNoIndeterminates(o, IN(b, @ManageFilesFileList),
+					    file);
+    }
+}
+
+static void
+UpdateForNameChange(optr o, MemHandle b, word features, MemHandle data)
+{
+    VisTextNotifyNameChange *n = MemLock(data);
+    VisTextNameType type = n->VTNNC_type;
+    VisTextNameChangeType changeType = n->VTNNC_changeType;
+    word index = n->VTNNC_index;
+    word fileIndex = n->VTNNC_fileIndex;
+
+    MemUnlock(data);
+    ForceUpdateUI(o, b, features, type, changeType, index, fileIndex);
+    ForceUpdateSetDestUI(o, b, features, type, changeType, index, fileIndex);
+    GenerateTypeChangeNotifications(o);
+}
+
+/* UpdateForTypeChange: the selection's hyperlink; "Clear Destination"
+ * with one, "Follow Hyperlink" for one into this file */
+static void
+UpdateForTypeChange(optr o, MemHandle b, word features, MemHandle data)
+{
+    VisTextNotifyTypeChange *n = MemLock(data);
+    word page = n->VTNTC_index.VTT_hyperlinkName;
+    word file = n->VTNTC_index.VTT_hyperlinkFile;
+    VisTextTypeDiffs diffs = n->VTNTC_typeDiffs;
+
+    MemUnlock(data);
+    if (diffs & VTTF_MULTIPLE_HYPERLINKS)
+	page = GIGS_NONE;
+    /* (the asm's does this with the box not there as well: no sense) */
+    if (features & HCF_SET_DESTINATION)
+	HC_EnableDisableBasedOnSelection(IN(b, @SetDestClearHyperlinkTrigger),
+					 page);
+    if (page != GIGS_NONE) {
+	UpdateListsForTypeChange(o, b, features, page, file);
+	UpdateSetHyperlinkTrigger(o, b, page);
+	/* "Follow" only for a hyperlink into the current file */
+	page = file ? GIGS_NONE : 0;
+    }
+    if (features & HCF_FOLLOW_HYPERLINK)
+	HC_EnableDisableBasedOnSelection(IN(b, @HyperlinkFollowHyperlinkTrigger),
+					 page);
+}
+
+static void
+UpdateForHyperlinkabilityChange(optr o, MemHandle b, word features,
+				MemHandle data)
+{
+    VisTextNotifyHyperlinkabilityChange *n;
+    word hyperlinkable, page;
+
+    if (!(features & HCF_SET_DESTINATION))
+	return;
+    n = MemLock(data);
+    hyperlinkable = n->VTNHC_hyperlinkable;
+    MemUnlock(data);
+    HCINST(o)->HCI_hyperlinkable = hyperlinkable;
+    /* (no hyperlinkable text: no page matters) */
+    page = hyperlinkable ? SetDestPageSel(b) : 0;
+    UpdateSetHyperlinkTriggerLow(b, page, hyperlinkable);
+}
+
+/* UpdateForPageNameChange: the pages of the selected files; not for
+ * the current page's name only */
+static void
+UpdateForPageNameChange(optr o, MemHandle b, word features, MemHandle data)
+{
+    NotifyPageNameChange *n = MemLock(data);
+    PageNameChangeType changeType = n->NPNC_changeType;
+    word file, page;
+
+    MemUnlock(data);
+    if (changeType == PNCT_CHANGE_PAGE)
+	return;
+    if (features & HCF_SET_DESTINATION) {
+	file = SetDestFileSel(b);
+	page = SetDestPageSel(b);
+	if (file != GIGS_NONE)
+	    HC_UpdateListLower(o, IN(b, @SetDestPageList), VTNT_CONTEXT, file,
+			       page);
+    }
+    if (features & HCF_MANAGE_DESTINATIONS) {
+	file = ManageDestFileSel(b);
+	page = ManageDestPageSel(b);
+	if (file != GIGS_NONE)
+	    HC_UpdateListLower(o, IN(b, @ManageDestPageList), VTNT_CONTEXT,
+			       file, page);
+    }
+}
+
+/* UpdateForDocumentChange: another document starts the files afresh; a
+ * closing one has none */
+static void
+UpdateForDocumentChange(optr o, MemHandle b, word features, MemHandle data)
+{
+    NotifyDocumentChange *n = MemLock(data);
+    FileHandle doc = n->NDC_fileHandle;
+    word attrs = n->NDC_attrs;
+
+    MemUnlock(data);
+    if (doc == HCINST(o)->HCI_currentDoc) {
+	if (!(attrs & GDA_CLOSING))
+	    return;
+	doc = 0;
+    }
+    HCINST(o)->HCI_currentDoc = doc;
+    ForceUpdateUI(o, b, features, VTNT_FILE, VTNCT_NULL, 0, 0);
+    ForceUpdateSetDestUI(o, b, features, VTNT_FILE, VTNCT_NULL, 0, 0);
+    GenerateTypeChangeNotifications(o);
+}
+
+/* UpdateForHyperlinkStatusChange: the option follows the text's */
+static void
+UpdateForHyperlinkStatusChange(optr o, MemHandle b, word features,
+			       MemHandle data)
+{
+    NotifyHyperlinkStatusChange *n;
+    HyperlinkStatusChangeType t;
+
+    (void) o;
+    if (!(features & HCF_HYPERLINK_OPTIONS))
+	return;
+    n = MemLock(data);
+    t = n->NHSC_changeType;
+    MemUnlock(data);
+    @call IN(b, @HyperlinkOptionsList)::
+	MSG_GEN_BOOLEAN_GROUP_SET_BOOLEAN_STATE(HCO_SHOW_HYPERLINKS,
+						t != HSCT_SHOW_HYPERLINKS_OFF);
+}
+
+@extern method HyperlinkControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    (void) pself; (void) toolBlock; (void) toolboxFeatures; (void) manufID;
+    switch (changeID) {
+    case GWNT_TEXT_NAME_CHANGE:
+	UpdateForNameChange(oself, childBlock, features, data);
+	break;
+    case GWNT_TEXT_TYPE_CHANGE:
+	UpdateForTypeChange(oself, childBlock, features, data);
+	break;
+    case GWNT_TEXT_HYPERLINKABILITY_CHANGE:
+	UpdateForHyperlinkabilityChange(oself, childBlock, features, data);
+	break;
+    case GWNT_PAGE_NAME_CHANGE:
+	UpdateForPageNameChange(oself, childBlock, features, data);
+	break;
+    case GWNT_DOCUMENT_CHANGE:
+	UpdateForDocumentChange(oself, childBlock, features, data);
+	break;
+    case GWNT_HYPERLINK_STATUS_CHANGE:
+	UpdateForHyperlinkStatusChange(oself, childBlock, features, data);
+	break;
+    default:
+	EC_ERROR(-1);		/* HYPERLINK_CANNOT_HANDLE_NOTIFICATION_TYPE */
+    }
+}
+
+/* ---------------------------------------------------------------------
+ * The monikers and selections of the lists
+ * ------------------------------------------------------------------- */
+
+/* HyperlinkControlFileListGetMoniker: all the lists of files */
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_FILE_LIST_GET_MONIKER
+{
+    (void) pself;
+    HC_GetNameMoniker(oself, list, VTNT_FILE, (word) -1, item);
+}
+
+/* PageListGetMoniker: the pages of the file selected in the file list */
+@extern method HyperlinkControlClass,
+	MSG_HYPERLINK_CONTROL_SETDEST_PAGE_LIST_GET_MONIKER
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    HC_PageListGetMonikerLow(oself, list, SetDestFileSel(b), item);
+}
+
+@extern method HyperlinkControlClass,
+	MSG_HYPERLINK_CONTROL_MANAGEDEST_PAGE_LIST_GET_MONIKER
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    HC_PageListGetMonikerLow(oself, list, ManageDestFileSel(b), item);
+}
+
+/* HyperlinkControlSetdestFileChanged: the pages of the file, none
+ * selected: "Set Destination" off */
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_SETDEST_FILE_CHANGED
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    HC_UpdateListLower(oself, IN(b, @SetDestPageList), VTNT_CONTEXT,
+		       curSelection, GIGS_NONE);
+    UpdateSetHyperlinkTriggerLow(b, GIGS_NONE, curSelection);
+}
+
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_SETDEST_PAGE_CHANGED
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    UpdateSetHyperlinkTrigger(oself, b, curSelection);
+    (void) pself;
+}
+
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_MANAGEDEST_FILE_CHANGED
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    HC_UpdateListLower(oself, IN(b, @ManageDestPageList), VTNT_CONTEXT,
+		       curSelection, GIGS_NONE);
+    HC_ClearNameField(IN(b, @ManageDestRenamePageText));
+    UpdatePageDeleteAndRenameUI(oself, b, GIGS_NONE, curSelection);
+}
+
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_MANAGEDEST_PAGE_CHANGED
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    UpdatePageDeleteAndRenameUI(oself, b, curSelection, ManageDestFileSel(b));
+}
+
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_MANAGEFILES_FILE_CHANGED
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    UpdateFileDeleteAndRenameUI(oself, b, curSelection);
+}
+
+/* ---------------------------------------------------------------------
+ * Adding, deleting, renaming
+ * ------------------------------------------------------------------- */
+
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_SETDEST_ADD_FILE_NAME
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    HC_AddNameCommon(oself, IN(b, @SetDestAddFileText), VTNT_FILE, VTCT_FILE,
+		     (word) -1);
+}
+
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_MANAGEFILES_ADD_FILE_NAME
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    HC_AddNameCommon(oself, IN(b, @ManageFilesAddFileText), VTNT_FILE,
+		     VTCT_FILE, (word) -1);
+}
+
+/* AddPageNameLow: a page of the file selected in the file list */
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_SETDEST_ADD_PAGE_NAME
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    HC_AddNameCommon(oself, IN(b, @SetDestAddPageText), VTNT_CONTEXT,
+		     VTCT_TEXT, SetDestFileSel(b));
+}
+
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_MANAGEDEST_ADD_PAGE_NAME
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    HC_AddNameCommon(oself, IN(b, @ManageDestAddPageText), VTNT_CONTEXT,
+		     VTCT_TEXT, ManageDestFileSel(b));
+}
+
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_DELETE_PAGE_NAME
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    HC_DeleteNameCommon(oself, VTNT_CONTEXT, ManageDestFileSel(b),
+			ManageDestPageSel(b),
+			HW_WILL_DELETE_ALL_HYPERLINKS_TO_PAGE);
+}
+
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_CHANGE_PAGE_NAME
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    HC_ChangeNameCommon(oself, IN(b, @ManageDestRenamePageText), VTNT_CONTEXT,
+			ManageDestFileSel(b), ManageDestPageSel(b));
+}
+
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_DELETE_FILE_NAME
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    HC_DeleteNameCommon(oself, VTNT_FILE, (word) -1, ManageFilesFileSel(b),
+			HW_WILL_DELETE_ALL_HYPERLINKS_TO_FILE);
+}
+
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_CHANGE_FILE_NAME
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    HC_ChangeNameCommon(oself, IN(b, @ManageFilesRenameFileText), VTNT_FILE,
+			(word) -1, ManageFilesFileSel(b));
+}
+
+/* the rename fields given the name of the selected item (a moniker
+ * frame the output sent) */
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_SET_RENAME_PAGE_TEXT
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself; (void) item; (void) flags; (void) height; (void) width;
+    (void) length;
+    HC_SetNameFieldFromMonikerFrame(IN(b, @ManageDestRenamePageText),
+				    dataType, sourceType, source, TRUE);
+}
+
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_SET_RENAME_FILE_TEXT
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself; (void) item; (void) flags; (void) height; (void) width;
+    (void) length;
+    HC_SetNameFieldFromMonikerFrame(IN(b, @ManageFilesRenameFileText),
+				    dataType, sourceType, source, TRUE);
+}
+
+/* ---------------------------------------------------------------------
+ * Setting, clearing, following
+ * ------------------------------------------------------------------- */
+
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_SET_HYPERLINK
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    HC_SetHyperlink(oself, TRUE, SetDestFileSel(b), SetDestPageSel(b));
+}
+
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_CLEAR_HYPERLINK
+{
+    (void) pself;
+    HC_SetHyperlink(oself, TRUE, GIGS_NONE, GIGS_NONE);
+}
+
+/* HyperlinkControlClearAllHyperlinks: in all the text, if the user
+ * agrees */
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_CLEAR_ALL_HYPERLINKS
+{
+    (void) pself;
+    if (HC_AchtungAchtung(HW_WILL_DELETE_ALL_HYPERLINKS_IN_DOCUMENT) ==
+	IC_NO)
+	return;
+    HC_SetHyperlink(oself, FALSE, GIGS_NONE, GIGS_NONE);
+}
+
+/* HyperlinkControlFollowHyperlink: the one at the selection */
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_FOLLOW_HYPERLINK
+{
+    (void) pself;
+    HC_SendToAppTarget(oself, @record null::MSG_META_TEXT_FOLLOW_HYPERLINK(
+			0, VIS_TEXT_RANGE_SELECTION));
+}
+
+@extern method HyperlinkControlClass, MSG_HYPERLINK_CONTROL_OPTIONS_CHANGED
+{
+    (void) pself; (void) indeterminateBooleans; (void) modifiedBooleans;
+    HC_ShowHyperlinks(oself, selectedBooleans);
+}
+
+/*
+ * HyperlinkControlTextEmptyStatusChanged: text in the new file or page
+ * field: "Set Destination" off; none: with the page selected
+ */
+@extern method HyperlinkControlClass, MSG_META_TEXT_EMPTY_STATUS_CHANGED
+{
+    word features;
+    MemHandle b = HC_ChildBlock(oself, &features);
+
+    (void) pself;
+    if (!(features & HCF_SET_DESTINATION))
+	return;
+    if (object != IN(b, @SetDestAddFileText) &&
+	object != IN(b, @SetDestAddPageText))
+	return;
+    UpdateSetHyperlinkTrigger(oself, b,
+			      hasTextFlag ? GIGS_NONE : SetDestPageSel(b));
+}

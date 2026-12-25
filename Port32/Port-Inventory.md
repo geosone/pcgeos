@@ -194,16 +194,16 @@ section below (A to E); the ones that are new to it:
 
 **Libraries (45).** `Breadbox/{Impex/RTF, ImpGraph, NViewLib, radiolib,
 X10DRVR}`, `CoProcessor/{Int8087, Intx87}`, `dil/bbxmail`,
-`GDI/GenPC`, `HostIf`, `Hyperlink`, `Inkfix`,
+`GDI/GenPC`, `HostIf`, `Inkfix`,
 `Irlmp`, `Mailbox`, `MapHeap`,
-`Math/Compiler/{BorlandC, WatcomC}`, `ModemC`, `Net`, `PCCom`,
+`Math/Compiler/{BorlandC, WatcomC}`, `ModemC`, `PCCom`,
 `Pref/{PrefAppl, Preffax, Preffax2, PrefPM, Prefsock, Prefspui, Prefui,
 Prefuic}`, `Safari`, `SpecUI/BBoxUI`, `Swap`,
 `Trans/Graphics/Bitmap/Pcx/Redwood`. (Wmf and Lotus123 are ported, ABI.md 13ez and 13ey.) The next ones that
 need only what is built already: (CSV, DBase3 and DBase4 are ported, ABI.md 13ex)
 `Hash` and `ProfPnt` are ported (ABI.md 13fp, 13fq); `MapHeap` stays (the
-GPC video memory windows, no host service). `Hyperlink` (6k asm over the
-text library) is the next one. `Mailbox`, `Net`, `Irlmp` need the unbuilt
+GPC video memory windows, no host service). `Hyperlink` is ported (ABI.md 13fr).
+`Mailbox` and `Irlmp` need the unbuilt
 networking and mail layers (B in the sources section).
 
 **Drivers (69).** Obsolete or hardware nobody can run (D in the sources
@@ -417,7 +417,7 @@ Single libraries and apps among the 201, by size:
   (13k asm), `Library/Gadgets` (15k asm), `Appl/NinFnt` (9.6k asm).
 - under 10k: `Appl/Safari2`, `SafBuild`, `Library/Safari`, `Library/HotSpot`,
   `PhotoPC`, `CGadget`, `BckRst`, `BkRt`, `CWrite`, `CTEdit`, `FFinder`,
-  `FirstRun`, `WavPlay`, `TicTac`, `Bounce`, `coop`, `Hyperlink`,
+  `FirstRun`, `WavPlay`, `TicTac`, `Bounce`, `coop`,
   `Hash`, `GDI`, `Inkfix`, `ProfPnt`, `Task`.
 
 ### Best candidates to port next

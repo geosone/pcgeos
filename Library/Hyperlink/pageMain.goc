@@ -1,0 +1,336 @@
+/*
+ * pageMain.goc -- after pageMain.asm: PageNameControlClass, the page
+ * name controller: names the current page (a context of the text, set
+ * on the selection), clears its name or all page names, shows the
+ * current page's name in a status bar of the tool box.
+ *
+ * The list of the names is dynamic, as the hyperlink controller's: the
+ * output (the text) brings its count and monikers; the name is set on
+ * the page by the output from the name field.  A name notification
+ * brings the list up to date, a page name notification (the cursor
+ * moved to another page) the status bar and the dialog, a document
+ * notification starts afresh.  Renaming a page asks whether the
+ * hyperlinks to its old name are redirected to the new.
+ * Port32/ABI.md 13fr.
+ */
+@include "hyperlinkInt.goh"
+@include "hyperlinkUI.goh"
+
+static const GCNListType pncLists[] = {
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_TEXT_NAME_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_DOCUMENT_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GAGCNLT_APP_TARGET_NOTIFY_PAGE_NAME_CHANGE }
+};
+
+static const NotificationType pncNotifyTypes[] = {
+    { MANUFACTURER_ID_GEOWORKS, GWNT_TEXT_NAME_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_DOCUMENT_CHANGE },
+    { MANUFACTURER_ID_GEOWORKS, GWNT_PAGE_NAME_CHANGE }
+};
+
+static GenControlChildInfo pncChildren[3];
+static GenControlFeaturesInfo pncFeatures[3];
+static GenControlChildInfo pncToolList[1];
+static GenControlFeaturesInfo pncToolFeatures[1];
+
+static void
+InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    HC_SetChild(&pncChildren[0], @PageNameDialog, PNCF_PAGE_DIALOG,
+		GCCF_ALWAYS_ADD);
+    HC_SetChild(&pncChildren[1], @PageClearTrigger, PNCF_CLEAR,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    HC_SetChild(&pncChildren[2], @PageClearAllTrigger, PNCF_CLEAR_ALL,
+		GCCF_IS_DIRECTLY_A_FEATURE);
+    HC_SetFeature(&pncFeatures[0], @PageNameDialog, @PCName);
+    HC_SetFeature(&pncFeatures[1], @PageClearTrigger, @PageClearName);
+    HC_SetFeature(&pncFeatures[2], @PageClearAllTrigger, @PageClearAllName);
+    HC_SetChild(&pncToolList[0], @PageStatusBarInteraction,
+		PNCTF_STATUS_BAR, GCCF_IS_DIRECTLY_A_FEATURE);
+    HC_SetFeature(&pncToolFeatures[0], @PageStatusBarInteraction,
+		  @PCStatusBarName);
+}
+
+@extern method PageNameControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_SUSPEND_ON_APPLY;
+    info->GCBI_initFileKey = "Page";
+    info->GCBI_gcnList = pncLists;
+    info->GCBI_gcnCount = ARRAY_LEN(pncLists, GCNListType);
+    info->GCBI_notificationList = pncNotifyTypes;
+    info->GCBI_notificationCount = ARRAY_LEN(pncNotifyTypes,
+					     NotificationType);
+    info->GCBI_controllerName = @PCName;
+    info->GCBI_dupBlock = OptrToHandle(@PageNameDialog);
+    info->GCBI_childList = pncChildren;
+    info->GCBI_childCount = ARRAY_LEN(pncChildren, GenControlChildInfo);
+    info->GCBI_featuresList = pncFeatures;
+    info->GCBI_featuresCount = ARRAY_LEN(pncFeatures,
+					 GenControlFeaturesInfo);
+    info->GCBI_features = PNC_DEFAULT_FEATURES;
+    info->GCBI_toolBlock = OptrToHandle(@PageStatusBarInteraction);
+    info->GCBI_toolList = pncToolList;
+    info->GCBI_toolCount = ARRAY_LEN(pncToolList, GenControlChildInfo);
+    info->GCBI_toolFeaturesList = pncToolFeatures;
+    info->GCBI_toolFeaturesCount = ARRAY_LEN(pncToolFeatures,
+					     GenControlFeaturesInfo);
+    info->GCBI_toolFeatures = PNC_DEFAULT_TOOLBOX_FEATURES;
+}
+
+#define IN(b, res)	HC_In((b), (res))
+#define PNCINST(o)	((PageNameControlInstance *) ObjDerefGen(o))
+
+/* GetTextMonikerForPage: the name of the page at the index (of the
+ * current file) given to the controller by the message */
+static void
+GetTextMonikerForPage(optr o, Message msg, word index)
+{
+    HC_GetNameMonikerFrame(o, o, msg, VTNT_CONTEXT, 0, index, 0);
+}
+
+/* UpdatePageNameTextAndTrigger: the name of the selected page in the
+ * name field (or none), "Name Current Page" with a selection */
+static void
+UpdatePageNameTextAndTrigger(optr o, MemHandle b, word sel)
+{
+    PNCINST(o)->PNCI_nameUserModified = FALSE;
+    if (sel == GIGS_NONE)
+	HC_ClearNameField(IN(b, @PageNameText));
+    else
+	GetTextMonikerForPage(o, MSG_PNC_SET_PAGE_NAME_TEXT, sel);
+    HC_EnableDisableBasedOnSelection(IN(b, @PageNameTrigger), sel);
+}
+
+/* UpdatePageSelectionLow, UpdatePageSelection */
+static void
+UpdatePageSelectionLow(optr o, MemHandle b, word sel)
+{
+    HC_SetListSelectionNoIndeterminates(o, IN(b, @PageNameList), sel);
+}
+
+static void
+UpdatePageSelection(optr o, MemHandle b, word sel)
+{
+    UpdatePageSelectionLow(o, b, sel);
+    UpdatePageNameTextAndTrigger(o, b, sel);
+}
+
+/* UpdatePageNameDialogUI: the list of the names (the page selected, or
+ * none), the name field and trigger accordingly */
+static void
+UpdatePageNameDialogUI(optr o, MemHandle b, word sel)
+{
+    if (!b)
+	return;
+    HC_UpdateListLower(o, IN(b, @PageNameList), VTNT_CONTEXT, 0, sel);
+    UpdatePageNameTextAndTrigger(o, b, sel);
+}
+
+/* PageChangeStatusBar: the name in the status bar (cleared for no page) */
+static void
+PageChangeStatusBar(optr o, word page, const NotifyPageNameChange *n)
+{
+    word features;
+    MemHandle tb = HC_ToolBlock(o, &features);
+
+    if (!(features & PNCTF_STATUS_BAR))
+	return;
+    if (page == GIGS_NONE)
+	HC_ClearNameField(IN(tb, @PageStatusBarText));
+    else
+	@call IN(tb, @PageStatusBarText)::
+	    MSG_VIS_TEXT_REPLACE_ALL_PTR(n->NPNC_name, n->NPNC_length);
+}
+
+/*
+ * PageForceUpdateUI: a name of a page of the current file changed: the
+ * list afresh, and for the current page's (renamed or added) the status
+ * bar's name
+ */
+static void
+PageForceUpdateUI(optr o, MemHandle b, word toolFeatures,
+		  const VisTextNotifyNameChange *n)
+{
+    word index;
+
+    if (n->VTNNC_type == VTNT_FILE || n->VTNNC_fileIndex != 0 ||
+	n->VTNNC_changeType == VTNCT_NULL)
+	return;
+    UpdatePageNameDialogUI(o, b, GIGS_NONE);
+    if (n->VTNNC_changeType == VTNCT_REMOVE)
+	return;
+    index = n->VTNNC_index;
+    if (index == PNCINST(o)->PNCI_currentPage && (toolFeatures &
+						   PNCTF_STATUS_BAR))
+	GetTextMonikerForPage(o, MSG_PNC_SET_PAGE_STATUS_BAR_TEXT, index);
+}
+
+@extern method PageNameControlClass, MSG_GEN_CONTROL_UPDATE_UI
+{
+    void *d = data ? MemLock(data) : NULL;
+    word page = GIGS_NONE;
+
+    (void) pself; (void) toolBlock; (void) manufID;
+    if (changeID == GWNT_TEXT_NAME_CHANGE) {
+	if (d)
+	    PageForceUpdateUI(oself, childBlock, toolboxFeatures, d);
+	if (data)
+	    MemUnlock(data);
+	return;
+    }
+    if (changeID == GWNT_DOCUMENT_CHANGE) {
+	FileHandle doc = ((NotifyDocumentChange *) d)->NDC_fileHandle;
+
+	if (doc != PNCINST(oself)->PNCI_currentDoc) {
+	    PNCINST(oself)->PNCI_currentDoc = doc;
+	    if (toolboxFeatures)
+		PageChangeStatusBar(oself, GIGS_NONE, NULL);
+	}
+    } else {
+	NotifyPageNameChange *n = d;
+
+	/* (EC: GWNT_PAGE_NAME_CHANGE) */
+	page = n->NPNC_index;
+	PNCINST(oself)->PNCI_currentPage = page;
+	if (toolboxFeatures)
+	    PageChangeStatusBar(oself, page, n);
+	page = GIGS_NONE;
+    }
+    if (features)
+	UpdatePageNameDialogUI(oself, childBlock, page);
+    if (data)
+	MemUnlock(data);
+}
+
+/* PNCPageListGetMoniker */
+@extern method PageNameControlClass, MSG_PNC_PAGE_LIST_GET_MONIKER
+{
+    (void) pself;
+    HC_PageListGetMonikerLow(oself, list, 0, item);
+}
+
+/* DoRenamePageDialog: new name, old name or cancel */
+static word
+DoRenamePageDialog(void)
+{
+    StandardDialog3ResponseTriggerTable t;
+
+    t.SD3RTT_numTriggers = 3;
+    t.SD3RTT_trigger1.SDRTE_moniker = @NewNameTriggerString;
+    t.SD3RTT_trigger1.SDRTE_responseValue = IC_YES;
+    t.SD3RTT_trigger2.SDRTE_moniker = @OldNameTriggerString;
+    t.SD3RTT_trigger2.SDRTE_responseValue = IC_NO;
+    t.SD3RTT_trigger3.SDRTE_moniker = @CancelTriggerString;
+    t.SD3RTT_trigger3.SDRTE_responseValue = IC_DISMISS;
+    return UserStandardDialogOptr(NULL, &t, NullOptr, NullOptr,
+				  @RenamePageString,
+				  (CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+				  (GIT_MULTIPLE_RESPONSE <<
+				   CDBF_INTERACTION_TYPE_OFFSET));
+}
+
+/* PNCApplyPageName: the name of the field set on the page (of the
+ * selection); for a page that has a name, ask whether the hyperlinks
+ * follow */
+@extern method PageNameControlClass, MSG_PNC_APPLY_PAGE_NAME
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+    byte flags = 0;
+
+    if (pself->PNCI_currentPage != GIGS_NONE) {
+	word answer = DoRenamePageDialog();
+
+	if (answer == IC_DISMISS)
+	    return;
+	if (answer == IC_YES)
+	    flags |= VTCF_REDIRECT_HYPERLINKS;
+    }
+    HC_SendToOutput(oself, @record VisTextClass::
+	MSG_VIS_TEXT_SET_CONTEXT_GIVEN_NAME_TEXT(IN(b, @PageNameText), flags,
+						 0, 0, VIS_TEXT_RANGE_SELECTION));
+}
+
+/* ApplyPageNameLow: the context on the selection */
+static void
+ApplyPageNameLow(optr o, word context)
+{
+    HC_SendToOutput(o, @record VisTextClass::
+	MSG_VIS_TEXT_SET_CONTEXT(0, context, 0, VIS_TEXT_RANGE_SELECTION));
+}
+
+/* PNCClearPageName: the name of the selection's page, if the user
+ * agrees */
+@extern method PageNameControlClass, MSG_PNC_CLEAR_PAGE_NAME
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    if (HC_AchtungAchtung(HW_WILL_DELETE_THIS_PAGES_NAME) == IC_NO)
+	return;
+    PNCINST(oself)->PNCI_currentPage = GIGS_NONE;
+    ApplyPageNameLow(oself, GIGS_NONE);
+    UpdatePageSelection(oself, b, GIGS_NONE);
+}
+
+/* PNCClearAllPages: all the contexts of the text, if the user agrees */
+@extern method PageNameControlClass, MSG_PNC_CLEAR_ALL_PAGES
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    if (HC_AchtungAchtung(HW_WILL_DELETE_ALL_PAGE_NAMES) == IC_NO)
+	return;
+    HC_SendToOutput(oself, @record VisTextClass::
+	MSG_VIS_TEXT_UNSET_ALL_CONTEXTS(0, GIGS_NONE, TEXT_ADDRESS_PAST_END,
+					0));
+    PNCINST(oself)->PNCI_currentPage = GIGS_NONE;
+    UpdatePageSelection(oself, b, GIGS_NONE);
+}
+
+@extern method PageNameControlClass, MSG_PNC_PAGE_LIST_PAGE_CHANGED
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself;
+    UpdatePageNameTextAndTrigger(oself, b, curSelection);
+}
+
+@extern method PageNameControlClass, MSG_PNC_SET_PAGE_NAME_TEXT
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    (void) pself; (void) item; (void) flags; (void) height; (void) width;
+    (void) length;
+    HC_SetNameFieldFromMonikerFrame(IN(b, @PageNameText), dataType,
+				    sourceType, source, TRUE);
+}
+
+@extern method PageNameControlClass, MSG_PNC_SET_PAGE_STATUS_BAR_TEXT
+{
+    MemHandle tb = HC_ToolBlock(oself, NULL);
+
+    (void) pself; (void) item; (void) flags; (void) height; (void) width;
+    (void) length;
+    HC_SetNameFieldFromMonikerFrame(IN(tb, @PageStatusBarText), dataType,
+				    sourceType, source, FALSE);
+}
+
+/* PNCTextUserModified: the name field typed in: no page selected in
+ * the list any more */
+@extern method PageNameControlClass, MSG_META_TEXT_USER_MODIFIED
+{
+    MemHandle b = HC_ChildBlock(oself, NULL);
+
+    if (obj != IN(b, @PageNameText))
+	return;
+    pself->PNCI_nameUserModified = TRUE;
+    UpdatePageSelectionLow(oself, b, GIGS_NONE);
+}

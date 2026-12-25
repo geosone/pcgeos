@@ -17670,3 +17670,59 @@ after the win asks nothing; quit.
 Not covered: the saved state across a restart (the state file), the sound
 output itself, the hand-drawn card images, a comparison with the 16-bit
 build (the other configs: the matrix runs them).
+## 13fr. Hyperlink library (`Library/Hyperlink`, hyprlnk.geo)
+
+`hyprlnk.geo`: `HyperlinkControlClass` (set the hyperlink of the selection
+to a page of a file, clear it, define pages and files, rename and delete
+them in the Manage Destinations box, clear all hyperlinks, follow the one
+at the selection, show the hyperlinks boxed) and `PageNameControlClass`
+(name the page of the selection, clear its name or all page names, a status
+bar of the tool box with the name of the current page). They are the asm's
+`hyperlinkMain.asm` and `pageMain.asm` in `hyperlinkMain.goc` and
+`pageMain.goc`, the routines of `hyperlinkUtils.asm` in `hyperlinkUtils.goc`
+(what the asm passed in registers are arguments: the child block, the
+features, the list or text of the UI), `hyperlinkManager.goc` (the class
+declarations and the `@extern method` declarations), the UI by `uic -g` from
+`hyperlink.ui` (with `pageUI.ui`), `hyprlnk32.gp`. The API is the new
+`CInclude/hyprlnk.goh` (the asm's `Include/hyprlnk.def`/`.uih`: the classes,
+their messages, `NotifyHyperlinkStatusChange`, `NotifyPageNameChange`, the
+feature records). The lists and the name fields are those of the help
+controller (Library/Text/UI/uiHelp.goc): the counts and monikers come from
+the output, a text object, by `MSG_VIS_TEXT_UPDATE_NAME_LIST` and
+`MSG_VIS_TEXT_GET_NAME_LIST_MONIKER(_FRAME)`, the names are defined,
+renamed and deleted by it; the set and follow requests go to the
+application's target as classed events (`MSG_META_TEXT_SET_HYPERLINK`,
+`MSG_META_TEXT_FOLLOW_HYPERLINK`). The asm's `HyperlinkWarningTable` is a
+`switch` over the warnings, the page rename dialog (new name, old name,
+cancel) a `StandardDialog3ResponseTriggerTable`.
+
+The text library answered `MSG_VIS_TEXT_SET_HYPERLINK` and
+`MSG_VIS_TEXT_FOLLOW_HYPERLINK` only; the asm's methods answer
+`MSG_META_TEXT_SET_HYPERLINK` and `MSG_META_TEXT_FOLLOW_HYPERLINK` as well,
+which is what the controller sends. `Library/Text/TextAttr/taType.goc` has
+them now (they call the two others).
+
+Test `library.hyperlink` (driver `hyptest`, host test `test_hyperlink.c`, in
+the UI on the host video driver): both controllers in an application, their
+output a `VisText` with names; the controller's classed event for the
+application's target is handed to the text (a subclass of the controller).
+Both built (5 and 3 children), a document notification (the file list has
+the current file), a file and a page defined from the Set Destination box
+(the text's name array, the lists of both boxes follow, the fields are
+cleared), the hyperlink set on the selection (the text has the page's token
+and the current file) and cleared, a page renamed from the Manage
+Destinations box (its rename field has the page's name, the old name is
+gone), the page name controller names the page of the selection from its
+name field, a page name notification puts the name into the status bar.
+
+Differences from the asm, deliberate: the `Clear Destination` trigger is
+only updated when the Set Destination box was built (the asm sent to the
+chunk without looking; with the feature off it was not there). Kept: the
+notification for a changed page of the current file is ignored by the
+hyperlink controller.
+
+Not covered: the dialogs that ask (the warnings before deleting a page or a
+file and clearing all hyperlinks, the rename question of the page name
+controller: they are modal), `MSG_HYPERLINK_CONTROL_FOLLOW_HYPERLINK`, the
+file lists of other files than the current one (no other document), the
+options list, the Manage Files box's rename.
