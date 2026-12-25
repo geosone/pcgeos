@@ -218,7 +218,6 @@ extern word OutboxCreate(word *outboxMedia, word *outboxReasons);
 extern void InboxInit(void);
 extern void OutboxInit(void);
 extern void AdminFixFile(void);
-extern void AdminNewDataDriver(const char *name, dword token, DMapHandle map);
 extern void AdminNewTransport(const char *name, dword token, DMapHandle map);
 
 /* the protocols the drivers are asked for (mailbox.def, Internal/mbTrnsDr.h) */
@@ -317,6 +316,44 @@ extern Boolean DBQCheckIsDBQ(VMFileHandle file, VMBlockHandle block);
 extern void DBQCheckQueue(VMFileHandle file, VMBlockHandle queue);
 extern void DBQCheckGroupAndItem(VMFileHandle file, DBGroupAndItem item);
 #endif
+
+/* ---------------------------------------------------------------------
+ * Utils (Utils/)
+ * ------------------------------------------------------------------- */
+
+/* the capability of a data driver: it has a custom error string */
+#define MBDC_CUSTOM_ERROR_STRING	0x0001
+/* the data driver's function number (mbDataDr.def: the 15th after
+ * DR_UNSUSPEND's successor, two apart); returns the string in DR_farPtr */
+#define DR_MBDD_FIRST			8
+#define DR_MBDD_GET_CUSTOM_ERROR_STRING	(DR_MBDD_FIRST + 2 * 14)
+
+/* the types of mailbox.goh (a goc header, not for C files), as they are */
+typedef struct {
+    word		MS_id;
+    ManufacturerID	MS_manuf;
+} MailboxStorage;
+typedef struct {
+    unsigned		MT_id;
+    ManufacturerID	MT_manuf;
+} MailboxTransport;
+
+extern dword MailboxMakeToken(word id, word manuf);
+extern Boolean MailboxLoadTransportDriverByToken(dword token,
+				GeodeLoadError *error, GeodeHandle *driver);
+extern Boolean MailboxLoadDataDriverByToken(dword token,
+				GeodeLoadError *error, GeodeHandle *driver);
+extern FileDateAndTime UtilGetFutureFileDateTime(word minutes, word hours);
+extern const char *UtilLocateFilenameInPathname(const char *path, word *size);
+extern ChunkHandle UtilCopyChunkWithHeader(MemHandle dest, optr source,
+					   word header);
+extern ChunkHandle UtilCopyChunk(MemHandle dest, optr source);
+extern void UtilFixChunkArray(optr array);
+extern void UtilFixOneChunkArrayInBlock(VMFileHandle file, VMBlockHandle block);
+extern void UtilFixTwoChunkArraysInBlock(VMFileHandle file,
+					 VMBlockHandle block);
+extern void UtilFixHugeArray(VMFileHandle file, VMBlockHandle array);
+extern void UtilNewDataDriver(const char *name, dword token, DMapHandle map);
 
 /* the EC errors and warnings of the library's parts */
 enum {

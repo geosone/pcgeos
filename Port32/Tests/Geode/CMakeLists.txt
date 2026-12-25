@@ -609,3 +609,4 @@ endif()
 # for the test of the Mailbox library's driver map: two mailbox drivers
 geos_geode(dmdrv1 dmdrv1.c GP dmdrv1.gp PROTOCOL 7.2)
 geos_geode(dmdrv2 dmdrv2.c GP dmdrv2.gp PROTOCOL 7.2)
+geos_geode(dmdrv3 dmdrv3.c GP dmdrv3.gp PROTOCOL 7.2)

@@ -1,7 +1,6 @@
 /*
- * utilsGlobal.c -- after utilsGlobal.asm (what Admin needs first): the
- * directory of the library's files.  The rest of the Utils layer follows
- * when the parts that use it are there.
+ * utilsGlobal.c -- after utilsGlobal.asm: the directory of the library files,
+ * the loading of the drivers of the maps.
  */
 #include "mailboxInt.h"
 
@@ -27,16 +26,40 @@ void MailboxPushToMailboxDir(void)
     MailboxChangeToMailboxDir();
 }
 
-/*
- * UtilUpdateAdminFile: the admin file onto the disk.  A block that was
- * locked cannot be updated (VM_UPDATE_BLOCK_WAS_LOCKED); the asm then had
- * the application object try again urgently; that retry is the Main
- * layer's (Port32: no Main yet), the next update does it.
- */
-void UtilUpdateAdminFile(void)
+/* the token of a storage or a transport: manufacturer, then id */
+dword MailboxMakeToken(word id, word manuf)
 {
-    word r = VMUpdate(MailboxGetAdminFile());
+    return ((dword) manuf << 16) | id;
+}
 
-    EC_WARNING_IF(r && r != VM_UPDATE_BLOCK_WAS_LOCKED,
-		  ADMIN_FILE_CANT_BE_UPDATED);
+/* MailboxLoadTransportDriver (utilsGlobal.asm): TRUE and *error if not */
+Boolean MailboxLoadTransportDriverByToken(dword token, GeodeLoadError *error,
+					  GeodeHandle *driver)
+{
+    return DMapLoad(AdminGetTransportDriverMap(), token, error, driver);
+}
+
+Boolean MailboxLoadDataDriverByToken(dword token, GeodeLoadError *error,
+				     GeodeHandle *driver)
+{
+    return DMapLoad(AdminGetDataDriverMap(), token, error, driver);
+}
+
+/*
+ * MailboxFreeDriver: the driver of the map of its type goes once for
+ * every load (its token is in its info table, after the DriverInfoStruct).
+ */
+void MailboxFreeDriver(GeodeHandle driver)
+{
+    DMapDriverInfo *info = (DMapDriverInfo *) GeodeInfoDriver(driver);
+    DMapHandle map;
+
+    if (info->DMDI_common.DIS_driverType == DRIVER_TYPE_MAILBOX_TRANSPORT)
+	map = AdminGetTransportDriverMap();
+    else {
+	EC_ERROR_IF(info->DMDI_common.DIS_driverType !=
+		    DRIVER_TYPE_MAILBOX_DATA, ADMIN_MAP_BLOCK_NOT_VALID);
+	map = AdminGetDataDriverMap();
+    }
+    DMapUnload(map, info->DMDI_token);
 }

@@ -97,7 +97,7 @@ static void AdminInitDriverMaps(AdminMapBlock *m)
     memcpy(tok.GT_chars, "MBDD", 4);
     tok.GT_manufID = MANUFACTURER_ID_GEOWORKS;
     m->AMB_dataMap = DMapAlloc(&tok, MAILBOX_DATA_DRIVER_DIR, MBDD_PROTO_MAJOR,
-			       MBDD_PROTO_MINOR, AdminNewDataDriver, 0);
+			       MBDD_PROTO_MINOR, UtilNewDataDriver, 0);
     memcpy(tok.GT_chars, "MBTD", 4);
     m->AMB_transMap = DMapAlloc(&tok, MAILBOX_TRANS_DRIVER_DIR, MBTD_PROTO_MAJOR,
 				MBTD_PROTO_MINOR, AdminNewTransport,

@@ -938,6 +938,7 @@ endif()
 geos_test_program(test_mbadmin
                   SOURCES ${PROJECT_SOURCE_DIR}/Library/Mailbox/DMap/dmap.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsGlobal.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
@@ -949,6 +950,7 @@ geos_add_test(library.mailbox.admin test_mbadmin)
 geos_test_program(test_mbvmstore
                   SOURCES ${PROJECT_SOURCE_DIR}/Library/Mailbox/DMap/dmap.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsGlobal.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
@@ -962,3 +964,21 @@ geos_test_program(test_mbdbq
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
                   INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
 geos_add_test(library.mailbox.dbq test_mbdbq)
+
+# the Mailbox library's utilities that need no UI (Library/Mailbox/Utils,
+# ABI 13gc)
+if(TARGET geode_dmdrv1 AND TARGET geode_dmdrv3)
+  geos_test_program(test_mbutils
+                    SOURCES ${PROJECT_SOURCE_DIR}/Library/Mailbox/DMap/dmap.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsGlobal.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsCode.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsCode.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsC.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
+                    INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox
+                    EMBED dmdrv1 dmdrv3)
+  geos_add_test(library.mailbox.utils test_mbutils)
+endif()

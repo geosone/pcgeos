@@ -17917,3 +17917,48 @@ added with the add routine told; reference counts; get with and without a
 reference; index and membership; enumeration, stopped too; match with an
 offset; remove (cleanup when the last reference goes, an item somebody
 else keeps survives); destroy; a queue without routines.
+
+## 13gc. Mailbox library, Utils without UI (`Library/Mailbox/Utils`)
+
+`utilsGlobal.c`, `utilsC.c`, `utilsCode.c` after `utilsGlobal.asm`,
+`utilsC.asm`, `utilsCode.asm`: what needs neither the UI's resource strings
+nor the application object. Loading drivers by token
+(`MailboxLoadTransportDriverByToken`, `MailboxLoadDataDriverByToken`:
+`DMapLoad` of the admin file's maps; TRUE = could not, with the error),
+`MailboxFreeDriver` (the driver type in its info table says which map) and
+the `mailbox.goh` entry points `MailboxLoadDataDriver(WithError)` and
+`MailboxLoadTransportDriver` in `utilsC.c`: the token is the manufacturer
+in the high word and the id in the low word (`MailboxMakeToken`), a driver
+that cannot be loaded gives 0 and its error in `*error`. `mailboxInt.h`
+has mirrors of `MailboxStorage` and `MailboxTransport` (mailbox.goh is a
+goc header that C files cannot include). `UtilUpdateAdminFile` moved here
+from the VM store's commit. `UtilGetFutureFileDateTime(minutes, hours)` is a
+`FileDateAndTime` (time in the high word, as `dxax` was); `UtilLocateFilename
+InPathname` returns the pointer and the size with the null (it knows `\` and,
+new, `/`); `UtilCopyChunk(WithHeader)(destBlock, sourceOptr, header)`
+returns the new chunk (no segment fix-up: `es` is not a thing);
+`UtilFixChunkArray`, `UtilFixOneChunkArrayInBlock`,
+`UtilFixTwoChunkArraysInBlock`, `UtilFixHugeArray` clear `CAH_curOffset`
+after a crash. `UtilNewDataDriver` is the init routine of the data driver
+map (it replaces the interim `AdminNewDataDriver`): a driver with the
+capability `MBDC_CUSTOM_ERROR_STRING` (bit 0) is asked
+`DR_MBDD_GET_CUSTOM_ERROR_STRING` (function 8 + 2 * 14, from
+`mbDataDr.def`) and gives a null-terminated string in `DR_farPtr` (the asm
+returned an optr of an lmem chunk); `DMapStoreErrorMsg` keeps it.
+
+Not ported here, waiting for their layers (Port32: no X yet):
+`UtilFormatDateTime` (resource strings of the UI), the moniker and marker
+routines (UI objects), the dialogs, the messages to the application object
+(`UtilSendToMailboxApp`, GCN list, file change callback, the urgent retry of
+the admin file update) and `utilsEC.asm`'s moniker check. `utilsResident.asm`
+(`UtilVMDirtyDS` etc.) are segment-register helpers; the C code dirties and
+unlocks through the handles.
+
+Test `library.mailbox.utils` (`Tests/Library/test_mbutils.c`, with
+`dmdrv3`, a data driver with a custom error string): the file time now, in
+two hours and in 25 hours (another day); path names with `\`, without, with
+a trailing one; chunk copies with and without header; the repaired array;
+the map announcing both drivers with `UtilNewDataDriver`, the stored error
+string heard by the query when the driver's file is gone. Not covered: the
+`UtilFix*InBlock` and huge array variants, the month and year roll-over of
+the future date (one month at most).
