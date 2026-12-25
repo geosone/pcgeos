@@ -921,3 +921,14 @@ if(TARGET geode_net AND TARGET geode_ntdrv AND TARGET geode_standalone)
   geos_test_program(test_net EMBED net ntdrv standalone ansic math ui)
   geos_add_test(library.net test_net)
 endif()
+
+# the Mailbox library's driver map (Library/Mailbox/DMap, ABI 13fy): two
+# mailbox drivers (Tests/Geode/dmdrv1, dmdrv2); the library's C file is
+# built into the test, as the geode links only when all parts are done
+if(TARGET geode_dmdrv1 AND TARGET geode_dmdrv2)
+  geos_test_program(test_mbdmap
+                    SOURCES ${PROJECT_SOURCE_DIR}/Library/Mailbox/DMap/dmap.c
+                    INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox
+                    EMBED dmdrv1 dmdrv2)
+  geos_add_test(library.mailbox.dmap test_mbdmap)
+endif()

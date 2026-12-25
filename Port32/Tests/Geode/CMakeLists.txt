@@ -604,3 +604,8 @@ if(TARGET geode_ntaker)
                       ${CMAKE_BINARY_DIR}/Appl/NTaker/uic)
   geos_geode_depends(ntktest geode_ntaker)
 endif()
+
+
+# for the test of the Mailbox library's driver map: two mailbox drivers
+geos_geode(dmdrv1 dmdrv1.c GP dmdrv1.gp PROTOCOL 7.2)
+geos_geode(dmdrv2 dmdrv2.c GP dmdrv2.gp PROTOCOL 7.2)

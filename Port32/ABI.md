@@ -17763,3 +17763,48 @@ into it through the move box, down into the topic and back, search by
 keyword (result box, closed), the topic deleted; saved, quit.  Not
 covered: ink notes (strokes), printing, the user level dialog, the other configs and a
 comparison with the 16-bit build.
+
+
+## 13fy. Mailbox library, driver map (`Library/Mailbox/DMap`)
+
+First layer of the Mailbox library (plan in `Port-Inventory.md`):
+`DMap/dmap.c` after `dmapCode.asm`, `mailboxInt.h` for what the parts share.
+The Mailbox library is one geode that links only when all parts are done;
+until then every part is tested by compiling its C files into the test
+program (`geos_test_program(... SOURCES ...)`).
+
+A driver map follows the 32-bit tokens (the id in the low word, the
+manufacturer in the high one) to the drivers of one `GeodeToken` in a
+subdirectory of `SP_SYSTEM`: `DMapAlloc`, `DMapInit` (a new session: no
+driver loaded), `DMapCheckExists`, `DMapLoad` (the load callbacks run; the
+custom error message), `DMapGetAttributes`, `DMapGetDriverHandle`,
+`DMapUnload`, `DMapGetAllTokens` (a chunk array of dwords), 
+`DMapRegisterLoadCallback`, `DMapStoreErrorMsg`, `DMapMarkDirChanged`,
+`DMapFileChange`.
+
+Differences to the asm: the tables are in memory (the asm kept them in VM
+blocks of the admin file and rebuilt them each start), the handle is a small
+number; a driver's token and attribute word are read by loading the driver
+and reading the two fields after its `DriverInfoStruct` (`DMapDriverInfo`),
+as the asm did for the files of an XIP image (an ELF or DXE3 of a host has
+no `DriverTable` in the file); the init routine and the load callbacks are
+function pointers, not library entry numbers (`DMapLoadCallback` returns TRUE
+to be called again, as the asm's carry); the question "make the driver
+available and try again?" for a driver that cannot be found is the hook
+`dmapErrorQuery` (the library's UI sets it; none: no); `DMapUnload` reports
+"the driver exited" from the reference count before the free (the port's
+`GeodeFreeDriver` has no result); the geode's blocks are `MBAlloc`
+(a locked heap block), so that the parts compile into a test without the C
+library's allocator. `DMapFileChange` marks every map: the asm compared the
+`FilePathID`s of each map's directory, which the port does not keep.
+
+Test `library.mailbox.dmap` (`Tests/Library/test_mbdmap.c`, drivers
+`Tests/Geode/dmdrv1` and `dmdrv2`, token chars `DMTS`): the drivers found by
+the token chars, announced to the init routine once, the tokens and
+attributes, an unknown token, the token list, the load and unload with the
+callback that is done after one call and the one that stays, `DMapInit`,
+an auto-detecting map (announced at once), a map of another token finding
+nothing.
+
+Not covered: the custom error message dialog (the hook is not set), a file
+change notification, a map whose directory is not there.
