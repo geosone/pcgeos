@@ -1,0 +1,242 @@
+/*
+ * ntktest.goc -- the driver of the app.ntaker test
+ * (Port32/Tests/Appl/test_ntaker.c): a process of its own that sends
+ * the Note Taker's objects (Appl/NTaker, the application of "[ui]
+ * execOnStartup") what the user would, as dextest.goc GeoDex's.  The
+ * notes are checked through the Pen library's file API, independent of
+ * the application's lists.  The checks count in ntkState.
+ */
+@include <stdapp.goh>
+@include "ntakerInt.goh"
+#include "ntaker32_res.h"
+#include "ntaker32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	NTKS_process;
+    word	NTKS_attached;
+    word	NTKS_checks, NTKS_fails, NTKS_failLine;
+    word	NTKS_failLines[32];
+    word	NTKS_vals[16];
+    char	NTKS_text[96];
+} NTKState;
+
+NTKState ntkState;
+
+#define CHECK(c) \
+    do { ntkState.NTKS_checks++; if (!(c)) { \
+	if (ntkState.NTKS_fails < 32) \
+	    ntkState.NTKS_failLines[ntkState.NTKS_fails] = __LINE__; \
+	ntkState.NTKS_fails++; \
+	if (!ntkState.NTKS_failLine) ntkState.NTKS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(ntkState.NTKS_vals[i] = (word) (v))
+
+@class NTKProcessClass, GenProcessClass;
+    @message void MSG_NTK_STEP(word step);
+@endc
+@classdecl NTKProcessClass, neverSaved;
+
+static GeodeHandle nt;
+
+#define NX(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(nt, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method NTKProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    ntkState.NTKS_process = GeodeGetProcessHandle();
+    ntkState.NTKS_attached++;
+}
+
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+static optr Doc(void)
+{
+    if (!@call NX(NTakerDocumentGroup)::MSG_GEN_COUNT_CHILDREN())
+	return 0;
+    return @call NX(NTakerDocumentGroup)::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+}
+
+static VMFileHandle DocFile(void)
+{
+    optr doc = Doc();
+    VMFileHandle fh;
+
+    if (!doc)
+	return 0;
+    (void) ObjLockObjBlock(OptrToHandle(doc));
+    fh = ((GenDocumentInstance *) ObjDerefGen(doc))->GDI_fileHandle;
+    MemUnlock(OptrToHandle(doc));
+    return fh;
+}
+
+/* the document's text object (the card's, in the document's block) (0: none) */
+static optr CurObj(void)
+{
+    optr doc = Doc();
+    NTakerDocumentInstance *di;
+    optr o = 0;
+
+    if (!doc)
+	return 0;
+    (void) ObjLockObjBlock(OptrToHandle(doc));
+    di = (NTakerDocumentInstance *) ObjDerefGen(doc);
+    if (di->NDOCI_textObj)
+	o = ConstructOptr(OptrToHandle(doc), di->NDOCI_textObj);
+    MemUnlock(OptrToHandle(doc));
+    return o;
+}
+
+#define PROCESS		ConstructOptr(nt, 0)
+
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call NX(NTakerApp)::MSG_GEN_APPLICATION_GET_STATE();
+	(void) @call NX(NTakerDocumentGroup)::MSG_GEN_COUNT_CHILDREN();
+	@call PROCESS::MSG_META_DUMMY();
+	TimerSleep(2);
+    }
+}
+
+/* the notes of the head folder: low word, the folders high */
+static dword HeadChildren(void)
+{
+    VMFileHandle fh = DocFile();
+
+    if (!fh)
+	return 0;
+    return InkFolderGetNumChildren(InkDBGetHeadFolder(fh), fh);
+}
+
+@method NTKProcessClass, MSG_NTK_STEP
+{
+    memset(ntkState.NTKS_vals, 0, sizeof(ntkState.NTKS_vals));
+    if (!nt)
+	nt = GeodeFind("ntaker  ", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* up: the primary on the screen, a document open */
+	VAL(0, Realized(NX(NTakerPrimary)));
+	VAL(1, @call NX(NTakerDocumentGroup)::MSG_GEN_COUNT_CHILDREN());
+	VAL(2, DocFile() != 0);
+	VAL(3, (word) HeadChildren());
+	break;
+    case 2:
+	/* a note: New */
+	@send PROCESS::MSG_META_DUMMY();
+	@send Doc()::MSG_NTAKER_DOC_NEW_NOTE();
+	break;
+    case 3: {
+	/* the note in the file; its type and pages */
+	VMFileHandle fh = DocFile();
+	dword n = HeadChildren();
+
+	Sync();
+	VAL(0, (word) n);
+	if (fh && (word) n) {
+	    dword f = InkDBGetHeadFolder(fh);
+	    DBGroupAndItem subs, notes = InkFolderGetContents(f, fh, &subs);
+	    optr arr;
+	    word *e;
+	    dword note;
+
+	    (void) DBLockGetRefUngrouped(fh, notes, &arr);
+	    e = ChunkArrayElementToPtr(arr, 0, NULL);
+	    note = DBCombineGroupAndItem(e[1], e[0]);
+	    DBUnlock(LMemDeref(arr));
+	    VAL(1, InkNoteGetNoteType(note, fh));
+	    VAL(2, InkNoteGetNumPages(InkNoteGetPages(note, fh), fh));
+	}
+	VAL(3, CurObj() != 0);
+	break;
+    }
+    case 4: {
+	/* typed into the card */
+	optr t = CurObj();
+
+	CHECK(t != 0);
+	if (!t)
+	    break;
+	@call t::MSG_VIS_TEXT_REPLACE_ALL_PTR("Remember the milk", 0);
+	@call t::MSG_VIS_TEXT_SET_USER_MODIFIED();
+	@send Doc()::MSG_META_TEXT_USER_MODIFIED(t);
+	break;
+    }
+    case 5: {
+	optr doc = Doc();
+
+	Sync();
+	VAL(0, !@call doc::MSG_GEN_DOCUMENT_SAVE());
+	Sync();
+	VAL(1, @call doc::MSG_GEN_DOCUMENT_CLOSE(0));
+	Sync();
+	VAL(2, @call NX(NTakerDocumentGroup)::MSG_GEN_COUNT_CHILDREN());
+	break;
+    }
+    case 6: {
+	DocumentCommonParams p;
+	optr doc;
+
+	memset(&p, 0, sizeof(p));
+	p.DCP_diskHandle = SP_DOCUMENT;
+	strcpy(p.DCP_name, "My Notes");
+	doc = @call NX(NTakerDocumentGroup)::
+	    MSG_GEN_DOCUMENT_GROUP_OPEN_DOC(&p);
+	CHECK(doc != 0);
+	Sync();
+	break;
+    }
+    case 7: {
+	/* (polled) reopened: the note's text back on the card */
+	optr t = CurObj();
+
+	VAL(0, (word) HeadChildren());
+	VAL(1, t != 0);
+	ntkState.NTKS_text[0] = 0;
+	if (t)
+	    VAL(2, @call t::MSG_VIS_TEXT_GET_ALL_PTR(ntkState.NTKS_text));
+	VAL(3, !strcmp(ntkState.NTKS_text, "Remember the milk"));
+	break;
+    }
+    case 8:
+	@send Doc()::MSG_NTAKER_DOC_NEXT_CARD();
+	break;
+    case 9: {
+	optr t;
+
+	Sync();
+	t = CurObj();
+	ntkState.NTKS_text[0] = 0;
+	if (t)
+	    @call t::MSG_VIS_TEXT_GET_ALL_PTR(ntkState.NTKS_text);
+	VAL(0, !strcmp(ntkState.NTKS_text, "Remember the milk"));
+	break;
+    }
+    case 20:
+	@send NX(NTakerApp)::MSG_META_QUIT();
+	break;
+    }
+}
+
+void NTKStep(word step)
+{
+    @call ConstructOptr(ntkState.NTKS_process, 0)::MSG_NTK_STEP(step);
+}

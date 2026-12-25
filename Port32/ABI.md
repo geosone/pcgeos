@@ -17726,3 +17726,33 @@ file and clearing all hyperlinks, the rename question of the page name
 controller: they are modal), `MSG_HYPERLINK_CONTROL_FOLLOW_HYPERLINK`, the
 file lists of other files than the current one (no other document), the
 options list, the Manage Files box's rename.
+## 13fu. Note Taker (`Appl/NTaker`, ntaker.geo)
+
+Ported to goc / `uic -g` as the other applications: `ntakerInt.goh`
+(classes, constants), `ntaker32.gp`, and in `Document/` one `.goc` per
+asm file (`documentCode`: the document with the notes, folders, search,
+move and the card list; `documentInk`: the ink object and its paper
+backgrounds; `documentText`, `documentDisplay`, `documentApplication`:
+user levels and tool bar; `documentMisc`: the process;
+`documentTitledButton`; `documentPrint`).  It uses the Pen library's C
+API (`InkNote*`, `InkFolder*`, `InkDB*`).
+
+- A note's date is `year << 16 | day << 8 | month` as the Pen library
+  keeps it; `LocalFormatDateTime` formats it (`DisplayDate`).
+- The ink drawing of the backgrounds keeps the asm's register drift of
+  the to-do list (`top`/`bottom`), so the lines fall where the 16-bit
+  ones do.
+- Printing (`MSG_PRINT_START_PRINTING`): a page, a note, a topic or all
+  notes; the info box (title, keywords, date) at the three positions.
+  Two differences from the asm, which used uninitialized values: the
+  widest line starts at 0, and the custom background's graphics string
+  is passed to the ink object.
+- Without a card type in the `.ini` the first cards are text cards.
+
+Test: `app.ntaker` (`Port32/Tests/Appl/test_ntaker.c`, driver
+`Geode/ntktest.goc`): up with the default document (one note), a note
+made, text typed, saved, closed, opened again; the notes counted and the
+type and pages of the new one read through the Pen library, the text
+found again on a card; quit.  Not covered: ink notes (strokes), folders,
+search, move, printing, the user level dialog, the other configs and a
+comparison with the 16-bit build.

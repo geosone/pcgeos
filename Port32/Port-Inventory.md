@@ -186,7 +186,7 @@ NView, palmview, radio}`, `dil/bbxmail`,
 `Safari2`, `SafBuild`, `Saver/Album`, `Saver/Letter/LetterPrefVM`,
 `Startup/{BStartup, IStartup, JStartup, RStartup, Welcome,
 WinDemo}`, `Test/{KernelErrorTest, WebServ}`,
-`Tools/ProtoBiffer`. (`WClock` is ported: ABI.md 13fg; `Slides`: ABI.md 13fh; `GeoFile`: ABI.md 13fj; `FreeCell`: ABI.md 13fs.) Most of them are rated in the sources
+`Tools/ProtoBiffer`. (`WClock` is ported: ABI.md 13fg; `Slides`: ABI.md 13fh; `GeoFile`: ABI.md 13fj; `FreeCell`: ABI.md 13fs; `NTaker`: ABI.md 13fu, tested on amd64 only for now.) Most of them are rated in the sources
 section below (A to E); the ones that are new to it: 
 `WClock` (12.7k asm),
 `NinFnt` (9.6k asm), `NTaker` (13.7k asm),

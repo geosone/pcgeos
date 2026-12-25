@@ -923,3 +923,13 @@ if(TARGET geode_geofile)
                     INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
   geos_add_test(app.geofile test_geofile DISPLAY)
 endif()
+# Note Taker (Appl/NTaker) the same way, driven by ntktest: up with its
+# document, a note made with New, text typed, saved, closed, opened again,
+# the note checked through the Pen library, quit
+if(TARGET geode_ntaker AND TARGET geode_ntktest)
+  geos_test_program(test_ntaker
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic pen ntaker ntktest compress berkeley
+                    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(app.ntaker test_ntaker DISPLAY)
+endif()

@@ -596,3 +596,11 @@ if(TARGET geode_geofile)
                       ${CMAKE_BINARY_DIR}/Appl/GeoFile/goc/geofile32)
   geos_geode_depends(gftest geode_geofile)
 endif()
+# the driver of app.ntaker, as dextest GeoDex's
+if(TARGET geode_ntaker)
+  geos_geode(ntktest GP ntktest.gp GOC ntktest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/NTaker
+                      ${CMAKE_BINARY_DIR}/Appl/NTaker/goc/ntaker32
+                      ${CMAKE_BINARY_DIR}/Appl/NTaker/uic)
+  geos_geode_depends(ntktest geode_ntaker)
+endif()
