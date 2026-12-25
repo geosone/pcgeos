@@ -142,8 +142,15 @@ typedef WordFlags HashTableFlags;
 typedef struct {
     HashTableFlags	HTH_flags;
     word	HTH_tableSize;		/* # of list heads */
+#ifdef GEOS_PORT32
+    /* the functions as bytes (a native pointer in a chunk can sit at an
+     * address that is not aligned; hIndex.goc reads them with memcpy) */
+    byte	HTH_hashFunction[sizeof(void *)];
+    byte	HTH_compFunction[sizeof(void *)];
+#else
     HashHashFunc HTH_hashFunction;	/* hashing function */
     HashCompFunc HTH_compFunction;	/* comparison function */
+#endif
     ChunkHandle	HTH_heap;		/* chunk containing entries */
     word	HTH_headerSize;
 /*  even	-- no such thing as "even" directive in C */
@@ -252,6 +259,25 @@ extern	word _pascal HashTableHash(char* string);
 /* XXX FIXME
 extern	void _pascal ECCheckHashTable(optr ht);
 */
+
+#ifdef GEOS_PORT32
+/*
+ * The mini heap (Library/Hash/hHeap.goc): the chunklets of a hash table.
+ * The asm took *ds:si (a locked block and a chunk) and gave its results in
+ * registers; here a heap is an optr and an entry its offset in the chunk.
+ * MiniHeapCreate returns 0 if there was no room; MHAlloc MH_NULL_ELEMENT.
+ * MHAlloc and MiniHeapCreate may move the block.
+ */
+extern ChunkHandle _pascal MiniHeapCreate(MemHandle mh, byte entrySize);
+extern word _pascal MHAlloc(optr heap);
+extern void _pascal MHFree(optr heap, word offset);
+extern void _pascal MHMarkFree(optr heap);
+extern void _pascal MHRestoreFree(optr heap);
+extern void _pascal ECCheckMiniHeap(optr heap);
+extern void _pascal ECCheckChunklet(optr heap, word offset);
+extern void _pascal ECCheckUsedChunklet(optr heap, word offset);
+extern void _pascal ECCheckHashTable(optr ht);
+#endif
 #endif /* _HASH_H_ */
 
 /* Local variables: */

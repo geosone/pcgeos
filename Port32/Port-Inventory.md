@@ -194,19 +194,17 @@ section below (A to E); the ones that are new to it:
 
 **Libraries (45).** `Breadbox/{Impex/RTF, ImpGraph, NViewLib, radiolib,
 X10DRVR}`, `CoProcessor/{Int8087, Intx87}`, `dil/bbxmail`,
-`GDI/GenPC`, `Hash`, `HostIf`, `Hyperlink`, `Inkfix`,
+`GDI/GenPC`, `HostIf`, `Hyperlink`, `Inkfix`,
 `Irlmp`, `Mailbox`, `MapHeap`,
 `Math/Compiler/{BorlandC, WatcomC}`, `ModemC`, `Net`, `PCCom`,
 `Pref/{PrefAppl, Preffax, Preffax2, PrefPM, Prefsock, Prefspui, Prefui,
-Prefuic}`, `ProfPnt`, `Safari`, `SpecUI/BBoxUI`, `Swap`,
+Prefuic}`, `Safari`, `SpecUI/BBoxUI`, `Swap`,
 `Trans/Graphics/Bitmap/Pcx/Redwood`. (Wmf and Lotus123 are ported, ABI.md 13ez and 13ey.) The next ones that
 need only what is built already: (CSV, DBase3 and DBase4 are ported, ABI.md 13ex)
-`Hash` (2.2k asm, `HashTable*`, `MiniHeap*`; the kernel has its own copy
-for the init file), `MapHeap` (1k asm, a heap in a mapped block),
-`Hyperlink` (6k asm over the text library), `ProfPnt` (0.2k goc, a profile
-point tool that writes a file). `Mailbox`, `Net`, `DHCP`, `Irlmp`,
-`Navigate`, `Gopher`, `Mail/*` need the unbuilt networking and mail layers
-(B in the sources section).
+`Hash` and `ProfPnt` are ported (ABI.md 13fp, 13fq); `MapHeap` stays (the
+GPC video memory windows, no host service). `Hyperlink` (6k asm over the
+text library) is the next one. `Mailbox`, `Net`, `Irlmp` need the unbuilt
+networking and mail layers (B in the sources section).
 
 **Drivers (69).** Obsolete or hardware nobody can run (D in the sources
 section): `Font/{Bitstream, Nimbus}`, `IFS/DOS/*` (CDROM, DRI, MS3, MS4,

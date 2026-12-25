@@ -1,0 +1,252 @@
+/***********************************************************************
+ * hHeap.goc -- after hHeap.asm: the routines that manage the mini heap
+ * chunk: a free list of equal sized chunklets in one LMem chunk, with
+ * word offsets from the start of the chunk for pointers.  Port32/ABI.md
+ * 13fp.
+ *
+ * The asm's MiniHeapCreate took the ObjChunkFlags for LMemAlloc in al;
+ * LMemAlloc of the C kernel has no flags, so the chunk is made by
+ * LMemAlloc as it is.  MHAlloc returns MH_NULL_ELEMENT where the asm
+ * cleared the carry.  A chunk can move while the heap grows, so the
+ * routines read the chunk again.
+ ***********************************************************************/
+
+@include "hashInt.goh"
+
+
+/***********************************************************************
+ *		MHMarkFree
+ ***********************************************************************
+ * SYNOPSIS:	Mark the free entries by their next fields (MH_FREE_ELEMENT)
+ *		and the free list head; MHRestoreFree must follow before
+ *		the next MHAlloc.
+ ***********************************************************************/
+void _pascal
+MHMarkFree(optr heap)
+{
+    byte *h = ChunkPtr(heap);
+    word bx, ax;
+
+    ECCheckMiniHeap(heap);
+    bx = RdWord(h + MHH_freeHead);
+    WrWord(h + MHH_freeHead, MH_FREE_ELEMENT);
+    while (bx != MH_NULL_ELEMENT) {
+	ax = RdWord(h + bx + MHE_next);
+	WrWord(h + bx + MHE_next, MH_FREE_ELEMENT);
+	bx = ax;
+    }
+}
+
+/***********************************************************************
+ *		MHRestoreFree
+ ***********************************************************************
+ * SYNOPSIS:	Build the free list again from the marked entries (in the
+ *		order of the heap).
+ ***********************************************************************/
+void _pascal
+MHRestoreFree(optr heap)
+{
+    byte *h = ChunkPtr(heap);
+    word cx = RdWord(h + MHH_size);
+    word es = RdWord(h + MHH_entrySize);
+    word bx = MHH_data;	/* the entry */
+    word di = MHH_freeHead;	/* where the last link is */
+
+    if (cx) {
+	for (; cx; cx--, bx += es) {
+	    if (RdWord(h + bx) == MH_FREE_ELEMENT) {
+		WrWord(h + di, bx);
+		di = bx + MHE_next;
+	    }
+	}
+	WrWord(h + di, MH_NULL_ELEMENT);
+    }
+    ECCheckMiniHeap(heap);
+}
+
+/***********************************************************************
+ *		MH_InitFreeList
+ ***********************************************************************
+ * SYNOPSIS:	Put count entries from offset first onto the free list
+ *		(in front of what is there).
+ ***********************************************************************/
+void
+MH_InitFreeList(byte *h, word first, word count)
+{
+    word es = RdWord(h + MHH_entrySize);
+    word di = first, bx = first + es, oldHead;
+
+#if ERROR_CHECK
+    ECCheckChunkletP(h, first);
+    {
+	word ax = (word) (first - MHH_data);
+
+	if (ax % es)
+	    FatalError(HASH_TABLE_INTERNAL_ERROR);
+	if ((word) (ax / es + count) > RdWord(h + MHH_size))
+	    FatalError(MINI_HEAP_RANGE_TOO_LARGE);
+    }
+#endif
+    for (; count; count--, di += es, bx += es) {
+	WrWord(h + di + MHE_next, bx);
+#if ERROR_CHECK_TAG
+	h[bx - 1] = MHT_FREE;
+#endif
+    }
+    di -= es;			/* the last entry */
+    oldHead = RdWord(h + MHH_freeHead);
+    WrWord(h + MHH_freeHead, first);
+    WrWord(h + di + MHE_next, oldHead);
+}
+
+/***********************************************************************
+ *		MiniHeapCreate
+ ***********************************************************************
+ * SYNOPSIS:	Allocate a new mini heap of MH_INITIAL_HEAP_COUNT entries
+ *		of entrySize data bytes (at least 2; with the tags one more
+ *		byte is used for each).
+ * RETURN:	the chunk, 0 if there was no room (the block of the heap
+ *		may have moved)
+ ***********************************************************************/
+ChunkHandle _pascal
+MiniHeapCreate(MemHandle mh, byte entrySize)
+{
+    word es = entrySize;
+    ChunkHandle ch;
+    byte *h;
+
+#if ERROR_CHECK
+    if (es < 2)
+	FatalError(MINI_HEAP_ENTRY_SIZE_TOO_SMALL);
+#endif
+#if ERROR_CHECK_TAG
+    es++;
+    if (es > 255)
+	FatalError(MINI_HEAP_ENTRY_SIZE_TOO_LARGE);
+#endif
+    ch = LMemAlloc(mh, (word) (es * MH_INITIAL_HEAP_COUNT + MHH_data));
+    if (!ch)
+	return 0;
+    h = LMemDerefHandles(mh, ch);
+    WrWord(h + MHH_freeHead, MH_NULL_ELEMENT);
+    WrWord(h + MHH_count, 0);
+    WrWord(h + MHH_size, MH_INITIAL_HEAP_COUNT);
+    WrWord(h + MHH_entrySize, es);
+    MH_InitFreeList(h, MHH_data, MH_INITIAL_HEAP_COUNT);
+    ECCheckMiniHeap(ConstructOptr(mh, ch));
+    return ch;
+}
+
+/***********************************************************************
+ *		MH_Expand
+ ***********************************************************************
+ * SYNOPSIS:	Add more entries: half as many as there are; if there is
+ *		no room for that, one.
+ * RETURN:	TRUE if the heap was expanded (the chunk may have moved)
+ ***********************************************************************/
+word
+MH_Expand(optr heap)
+{
+    byte *h = ChunkPtr(heap);
+    word n = RdWord(h + MHH_size) >> 1;
+    word es = RdWord(h + MHH_entrySize);
+    dword bytes = (dword) n * es;
+    word oldSize = LMemGetChunkSize(heap);
+
+#if ERROR_CHECK
+    if (bytes >> 16)
+	FatalError(0xffff);
+#endif
+    if (LMemReAlloc(heap, (word) (oldSize + bytes))) {
+	/* better slow than fail: only one */
+	n = 1;
+	bytes = es;
+	oldSize = LMemGetChunkSize(heap);
+	if (LMemReAlloc(heap, (word) (oldSize + bytes)))
+	    return FALSE;
+    }
+    h = ChunkPtr(heap);
+    WrWord(h + MHH_size, RdWord(h + MHH_size) + n);
+    MH_InitFreeList(h, oldSize, n);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		MHAlloc
+ ***********************************************************************
+ * SYNOPSIS:	A new chunklet from the free list (the heap grows if it
+ *		is empty).
+ * RETURN:	its offset in the chunk, MH_NULL_ELEMENT if the heap could
+ *		not grow (the block may have moved)
+ ***********************************************************************/
+word _pascal
+MHAlloc(optr heap)
+{
+    byte *h = ChunkPtr(heap);
+#if ERROR_CHECK
+    Boolean again = FALSE;
+#endif
+    word bx;
+
+    for (;;) {
+	bx = RdWord(h + MHH_freeHead);
+#if ERROR_CHECK
+	if (bx == MH_FREE_ELEMENT)
+	    FatalError(MINI_HEAP_FREE_LIST_STILL_NUKED);
+#endif
+	if (bx == MH_NULL_ELEMENT) {
+#if ERROR_CHECK
+	    if (again)
+		FatalError(MINI_HEAP_INTERNAL_ERROR);
+	    if (RdWord(h + MHH_count) != RdWord(h + MHH_size))
+		FatalError(MINI_HEAP_CORRUPT);
+	    again = TRUE;
+#endif
+	    if (!MH_Expand(heap))
+		return MH_NULL_ELEMENT;
+	    h = ChunkPtr(heap);
+	    continue;
+	}
+	break;
+    }
+    ECCheckChunkletP(h, bx);
+#if ERROR_CHECK_TAG
+    {
+	byte *tag = h + bx + RdWord(h + MHH_entrySize) - 1;
+
+	if (*tag != MHT_FREE)
+	    FatalError(MINI_HEAP_ENTRY_BAD_TAG);
+	*tag = MHT_USED;
+    }
+#endif
+    WrWord(h + MHH_freeHead, RdWord(h + bx + MHE_next));
+    WrWord(h + MHH_count, RdWord(h + MHH_count) + 1);
+    return bx;
+}
+
+/***********************************************************************
+ *		MHFree
+ ***********************************************************************
+ * SYNOPSIS:	Put a chunklet back on the free list.
+ ***********************************************************************/
+void _pascal
+MHFree(optr heap, word off)
+{
+    byte *h = ChunkPtr(heap);
+    word ax;
+
+    ECCheckChunkletP(h, off);
+    ax = RdWord(h + MHH_freeHead);
+    WrWord(h + MHH_freeHead, off);
+#if ERROR_CHECK_TAG
+    {
+	byte *tag = h + off + RdWord(h + MHH_entrySize) - 1;
+
+	if (*tag != MHT_USED)
+	    FatalError(MINI_HEAP_ENTRY_BAD_TAG);
+	*tag = MHT_FREE;
+    }
+#endif
+    WrWord(h + off + MHE_next, ax);
+    WrWord(h + MHH_count, RdWord(h + MHH_count) - 1);
+}

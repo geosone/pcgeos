@@ -693,6 +693,18 @@ endif()
 # Crossword's engine (Appl/Games/CWord): a puzzle read from a source
 # document the test builds, called through the entries of cword.geo
 # (Port32/ABI.md 13dj)
+# the profile point library (Library/ProfPnt): profpnt.log by its routines
+# (Port32/ABI.md 13fq)
+if(TARGET geode_profpnt)
+  geos_test_program(test_profpnt EMBED profpnt ansic math ui)
+  geos_add_test(library.profpnt test_profpnt)
+endif()
+# the hash library (Library/Hash): the string hash, the mini heap and the
+# hash table, called through the entries of hash.geo (Port32/ABI.md 13fp)
+if(TARGET geode_hash)
+  geos_test_program(test_hash EMBED hash ansic math ui)
+  geos_add_test(library.hash test_hash)
+endif()
 # the Internet message library (Library/Breadbox/INetMsg): the attachment
 # encoder and the automatic decoder (Port32/ABI.md 13dq)
 if(TARGET geode_inetmsg)

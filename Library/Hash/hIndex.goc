@@ -1,0 +1,312 @@
+/***********************************************************************
+ * hIndex.goc -- after hIndex.asm: the routines that manage the index
+ * chunk, which are the hash table routines of the user.  Port32/ABI.md
+ * 13fp.
+ *
+ * The asm's routines (HashTableCreate, HashTableAdd, HashTableLookup,
+ * HashTableRemove with HT_LookupLow, HashTableResize) take *ds:si and
+ * registers; the C API of hash.h is hC.goc, over these routines under
+ * the names HT_Create, HT_Add, HT_LookupLow, HT_Resize.
+ *
+ * Differences of the port:
+ *  - the callbacks are always C functions (HTF_C_API_CALLBACKS): a
+ *    register callback of the asm cannot be called from C.  HT_Create
+ *    refuses a table without the flag (an error checking build fails);
+ *  - the data of an entry is read and written as entry-size bytes; the
+ *    asm read four bytes in HashTableResize and the lookups, so the
+ *    bytes above the entry size were what followed the entry.  Here
+ *    they are zero;
+ *  - HashTableAdd checks that MHAlloc found room (the asm went on
+ *    through MH_NULL_ELEMENT).
+ ***********************************************************************/
+
+@include "hashInt.goh"
+
+/* the bucket (a word) of chain n */
+#define Bucket(t, n)	((t) + HTH(t)->HTH_headerSize + 2 * (n))
+
+/* the hash and compare functions out of the header */
+static HashHashFunc
+HashFn(const byte *t)
+{
+    HashHashFunc f;
+
+    memcpy(&f, HTH(t)->HTH_hashFunction, sizeof(f));
+    return f;
+}
+
+static HashCompFunc
+CompFn(const byte *t)
+{
+    HashCompFunc f;
+
+    memcpy(&f, HTH(t)->HTH_compFunction, sizeof(f));
+    return f;
+}
+
+/* the number of data bytes of an entry */
+#define EntrySize(t)	(HTH(t)->HTH_flags & HTF_ENTRY_SIZE)
+
+/* bytes of an entry's data as the dword of the API */
+static dword
+GetData(const byte *entry, word n)
+{
+    dword d = 0;
+    word i;
+
+    for (i = 0; i < n && i < 4; i++)
+	d |= (dword) entry[HTE_data + i] << (8 * i);
+    return d;
+}
+
+/***********************************************************************
+ *		HT_HashData
+ ***********************************************************************
+ * SYNOPSIS:	Call the hash function: the full hash value, and the chain
+ *		it belongs to (hash mod the number of buckets).  The
+ *		function must not move chunks.
+ ***********************************************************************/
+static word
+HT_HashData(const byte *t, dword data, word *chain)
+{
+    word hash = HashFn(t)(data, (void *) t);
+
+#if ERROR_CHECK
+    if (!HTH(t)->HTH_tableSize)
+	FatalError(HASH_TABLE_INTERNAL_ERROR);
+#endif
+    *chain = hash % HTH(t)->HTH_tableSize;
+    return hash;
+}
+
+/***********************************************************************
+ *		HT_Resize (HashTableResize)
+ ***********************************************************************
+ * SYNOPSIS:	Expand and rehash a hash table.
+ * RETURN:	TRUE if it was done
+ ***********************************************************************/
+Boolean
+HT_Resize(optr ht, word numBuckets)
+{
+    MemHandle mh = OptrToHandle(ht);
+    byte *t, *h;
+    optr heap;
+    word i, n, es, bp, chain, hash;
+    word hdr;
+
+    ECCheckHashTable(ht);
+    if (!numBuckets)
+	return FALSE;
+    t = ChunkPtr(ht);
+    hdr = HTH(t)->HTH_headerSize;
+    if (LMemReAlloc(ht, (word) (hdr + 2 * numBuckets)))
+	return FALSE;
+    t = ChunkPtr(ht);
+    HTH(t)->HTH_tableSize = numBuckets;
+    for (i = 0; i < numBuckets; i++)
+	WrWord(Bucket(t, i), MH_NULL_ELEMENT);
+    heap = ConstructOptr(mh, HTH(t)->HTH_heap);
+    MHMarkFree(heap);
+    h = ChunkPtr(heap);
+    n = RdWord(h + MHH_size);
+    es = RdWord(h + MHH_entrySize);
+    for (i = 0, bp = MHH_data; i < n; i++, bp += es) {
+	word head;
+
+	if (RdWord(h + bp + HTE_link) == MH_FREE_ELEMENT)
+	    continue;
+	hash = HT_HashData(t, GetData(h + bp, EntrySize(t)), &chain);
+#if ERROR_CHECK
+	if ((hash >> 8) != h[bp + HTE_keyBits])
+	    FatalError(HASH_TABLE_INTERNAL_ERROR);
+#endif
+	head = RdWord(Bucket(t, chain));
+	WrWord(Bucket(t, chain), bp);
+	WrWord(h + bp + HTE_link, head);
+    }
+    if (n)
+	MHRestoreFree(heap);
+    ECCheckHashTable(ht);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		HT_Create (HashTableCreate)
+ ***********************************************************************
+ * SYNOPSIS:	Create a hash table in an LMem block.  The header is
+ *		rounded up to a word; the part above HashTableHeader is
+ *		zero.  The block may move.
+ * RETURN:	the chunk, 0 if there was no room
+ ***********************************************************************/
+ChunkHandle
+HT_Create(MemHandle mh, HashTableFlags flags, word headerSize, word numHeads,
+	  HashHashFunc hashFn, HashCompFunc compFn)
+{
+    ChunkHandle ch, heap;
+    byte *t;
+    word i;
+
+#if ERROR_CHECK
+    {
+	word es = flags & HTF_ENTRY_SIZE;
+
+	if (!es || es > 4)
+	    FatalError(HASH_TABLE_BAD_ENTRY_SIZE);
+	if (!numHeads)
+	    FatalError(HASH_TABLE_BAD_TABLE_SIZE);
+	if (!(flags & HTF_C_API_CALLBACKS))
+	    FatalError(HASH_TABLE_INTERNAL_ERROR);
+    }
+#endif
+    if (!headerSize)
+	headerSize = sizeof(HashTableHeader);
+#if ERROR_CHECK
+    if (headerSize < sizeof(HashTableHeader))
+	FatalError(HASH_TABLE_HEADER_TOO_SMALL);
+#endif
+    headerSize = (word) ((headerSize + 1) & 0xfffe);
+    ch = LMemAlloc(mh, (word) (headerSize + 2 * numHeads));
+    if (!ch)
+	return 0;
+    t = LMemDerefHandles(mh, ch);
+    HTH(t)->HTH_flags = flags;
+    HTH(t)->HTH_tableSize = numHeads;
+    memcpy(HTH(t)->HTH_hashFunction, &hashFn, sizeof(hashFn));
+    memcpy(HTH(t)->HTH_compFunction, &compFn, sizeof(compFn));
+    HTH(t)->HTH_headerSize = headerSize;
+    memset(t + sizeof(HashTableHeader), 0,
+	   headerSize - sizeof(HashTableHeader));
+    for (i = 0; i < numHeads; i++)
+	WrWord(Bucket(t, i), MH_NULL_ELEMENT);
+    heap = MiniHeapCreate(mh, (byte) ((flags & HTF_ENTRY_SIZE) + HTE_HEADER));
+    if (!heap) {
+	LMemFreeHandles(mh, ch);
+	return 0;
+    }
+    t = LMemDerefHandles(mh, ch);
+    HTH(t)->HTH_heap = heap;
+    ECCheckHashTable(ConstructOptr(mh, ch));
+    return ch;
+}
+
+/***********************************************************************
+ *		HT_LookupLow
+ ***********************************************************************
+ * SYNOPSIS:	Look up an entry (and delete it): the chain is hash mod the
+ *		table size; the high byte of the hash is compared with the
+ *		key bits of each entry before the comparison callback.
+ *		A deletion keeps the place of the link to the entry
+ *		(a bucket of the table or the link of the entry before).
+ * RETURN:	TRUE if found; *eltData is its data
+ ***********************************************************************/
+Boolean
+HT_LookupLow(optr ht, word hash, Boolean remove, dword cbData,
+	     dword *eltData)
+{
+    byte *t, *h, *prev;
+    optr heap;
+    word bx, chain;
+
+    ECCheckHashTable(ht);
+    t = ChunkPtr(ht);
+#if ERROR_CHECK
+    if (!HTH(t)->HTH_tableSize)
+	FatalError(HASH_TABLE_INTERNAL_ERROR);
+#endif
+    chain = hash % HTH(t)->HTH_tableSize;
+    prev = Bucket(t, chain);
+    bx = RdWord(prev);
+    if (bx == MH_NULL_ELEMENT)
+	return FALSE;
+    heap = ConstructOptr(OptrToHandle(ht), HTH(t)->HTH_heap);
+    h = ChunkPtr(heap);
+    ECCheckMiniHeap(heap);
+    for (; bx != MH_NULL_ELEMENT;
+	 prev = h + bx + HTE_link, bx = RdWord(prev)) {
+	ECCheckUsedChunklet(heap, bx);
+	if (h[bx + HTE_keyBits] != (hash >> 8))
+	    continue;
+	if (!CompFn(t)(cbData, GetData(h + bx, EntrySize(t)), (void *) t))
+	    continue;
+	*eltData = GetData(h + bx, EntrySize(t));
+	if (remove) {
+	    WrWord(prev, RdWord(h + bx + HTE_link));
+	    MHFree(heap, bx);
+	}
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		HT_CheckChain
+ ***********************************************************************
+ * SYNOPSIS:	Does the chain contain an entry with these data bytes?
+ ***********************************************************************/
+static Boolean
+HT_CheckChain(optr ht, word chain, dword data)
+{
+    byte *t = ChunkPtr(ht), *h;
+    word n = EntrySize(t), bx, i;
+
+    h = ChunkPtr(ConstructOptr(OptrToHandle(ht), HTH(t)->HTH_heap));
+    for (bx = RdWord(Bucket(t, chain)); bx != MH_NULL_ELEMENT;
+	 bx = RdWord(h + bx + HTE_link)) {
+	for (i = 0; i < n; i++)
+	    if (h[bx + HTE_data + i] != (byte) (data >> (8 * i)))
+		break;
+	if (i == n)
+	    return TRUE;
+    }
+    return FALSE;
+}
+
+/***********************************************************************
+ *		HT_Add (HashTableAdd)
+ ***********************************************************************
+ * SYNOPSIS:	Add an entry: the low entry-size bytes of the data, least
+ *		significant first.  Not added if the data are in the table
+ *		(with HTF_NO_REPEAT_INSERT the search is only made in an
+ *		error checking build, and finding them is fatal).  The
+ *		block may move.
+ * RETURN:	TRUE if it was added
+ ***********************************************************************/
+Boolean
+HT_Add(optr ht, dword eltData)
+{
+    MemHandle mh = OptrToHandle(ht);
+    byte *t, *h;
+    optr heap;
+    word hash, chain, off, i, n;
+    Boolean found;
+
+    ECCheckHashTable(ht);
+    t = ChunkPtr(ht);
+    hash = HT_HashData(t, eltData, &chain);
+#if ERROR_CHECK
+    found = HT_CheckChain(ht, chain, eltData);
+    if (found) {
+	if (HTH(t)->HTH_flags & HTF_NO_REPEAT_INSERT)
+	    FatalError(HASH_TABLE_DUPLICATE_ENTRY);
+	return FALSE;
+    }
+#else
+    if (!(HTH(t)->HTH_flags & HTF_NO_REPEAT_INSERT) &&
+	HT_CheckChain(ht, chain, eltData))
+	return FALSE;
+    found = FALSE;
+#endif
+    heap = ConstructOptr(mh, HTH(t)->HTH_heap);
+    off = MHAlloc(heap);		/* can move the block */
+    if (off == MH_NULL_ELEMENT)
+	return FALSE;
+    t = ChunkPtr(ht);
+    h = ChunkPtr(heap);
+    n = EntrySize(t);
+    h[off + HTE_keyBits] = (byte) (hash >> 8);
+    for (i = 0; i < n; i++)
+	h[off + HTE_data + i] = (byte) (eltData >> (8 * i));
+    WrWord(h + off + HTE_link, RdWord(Bucket(t, chain)));
+    WrWord(Bucket(t, chain), off);
+    return TRUE;
+}

@@ -17465,3 +17465,98 @@ Not covered: the dialogs (field properties, sort, subset, layouts), the
 modes switched by the UI, the second layout types, the record and field
 navigation by keys, printing, export, the other configs (the matrix runs
 them), a comparison with the 16-bit build.
+
+## 13fp. Hash library (`Library/Hash`, hash.geo)
+
+`hash.geo` in C after `hC.asm`, `hHeap.asm`, `hHeapEC.asm`, `hIndex.asm`,
+`hIndexEC.asm`, `hMain.asm` and `manager.asm` (`hC.goc`, `hHeap.goc`,
+`hHeapEC.goc`, `hIndex.goc`, `hIndexEC.goc`, `hMain.goc`,
+`hashManager.goc`, `hashInt.goh` for `hashGeod.def` and
+`Include/hash.def`), `hash32.gp`. Nothing in the tree uses the library
+(Legos did; the kernel has its own copy for the init file).
+
+The API is the C API of `CInclude/hash.h`: `HashTableCreate`, `Add`,
+`Lookup`, `Remove`, `Resize` and `HashTableHash` are the C functions
+under their own names (the asm had the upper case C stubs `HASHTABLEADD`
+and so on over register routines that take `*ds:si`; those routines are
+`HT_Create`, `HT_Add`, `HT_LookupLow` and `HT_Resize` inside). The mini
+heap (`MiniHeapCreate`, `MHAlloc`, `MHFree`, `MHMarkFree`,
+`MHRestoreFree`) and the error checks (`ECCheckHashTable`,
+`ECCheckMiniHeap`, `ECCheckChunklet`, `ECCheckUsedChunklet`) take an optr
+and give their result as a value; `hash.h` declares them under
+`GEOS_PORT32`. The mini heap is a free list of equal chunklets in one
+LMem chunk with word offsets from the start of the chunk (header: free
+head, count, size, entry size); an error checking build has the tag byte
+at the end of each chunklet (the library's `local.mk` defined
+`DO_ERROR_CHECK_TAG`).
+
+The data in the chunks is byte addressed (`RdWord`/`WrWord`): the entries
+of a table are the link, the key bits and the data, so their words are at
+odd addresses, and the function pointers in `HashTableHeader` are bytes
+(`hash.h`, `GEOS_PORT32` only; a pointer in a chunk may not be aligned).
+
+Differences, deliberate: the callbacks must be C functions
+(`HTF_C_API_CALLBACKS`; a register callback of the asm cannot be called
+from C; an error checking build refuses a table without the flag);
+`MiniHeapCreate` has no `ObjChunkFlags` (the C `LMemAlloc` has none);
+the data of an entry are read as entry-size bytes where the asm read four
+(`HashTableResize` and the lookups: the bytes above the entry size were
+what followed the entry, now they are zero); `HashTableAdd` stops if
+`MHAlloc` found no room (the asm went on through `MH_NULL_ELEMENT`).
+
+`HashTableHash` computes what the asm does, which is not the hash of its
+comment: it counts its loop with `LOOPNZ` on the register that holds the
+hash, so every round takes one off the hash and a hash of zero ends the
+loop (`"a"` is 96, `"ab"` is 6145, `"\x01zz"` is 0). The values are in no
+file; they are kept so that all callers agree. `HashTableHash2` of the
+asm was never exported. `HashTableEnum` of `hash.def` was never written.
+
+Test `library.hash` (`test_hash.c`, entries called through
+`ProcGetLibraryEntry`): the string hash against the register arithmetic
+(a model of `LOOPNZ`, and hand computed values), the mini heap (the
+entries come in the order of the chunk; the heap grows by half, 8, 12,
+18; free is last in, first out; `MHMarkFree` and `MHRestoreFree` give the
+free list in the order of the heap; the sizes), the header of a table
+(rounded to a word, the part after `HashTableHeader` zero, empty buckets)
+and tables of one to four byte entries in a block that moves while it
+grows: 700 adds (200 for one byte), lookups, a duplicate refused, remove
+every second one, add them again, resize to 211 and to 5 buckets, resize
+to 0 refused, remove all; tables of 31, 3 and 101 buckets and with
+`HTF_NO_REPEAT_INSERT`. Bug of the test setup found on the way: a
+callback that returns a one byte value for the library's `Boolean` leaves
+the upper byte undefined.
+
+Not covered: the fatal errors of an error checking build, `ECCheck*`
+with corrupt data, entries bigger than four bytes (not supported by the
+original either), `HTF_POINTER_SEMANTICS` (the original never
+implemented it).
+
+## 13fq. Profile point library (`Library/ProfPnt`, profpnt.geo)
+
+`profpnt.geo` from `ProfPnt.goc` unchanged (`profpnt32.gp`, CMake): named
+profile points, nested routine timings and tally counters written to
+`profpnt.log` in the document directory (`ProfPointRoutine`,
+`ProfilePointStart`, `ProfilePointEnd`, `ProfilePointTally`,
+`ProfilePointDumpTallies`; `ProfPnt.goh` has the macros of
+`COMPILE_OPTION_PROFILING_ON`). The 16-bit build exports them upper
+cased for the c-api; the exports are the C names here. The `.gp`
+resource line (`ProfPnt_TEXT fixed`) has no meaning here. Only Breadbox's
+browser mentions it (`#library profpnt` is commented out there).
+
+Test `library.profpnt` (`test_profpnt.c`): the file after loading
+("** Attached **"), a point is the time since the last point (no line if
+none passed; a name with a star is written with time 0 and then as a
+point), nested routine lines with the depth, an `End` without a `Start`,
+tallies (the first call takes a number, later calls count, at most 32,
+then 0xffff, the dump), and the file after the library is freed (the
+tallies once more and "** Detached **").
+
+## MapHeap, not ported
+
+`Library/MapHeap` (`mapheap.lib`, `asmtools/malloc.asm`, 980 lines) is the
+memory manager of the GPC for its video memory area: `_MapHeapEnter` takes
+a `UtilWinPhyMemInfoBlk` and the heap lives in physical memory windows
+that `SysGetUtilWindowInfo` and `SysMapUtilWindow` give (the "util
+window" hardware of the GPC; Include/system.def). The kernel has no host
+service for those windows, and nothing in the tree uses the library
+(`mapheap.def` only). It stays unported with the GPC hardware drivers.
