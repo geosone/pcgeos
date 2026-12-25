@@ -1,0 +1,511 @@
+/***********************************************************************
+ * documentPrint.goc -- after documentPrint.asm: the Note Taker's
+ * printing: a page, a card (all its pages), a topic (a folder with all
+ * below) or all cards; each page of a card on its printer page, with
+ * the info box (title, keywords, date) at the top of the page where
+ * the user wants it.  Port32/ABI.md 13fu.
+ *
+ * Differences from the asm (its bugs, which the original did not show):
+ *   - FindTextMaxWidth started with an uninitialized maximum when the
+ *     date was not printed: it starts at 0;
+ *   - the custom background's graphics string is passed to the ink
+ *     object (the asm left dx unset).
+ ***********************************************************************/
+@include "ntakerInt.goh"
+@include "ntObjs.goh"
+
+#include <string.h>
+
+typedef struct {
+    optr		PS_doc;
+    VMFileHandle	PS_fh;
+    GStateHandle	PS_gstate;
+    PageSizeReport	PS_psr;
+    optr		PS_ink;
+    optr		PS_text;
+    word		PS_width;		/* the page without the margins */
+    word		PS_height;
+    word		PS_lineHeight;
+    word		PS_numLines;
+    word		PS_linesPrinted;
+    word		PS_totalPages;
+    word		PS_curPage;
+    dword		PS_note;
+} PrintState;
+
+/* an element of the chunk arrays of the notes (DBGroupAndItem as the
+ * file has it) */
+typedef struct {
+    word	PE_item;
+    word	PE_group;
+} PrintElement;
+
+/***********************************************************************
+ *		The text object and the ink object
+ ***********************************************************************/
+
+/* GetLineHeight: the height of the first line, rounded */
+static word
+GetLineHeight(optr text)
+{
+    LineInfo li;
+    VisTextGetLineInfoParameters params;
+    VisTextGetLineInfoReturnValues rv;
+
+    params.VTGLIP_buffer = &li;
+    params.VTGLIP_bsize = sizeof(li);
+    params.VTGLIP_line = 0;
+    EC_ERROR_IF(@call text::MSG_VIS_TEXT_GET_LINE_INFO(&rv, &params), -1);
+    return li.LI_hgt.WBF_int + ((li.LI_hgt.WBF_frac & 0x80) ? 1 : 0);
+}
+
+/* PrintCreateTextObject: a text object of the print font, with a
+ * character in it (for the line height) */
+static optr
+PrintCreateTextObject(optr doc)
+{
+    optr text = ObjInstantiate(OptrToHandle(doc),
+			       (ClassStruct *) &VisTextClass);
+    WWFixed size;
+
+    @call text::MSG_VIS_TEXT_SET_FONT_ID(NTAKER_DOCUMENT_PRINT_FONT_TYPE,
+					 TEXT_ADDRESS_PAST_END, 0);
+    size.WWF_int = NTAKER_DOCUMENT_PRINT_FONT_SIZE;
+    size.WWF_frac = 0;
+    @call text::MSG_VIS_TEXT_SET_POINT_SIZE(size, TEXT_ADDRESS_PAST_END, 0);
+    @call text::MSG_VIS_TEXT_APPEND_PTR("A", 1);
+    return text;
+}
+
+static optr
+PrintCreateInkObject(optr doc)
+{
+    return ObjInstantiate(OptrToHandle(doc), (ClassStruct *) &NTakerInkClass);
+}
+
+static void
+PrintSetBackground(optr ink, VMFileHandle fh)
+{
+    word bg = InkGetDocGString(fh);
+    Handle gs = 0;
+
+    if (bg == IBT_CUSTOM_BACKGROUND)
+	gs = GetCustomGStringHandle(fh);
+    @call ink::MSG_NTAKER_INK_SET_BACKGROUND(bg, gs);
+}
+
+/***********************************************************************
+ *		The info box
+ ***********************************************************************/
+
+static word
+GetPrintingInfo(void)
+{
+    return @call PrintPageInfoList::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+}
+
+/* the number of lines of the info box: the bits of the three flags */
+static word
+CountInfoLines(word info)
+{
+    word count = 0;
+
+    if (info & PI_DATE)
+	count++;
+    if (info & PI_TITLE)
+	count++;
+    if (info & PI_KEYWORDS)
+	count++;
+    return count;
+}
+
+/* GetBoxTopAndBottom: the top (the margin) and the bottom of a box of
+ * lines lines in the font of the gstate */
+static word
+GetBoxBottom(GStateHandle gs, word lines)
+{
+    word h = (word) GrFontMetrics(gs, GFMI_HEIGHT_ROUNDED);
+
+    return NTAKER_DOCUMENT_PRINT_BOX_TOP_BOTTOM_MARGIN +
+	(h + NTAKER_DOCUMENT_PRINT_BOX_SPACE_BETWEEN_LINES) * (lines & 0xff);
+}
+
+/* the strings of the Strings resource in front of the title, keywords
+ * and date */
+static void
+CopyChunkString(char *dest, optr str)
+{
+    MemLock(OptrToHandle(str));
+    strcpy(dest, LMemDeref(str));
+    MemUnlock(OptrToHandle(str));
+}
+
+/* GetNoteCreationDate: "Date: " and the date of the note */
+static void
+GetNoteCreationDate(char *buf, dword note, VMFileHandle fh)
+{
+    dword date = InkNoteGetCreationDate(note, fh);
+    TimerDateAndTime dt;
+
+    CopyChunkString(buf, @PrintDateString);
+    memset(&dt, 0, sizeof(dt));
+    dt.TDAT_year = (word) (date >> 16);
+    dt.TDAT_month = (word) (date & 0xff);
+    dt.TDAT_day = (word) ((date >> 8) & 0xff);
+    LocalFormatDateTime(buf + strlen(buf), DTF_LONG_NO_WEEKDAY, &dt);
+}
+
+#define TITLE_BUFFER_SIZE	(INK_DB_MAX_TITLE_SIZE + 32)
+#define KEYWORDS_BUFFER_SIZE	(INK_DB_MAX_NOTE_KEYWORDS_SIZE + 32)
+#define DATE_BUFFER_SIZE	(DATE_TIME_BUFFER_SIZE + 32)
+
+static void
+GetNoteTitleString(char *buf, dword note, VMFileHandle fh)
+{
+    CopyChunkString(buf, @PrintTitleString);
+    InkGetTitle(note, fh, buf + strlen(buf));
+}
+
+static void
+GetNoteKeywordString(char *buf, dword note, VMFileHandle fh)
+{
+    CopyChunkString(buf, @PrintKeywordString);
+    InkNoteGetKeywords(note, fh, buf + strlen(buf));
+}
+
+/* FindTextMaxWidth: the widest of the lines to print */
+static word
+FindTextMaxWidth(GStateHandle gs, dword note, VMFileHandle fh)
+{
+    char buf[KEYWORDS_BUFFER_SIZE + TITLE_BUFFER_SIZE + DATE_BUFFER_SIZE];
+    word info = GetPrintingInfo(), max = 0, w;
+
+    if (info & PI_DATE) {
+	GetNoteCreationDate(buf, note, fh);
+	max = GrTextWidth(gs, buf, strlen(buf));
+    }
+    if (info & PI_TITLE) {
+	GetNoteTitleString(buf, note, fh);
+	w = GrTextWidth(gs, buf, strlen(buf));
+	if (w >= max)
+	    max = w;
+    }
+    if (info & PI_KEYWORDS) {
+	GetNoteKeywordString(buf, note, fh);
+	w = GrTextWidth(gs, buf, strlen(buf));
+	if (w >= max)
+	    max = w;
+    }
+    return max;
+}
+
+/* the position of the box: its left and right for the text's width */
+static void
+FindBoxPosition(PageInfoPosition position, word textWidth, word paperWidth,
+		word *left, word *right)
+{
+    word half, t;
+
+    switch (position) {
+    case PIP_TOP:
+	t = (textWidth + NTAKER_DOCUMENT_PRINT_BOX_LEFT_RIGHT_TEXT_MARGIN * 2)
+	    >> 1;
+	half = paperWidth >> 1;
+	*right = half + t;
+	*left = half - t;
+	break;
+    case PIP_UPPER_LEFT:
+	*left = NTAKER_DOCUMENT_PRINT_BOX_LEFT_RIGHT_MARGIN;
+	*right = textWidth +
+	    NTAKER_DOCUMENT_PRINT_BOX_LEFT_RIGHT_TEXT_MARGIN * 2;
+	break;
+    default:
+	EC_ERROR_IF(position != PIP_UPPER_RIGHT, -1);
+	*right = paperWidth - NTAKER_DOCUMENT_PRINT_BOX_LEFT_RIGHT_MARGIN;
+	*left = *right - textWidth -
+	    NTAKER_DOCUMENT_PRINT_BOX_LEFT_RIGHT_TEXT_MARGIN * 2;
+	break;
+    }
+}
+
+static void
+DrawBox(GStateHandle gs, PageInfoPosition position, word textWidth,
+	word paperWidth)
+{
+    word left, right, lines = CountInfoLines(GetPrintingInfo());
+
+    FindBoxPosition(position, textWidth, paperWidth, &left, &right);
+    GrFillRect(gs, left, NTAKER_DOCUMENT_PRINT_BOX_TOP_BOTTOM_MARGIN, right,
+	       GetBoxBottom(gs, lines));
+    GrDrawRect(gs, left, NTAKER_DOCUMENT_PRINT_BOX_TOP_BOTTOM_MARGIN, right,
+	       GetBoxBottom(gs, lines));
+}
+
+/* DrawTextInfo: a line of the box (the count'th), clipped to the box */
+static void
+DrawTextInfo(GStateHandle gs, const char *str, word count,
+	     PageInfoPosition position, word textWidth, word paperWidth)
+{
+    word left, right, y;
+
+    FindBoxPosition(position, textWidth, paperWidth, &left, &right);
+    left += NTAKER_DOCUMENT_PRINT_BOX_LEFT_RIGHT_TEXT_MARGIN;
+    right -= NTAKER_DOCUMENT_PRINT_BOX_LEFT_RIGHT_TEXT_MARGIN;
+    GrSaveState(gs);
+    GrSetClipRect(gs, PCT_INTERSECTION, left, 0, right, MAX_COORD);
+    y = GetBoxBottom(gs, count - 1) +
+	NTAKER_DOCUMENT_PRINT_BOX_SPACE_BETWEEN_LINES / 2;
+    GrDrawText(gs, left, y, str, 0);
+    GrRestoreState(gs);
+}
+
+static void
+DrawInfo(GStateHandle gs, dword note, VMFileHandle fh,
+	 PageInfoPosition position, word textWidth, word paperWidth)
+{
+    char buf[KEYWORDS_BUFFER_SIZE + TITLE_BUFFER_SIZE + DATE_BUFFER_SIZE];
+    word info = GetPrintingInfo(), count = 0;
+
+    if (info & PI_TITLE) {
+	count++;
+	GetNoteTitleString(buf, note, fh);
+	DrawTextInfo(gs, buf, count, position, textWidth, paperWidth);
+    }
+    if (info & PI_KEYWORDS) {
+	count++;
+	GetNoteKeywordString(buf, note, fh);
+	DrawTextInfo(gs, buf, count, position, textWidth, paperWidth);
+    }
+    if (info & PI_DATE) {
+	count++;
+	GetNoteCreationDate(buf, note, fh);
+	DrawTextInfo(gs, buf, count, position, textWidth, paperWidth);
+    }
+}
+
+static void
+InitGStateForBoxInformation(GStateHandle gs)
+{
+    GrSetFont(gs, NTAKER_DOCUMENT_PRINT_FONT_TYPE,
+	      MakeWWFixed(NTAKER_DOCUMENT_PRINT_FONT_SIZE));
+    GrSetAreaColor(gs, CF_INDEX, C_WHITE, 0, 0);
+    GrSetLineColor(gs, CF_INDEX, C_BLACK, 0, 0);
+}
+
+/* PrintCardInfo: the info box and its text, if wanted */
+static void
+PrintCardInfo(PrintState *st)
+{
+    word info, pos, w;
+
+    InitGStateForBoxInformation(st->PS_gstate);
+    info = GetPrintingInfo();
+    if (!info)
+	return;
+    pos = @call PrintPageInfoPositionList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (pos == GIGS_NONE)
+	return;
+    w = FindTextMaxWidth(st->PS_gstate, st->PS_note, st->PS_fh);
+    if (w >= st->PS_width)
+	w = st->PS_width - NTAKER_DOCUMENT_PRINT_BOX_LEFT_RIGHT_MARGIN * 2;
+    DrawBox(st->PS_gstate, pos, w, st->PS_width);
+    DrawInfo(st->PS_gstate, st->PS_note, st->PS_fh, pos, w, st->PS_width);
+}
+
+/***********************************************************************
+ *		The pages
+ ***********************************************************************/
+
+static void
+TranslateToMargins(PrintState *st)
+{
+    GrApplyTranslation(st->PS_gstate,
+		       MakeWWFixed(st->PS_psr.PSR_margins.PCMP_left),
+		       MakeWWFixed(st->PS_psr.PSR_margins.PCMP_top));
+}
+
+/* PrintInkPage: the ink of the page, then the info box on it */
+static void
+PrintInkPage(PrintState *st)
+{
+    InkNoteLoadPage(st->PS_note, st->PS_fh, st->PS_curPage, st->PS_ink,
+		    NT_INK);
+    TranslateToMargins(st);
+    @call st->PS_ink::MSG_VIS_DRAW(DF_PRINT, st->PS_gstate);
+    PrintCardInfo(st);
+    GrNewPage(st->PS_gstate, PEC_FORM_FEED);
+}
+
+/* PrintPageOfText: the lines that fit in height, from the line at the
+ * offset; returns their number */
+static word
+PrintPageOfText(PrintState *st, word height, word offset)
+{
+    word lines = height / st->PS_lineHeight;
+
+    GrSetClipRect(st->PS_gstate, PCT_INTERSECTION, 0, 0, st->PS_width,
+		  lines * st->PS_lineHeight);
+    GrApplyTranslation(st->PS_gstate, 0, MakeWWFixed(-(sword) offset));
+    @call st->PS_text::MSG_VIS_DRAW(DF_PRINT, st->PS_gstate);
+    return lines;
+}
+
+/* PrintTextCard: the page's text on as many printer pages as it needs,
+ * the info box on the first one */
+static void
+PrintTextCard(PrintState *st)
+{
+    GStateHandle gs = st->PS_gstate;
+    word h, rem, below, avail, offset = 0, count, lines;
+
+    GrSaveState(gs);
+    TranslateToMargins(st);
+    PrintCardInfo(st);
+    InkNoteLoadPage(st->PS_note, st->PS_fh, st->PS_curPage, st->PS_text,
+		    NT_TEXT);
+    h = @call st->PS_text::MSG_VIS_TEXT_CALC_HEIGHT(st->PS_width, 0);
+    st->PS_numLines = h / st->PS_lineHeight;
+    rem = h % st->PS_lineHeight;
+    /* TranslateTextBelowInfoBox: below the box; without one the asm
+     * kept the remainder of the division in dx */
+    below = rem;
+    count = CountInfoLines(GetPrintingInfo());
+    if (count) {
+	word bottom = GetBoxBottom(gs, count);
+
+	if (bottom) {
+	    below = bottom + NTAKER_DOCUMENT_SPACE_BELOW_BOX_TO_PRINT_TEXT;
+	    GrApplyTranslation(gs, 0, MakeWWFixed(below));
+	}
+    }
+    avail = st->PS_height - below;
+    st->PS_linesPrinted = 0;
+    for (;;) {
+	lines = PrintPageOfText(st, avail, offset);
+	GrRestoreState(gs);
+	GrNewPage(gs, PEC_FORM_FEED);
+	if (lines + st->PS_linesPrinted >= st->PS_numLines)
+	    break;
+	st->PS_linesPrinted += lines;
+	offset = st->PS_linesPrinted * st->PS_lineHeight;
+	avail = st->PS_height;
+	GrSaveState(gs);
+	TranslateToMargins(st);
+    }
+}
+
+/* PrintCard: the page PS_curPage of the note, by its type */
+static void
+PrintCard(PrintState *st)
+{
+    if (InkNoteGetNoteType(st->PS_note, st->PS_fh) == NT_TEXT)
+	PrintTextCard(st);
+    else
+	PrintInkPage(st);
+    st->PS_curPage++;
+}
+
+/* PrintNote: all the pages of the note */
+static void
+PrintNote(PrintState *st, dword note)
+{
+    st->PS_note = note;
+    st->PS_totalPages = InkNoteGetNumPages(InkNoteGetPages(note, st->PS_fh),
+					   st->PS_fh);
+    st->PS_curPage = 0;
+    while (st->PS_curPage < st->PS_totalPages)
+	PrintCard(st);
+}
+
+/* PrintFolderTraverseEachNoteCallBack: the notes of the folder */
+static Boolean
+PrintFolderCallback(dword fldr, VMFileHandle fh, word *info)
+{
+    PrintState *st = (PrintState *) info;
+    DBGroupAndItem subs, notes = InkFolderGetContents(fldr, fh, &subs);
+    optr arr;
+    word i, n;
+
+    (void) DBLockGetRefUngrouped(fh, notes, &arr);
+    n = ChunkArrayGetCount(arr);
+    for (i = 0; i < n; i++) {
+	PrintElement *e = ChunkArrayElementToPtr(arr, i, NULL);
+
+	PrintNote(st, DBCombineGroupAndItem(e->PE_group, e->PE_item));
+    }
+    DBUnlock(LMemDeref(arr));
+    return FALSE;
+}
+
+/* the whole print: what the page range list says */
+static void
+PrintRange(PrintState *st, word option)
+{
+    optr doc = st->PS_doc;
+
+    switch (option) {
+    case PR_CUR_PAGE:
+	st->PS_note = NTakerDocGetCurNote(doc);
+	st->PS_curPage = NTakerDocGetCurPage(doc);
+	st->PS_totalPages = 1;
+	PrintCard(st);
+	break;
+    case PR_CUR_NOTE:
+	PrintNote(st, NTakerDocGetCurNote(doc));
+	break;
+    case PR_CUR_FOLDER:
+	InkFolderDepthFirstTraverse(NTakerDocGetCurFolder(doc), st->PS_fh,
+				    PrintFolderCallback, (word *) st);
+	break;
+    default:
+	EC_ERROR_IF(option != PR_ALL_NOTES, -1);
+	InkFolderDepthFirstTraverse(InkDBGetHeadFolder(st->PS_fh), st->PS_fh,
+				    PrintFolderCallback, (word *) st);
+	break;
+    }
+}
+
+/***********************************************************************
+ *		MSG_PRINT_START_PRINTING
+ ***********************************************************************/
+
+@extern method NTakerDocumentClass, MSG_PRINT_START_PRINTING
+{
+    PrintState st;
+    word option;
+    sword w, h;
+    VisInstance *vi;
+
+    @callsuper();
+    memset(&st, 0, sizeof(st));
+    st.PS_doc = oself;
+    st.PS_fh = (VMFileHandle) pself->GDI_fileHandle;
+    st.PS_gstate = gstate;
+    InkGetDocPageInfo(&st.PS_psr, st.PS_fh);
+    option = @call PrintPageRangeList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    st.PS_text = PrintCreateTextObject(oself);
+    w = (word) st.PS_psr.PSR_width - st.PS_psr.PSR_margins.PCMP_left -
+	st.PS_psr.PSR_margins.PCMP_right;
+    h = (word) st.PS_psr.PSR_height - st.PS_psr.PSR_margins.PCMP_top -
+	st.PS_psr.PSR_margins.PCMP_bottom;
+    EC_ERROR_IF(w < 0 || h < 0, -1);	/* INVALID_MARGINS */
+    st.PS_width = w;
+    st.PS_height = h;
+    @call st.PS_text::MSG_VIS_SET_SIZE(w, MAX_COORD);
+    vi = (VisInstance *) ObjDerefVis(st.PS_text);
+    vi->VI_optFlags &= ~VOF_GEOMETRY_INVALID;
+    @call st.PS_text::MSG_VIS_NOTIFY_GEOMETRY_VALID();
+    st.PS_lineHeight = GetLineHeight(st.PS_text);
+    st.PS_ink = PrintCreateInkObject(oself);
+    @call st.PS_ink::MSG_VIS_SET_SIZE(w, h);
+    PrintSetBackground(st.PS_ink, st.PS_fh);
+    @call NTakerPrintControl::MSG_PRINT_CONTROL_SET_DOC_SIZE(
+					(word) st.PS_psr.PSR_width,
+					(word) st.PS_psr.PSR_height);
+    @call NTakerPrintControl::MSG_PRINT_CONTROL_SET_DOC_MARGINS(
+					&st.PS_psr.PSR_margins);
+    PrintRange(&st, option);
+    @call st.PS_ink::MSG_VIS_DESTROY(VUM_NOW);
+    @call st.PS_text::MSG_VIS_DESTROY(VUM_NOW);
+    @send NTakerPrintControl::MSG_PRINT_CONTROL_PRINTING_COMPLETED();
+}

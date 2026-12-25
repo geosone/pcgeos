@@ -1,0 +1,1477 @@
+/***********************************************************************
+ * documentCode.goc -- after documentCode.asm: the Note Taker's document
+ * class.  The notes, pages and topics (folders) live in the Ink
+ * database of the document file (the Pen library); the document shows
+ * the current note in the display's ink or text object and keeps its
+ * list, search and move dialogs.  The display's objects are in the
+ * display block (GDI_display), the others in the application's
+ * resources.  Port32/ABI.md 13fu.
+ *
+ * goc takes an @method only in the file of the @classdecl, so the other
+ * files declare theirs here with "@extern method".
+ ***********************************************************************/
+@include "ntakerInt.goh"
+@include "ntObjs.goh"		/* the UI's objects (uic -g) */
+
+#include <string.h>
+
+@classdecl NTakerDocumentClass;
+@extern method NTakerDocumentClass, MSG_PRINT_START_PRINTING;
+
+/*
+ * DOS16: the document is in the file as the Ink database leaves it;
+ * what the document keeps of its own is the display data in the file's
+ * header, which InkDBSetDisplayInfo writes.
+ */
+
+/***********************************************************************
+ *		The document's instance data
+ ***********************************************************************/
+
+static NTakerDocumentInstance *
+DocP(optr doc)
+{
+    return (NTakerDocumentInstance *) ObjDerefGen(doc);
+}
+
+VMFileHandle
+NTakerDocGetFileHandle(optr doc)
+{
+    return (VMFileHandle) DocP(doc)->GDI_fileHandle;
+}
+
+static MemHandle
+DisplayBlock(optr doc)
+{
+    return DocP(doc)->GDI_display;
+}
+
+dword
+NTakerDocGetCurFolder(optr doc)
+{
+    return DocP(doc)->NDOCI_curFolder;
+}
+
+dword
+NTakerDocGetCurNote(optr doc)
+{
+    return DocP(doc)->NDOCI_curNote;
+}
+
+word
+NTakerDocGetCurPage(optr doc)
+{
+    return DocP(doc)->NDOCI_curPage;
+}
+
+static void
+SetCurPage(optr doc, word page)
+{
+    DocP(doc)->NDOCI_curPage = page;
+}
+
+static optr
+DispObj(optr doc, optr chunk)
+{
+    return ConstructOptr(DisplayBlock(doc), OptrToChunk(chunk));
+}
+
+/* the object of the document's block */
+static optr
+BlockObj(optr doc, ChunkHandle chunk)
+{
+    return ConstructOptr(OptrToHandle(doc), chunk);
+}
+
+static void
+SendNumTopicsToDisplay(optr doc)
+{
+    dword n = InkFolderGetNumChildren(NTakerDocGetCurFolder(doc),
+				      NTakerDocGetFileHandle(doc));
+
+    @send DispObj(doc, @NTakerDisp)::MSG_NTAKER_DISPLAY_SET_NUM_SUB_TOPICS(
+							(word) (n >> 16));
+}
+
+static void
+SetCurFolder(optr doc, dword folder)
+{
+    DocP(doc)->NDOCI_curFolder = folder;
+    SendNumTopicsToDisplay(doc);
+}
+
+static void
+SetNilNote(optr doc)
+{
+    DocP(doc)->NDOCI_curNote = 0;
+}
+
+/* the move folder: not set to nil */
+static dword
+GetCurMoveFolder(optr doc)
+{
+    return DocP(doc)->NDOCI_curMoveFolder;
+}
+
+static Boolean
+SetCurMoveFolder(optr doc, dword folder)
+{
+    if (folder)
+	DocP(doc)->NDOCI_curMoveFolder = folder;
+    return folder != 0;
+}
+
+static MemHandle
+GetSearchBlock(optr doc)
+{
+    return DocP(doc)->NDOCI_searchBlock;
+}
+
+/* the new search result block (0 for none); the old one is freed */
+static void
+SetSearchBlock(optr doc, MemHandle block)
+{
+    NTakerDocumentInstance *p = DocP(doc);
+
+    if (p->NDOCI_searchBlock)
+	MemFree(p->NDOCI_searchBlock);
+    p->NDOCI_searchBlock = block;
+}
+
+/***********************************************************************
+ *		Helpers: the ink and text objects, the display
+ ***********************************************************************/
+
+static optr
+InkObj(optr doc)
+{
+    return BlockObj(doc, DocP(doc)->NDOCI_inkObj);
+}
+
+static optr
+TextObj(optr doc)
+{
+    return BlockObj(doc, DocP(doc)->NDOCI_textObj);
+}
+
+static Boolean
+TextModified(optr text)
+{
+    return @call text::MSG_VIS_TEXT_GET_USER_MODIFIED_STATE() != 0;
+}
+
+static void
+ClearText(optr text)
+{
+    @send text::MSG_VIS_TEXT_DELETE_ALL();
+}
+
+static word
+GetCurrentViewType(void)
+{
+    return @call ViewTypeList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+}
+
+static void
+ForceApplyOnList(optr list)
+{
+    @send list::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+    @send list::MSG_GEN_APPLY();
+}
+
+/***********************************************************************
+ *		Dates
+ ***********************************************************************/
+
+static void
+DisplayDate(optr text, dword date)
+{
+    char buf[DATE_TIME_BUFFER_SIZE];
+    TimerDateAndTime dt;
+
+    /* the date: the year, then the day in the high byte and the month in
+     * the low byte of the low word */
+    memset(&dt, 0, sizeof(dt));
+    dt.TDAT_year = (word) (date >> 16);
+    dt.TDAT_month = (word) (date & 0xff);
+    dt.TDAT_day = (word) ((date >> 8) & 0xff);
+    LocalFormatDateTime(buf, DTF_LONG_NO_WEEKDAY, &dt);
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(buf, 0);
+}
+
+static void
+DisplayCreationDate(optr doc, dword date)
+{
+    DisplayDate(DispObj(doc, @ListCreationDate), date);
+    DisplayDate(DispObj(doc, @CardCreationDate), date);
+}
+
+static void
+DisplayModificationDate(optr doc, dword date)
+{
+    DisplayDate(DispObj(doc, @ListModificationDate), date);
+    DisplayDate(DispObj(doc, @CardModificationDate), date);
+}
+
+/* TimerGetDateAndTime_CXDX: the year/month/day words the Ink library
+ * keeps as the modification date */
+static void
+SetModificationDate(optr doc)
+{
+    TimerDateAndTime dt;
+
+    TimerGetDateAndTime(&dt);
+    InkNoteSetModificationDate(dt.TDAT_year, (word) ((dt.TDAT_day << 8) |
+						     dt.TDAT_month),
+			       NTakerDocGetCurNote(doc),
+			       NTakerDocGetFileHandle(doc));
+}
+
+/***********************************************************************
+ *		The ink and the text object of the document
+ ***********************************************************************/
+
+/* GetCustomGStringHandle: the file's custom background as a graphics
+ * string (VM) */
+Handle
+GetCustomGStringHandle(VMFileHandle fh)
+{
+    Handle gs = InkGetDocCustomGString(fh);
+
+    return GrLoadGString(fh, GST_VMEM, (word) gs);
+}
+
+/* the size of the ink object: the page without the margins */
+static void
+GetDocumentWidthAndHeightWithoutMargins(optr doc, word *width, word *height)
+{
+    PageSizeReport psr;
+
+    InkGetDocPageInfo(&psr, NTakerDocGetFileHandle(doc));
+    *width = (word) psr.PSR_width - psr.PSR_margins.PCMP_left -
+	psr.PSR_margins.PCMP_right;
+    *height = (word) psr.PSR_height - psr.PSR_margins.PCMP_top -
+	psr.PSR_margins.PCMP_bottom;
+}
+
+static void
+ChangeDocumentSize(optr obj, word width, word height)
+{
+    @call obj::MSG_VIS_SET_SIZE(width, height);
+    @call obj::MSG_VIS_MARK_INVALID(VOF_GEOMETRY_INVALID | VOF_IMAGE_INVALID,
+				    VUM_NOW);
+}
+
+static ChunkHandle
+CreateAndInitializeInkObject(optr doc)
+{
+    word w, h, bg;
+    Handle gs = 0;
+    VMFileHandle fh = NTakerDocGetFileHandle(doc);
+    optr ink;
+
+    GetDocumentWidthAndHeightWithoutMargins(doc, &w, &h);
+    ink = ObjInstantiate(OptrToHandle(doc), (ClassStruct *) &NTakerInkClass);
+    @call ink::MSG_VIS_SET_SIZE(w, h);
+    bg = InkGetDocGString(fh);
+    if (bg == IBT_CUSTOM_BACKGROUND)
+	gs = GetCustomGStringHandle(fh);
+    @call ink::MSG_NTAKER_INK_SET_BACKGROUND(bg, gs);
+    @call ink::MSG_INK_SET_FLAGS(IF_HAS_UNDO | IF_ONLY_CHILD_OF_CONTENT |
+				 IF_CONTROLLED, 0);
+    @call ink::MSG_INK_SET_DIRTY_AD(MSG_META_TEXT_USER_MODIFIED, doc);
+    return OptrToChunk(ink);
+}
+
+static ChunkHandle
+CreateAndInitializeTextObject(optr doc)
+{
+    optr text = ObjInstantiate(OptrToHandle(doc),
+			       (ClassStruct *) &NTakerTextClass);
+
+    @call text::MSG_VIS_TEXT_SET_FEATURES(VTF_ALLOW_UNDO |
+					  VTF_ALLOW_SMART_QUOTES, 0);
+    @call text::MSG_VIS_SET_GEO_ATTRS(VGA_ALWAYS_RECALC_SIZE, 0, VUM_NOW);
+    @call text::MSG_VIS_TEXT_SET_OUTPUT(doc);
+    @call text::MSG_VIS_TEXT_SET_MAX_LENGTH(TEXT_MAX_LENGTH);
+    return OptrToChunk(text);
+}
+
+/***********************************************************************
+ *		Enabling and disabling the ink and the text object
+ ***********************************************************************/
+
+static void
+DisableTextDisableInk(optr doc)
+{
+    optr text = TextObj(doc), ink = InkObj(doc);
+
+    @call text::MSG_VIS_SET_ATTRS(0, VA_DRAWABLE | VA_DETECTABLE, VUM_NOW);
+    @call ink::MSG_VIS_SET_ATTRS(0, VA_DRAWABLE | VA_DETECTABLE, VUM_NOW);
+    @call ink::MSG_META_RELEASE_TARGET_EXCL();
+    @call text::MSG_META_RELEASE_TARGET_EXCL();
+}
+
+/* DisplayObject: obj is the display's one child (ink or text object);
+ * a former one is removed; the view and the display group get the target */
+static void
+DisplayObject(optr doc, ChunkHandle objChunk)
+{
+    NTakerDocumentInstance *p = DocP(doc);
+    optr obj = BlockObj(doc, objChunk);
+    optr view = DispObj(doc, @NTakerView);
+
+    if (p->NDOCI_curObj != objChunk) {
+	if (p->NDOCI_curObj != 0)
+	    @call BlockObj(doc, p->NDOCI_curObj)::MSG_VIS_REMOVE(VUM_MANUAL);
+	DocP(doc)->NDOCI_curObj = objChunk;
+	@call doc::MSG_VIS_ADD_CHILD(obj, CCO_FIRST);
+	@call obj::MSG_VIS_MARK_INVALID(VOF_GEOMETRY_INVALID |
+					VOF_IMAGE_INVALID, VUM_NOW);
+    }
+    @call obj::MSG_VIS_SET_ATTRS(VA_DRAWABLE | VA_DETECTABLE, 0, VUM_NOW);
+    @send view::MSG_META_GRAB_TARGET_EXCL();
+    @send NTakerDispGroup::MSG_META_GRAB_TARGET_EXCL();
+}
+
+static void
+EnableTextDisableInk(optr doc)
+{
+    optr view = DispObj(doc, @NTakerView);
+    optr text = TextObj(doc);
+    DimensionAttrsToSetClear horiz, vert;
+
+    DisplayObject(doc, DocP(doc)->NDOCI_textObj);
+    horiz.DATSC_attrsToSet = GVDA_DONT_DISPLAY_SCROLLBAR;
+    horiz.DATSC_attrsToClear = GVDA_SCROLLABLE;
+    vert.DATSC_attrsToSet = GVDA_TAIL_ORIENTED;
+    vert.DATSC_attrsToClear = 0;
+    @send view::MSG_GEN_VIEW_SET_DIMENSION_ATTRS(horiz, vert, VUM_NOW);
+    @send view::MSG_GEN_VIEW_RESET_EXTENDED_INK_TYPE();
+    @send view::MSG_GEN_VIEW_SET_INK_TYPE(GVIT_INK_WITH_STANDARD_OVERRIDE);
+    @call text::MSG_META_GRAB_FOCUS_EXCL();
+    @call text::MSG_META_GRAB_TARGET_EXCL();
+    @send view::MSG_META_GRAB_FOCUS_EXCL();
+    @send NTakerDispGroup::MSG_META_GRAB_FOCUS_EXCL();
+}
+
+static void
+DisableTextEnableInk(optr doc)
+{
+    optr view = DispObj(doc, @NTakerView);
+    DimensionAttrsToSetClear horiz, vert;
+
+    horiz.DATSC_attrsToSet = GVDA_SCROLLABLE;
+    horiz.DATSC_attrsToClear = GVDA_DONT_DISPLAY_SCROLLBAR;
+    vert.DATSC_attrsToSet = 0;
+    vert.DATSC_attrsToClear = GVDA_TAIL_ORIENTED;
+    @send view::MSG_GEN_VIEW_SET_DIMENSION_ATTRS(horiz, vert, VUM_NOW);
+    @send view::MSG_GEN_VIEW_SET_INK_TYPE(GVIT_PRESSES_ARE_INK);
+    DisplayObject(doc, DocP(doc)->NDOCI_inkObj);
+    @call InkObj(doc)::MSG_META_GRAB_TARGET_EXCL();
+}
+
+static void
+ClearInkObject(optr doc)
+{
+    InkDBFrame frame;
+
+    memset(&frame, 0, sizeof(frame));
+    @call InkObj(doc)::MSG_INK_LOAD_FROM_DB_ITEM(&frame);
+}
+
+/***********************************************************************
+ *		The page control (pen mode only)
+ ***********************************************************************/
+
+/*
+ * SendPageControlNotification: the page state (block, or none) to the
+ * application's GCN list of the page control
+ */
+static void
+SendPageControlNotification(MemHandle block)
+{
+    EventHandle ev;
+    GCNListSendFlags flags = GCNLSF_SET_STATUS;
+
+    ev = @record null::MSG_META_NOTIFY_WITH_DATA_BLOCK(
+			MANUFACTURER_ID_GEOWORKS, GWNT_PAGE_STATE_CHANGE,
+			block);
+    if (!block)
+	flags |= GCNLSF_IGNORE_IF_STATUS_TRANSITIONING;
+    @send process::MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST(flags, ev, block,
+			GAGCNLT_APP_TARGET_NOTIFY_PAGE_STATE_CHANGE,
+			MANUFACTURER_ID_GEOWORKS);
+}
+
+/* UpdateNumberPages: page current of last (both counted from 1) */
+static void
+UpdateNumberPages(word current, word last)
+{
+    MemHandle block;
+    NotifyPageStateChange *n;
+
+    block = MemAlloc(sizeof(NotifyPageStateChange),
+		     HF_SWAPABLE | HF_SHARABLE, HAF_LOCK | HAF_NO_ERR);
+    n = MemDeref(block);
+    n->NPSC_firstPage = 1;
+    n->NPSC_currentPage = current;
+    n->NPSC_lastPage = last;
+    MemUnlock(block);
+    MemInitRefCount(block, 1);
+    SendPageControlNotification(block);
+}
+
+static void
+DisablePageGadgetry(void)
+{
+    if (SysGetPenMode()) {
+	SendPageControlNotification(0);
+	@send NewPageTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+/***********************************************************************
+ *		Loading and saving the current note
+ ***********************************************************************/
+
+static void
+LoadNoteData(optr doc)
+{
+    VMFileHandle fh = NTakerDocGetFileHandle(doc);
+    dword note = NTakerDocGetCurNote(doc);
+    NoteType type = InkNoteGetNoteType(note, fh);
+
+    if (type != NT_INK) {
+	SetCurPage(doc, 0);
+	InkNoteLoadPage(note, fh, 0, TextObj(doc), type);
+	EnableTextDisableInk(doc);
+	DisablePageGadgetry();
+    } else {
+	word page = NTakerDocGetCurPage(doc);
+
+	InkNoteLoadPage(note, fh, page, InkObj(doc), type);
+	DisableTextEnableInk(doc);
+	if (SysGetPenMode())
+	    UpdateNumberPages(page + 1,
+			      InkNoteGetNumPages(InkNoteGetPages(note, fh),
+						 fh));
+    }
+}
+
+/* UpdateEnableDisable: the view, the title and keywords and the icon bar
+ * enabled if there is a current note; if not, the dates are cleared */
+static Boolean
+UpdateEnableDisable(optr doc)
+{
+    Boolean haveNote = NTakerDocGetCurNote(doc) != 0;
+    optr view = DispObj(doc, @NTakerView);
+    optr tk = DispObj(doc, @CardTitleKeywordsGroup);
+
+    if (haveNote) {
+	@send view::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+	@send tk::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+	@send NTakerIconBar::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    } else {
+	ClearText(DispObj(doc, @ListCreationDate));
+	ClearText(DispObj(doc, @ListModificationDate));
+	ClearText(DispObj(doc, @CardCreationDate));
+	ClearText(DispObj(doc, @CardModificationDate));
+	@send view::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+	@send tk::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+	@send NTakerIconBar::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    }
+    return haveNote;
+}
+
+static void
+LoadCurrentNote(optr doc)
+{
+    VMFileHandle fh = NTakerDocGetFileHandle(doc);
+
+    @send process::MSG_GEN_PROCESS_UNDO_IGNORE_ACTIONS(TRUE);
+    if (UpdateEnableDisable(doc)) {
+	dword note = NTakerDocGetCurNote(doc);
+
+	InkSendTitleToTextObject(note, fh, DispObj(doc, @CardTitle));
+	InkNoteSendKeywordsToTextObject(note, fh,
+					DispObj(doc, @CardKeywords));
+	LoadNoteData(doc);
+	DisplayCreationDate(doc, InkNoteGetCreationDate(note, fh));
+	DisplayModificationDate(doc, InkNoteGetModificationDate(note, fh));
+	@send PrintCurPage::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@call PrintCurCard::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	DisablePageGadgetry();
+	DisableTextDisableInk(doc);
+	ClearInkObject(doc);
+	ClearText(DispObj(doc, @CardTitle));
+	ClearText(DispObj(doc, @CardKeywords));
+	@send PrintCurPage::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@call PrintCurCard::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+    @send process::MSG_GEN_PROCESS_UNDO_ACCEPT_ACTIONS();
+}
+
+/*
+ * SaveCurrentNoteIfNeeded: the ink or text of the page if it changed;
+ * the title and the keywords if their text objects did.  A changed title
+ * queues a reset of the list (its order).
+ */
+static void
+SaveCurrentNoteIfNeeded(optr doc)
+{
+    VMFileHandle fh = NTakerDocGetFileHandle(doc);
+    dword note = NTakerDocGetCurNote(doc);
+    NoteType type;
+    Boolean saved = FALSE;
+    optr title = DispObj(doc, @CardTitle);
+    optr keywords = DispObj(doc, @CardKeywords);
+
+    if (!note)
+	return;
+    type = InkNoteGetNoteType(note, fh);
+    if (type == NT_INK) {
+	optr ink = InkObj(doc);
+
+	if (@call ink::MSG_INK_GET_FLAGS() & IF_DIRTY) {
+	    InkNoteSavePage(note, fh, NTakerDocGetCurPage(doc), ink, NT_INK);
+	    saved = TRUE;
+	}
+    } else {
+	optr text = TextObj(doc);
+
+	if (TextModified(text)) {
+	    InkNoteSavePage(note, fh, NTakerDocGetCurPage(doc), text,
+			    NT_TEXT);
+	    saved = TRUE;
+	}
+    }
+    if (saved) {
+	SetModificationDate(doc);
+	DisplayModificationDate(doc, InkNoteGetModificationDate(note, fh));
+    }
+    if (TextModified(title)) {
+	@call title::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+	InkNoteSetTitleFromTextObject(note, fh, title);
+	SetModificationDate(doc);
+	DisplayModificationDate(doc, InkNoteGetModificationDate(note, fh));
+	@send, forceQueue, insertAtFront doc::MSG_NTAKER_DOC_RESET_NOTE_LIST();
+    }
+    if (TextModified(keywords)) {
+	@call keywords::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+	InkNoteSetKeywordsFromTextObject(note, fh, keywords);
+	SetModificationDate(doc);
+	DisplayModificationDate(doc, InkNoteGetModificationDate(note, fh));
+    }
+}
+
+/***********************************************************************
+ *		The card list
+ ***********************************************************************/
+
+/*
+ * GetNoteInfo: the current note's number in the list (*number, valid if
+ * TRUE is returned), the number of topics (*topics, the folders come
+ * first in the list) and the number of entries (*total)
+ */
+static Boolean
+GetNoteInfo(optr doc, word *number, word *topics, word *total)
+{
+    VMFileHandle fh = NTakerDocGetFileHandle(doc);
+    dword note = NTakerDocGetCurNote(doc);
+    Boolean have = note != 0;
+    dword n;
+
+    if (have)
+	*number = InkFolderGetChildNumber(NTakerDocGetCurFolder(doc), fh,
+					  note);
+    n = InkFolderGetNumChildren(NTakerDocGetCurFolder(doc), fh);
+    *topics = (word) (n >> 16);
+    *total = (word) (n >> 16) + (word) n;
+    return have;
+}
+
+static void
+SelectCurrentNoteInNoteList(optr doc)
+{
+    optr list = DispObj(doc, @CardList);
+    word number, topics, total;
+
+    if (GetNoteInfo(doc, &number, &topics, &total))
+	@send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(number, FALSE);
+    else if (total)
+	@send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+    else
+	@send list::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+}
+
+static void
+DisplayCurrentFolderName(optr doc)
+{
+    VMFileHandle fh = NTakerDocGetFileHandle(doc);
+    dword folder = NTakerDocGetCurFolder(doc);
+    optr up = DispObj(doc, @UpTopic);
+
+    InkSendTitleToTextObject(folder, fh, DispObj(doc, @TopicName));
+    if (InkGetParentFolder(folder, fh))
+	@send up::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@send up::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+static void
+DisplayCurrentMoveFolderName(optr doc)
+{
+    VMFileHandle fh = NTakerDocGetFileHandle(doc);
+    dword folder = GetCurMoveFolder(doc);
+    Boolean up = FALSE;
+
+    if (folder) {
+	InkSendTitleToTextObject(folder, fh, @MoveTopicNameDisplay);
+	up = InkGetParentFolder(folder, fh) != 0;
+    }
+    if (up)
+	@send MoveUpTopicTrigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@send MoveUpTopicTrigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/* ResetMonikersAndSelectCurrentNote: the list of the current folder
+ * from scratch, the current note selected (and applied if apply) */
+static void
+ResetMonikersAndSelectCurrentNote(optr doc, Boolean apply)
+{
+    dword n = InkFolderGetNumChildren(NTakerDocGetCurFolder(doc),
+				      NTakerDocGetFileHandle(doc));
+    optr list = DispObj(doc, @CardList);
+
+    @send list::MSG_GEN_DYNAMIC_LIST_INITIALIZE((word) (n >> 16) + (word) n);
+    SelectCurrentNoteInNoteList(doc);
+    if (apply)
+	ForceApplyOnList(list);
+    DisplayCurrentFolderName(doc);
+}
+
+static void
+ResetNumItemsAndResetSelection(optr list, word num)
+{
+    @send list::MSG_GEN_DYNAMIC_LIST_INITIALIZE(num);
+    if (num)
+	@send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+    else
+	@send list::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+    ForceApplyOnList(list);
+}
+
+static void
+ResetMoveFolderList(optr doc)
+{
+    dword n = InkFolderGetNumChildren(GetCurMoveFolder(doc),
+				      NTakerDocGetFileHandle(doc));
+
+    ResetNumItemsAndResetSelection(@MoveTopicList,
+				   (word) (n >> 16) + (word) n);
+    DisplayCurrentMoveFolderName(doc);
+}
+
+static word
+SearchGetNumMatches(optr doc)
+{
+    MemHandle block = GetSearchBlock(doc);
+    word count = 0;
+
+    if (block) {
+	FindNoteHeader *fnh = MemLock(block);
+
+	count = fnh->FNH_count;
+	MemUnlock(block);
+    }
+    return count;
+}
+
+/* the note of the search result list entry: the dword tags follow the
+ * header */
+static dword
+GetSelectedNoteHandle(MemHandle block, word entry)
+{
+    byte *p = MemLock(block);
+    dword note;
+
+    memcpy(&note, p + FNH_data + entry * sizeof(dword), sizeof(dword));
+    MemUnlock(block);
+    return note;
+}
+
+static void
+ResetSearchList(optr doc)
+{
+    ResetNumItemsAndResetSelection(@SearchList, SearchGetNumMatches(doc));
+}
+
+static void
+SetToCardView(void)
+{
+    @send ViewTypeList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(VT_CARD,
+								 FALSE);
+    ForceApplyOnList(@ViewTypeList);
+}
+
+/***********************************************************************
+ *		The standard dialogs
+ ***********************************************************************/
+
+static word
+StandardDialog(optr string, word type, word interaction)
+{
+    return UserStandardDialogOptr(NULL, NULL, NullOptr, NullOptr, string,
+		(type << CDBF_DIALOG_TYPE_OFFSET) |
+		(interaction << CDBF_INTERACTION_TYPE_OFFSET));
+}
+
+static void
+SearchNoMatchDialog(void)
+{
+    (void) StandardDialog(@searchNoMatchString, CDT_NOTIFICATION,
+			  GIT_NOTIFICATION);
+}
+
+static Boolean
+DeleteFolderDialog(void)
+{
+    return StandardDialog(@topicNotEmptyString, CDT_QUESTION,
+			  GIT_AFFIRMATION) == IC_YES;
+}
+
+/* CheckIfTooDeeplyNested: ten levels of topics are the most */
+static Boolean
+CheckIfTooDeeplyNested(optr doc)
+{
+    VMFileHandle fh = NTakerDocGetFileHandle(doc);
+    dword folder = NTakerDocGetCurFolder(doc);
+    word i;
+
+    for (i = 0; i < 10; i++) {
+	folder = InkGetParentFolder(folder, fh);
+	if (!folder)
+	    return FALSE;
+    }
+    (void) StandardDialog(@tooManyTopicLevels, CDT_ERROR, GIT_NOTIFICATION);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		The page size and the custom background
+ ***********************************************************************/
+
+static void
+SetCustomBackgroundEntry(optr doc)
+{
+    if (InkGetDocCustomGString(NTakerDocGetFileHandle(doc)))
+	@call CustomBackgroundEntry::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@call CustomBackgroundEntry::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+static void
+SetupGlobalInkOnlyUI(optr doc)
+{
+    PageSizeReport psr;
+    VMFileHandle fh = NTakerDocGetFileHandle(doc);
+
+    InkGetDocPageInfo(&psr, fh);
+    SpoolSetDocSize(TRUE, &psr);
+    @send NTakerBackgroundList::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(
+						InkGetDocGString(fh), FALSE);
+    SetCustomBackgroundEntry(doc);
+}
+
+/***********************************************************************
+ *		The display data in the file
+ ***********************************************************************/
+
+static void
+ReadDisplayData(optr doc)
+{
+    InkDBDisplayInfo info;
+
+    InkDBGetDisplayInfo(&info, NTakerDocGetFileHandle(doc));
+    SetCurFolder(doc, info.IDBDI_dword1);
+    DocP(doc)->NDOCI_curNote = info.IDBDI_dword2;
+    SetCurPage(doc, info.IDBDI_word1);
+}
+
+static void
+WriteDisplayData(optr doc)
+{
+    NTakerDocumentInstance *p = DocP(doc);
+
+    InkDBSetDisplayInfo((VMFileHandle) p->GDI_fileHandle, p->NDOCI_curFolder,
+			p->NDOCI_curNote, p->NDOCI_curPage);
+}
+
+static void
+CreateNote(optr doc)
+{
+    VMFileHandle fh = NTakerDocGetFileHandle(doc);
+    dword note = InkNoteCreate(NTakerDocGetCurFolder(doc), fh);
+
+    (void) InkNoteCreatePage(note, fh, 0);
+    DocP(doc)->NDOCI_curNote = note;
+    SetCurPage(doc, 0);
+}
+
+/* SetNoteType: the card type list's choice for the new note */
+static void
+SetNoteType(optr doc)
+{
+    word type = @call CardTypeList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+
+    InkNoteSetNoteType(NTakerDocGetCurNote(doc),
+		       NTakerDocGetFileHandle(doc), (NoteType) type);
+}
+
+static void
+InitPageSize(optr doc)
+{
+    PageSizeReport psr;
+
+    SpoolGetDefaultPageSizeInfo(&psr);
+    InkSetDocPageInfo(&psr, NTakerDocGetFileHandle(doc));
+}
+
+/***********************************************************************
+ *		The document file: initialize, read, write
+ ***********************************************************************/
+
+@method NTakerDocumentClass, MSG_GEN_DOCUMENT_INITIALIZE_DOCUMENT_FILE
+{
+    VMFileHandle fh = (VMFileHandle) pself->GDI_fileHandle;
+
+    InkDBInit(fh);
+    InitPageSize(oself);
+    InkSetDocGString(fh, 0);
+    ReadDisplayData(oself);
+    CreateNote(oself);
+    SetNoteType(oself);
+    WriteDisplayData(oself);
+    return FALSE;
+}
+
+@method NTakerDocumentClass, MSG_GEN_DOCUMENT_READ_CACHED_DATA_FROM_FILE
+{
+    ReadDisplayData(oself);
+    ResetMonikersAndSelectCurrentNote(oself, TRUE);
+    @call oself::MSG_NTAKER_DOC_SET_VIEW_TYPE(GetCurrentViewType());
+}
+
+@method NTakerDocumentClass, MSG_GEN_DOCUMENT_WRITE_CACHED_DATA_TO_FILE
+{
+    optr title;
+    Boolean modified;
+
+    if (isSave) {
+	SaveCurrentNoteIfNeeded(oself);
+	WriteDisplayData(oself);
+	return;
+    }
+    /* an auto-save: the title is not saved (its list entry would move),
+     * but stays modified for the real save */
+    title = DispObj(oself, @CardTitle);
+    modified = TextModified(title);
+    @call title::MSG_VIS_TEXT_SET_NOT_USER_MODIFIED();
+    SaveCurrentNoteIfNeeded(oself);
+    WriteDisplayData(oself);
+    if (modified) {
+	@send title::MSG_VIS_TEXT_SET_USER_MODIFIED();
+	@call oself::MSG_META_TEXT_USER_MODIFIED(oself);
+    }
+}
+
+@method NTakerDocumentClass, MSG_GEN_DOCUMENT_ATTACH_UI_TO_DOCUMENT
+{
+    dword n;
+    ChunkHandle c;
+
+    @callsuper();
+    c = CreateAndInitializeInkObject(oself);
+    DocP(oself)->NDOCI_inkObj = c;
+    c = CreateAndInitializeTextObject(oself);
+    DocP(oself)->NDOCI_textObj = c;
+    n = InkFolderGetNumChildren(InkDBGetHeadFolder(
+					NTakerDocGetFileHandle(oself)),
+				NTakerDocGetFileHandle(oself));
+    @send DispObj(oself, @NTakerDisp)::MSG_NTAKER_DISPLAY_SET_HAS_TOPICS(
+							(word) (n >> 16));
+}
+
+@method NTakerDocumentClass, MSG_GEN_DOCUMENT_DETACH_UI_FROM_DOCUMENT
+{
+    @callsuper();
+    @call TextObj(oself)::MSG_VIS_DESTROY(VUM_NOW);
+    DocP(oself)->NDOCI_textObj = NO_OBJ;
+    @call InkObj(oself)::MSG_VIS_DESTROY(VUM_NOW);
+    DocP(oself)->NDOCI_inkObj = NO_OBJ;
+    DocP(oself)->NDOCI_curObj = 0;
+}
+
+@method NTakerDocumentClass, MSG_META_TEXT_USER_MODIFIED
+{
+    void *map = DBLockMap((VMFileHandle) pself->GDI_fileHandle);
+
+    DBDirty(map);
+    DBUnlock(map);
+}
+
+/***********************************************************************
+ *		Notes
+ ***********************************************************************/
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_NEW_NOTE
+{
+    SaveCurrentNoteIfNeeded(oself);
+    CreateNote(oself);
+    SetNoteType(oself);
+    ResetMonikersAndSelectCurrentNote(oself, TRUE);
+    if (GetCurrentViewType() == VT_LIST)
+	@call oself::MSG_NTAKER_DOC_EDIT_SELECTED_CARD();
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_CHANGE_NOTE
+{
+    Boolean none = TRUE;
+
+    if (note != GIGS_NONE) {
+	dword id;
+	Boolean isFolder = InkFolderGetChildInfo(
+			NTakerDocGetCurFolder(oself),
+			NTakerDocGetFileHandle(oself), note, &id);
+
+	SaveCurrentNoteIfNeeded(oself);
+	if (!isFolder) {
+	    DocP(oself)->NDOCI_curNote = id;
+	    SetCurPage(oself, 0);
+	    none = FALSE;
+	}
+    }
+    if (none)
+	SetNilNote(oself);
+    LoadCurrentNote(oself);
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_DISPLAY_NOTE
+{
+    word sel = @call SearchList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    dword note;
+
+    if (sel == GIGS_NONE)
+	return;
+    note = GetSelectedNoteHandle(GetSearchBlock(oself), sel);
+    DocP(oself)->NDOCI_curNote = note;
+    SetCurFolder(oself, InkGetParentFolder(note,
+					   NTakerDocGetFileHandle(oself)));
+    ResetMonikersAndSelectCurrentNote(oself, TRUE);
+    if (GetCurrentViewType() == VT_LIST)
+	SetToCardView();
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_NEXT_CARD
+{
+    word number, topics, total;
+    word sel;
+
+    SaveCurrentNoteIfNeeded(oself);
+    if (GetNoteInfo(oself, &number, &topics, &total)) {
+	/* the next note, or the first one after the last */
+	sel = (number + 1 > total - 1) ? topics : number + 1;
+    } else {
+	if (topics == total)
+	    return;
+	sel = topics;
+    }
+    @call oself::MSG_NTAKER_DOC_CHANGE_NOTE(sel);
+    SelectCurrentNoteInNoteList(oself);
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_PREV_CARD
+{
+    word number, topics, total;
+    word sel;
+
+    SaveCurrentNoteIfNeeded(oself);
+    if (GetNoteInfo(oself, &number, &topics, &total)) {
+	/* the note before, or the last one before the first */
+	sel = (number == topics) ? total - 1 : number - 1;
+    } else {
+	if (topics == total)
+	    return;
+	sel = total - 1;
+    }
+    @call oself::MSG_NTAKER_DOC_CHANGE_NOTE(sel);
+    SelectCurrentNoteInNoteList(oself);
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_RESET_NOTE_LIST
+{
+    ResetMonikersAndSelectCurrentNote(oself, FALSE);
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_SET_VIEW_TYPE
+{
+    if (viewType == VT_CARD) {
+	word number, topics, total;
+
+	if (!GetNoteInfo(oself, &number, &topics, &total) && topics != total) {
+	    optr list = DispObj(oself, @CardList);
+
+	    @call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, FALSE);
+	    ForceApplyOnList(list);
+	}
+    }
+    @send DispObj(oself, @NTakerDisp)::MSG_NTAKER_DISPLAY_SET_VIEW_TYPE(
+								viewType);
+}
+
+@method NTakerDocumentClass, MSG_META_TEXT_LOST_FOCUS
+{
+    if (pself->NDOCI_inkObj == NO_OBJ || pself->NDOCI_textObj == NO_OBJ)
+	return;
+    if (!pself->GDI_display)
+	return;
+    if (OptrToChunk(obj) == OptrToChunk(@CardTitle))
+	SaveCurrentNoteIfNeeded(oself);
+}
+
+/***********************************************************************
+ *		Pages
+ ***********************************************************************/
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_INSERT_PAGE
+{
+    VMFileHandle fh;
+    dword note;
+
+    SaveCurrentNoteIfNeeded(oself);
+    fh = NTakerDocGetFileHandle(oself);
+    note = NTakerDocGetCurNote(oself);
+    (void) InkNoteCreatePage(note, fh, CA_NULL_ELEMENT);
+    SetCurPage(oself, InkNoteGetNumPages(InkNoteGetPages(note, fh), fh) - 1);
+    LoadCurrentNote(oself);
+}
+
+@method NTakerDocumentClass, MSG_META_PAGED_OBJECT_NEXT_PAGE
+{
+    @call oself::MSG_META_PAGED_OBJECT_GOTO_PAGE(pself->NDOCI_curPage + 2);
+}
+
+@method NTakerDocumentClass, MSG_META_PAGED_OBJECT_PREVIOUS_PAGE
+{
+    if (pself->NDOCI_curPage)
+	@call oself::MSG_META_PAGED_OBJECT_GOTO_PAGE(pself->NDOCI_curPage);
+}
+
+@method NTakerDocumentClass, MSG_META_PAGED_OBJECT_GOTO_PAGE
+{
+    word idx = page - 1;
+    VMFileHandle fh;
+    dword note;
+
+    if (idx == pself->NDOCI_curPage)
+	return;
+    fh = (VMFileHandle) pself->GDI_fileHandle;
+    note = pself->NDOCI_curNote;
+    if (idx >= InkNoteGetNumPages(InkNoteGetPages(note, fh), fh))
+	return;
+    SaveCurrentNoteIfNeeded(oself);
+    SetCurPage(oself, idx);
+    LoadCurrentNote(oself);
+}
+
+@method NTakerDocumentClass, MSG_PRINT_REPORT_PAGE_SIZE
+{
+    word w, h;
+
+    InkSetDocPageInfo(psr, (VMFileHandle) pself->GDI_fileHandle);
+    w = (word) psr->PSR_width - psr->PSR_margins.PCMP_left -
+	psr->PSR_margins.PCMP_right;
+    h = (word) psr->PSR_height - psr->PSR_margins.PCMP_top -
+	psr->PSR_margins.PCMP_bottom;
+    ChangeDocumentSize(InkObj(oself), w, h);
+}
+
+/***********************************************************************
+ *		The list's monikers
+ ***********************************************************************/
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_QUERY_FOR_NOTE_LIST_MONIKER
+{
+    InkFolderDisplayChildInList(NTakerDocGetCurFolder(oself),
+				NTakerDocGetFileHandle(oself), list, item,
+				TRUE);
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_QUERY_FOR_MOVE_LIST_MONIKER
+{
+    InkFolderDisplayChildInList(GetCurMoveFolder(oself),
+				NTakerDocGetFileHandle(oself), list, item,
+				TRUE);
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_QUERY_FOR_SEARCH_LIST_MONIKER
+{
+    MemHandle block = GetSearchBlock(oself);
+    VMFileHandle fh;
+    dword note;
+    char title[INK_DB_MAX_TITLE_SIZE + 2];
+    word type;
+
+    if (!block)
+	return;
+    fh = NTakerDocGetFileHandle(oself);
+    note = GetSelectedNoteHandle(block, item);
+    type = InkNoteGetNoteType(note, fh) != NT_INK ? 1 : 0;
+    (void) InkGetTitle(note, fh, title);
+    InkNoteCopyMoniker(title, list, type, item);
+}
+
+/***********************************************************************
+ *		The model: the page size and the dialogs
+ ***********************************************************************/
+
+@method NTakerDocumentClass, MSG_META_GAINED_MODEL_EXCL
+{
+    if (SysGetPenMode())
+	SetupGlobalInkOnlyUI(oself);
+    @callsuper();
+}
+
+@method NTakerDocumentClass, MSG_META_LOST_MODEL_EXCL
+{
+    (void) UpdateEnableDisable(oself);
+    SetSearchBlock(oself, 0);
+    @send MoveBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    @send CreateTopicBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    @send SearchResultBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    @send SearchKeywordBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    if (SysGetPenMode()) {
+	SendPageControlNotification(0);
+	SpoolSetDocSize(FALSE, NULL);
+    }
+    @callsuper();
+}
+
+/* AddItemAndForceApply: a new entry (a topic) at index, selected */
+static void
+AddItemAndForceApply(optr doc, word index)
+{
+    optr list = DispObj(doc, @CardList);
+
+    @send list::MSG_GEN_DYNAMIC_LIST_ADD_ITEMS(index, 1);
+    @send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(index, FALSE);
+    ForceApplyOnList(list);
+}
+
+/* DeleteCurrentItemAndForceApply: the selected entry out of the list,
+ * the one that comes in its place selected */
+static void
+DeleteCurrentItemAndForceApply(optr doc)
+{
+    optr list = DispObj(doc, @CardList);
+    word sel = @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    word num;
+
+    @send list::MSG_GEN_DYNAMIC_LIST_REMOVE_ITEMS(sel, 1);
+    num = @call list::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS();
+    if (!num) {
+	@send list::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+    } else {
+	if (sel >= num)
+	    sel--;
+	@send list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(sel, FALSE);
+    }
+    ForceApplyOnList(list);
+}
+
+/***********************************************************************
+ *		Topics (folders)
+ ***********************************************************************/
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_BRINGUP_CREATE_TOPIC_BOX
+{
+    if (!CheckIfTooDeeplyNested(oself))
+	@send CreateTopicBox::MSG_GEN_INTERACTION_INITIATE();
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_CREATE_FOLDER
+{
+    VMFileHandle fh = NTakerDocGetFileHandle(oself);
+    dword folder = InkFolderCreateSubFolder(NTakerDocGetCurFolder(oself), fh);
+    dword parent;
+    optr list;
+
+    SendNumTopicsToDisplay(oself);
+    InkFolderSetTitleFromTextObject(folder, fh, @TopicNameTextEdit);
+    parent = InkGetParentFolder(folder, fh);
+    AddItemAndForceApply(oself, InkFolderGetChildNumber(parent, fh, folder));
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_GET_PARENT_FOLDER
+{
+    SaveCurrentNoteIfNeeded(oself);
+    SetCurFolder(oself, InkGetParentFolder(NTakerDocGetCurFolder(oself),
+					   NTakerDocGetFileHandle(oself)));
+    SetNilNote(oself);
+    ResetMonikersAndSelectCurrentNote(oself, TRUE);
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_GET_PARENT_MOVE_FOLDER
+{
+    SaveCurrentNoteIfNeeded(oself);
+    if (SetCurMoveFolder(oself, InkGetParentFolder(GetCurMoveFolder(oself),
+				NTakerDocGetFileHandle(oself)))) {
+	SetNilNote(oself);
+	ResetMoveFolderList(oself);
+    }
+}
+
+/* the CardList's selection as a child (*id) of the current folder;
+ * FALSE if there is none; *isFolder */
+static Boolean
+GetSelectedChild(optr doc, word *sel, dword *id, Boolean *isFolder)
+{
+    *sel = @call DispObj(doc, @CardList)::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (*sel == GIGS_NONE)
+	return FALSE;
+    *isFolder = InkFolderGetChildInfo(NTakerDocGetCurFolder(doc),
+				      NTakerDocGetFileHandle(doc), *sel, id);
+    return TRUE;
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_EDIT_SELECTED_CARD
+{
+    word sel;
+    dword id;
+    Boolean isFolder;
+
+    if (GetSelectedChild(oself, &sel, &id, &isFolder) && !isFolder)
+	SetToCardView();
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_DOWN_TOPIC
+{
+    word sel;
+    dword id;
+    Boolean isFolder;
+
+    if (GetSelectedChild(oself, &sel, &id, &isFolder) && isFolder) {
+	SetCurFolder(oself, id);
+	SetNilNote(oself);
+	ResetMonikersAndSelectCurrentNote(oself, TRUE);
+    }
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_MOVE_OPEN_FOLDER
+{
+    word sel;
+    dword id;
+
+    if (!GetCurMoveFolder(oself))
+	return;
+    sel = @call MoveTopicList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (sel == GIGS_NONE)
+	return;
+    if (!InkFolderGetChildInfo(GetCurMoveFolder(oself),
+			       NTakerDocGetFileHandle(oself), sel, &id))
+	return;
+    if (SetCurMoveFolder(oself, id)) {
+	SetNilNote(oself);
+	ResetMoveFolderList(oself);
+    }
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_INIT_MOVE_BOX
+{
+    (void) SetCurMoveFolder(oself, NTakerDocGetCurFolder(oself));
+    @call MoveBox::MSG_GEN_INTERACTION_INITIATE();
+    ResetMoveFolderList(oself);
+}
+
+/* CheckIfMoveToSubFolder: TRUE if dest is the folder or in it */
+static Boolean
+CheckIfMoveToSubFolder(optr doc, dword folder, dword dest)
+{
+    VMFileHandle fh = NTakerDocGetFileHandle(doc);
+
+    if (folder == dest)
+	return TRUE;
+    for (;;) {
+	dest = InkGetParentFolder(dest, fh);
+	if (dest == folder)
+	    return TRUE;
+	if (!dest)
+	    return FALSE;
+    }
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_MOVE
+{
+    word sel;
+    dword id;
+    Boolean isFolder;
+    VMFileHandle fh = NTakerDocGetFileHandle(oself);
+
+    if (pself->NDOCI_curMoveFolder == pself->NDOCI_curFolder)
+	return;
+    if (!GetSelectedChild(oself, &sel, &id, &isFolder))
+	return;
+    SaveCurrentNoteIfNeeded(oself);
+    /* the selection's child again: saving may have moved the list */
+    isFolder = InkFolderGetChildInfo(NTakerDocGetCurFolder(oself), fh, sel,
+				     &id);
+    if (!isFolder) {
+	InkNoteMove(id, GetCurMoveFolder(oself), fh);
+    } else {
+	if (CheckIfMoveToSubFolder(oself, id, GetCurMoveFolder(oself)))
+	    return;
+	InkFolderMove(id, GetCurMoveFolder(oself), fh);
+    }
+    DeleteCurrentItemAndForceApply(oself);
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_DELETE
+{
+    word sel;
+    dword id;
+    Boolean isFolder;
+    VMFileHandle fh = NTakerDocGetFileHandle(oself);
+
+    SaveCurrentNoteIfNeeded(oself);
+    if (!GetSelectedChild(oself, &sel, &id, &isFolder))
+	return;
+    if (!isFolder) {
+	InkNoteDelete(id, fh);
+	SetNilNote(oself);
+    } else {
+	if (InkFolderGetNumChildren(id, fh) && !DeleteFolderDialog())
+	    return;
+	InkFolderDelete(id, fh);
+    }
+    DeleteCurrentItemAndForceApply(oself);
+}
+
+/***********************************************************************
+ *		Search
+ ***********************************************************************/
+
+static void
+SearchResultDialog(void)
+{
+    @call SearchResultBox::MSG_GEN_INTERACTION_INITIATE();
+}
+
+@method NTakerDocumentClass, MSG_SEARCH
+{
+    SearchReplaceStruct *srs;
+    word booleans;
+    MemHandle found;
+
+    SaveCurrentNoteIfNeeded(oself);
+    srs = MemLock(searchInfo);
+    booleans = @call SearchOptionsListGroup::
+				MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    found = InkNoteFindByTitle((char *) (srs + 1), srs->params,
+			       (byte) booleans != 0,
+			       (VMFileHandle) pself->GDI_fileHandle);
+    MemUnlock(searchInfo);
+    MemFree(searchInfo);
+    if (found) {
+	SetSearchBlock(oself, found);
+	SearchResultDialog();
+	ResetSearchList(oself);
+    } else {
+	SearchNoMatchDialog();
+    }
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_CLOSE_SEARCH_DIALOG
+{
+    SetSearchBlock(oself, 0);
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_SEARCH_BY_KEYWORD
+{
+    word option;
+    MemHandle text, found;
+    char *s;
+
+    SaveCurrentNoteIfNeeded(oself);
+    option = @call SearchByAllKeywordList::
+				MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    text = @call SearchKeywordTextEdit::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+    s = MemLock(text);
+    found = InkNoteFindByKeywords(NTakerDocGetFileHandle(oself), s, option);
+    MemUnlock(text);
+    MemFree(text);
+    if (found) {
+	SetSearchBlock(oself, found);
+	SearchResultDialog();
+	ResetSearchList(oself);
+    } else {
+	SearchNoMatchDialog();
+    }
+}
+
+/***********************************************************************
+ *		The background
+ ***********************************************************************/
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_BACKGROUND_SELECTED
+{
+    VMFileHandle fh = (VMFileHandle) pself->GDI_fileHandle;
+    Handle gs = 0;
+
+    InkSetDocGString(fh, selection);
+    if (selection == IBT_CUSTOM_BACKGROUND)
+	gs = GetCustomGStringHandle(fh);
+    @call InkObj(oself)::MSG_NTAKER_INK_SET_BACKGROUND(selection, gs);
+}
+
+@method NTakerDocumentClass, MSG_NTAKER_DOC_CUSTOM_BACKGROUND_PASTE
+{
+    VMFileHandle fh = (VMFileHandle) pself->GDI_fileHandle;
+    ClipboardQueryArgs q;
+    ClipboardRequestArgs ra;
+    word bg;
+
+    ClipboardQueryItem(0, &q);
+    if (q.CQA_numFormats) {
+	ClipboardRequestItemFormat(FormatIDFromManufacturerAndType(
+			MANUFACTURER_ID_GEOWORKS, CIF_GRAPHICS_STRING),
+			q.CQA_header, &ra);
+	if (ra.CRA_data) {
+	    GStateHandle src, dst;
+	    word block, old;
+
+	    src = GrLoadGString(ra.CRA_file, GST_VMEM, (word) ra.CRA_data);
+	    old = (word) InkGetDocCustomGString(fh);
+	    if (old)
+		HugeArrayDestroy(fh, old);
+	    dst = GrCreateGString(fh, GST_VMEM, &block);
+	    InkSetDocCustomGString(fh, block);
+	    GrCopyGString(src, dst, 0);
+	    GrEndGString(dst);
+	    GrDestroyGString(src, dst, GSKT_LEAVE_DATA);
+	    GrDestroyGString(dst, 0, GSKT_LEAVE_DATA);
+	    @call CustomBackgroundEntry::MSG_GEN_SET_ENABLED(VUM_NOW);
+	}
+    }
+    ClipboardDoneWithItem(q.CQA_header);
+    bg = InkGetDocGString(fh);
+    if (bg == IBT_CUSTOM_BACKGROUND)
+	@call InkObj(oself)::MSG_NTAKER_INK_SET_BACKGROUND(bg,
+						GetCustomGStringHandle(fh));
+}
+
+/***********************************************************************
+ *		Editing the list (after the topics, used above)
+ ***********************************************************************/
