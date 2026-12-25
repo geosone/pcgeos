@@ -24,6 +24,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define GDA_DIRTY	0x0200	/* as gDocC.goh */
+#define GDA_UNTITLED	0x0400
 #define GF_EMBEDDED(X) \
     X(ui) X(motif) X(hostvid) X(vidmem) X(styles) X(text) X(ruler) \
     X(color) X(spool) X(math) X(cell) X(parse) X(ssmeta) X(ssheet) \
@@ -294,6 +296,12 @@ int main(int argc, char **argv)
     step(13);
     printf("reopen: attrs %#x, database %u, fields %u, records %u, ages %u %u, name %u\n", V(6),
 	   V(0), V(1), V(2), V(3), V(4), V(5));
+    /* the reopened document is dirty, as the original makes it: opening an
+     * existing file sends MSG_FFD_SET_CURRENT_MODE_TO_DATA_ENTRY
+     * (GFDSetUIForDocument), which writes the GrObjects' locks and the
+     * layout's mode into the file (ffDatabaseLayout.goc); the document is
+     * clean again when it is saved (step 14) */
+    CHECK((V(6) & GDA_DIRTY) && !(V(6) & GDA_UNTITLED));
     Shot(13);
     /* 14. quit (File > Exit): GeoFile goes */
     step(14);
