@@ -62,6 +62,11 @@ if(TARGET geode_ftplib)
   geos_geode(ftptest GP ftptest.gp GOC ftptest.goc)
 endif()
 # for the resolver's test: a socket data driver with an openable medium
+# for the net library's test: a network driver, the domain TESTNET
+if(TARGET geode_net)
+  geos_geode(ntdrv ntdrv.c GP ntdrv.gp)
+  geos_geode_depends(ntdrv geode_net)
+endif()
 geos_geode(dnsdrv dnsdrv.c GP dnsdrv.gp PROTOCOL 7.2
            INCLUDES ${PROJECT_SOURCE_DIR}/Library/NetUtils)
 

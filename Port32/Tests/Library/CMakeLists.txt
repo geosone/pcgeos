@@ -900,3 +900,13 @@ if(TARGET geode_dhcp AND TARGET geode_tcpip AND TARGET geode_dhtest)
                           config color dhcp dhtest lnkdrv)
   geos_add_test(library.dhcpcfg test_dhcpcfg)
 endif()
+
+# the net library (Library/Net) with a test network driver (Tests/Geode/ntdrv)
+# and the Standalone driver (Driver/Net/Standalone): the entries, the
+# user, server, semaphore, messaging, print, property, text message and
+# volume functions, the Standalone domain and a domain with no driver
+# (Port32/ABI.md 13fx)
+if(TARGET geode_net AND TARGET geode_ntdrv AND TARGET geode_standalone)
+  geos_test_program(test_net EMBED net ntdrv standalone ansic math ui)
+  geos_add_test(library.net test_net)
+endif()

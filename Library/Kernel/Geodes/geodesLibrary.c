@@ -111,7 +111,9 @@ void GeodeFreeLibraryLow(GeodeHandle gh)
 	KernelFatal(GEODE_NOT_LOADED);
     if (!(c->GC_attrs & GA_LIBRARY))
 	KernelFatal(GEODE_FREE_LIBRARY_NOT_LIBRARY);
-    if (!--c->GC_refCount)
+    /* a library under way (its exit frees a driver that imports it, and the
+     * driver gives its reference back) is not freed a second time */
+    if (!--c->GC_refCount && !c->GC_freeing)
 	GeodeFreeLow(gh);
     GeodeUnlock();
 }

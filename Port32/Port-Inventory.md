@@ -695,3 +695,28 @@ Needs a larger design or hardware first: `Library/Mailbox` (83k asm, then
 `Driver/Mailbox/*`), `Library/Irlmp` (24k asm, infrared hardware; the state
 machine could be tested in software),
 `Library/PCCom` (22k asm).
+
+### Mailbox library: the plan (2026-12-25)
+
+`Library/Net` and `Driver/Net/Standalone` are ported (13fx). `Library/Mailbox`
+(83k asm, one geode that links only when all parts are done; `mailbox.gp`
+uses geos, ui, spool) is split by directory so that several forks can work
+in parallel, each with its own test against the neighbouring parts:
+
+| part | asm lines | what it is |
+|---|---:|---|
+| `Utils` | 2.8k | helpers every other part calls: first |
+| `Admin`, `DBQ`, `DMap` | 1.7k, 1.4k, 2.3k | administration, the message queues in the VM store, the destination map |
+| `VMStore` | 1.2k | the VM file of the message tables |
+| `Message` | 9.8k | the message objects, addresses, the body and its `MailboxApplication` interface |
+| `Main` | 1.5k | the library's entry, the public routines |
+| `Media` | 4.9k | media (transports) and their drivers |
+| `Inbox` | 6.8k | the inbox folder and its list |
+| `Outbox` | 21.1k | the outbox, the send thread, the transmission |
+| `UI` | 20.5k | the Outbox/Inbox panels, controllers, dialogs (goc) |
+
+Order: Utils, VMStore, DBQ, Admin, DMap, Message, Media, Main, then Inbox and
+Outbox, UI last. After it: `Driver/Mailbox/Data/FileDD` (3.0k),
+`Data/VMTree` (3.5k), `Transport/SpoolTD` (1.6k), then `Appl/dil/bbxmail`
+(26.8k) and `Appl/GPCMail` (38.6k); GeoDex and GeoWrite use `library
+mailbox` in 16-bit (Send/Receive menus).

@@ -17560,3 +17560,71 @@ that `SysGetUtilWindowInfo` and `SysMapUtilWindow` give (the "util
 window" hardware of the GPC; Include/system.def). The kernel has no host
 service for those windows, and nothing in the tree uses the library
 (`mapheap.def` only). It stays unported with the GPC hardware drivers.
+
+## 13fx. Net library and Standalone driver (`Library/Net`, `Driver/Net/Standalone`)
+
+`net.geo` in C after `net.asm`, `init.asm`, `netUtils.asm`, `netEnum.asm`,
+`netUserInfo.asm`, `netServer.asm`, `semaphore.asm`, `netPrint.asm`,
+`netMessaging.asm`, `netObject.asm`, `netDir.asm`, `netC.asm` and
+`netEC.asm` (the C file of each; `net32.gp`). The library is a thin
+dispatcher: `NetCallDriver` finds the strategy of the default domain (init
+file category `Net library`, key `DomainName`, read once at the library's
+attach) and calls it with a `DriverRegs`; one call at a time (`netDriverSem`).
+No default domain or no such driver: carry set, `ax =
+NET_ERROR_DRIVER_NOT_FOUND`. The drivers (`InitDrivers`, `SYSTEM/NET`) are
+loaded at the attach, register their domain with `NetRegisterDomain` and are
+freed at the detach; a missing `InitDrivers` key makes the library fail to
+load (the `InitFileEnumStringSection` of the port returns FALSE for a
+missing key, so the library counts the callbacks). The registers of every
+driver function are documented in `CInclude/Internal/netDrv.h` (also the
+enums, the frames and the C API the asm had in `net.def` only).
+
+- **Entries:** the order of `net.gp` with the two XIP names
+  (`NetRegisterDomainXIP`, `NetUnregisterDomainXIP`, the same routines), so
+  that Preflo and the Saver find `NetUserGetLoginName` as entry 5 and
+  `NetVerifyUserPassword` as entry 21. `NetObjMessage`, `NetCreateHECB` and
+  `NetUnpackHugeECBAndDispatchLocalMessage` (the IPX packets of a NetWare
+  driver, `msg.asm`, `hecb.asm`) are not ported: the entries are there and
+  return `NET_ERROR_UNSUPPORTED_FUNCTION`.
+- **Callbacks:** `NetMsgCreateSocket` gives the driver one callback of the
+  library (`CallbackIntercept`) and a block with the caller's callback; the
+  block goes with the socket (`SOCKET_DESTROYED`). The asm lost it when the
+  socket could not be created.
+- **Differences:** `NetVerifyUserPassword` passes the lengths in `dl` and
+  `dh` where the C stub of the asm loaded `al` and `ah` (the library reads
+  `dl`, `dh`); `NetPSem` returns FALSE for a timeout (the asm's error branch
+  jumped to the line that loads -1); `NetVAllSem` and `NetInfoSem` are empty
+  as in the asm; the EC check of `es` (`netEC.asm`) has nothing to check.
+- **Kernel:** a library whose exit frees a driver that imports it: the
+  driver's release of the library found the count at zero and freed the
+  library a second time (`GeodeFreeLibraryLow`). A library that is under way
+  (`GC_freeing`) is not freed again. The library gives the driver's
+  reference back around its own `GeodeFreeDriver` as `NukeDriverCallback`
+  did.
+
+`standal.geo` (`Driver/Net/Standalone`) in C after `standalone.asm`,
+`standaloneResident.asm` and `standaloneUser.asm`: a workstation with no
+network. `DR_INIT` registers the domain `STANDALONE`, `DR_EXIT` removes it.
+`NUF_GET_FULL_NAME` copies the login name; the other user functions return
+with the carry clear and no data; every other network function returns with
+the carry set and the registers as they were. The NetWare drivers
+(`Driver/Net/NW`, 11.9k, IPX; `Driver/Net/Comm`, 4.6k, a serial line to a
+NetWare server) are not ported: they need the packet machinery and a
+server; a mock server is possible later.
+
+Test `library.net` (`Tests/Library/test_net.c`, driver
+`Tests/Geode/ntdrv.c`: the domain `TESTNET`): no `InitDrivers`: the library
+does not load; the entry numbers (5 and 21, the XIP names); every
+function through the registers the driver sees (the user's login and full
+name, groups, connection number, password check with the lengths in
+`dl`/`dh`, the enumerations as chunk arrays, the server tables, the scan for
+servers, attach, login, logout, change and verify password, the addresses,
+drive mapping, the semaphore, a socket with the callback and the
+destroy callback, the capture of a port, the banner and timeout, a property,
+the text messages, the volume name, the drive's path, the station
+address); the library freed and loaded again for the `STANDALONE` domain
+(the full name is the login name, the other functions fail with the carry)
+and for a domain with no driver.
+
+Not covered: a real NetWare server, `NetObjMessage`, the heartbeat of a
+socket (`SOCKET_HEARTBEAT`), several threads in the driver call.
