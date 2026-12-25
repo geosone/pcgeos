@@ -166,6 +166,21 @@ static int IsBlue(unsigned long p)
 {
     return PB(p) >= 0x60 && PR(p) <= 0x40 && PG(p) <= 0x40;
 }
+static int IsNotBlue(unsigned long p)
+{
+    return !IsBlue(p);
+}
+
+/* the picture of a slide or a transition is drawn some time after the page
+ * text changed (slowly on a loaded or emulated machine): wait for the pixel,
+ * the checks stay */
+static void WaitPixel(int x, int y, int (*pred)(unsigned long))
+{
+    int i;
+
+    for (i = 0; i < 500 && !pred(Pixel(x, y)); i++)
+	TimerSleep(10);
+}
 
 int main(int argc, char **argv)
 {
@@ -301,6 +316,7 @@ int main(int argc, char **argv)
 	   V(1), V(3));
     CHECK(V(0) && V(1) && V(3));
     TimerSleep(60);
+    WaitPixel(50, 30, IsRed);
     {
 	unsigned long red = Pixel(50, 30), back = Pixel(300, 300);
 
@@ -321,6 +337,7 @@ int main(int argc, char **argv)
     printf("space: \"Page 2 of 2\" %u, window %u\n", V(1), V(2));
     CHECK(V(1) && V(2));
     TimerSleep(60);
+    WaitPixel(50, 30, IsBlue);
     {
 	unsigned long a = Pixel(50, 30), b = Pixel(300, 300);
 
@@ -334,6 +351,7 @@ int main(int argc, char **argv)
     printf("left: \"Page 1 of 2\" %u\n", V(1));
     CHECK(V(1));
     TimerSleep(60);
+    WaitPixel(50, 30, IsRed);
     {
 	unsigned long a = Pixel(50, 30);
 
@@ -361,6 +379,7 @@ int main(int argc, char **argv)
     printf("clear: \"Page 1 of 2\" %u\n", V(1));
     CHECK(V(1));
     TimerSleep(60);
+    WaitPixel(50, 30, IsRed);
     {
 	unsigned long a = Pixel(50, 30), b = Pixel(300, 300);
 
@@ -375,6 +394,7 @@ int main(int argc, char **argv)
     printf("escape: window gone %u\n", V(0));
     CHECK(V(0));
     TimerSleep(60);
+    WaitPixel(300, 300, IsNotBlue);
     {
 	unsigned long b = Pixel(300, 300);
 
