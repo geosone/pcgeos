@@ -17846,3 +17846,43 @@ files next to it and a new one is made.
 
 Not covered: a later major protocol (the same path as the bad file), the
 admin file update timer, a file that is open by another process.
+
+## 13ga. Mailbox library, VM store (`Library/Mailbox/VMStore`)
+
+`VMStore/vmstoreCode.c` after `vmstoreCode.asm`, `vmstoreInit.asm` and
+`vmstoreC.asm` (the C stubs are the functions themselves: the asm's carry
+and `ax` are the result and `*vmStatus`). A name array in a block of the
+admin file lists the VM files that hold message bodies: the data of an
+element is the handle of the file if it is open, the `VMStatus` of its
+open, the count of users, the used and free blocks and the size at its last
+close; the name (`Messages <n>`, the template of `uiMessagesNameTemplate`)
+follows with its null. `VMStoreInit` makes the array for a new admin file
+and clears handles and counts of an old one (a new session). The entry
+points are `MailboxGetVMFile` (a file with room for the blocks the caller
+expects, 0 = 64, a new file if none has; at most `VMS_MAX_HANDLES` blocks
+in all, so that a header stays small), `MailboxOpenVMFile` (by name),
+`MailboxGetVMFileName`, `MailboxDoneWithVMFile` (the last user closes the
+file, and a file with nothing in it but its map is deleted with its element,
+so its number is taken again) and `VMStoreExit` (files still in use are
+closed with a warning). A file that cannot be opened is ignored by a search;
+a bad VM file is deleted and made again. `UtilUpdateAdminFile` (Utils)
+writes the admin file after each change; a block that was locked
+(`VM_UPDATE_BLOCK_WAS_LOCKED`) is not retried urgently as the asm did
+through the application object (that is Main's).
+
+Differences: the file handle in an element is the port's `VMFileHandle`
+(the element is 3 + 16 bytes, packed, with the name after it); the number in
+a file name is made with `UtilHex32ToAscii` with `UHTAF_NULL_TERMINATE`
+(without it the buffer has no null: found while porting, the first file
+name had a stray byte); the owner of the file handle is not changed to the
+library's geode (`HandleModifyOwner`; there is no library geode yet).
+
+Test `library.mailbox.vmstore` (`Tests/Library/test_mbvmstore.c`): a file
+for 10 blocks (`Messages 0`) shared by the next request; a request for 600
+blocks makes `Messages 1`; its last user deletes it and the number is
+used again; the file with data survives its last user and is opened by name
+(counted when shared; an unknown name: `VM_FILE_NOT_FOUND`); a new session
+(`AdminExit`, `AdminInit`) opens it again; the exit closes files in use.
+
+Not covered: a bad VM file in the store (the delete-and-make-again path), the
+`VMS_MAX_HANDLES` limit with a real full file, several threads.

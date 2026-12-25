@@ -941,5 +941,17 @@ geos_test_program(test_mbadmin
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                   INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
 geos_add_test(library.mailbox.admin test_mbadmin)
+
+# the Mailbox library's VM store (Library/Mailbox/VMStore, ABI 13ga)
+geos_test_program(test_mbvmstore
+                  SOURCES ${PROJECT_SOURCE_DIR}/Library/Mailbox/DMap/dmap.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsGlobal.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
+                  INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
+geos_add_test(library.mailbox.vmstore test_mbvmstore)

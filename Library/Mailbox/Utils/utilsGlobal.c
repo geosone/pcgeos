@@ -26,3 +26,17 @@ void MailboxPushToMailboxDir(void)
     FilePushDir();
     MailboxChangeToMailboxDir();
 }
+
+/*
+ * UtilUpdateAdminFile: the admin file onto the disk.  A block that was
+ * locked cannot be updated (VM_UPDATE_BLOCK_WAS_LOCKED); the asm then had
+ * the application object try again urgently; that retry is the Main
+ * layer's (Port32: no Main yet), the next update does it.
+ */
+void UtilUpdateAdminFile(void)
+{
+    word r = VMUpdate(MailboxGetAdminFile());
+
+    EC_WARNING_IF(r && r != VM_UPDATE_BLOCK_WAS_LOCKED,
+		  ADMIN_FILE_CANT_BE_UPDATED);
+}

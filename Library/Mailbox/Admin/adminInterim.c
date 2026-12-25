@@ -12,10 +12,6 @@ word MediaInit(word *mediaTrans, word media)
     return 0;
 }
 
-word VMStoreInit(word vmStore)
-{
-    return vmStore;
-}
 
 word InboxCreate(word *appTokens)
 {

@@ -227,6 +227,30 @@ extern void AdminNewTransport(const char *name, dword token, DMapHandle map);
 #define MBTD_PROTO_MINOR	(DRIVER_PROTO_MINOR+0)
 #endif
 
+/* ---------------------------------------------------------------------
+ * VMStore (VMStore/): the VM files that hold message bodies
+ * ------------------------------------------------------------------- */
+
+#define VMS_VM_HANDLE_SIZE	12	/* bytes of a VM block handle */
+#define VMS_FIRST_HANDLE	32	/* start of the block table in the header */
+#define VMS_ASSUMED_NUM_RES	50	/* blocks we assume for the other uses */
+#define VMS_MAX_HEADER_SIZE	8192	/* biggest we'd like a header to get */
+#define VMS_MAX_HANDLES \
+    (((VMS_MAX_HEADER_SIZE - VMS_FIRST_HANDLE) / VMS_VM_HANDLE_SIZE) - \
+     (VMS_ASSUMED_NUM_RES * 2) - 1)
+#define VMS_DEFAULT_NUM_BLOCKS	64	/* blocks assumed when none is said */
+
+#define MAILBOX_MESSAGES_NAME_TEMPLATE	"Messages \1"
+
+extern void VMStoreExit(void);
+extern VMFileHandle MailboxGetVMFile(word expectedNumBlocks, word *vmStatus);
+extern VMFileHandle MailboxOpenVMFile(const char *name, word *vmStatus);
+extern void MailboxGetVMFileName(VMFileHandle file, char *name);
+extern void MailboxDoneWithVMFile(VMFileHandle file);
+
+/* Utils: the admin file onto the disk */
+extern void UtilUpdateAdminFile(void);
+
 /* the EC errors and warnings of the library's parts */
 enum {
     MAILBOX_ERROR_BASE = 0x7200,
@@ -244,7 +268,18 @@ enum {
     MAILBOX_CANNOT_OPEN_OR_DELETE_ADMIN_FILE,
     ADMIN_FILE_HAS_NO_PROTOCOL,
     ADMIN_FILE_HAS_LATER_MAJOR_PROTOCOL,
-    ADMIN_FILE_HAS_LATER_MINOR_PROTOCOL
+    ADMIN_FILE_HAS_LATER_MINOR_PROTOCOL,
+    VM_STORE_MAP_NOT_FIRST_CHUNK,
+    VM_STORE_HANDLE_INVALID,
+    ASKED_FOR_NAME_OF_VM_FILE_NOT_OPENED_BY_US,
+    DONE_WITH_VM_FILE_NOT_OPENED_BY_US,
+    OPEN_VM_FILE_NOT_OPENED_BY_US,
+    UNABLE_TO_OPEN_EXISTING_VMSTORE_FILE,
+    UNABLE_TO_CREATE_VMSTORE_FILE,
+    UNABLE_TO_DELETE_EXISTING_BAD_VMSTORE_FILE,
+    UNABLE_TO_DELETE_EMPTY_VMSTORE_FILE,
+    MISSING_CALL_TO_MailboxDoneWithVMFile,
+    ADMIN_FILE_CANT_BE_UPDATED
 };
 
 #endif
