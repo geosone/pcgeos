@@ -932,3 +932,14 @@ if(TARGET geode_dmdrv1 AND TARGET geode_dmdrv2)
                     EMBED dmdrv1 dmdrv2)
   geos_add_test(library.mailbox.dmap test_mbdmap)
 endif()
+
+# the Mailbox library's admin file (Library/Mailbox/Admin, ABI 13fz): the
+# parts above it are interim stubs until they are ported
+geos_test_program(test_mbadmin
+                  SOURCES ${PROJECT_SOURCE_DIR}/Library/Mailbox/DMap/dmap.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsGlobal.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
+                  INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
+geos_add_test(library.mailbox.admin test_mbadmin)

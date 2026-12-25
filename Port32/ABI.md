@@ -17808,3 +17808,41 @@ nothing.
 
 Not covered: the custom error message dialog (the hook is not set), a file
 change notification, a map whose directory is not there.
+
+## 13fz. Mailbox library, admin file (`Library/Mailbox/Admin`, `Utils/utilsGlobal.c`)
+
+`Admin/adminCode.c`, `adminInit.c` after `adminCode.asm`, `adminInit.asm`,
+`adminC.asm`; `Utils/utilsGlobal.c` has `MailboxChangeToMailboxDir` and
+`MailboxPushToMailboxDir` (the rest of the Utils layer comes with the
+parts that use it); `mailboxInt.h` has the map block `AdminMapBlock` and the
+accessors. `AdminInit` opens or creates `Mbox Admin File` in
+`SP_PRIVATE_DATA/MAILBOX` (the directory is created), sets the protocol 1.0
+and the map block of a new file, checks the protocol of an old one (a later
+or earlier major protocol or no protocol: the file and all message files
+are deleted and a new one is made, as the asm did; a later minor protocol is
+a warning), makes the driver maps of the session and stores their ids in the
+map block, reads the automatic delivery timeout (init file `[mailbox]
+autoDeliveryTimeout`, minutes, default 30) as ticks, and sets the file that
+`MailboxGetAdminFile` hands out. `MailboxGetAdminFile` gives the init
+thread the file as it is during `AdminInit`; the other threads wait until
+`AdminInit` is through (two semaphores in place of the asm's queue in
+dgroup; `AdminSemsInit` and `AdminSemsFree` are the library's attach and
+detach). `AdminAllocTALID` counts 1..0x7fff and skips 0 at the wrap.
+
+Differences: the driver maps are in memory, so they are made in every
+session and their ids are stored anew in the map block (the asm's were VM
+blocks of the file; the driver map layer is 13fy); `AdminFixFile` (the
+reference counts and queues of the file after a crash), the periodic update
+timer, the register-file-change calls and the Inbox, Outbox, Media and VMStore
+creation are in `Admin/adminInterim.c` as empty structures
+("Port32: no X yet"): each goes when its layer is ported.
+
+Test `library.mailbox.admin` (`Tests/Library/test_mbadmin.c`): a thread
+that asks for the file before it is there waits and gets it; the file, the
+directory, the map block and its accessors, the two driver maps, the
+timeout; the TALID counter and its wrap; the file closed and opened again
+keeps the counter; a file that is no VM file is deleted with the message
+files next to it and a new one is made.
+
+Not covered: a later major protocol (the same path as the bad file), the
+admin file update timer, a file that is open by another process.

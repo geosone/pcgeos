@@ -18,6 +18,8 @@
 #include <driver.h>
 #include <lmem.h>
 #include <chunkarr.h>
+#include <thread.h>
+#include <stddef.h>
 
 /* ---------------------------------------------------------------------
  * DMap (DMap/): the map of 32-bit tokens to drivers
@@ -121,6 +123,110 @@ static inline void MBFree(void *data)
     if (data)
 	MemFree(*(MemHandle *) ((byte *) data - MB_ALLOC_HEADER));
 }
+/* ---------------------------------------------------------------------
+ * Utils (Utils/): what the parts need first
+ * ------------------------------------------------------------------- */
+
+/* the directory of the admin file and the message bodies */
+extern void MailboxChangeToMailboxDir(void);
+extern void MailboxPushToMailboxDir(void);
+
+/* ---------------------------------------------------------------------
+ * Admin (Admin/): the administrative file
+ * ------------------------------------------------------------------- */
+
+#include <vm.h>
+
+#define ADMIN_PROTO_MAJOR	1
+#define ADMIN_PROTO_MINOR	0
+
+/* the user IDs of the blocks of the admin file (for EC) */
+enum {
+    MBVMID_DRIVER_MAP = 1,
+    MBVMID_MAP_BLOCK,
+    MBVMID_MEDIA_STATUS,
+    MBVMID_MEDIA_TRANSPORT,
+    MBVMID_VM_STORE,
+    MBVMID_OUTBOX_MEDIA,
+    MBVMID_APP_TOKENS,
+    MBVMID_OUTBOX_REASONS
+};
+
+/* the map block of the admin file: the handles of the other structures */
+typedef struct {
+    word	AMB_inbox;		/* queue handle for inbox */
+    word	AMB_outbox;		/* queue handle for outbox */
+    word	AMB_dataMap;		/* data driver map (in memory: new each
+					 * session) */
+    word	AMB_transMap;		/* transport driver map (idem) */
+    word	AMB_media;		/* media status */
+    word	AMB_mediaTrans;		/* media -> transport map */
+    word	AMB_vmStore;		/* VM file record */
+    word	AMB_nextTALID;		/* next transport address list ID */
+    word	AMB_outboxMedia;	/* outbox medium/unit */
+    word	AMB_appTokens;		/* inbox app token -> name */
+    word	AMB_outboxReasons;	/* transmit failure reasons */
+} AdminMapBlock;
+
+#define TID_NUMBER		0x7fff	/* TalID: the number (bit 15: address
+					 * index) */
+
+/* the names the library gives (UI/uiStrings.asm) */
+#define MAILBOX_DIR_NAME		"MAILBOX"
+#define MAILBOX_ADMIN_FILE_NAME		"Mbox Admin File"
+#define MAILBOX_DATA_DRIVER_DIR		"MBDATA"
+#define MAILBOX_TRANS_DRIVER_DIR	"MBTRANS"
+
+#define ADMIN_FILE_UPDATE_DEFAULT_PERIOD	3
+#define ADMIN_FILE_UPDATE_MIN_PERIOD		1
+#define AUTO_DELIVERY_DEFAULT_TIMEOUT		30
+
+/* the library's attach makes the semaphores of the wait for the file, its
+ * detach frees them */
+extern void AdminSemsInit(void);
+extern void AdminSemsFree(void);
+extern Boolean AdminInit(void);
+extern void AdminExit(void);
+extern VMFileHandle MailboxGetAdminFile(void);
+/* the map block, locked (VMUnlock the handle); *dirty: VMDirty it */
+extern AdminMapBlock *AdminLockMap(MemHandle *mh);
+extern word AdminGetInbox(void);
+extern word AdminGetOutbox(void);
+extern DMapHandle AdminGetDataDriverMap(void);
+extern DMapHandle AdminGetTransportDriverMap(void);
+extern word AdminGetMediaStatusMap(void);
+extern word AdminGetMediaTransportMap(void);
+extern word AdminGetVMStore(void);
+extern word AdminAllocTALID(void);
+extern word AdminGetOutboxMedia(void);
+extern word AdminGetAppTokens(void);
+extern word AdminGetReasons(void);
+extern word AdminGetAutoDeliveryTimeout(void);
+
+/*
+ * The parts that Admin starts and that are not ported yet (Admin/
+ * adminInterim.c, "Port32: no X yet"): each returns what an empty
+ * structure has, and goes when its layer comes.  VMStore's is replaced
+ * first.
+ */
+extern word MediaInit(word *mediaTrans, word media);
+extern word VMStoreInit(word vmStore);
+extern word InboxCreate(word *appTokens);
+extern word OutboxCreate(word *outboxMedia, word *outboxReasons);
+extern void InboxInit(void);
+extern void OutboxInit(void);
+extern void AdminFixFile(void);
+extern void AdminNewDataDriver(const char *name, dword token, DMapHandle map);
+extern void AdminNewTransport(const char *name, dword token, DMapHandle map);
+
+/* the protocols the drivers are asked for (mailbox.def, Internal/mbTrnsDr.h) */
+#define MBDD_PROTO_MAJOR	(DRIVER_PROTO_MAJOR+1)
+#define MBDD_PROTO_MINOR	(DRIVER_PROTO_MINOR+0)
+#ifndef MBTD_PROTO_MAJOR
+#define MBTD_PROTO_MAJOR	(DRIVER_PROTO_MAJOR+2)
+#define MBTD_PROTO_MINOR	(DRIVER_PROTO_MINOR+0)
+#endif
+
 /* the EC errors and warnings of the library's parts */
 enum {
     MAILBOX_ERROR_BASE = 0x7200,
@@ -129,7 +235,16 @@ enum {
     DMAP_UNLOAD_NOT_LOADED,
     MAILBOX_OUT_OF_MEMORY,
     CANNOT_REGISTER_ERROR_FOR_UNKNOWN_DRIVER,
-    COULD_NOT_LOAD_DRIVER_FROM_XIP_IMAGE
+    COULD_NOT_LOAD_DRIVER_FROM_XIP_IMAGE,
+    UNABLE_TO_CREATE_MAILBOX_DIRECTORY,
+    ADMIN_FILE_NOT_OPEN_YET,
+    ADMIN_MAP_BLOCK_NOT_VALID,
+    UNABLE_TO_SET_ADMIN_FILE_PROTOCOL,
+    MAILBOX_CANNOT_OPEN_ADMIN_FILE,
+    MAILBOX_CANNOT_OPEN_OR_DELETE_ADMIN_FILE,
+    ADMIN_FILE_HAS_NO_PROTOCOL,
+    ADMIN_FILE_HAS_LATER_MAJOR_PROTOCOL,
+    ADMIN_FILE_HAS_LATER_MINOR_PROTOCOL
 };
 
 #endif
