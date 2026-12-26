@@ -18041,8 +18041,9 @@ transports) is made if there is none, else repaired.
 
 A unit of a medium is nothing (`MUT_NONE`), a word (`MUT_INT`) or a block of
 bytes (`MUT_MEM_BLOCK`; `MUT_REASON_ENCLOSED`: a `MediumUnitAndReason` block
-with the unit and the reason text); the block is the library's once passed
-(it is freed after use). Public: `MailboxCheckMediumAvailable`,
+with the unit and the reason text). The block of a notification stays the
+caller's (the asm's `MPMediumNotify` frees it after the routine: 13gf);
+the Check calls free it, as the asm's did. Public: `MailboxCheckMediumAvailable`,
 `MailboxCheckMediumConnected`, `MailboxGetFirstMediumUnit`
 (`MediumType` by value, as in `mailbox.goh`); internal:
 `MediaNotifyMediumAvailable/NotAvailable/Connected/NotConnected` (the
@@ -18072,3 +18073,87 @@ there ignored; the first unit; the connection address, option and transport
 checks, the shorter-address rule, MUT_ANY; a reason stored and dropped when
 the unit comes back; a new session with an empty status map and the
 same transport map.
+
+## 13gf. Mailbox library, Main (`Library/Mailbox/Main`)
+
+`mainThread.c`, `mainLibrary.c`, `mainNotify.c` and `mainProcess.goc` after
+`mainThread.asm`, `mainLibrary.asm`, `mainNotify.asm`, `mainProcess.asm`.
+`mainManager.asm` only includes them. The coordinator's order (goc classes
+in the library, as `Library/Hyperlink`, `Library/Spool/Process`) is followed;
+what the plan called "timers and GCN list" of Main is not in Main: the
+timers (admin file update, inbox check, next event) and the GCN list calls
+are methods and helpers of `MailboxApplicationClass` (`UI/uiApplication.asm`,
+5342 lines) and `UtilSendToMailboxApp`, `UtilForceQueueMailboxApp`,
+`UtilCallMailboxApp` (`Utils/utilsCode.asm`, they send to the application
+object `MailboxApp` of the `.ui` files), so they come with the UI layer; the
+interim `UtilSendToMailboxApp` and `UtilForceQueueMailboxApp` stay until then.
+
+Product constants (`Include/Internal/prodFeatures.def`, `mailboxConstant.def`):
+`MAILBOX_PERSISTENT_PROGRESS_BOXES` is TRUE for every product (so a thread
+has a progress box: `MTD_progress`), `_CONTROL_PANELS` TRUE (the process
+refuses to quit), `_SHORT_MESSAGE_MEDIUM` FALSE.
+
+- **Threads** (`mainThread.c`): the 16-bit table is a chunk array in the lmem
+  resource `MainThreads`; here a block of pointers to records (`MBAlloc`) and
+  a semaphore. `MainThreadCreate(thread, type, size)` takes the size of the
+  record (the Inbox and Outbox records start with `MainThreadData` and are
+  longer); `MainThreadLock/Unlock`; `MainThreadFindByHandle`,
+  `MainThreadFindCurrentThread` (an error if the thread has none) and
+  `MainThreadEnum` return with the table locked, found or not, as the asm's;
+  `MainThreadDestroy(d, &ackID, &ackOD)` unlocks and gives back the
+  acknowledge the caller sends; `MainThreadCancel(d, value, ackID, ackOD)`
+  sets the cancel flag (`word *`), queues the cancel action's message with
+  `cx` = value, calls the Outbox for a transmitting thread, and keeps the
+  first place to acknowledge to (a second one is an error). The generation
+  number is per session. `MainThreadMessageProgressBox` and
+  `MailboxReportProgress` (messages to the progress box) are of the UI layer.
+- **Library entry** (`mainLibrary.c`, `MailboxLibraryEntry` in
+  `mainProcess.goc`, because it needs the geode's process): the client
+  threads are counted (`mainClientThreads`; the first one after none tells
+  the application "clients again", the last "all gone": `MainTellApp`,
+  interim); the mailbox's own process is not counted. The 16-bit
+  `LCT_ATTACH` warning that the library has to be loaded as an application
+  is dropped (the entry has no `dx`).
+- **Notifications** (`mainNotify.c`): `MainMailboxNotify`, `MainMediumNotify`
+  are the routines hooked with `SysHookNotification` (`SST_MAILBOX`,
+  `SST_MEDIUM`). The four words of a notification are `ax, bx, cx, dx` of the
+  asm (`SNF_WORD1_MEM`..): for a medium unit type, unit, manufacturer, id; the
+  unit is a dword (a memory handle fits; `MediaNotifyMedium*` take a `dword`
+  now). They come on any thread, so the hook queues the parameters
+  (`MediumNotifyParams`, `MailboxNotifyParams`, `MainQueueNotify`) to the
+  mailbox process; the methods `MSG_MP_MEDIUM_NOTIFY`, `MSG_MP_MAILBOX_NOTIFY`
+  (stack structures) call `MainMediumNotifyDispatch`,
+  `MainMailboxNotifyDispatch`: the routine of the notification (the Media
+  four, `InboxNotifyAppLoaded/AppNotLoaded/NewForegroundApp/NewIACPBinding/
+  RemoveIACPBinding`, interim) and, after a medium notification with
+  `SNF_WORD2_MEM`, `MemFree` of the unit block.
+- **The process class** (`mainProcess.goc`, `mailboxInt.goh`):
+  `MailboxProcessClass` (`neverSaved`) with `MSG_MP_NEW_TRANSPORT`,
+  `MSG_MP_MEDIUM_NOTIFY`, `MSG_MP_MAILBOX_NOTIFY`,
+  `MSG_MP_SEND_MESSAGE_AVAILABLE_NOTIFICATION`; the methods of the last two
+  messages and `MSG_META_MAILBOX_NOTIFY_MESSAGE_AVAILABLE` come with Inbox
+  and Outbox. `MSG_META_ATTACH` lowers the priority; `OPEN_APPLICATION`
+  opens the admin file (`AdminInit`; failing is fatal), hooks both
+  subsystems, loads and frees the serial driver (it tells the system about
+  its ports; `SERIALEC.GEO` in EC) and tells the system that the loopback
+  medium is available, then raises the priority; `CLOSE_APPLICATION` exits
+  VM store and admin file and unhooks; no state file; `MSG_META_QUIT` is
+  answered with the abort flag (the mailbox is not quit).
+- **The geode** (`Library/Mailbox/CMakeLists.txt`, `mailbox32.gp`): `mailbox.geo`
+  is built (`geode_mailbox`) from the C files of the finished layers, the
+  interim files and `mainProcess.goc`; it is not part of `all`
+  (`add_subdirectory(Mailbox EXCLUDE_FROM_ALL)`) until the last layer is
+  ported and the exports of `mailbox.gp` are there. It exports
+  `MailboxProcessClass` only so far.
+
+Not covered by a test here: the process class itself (the geode is not
+loaded by a test until the application object exists: UI layer); it builds.
+
+Test `library.mailbox.main` (`Tests/Library/test_mbmain.c`): the thread table
+(create with a longer record, find, enum, cancel with flag and acknowledge,
+the Outbox called for a transmitting thread only, destroy gives the
+acknowledge and the progress box back, the current thread); the client thread
+count; `SysSendNotification` through the hooked routines to the queue and the
+dispatch: the loopback medium available, connected, not connected; a unit that
+is a block (freed after); the five mailbox notifications with their four
+words.

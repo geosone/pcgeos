@@ -119,7 +119,9 @@ int main(int argc, char **argv)
     /* a unit with no number, a unit that is a block */
     MediaNotifyMediumAvailable(none, 0, MUT_NONE);
     CHECK(MailboxCheckMediumAvailable(none, 0, MUT_NONE));
-    MediaNotifyMediumAvailable(ir, Block("COM1", 5), MUT_MEM_BLOCK);
+    mh = Block("COM1", 5);
+    MediaNotifyMediumAvailable(ir, mh, MUT_MEM_BLOCK);
+    MemFree(mh);	/* (the caller's: the notification only reads it) */
     mh = Block("COM1", 5);
     CHECK(MailboxCheckMediumAvailable(ir, mh, MUT_MEM_BLOCK));
     mh = Block("COM2", 5);
@@ -181,6 +183,7 @@ int main(int argc, char **argv)
 	ChunkHandle ch;
 
 	MediaNotifyMediumNotAvailable(modem, r, MUT_REASON_ENCLOSED);
+	MemFree(r);
 	CHECK(!MailboxCheckMediumAvailable(modem, 1, MUT_INT));
 	desc->MMD_medium = modem;
 	desc->MMD_unitSize = 2;

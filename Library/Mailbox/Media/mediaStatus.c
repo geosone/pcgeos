@@ -2,7 +2,7 @@
  * mediaStatus.c -- after mediaStatus.asm: which media units exist and are
  * connected.  A medium is a MediumType; a unit of it is nothing
  * (MUT_NONE), a word (MUT_INT) or a block of bytes (MUT_MEM_BLOCK; the
- * block is the library's after it is passed); MUT_REASON_ENCLOSED is a
+ * block of a notification stays the caller's, the Check calls free it); MUT_REASON_ENCLOSED is a
  * MediumUnitAndReason block with the unit, then the text of the reason the
  * unit is not there.  Each unit has an element of the status map:
  * available, connected (counted: every "connected" needs a "not
@@ -26,7 +26,7 @@ typedef struct {
 } Unit;
 
 /* what the unit parameters say: the bytes that identify the unit */
-static void ResolveUnit(Unit *u, word unitNum, MediumUnitType type)
+static void ResolveUnit(Unit *u, dword unitNum, MediumUnitType type)
 {
     memset(u, 0, sizeof(*u));
     u->type = type;
@@ -60,11 +60,14 @@ static void ResolveUnit(Unit *u, word unitNum, MediumUnitType type)
     }
 }
 
-static void FreeUnit(Unit *u)
+/* the block of a unit (MUT_MEM_BLOCK, MUT_REASON_ENCLOSED): the Check calls
+ * free it, the notifications do not (their caller does: MPMediumNotify) */
+static void FreeUnit(Unit *u, Boolean freeBlock)
 {
     if (u->block) {
 	MemUnlock(u->block);
-	MemFree(u->block);
+	if (freeBlock)
+	    MemFree(u->block);
     }
 }
 
@@ -133,7 +136,7 @@ static void FreeAddrs(optr arr, word index)
  * MSRecord: a notification about a unit.  TRUE if available or connected
  * changed.
  */
-static Boolean MSRecord(MediumType medium, word unitNum, MediumUnitType type,
+static Boolean MSRecord(MediumType medium, dword unitNum, MediumUnitType type,
 			MediumSubsystemNotification what)
 {
     Unit u;
@@ -215,11 +218,11 @@ static Boolean MSRecord(MediumType medium, word unitNum, MediumUnitType type,
     }
     VMDirty(mh);
     MSUnlock(mh);
-    FreeUnit(&u);
+    FreeUnit(&u, FALSE);
     return changed;
 }
 
-void MediaNotifyMediumAvailable(MediumType medium, word unitNum,
+void MediaNotifyMediumAvailable(MediumType medium, dword unitNum,
 				MediumUnitType unitType)
 {
     if (MSRecord(medium, unitNum, unitType, MESN_MEDIUM_AVAILABLE)) {
@@ -229,7 +232,7 @@ void MediaNotifyMediumAvailable(MediumType medium, word unitNum,
     }
 }
 
-void MediaNotifyMediumNotAvailable(MediumType medium, word unitNum,
+void MediaNotifyMediumNotAvailable(MediumType medium, dword unitNum,
 				   MediumUnitType unitType)
 {
     if (MSRecord(medium, unitNum, unitType, MESN_MEDIUM_NOT_AVAILABLE)) {
@@ -238,7 +241,7 @@ void MediaNotifyMediumNotAvailable(MediumType medium, word unitNum,
     }
 }
 
-void MediaNotifyMediumConnected(MediumType medium, word unitNum,
+void MediaNotifyMediumConnected(MediumType medium, dword unitNum,
 				MediumUnitType unitType)
 {
     if (MSRecord(medium, unitNum, unitType, MESN_MEDIUM_CONNECTED)) {
@@ -247,7 +250,7 @@ void MediaNotifyMediumConnected(MediumType medium, word unitNum,
     }
 }
 
-void MediaNotifyMediumNotConnected(MediumType medium, word unitNum,
+void MediaNotifyMediumNotConnected(MediumType medium, dword unitNum,
 				   MediumUnitType unitType)
 {
     if (MSRecord(medium, unitNum, unitType, MESN_MEDIUM_NOT_CONNECTED)) {
@@ -273,7 +276,7 @@ static Boolean MSCheckMediumCommon(MediumType medium, word unitNum,
 	yes = (((MediaStatusElement *) ChunkArrayElementToPtr(arr, idx, NULL))
 	       ->MSE_flags & bit) != 0;
     MSUnlock(mh);
-    FreeUnit(&u);
+    FreeUnit(&u, TRUE);
     return yes;
 }
 

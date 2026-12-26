@@ -1,0 +1,110 @@
+/*
+ * mainProcess.goc -- after mainProcess.asm and the methods of
+ * mainNotify.asm: MailboxProcessClass, the process of the mailbox
+ * library.  It starts low (the work is in the background), opens the
+ * admin file and hooks the system's notifications of the mailbox and
+ * the media when the application is opened, and tells the system that
+ * the loopback medium is there; at close it lets go of both.  It has no
+ * state file and cannot be quit.
+ *
+ * The notifications (MSG_MP_MAILBOX_NOTIFY, MSG_MP_MEDIUM_NOTIFY) come
+ * queued from MainMailboxNotify and MainMediumNotify (mainNotify.c)
+ * with MainQueueNotify and call the Dispatch routines there.
+ * Port32/ABI.md 13gf.
+ */
+@include "mailboxInt.goh"
+
+@classdecl MailboxProcessClass, neverSaved;
+
+#define SERIAL_PROTO_MAJOR	4
+#define SERIAL_PROTO_MINOR	0
+#ifdef ERROR_CHECK
+static const char serialName[] = "SERIALEC.GEO";
+#else
+static const char serialName[] = "SERIAL.GEO";
+#endif
+
+static void ChangeThreadPriority(word priority)
+{
+    ThreadModify(0, priority, TMF_BASE_PRIO);
+}
+
+/* MainQueueNotify: the parameters of a notification to the process */
+void MainQueueNotify(Boolean medium, const void *params, word size)
+{
+    (void) CObjMessageP(MF_FORCE_QUEUE,
+			ConstructOptr(GeodeGetCodeProcessHandle(), 0),
+			medium ? MSG_MP_MEDIUM_NOTIFY : MSG_MP_MAILBOX_NOTIFY,
+			params, size, NULL, 0);
+}
+
+/* MailboxLibraryEntry: the library's entry */
+Boolean _pascal MailboxLibraryEntry(LibraryCallType ty, GeodeHandle client)
+{
+    return MainLibraryEntry(ty, client,
+			    GeodeGetProcessHandle() == GeodeGetCodeProcessHandle());
+}
+
+@method MailboxProcessClass, MSG_META_ATTACH
+{
+    ChangeThreadPriority(PRIORITY_LOW);
+    @callsuper();
+}
+
+@method MailboxProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    GeodeLoadError err;
+    GeodeHandle serial;
+
+    if (AdminInit())
+	FatalError(MAILBOX_ADMIN_FILE_NOT_OPENED);
+    @callsuper();
+    (void) SysHookNotification(SST_MAILBOX, MainMailboxNotify);
+    (void) SysHookNotification(SST_MEDIUM, MainMediumNotify);
+
+    /* loading the serial driver makes it tell the system which ports
+     * there are; it is not needed after that */
+    FilePushDir();
+    FileSetStandardPath(SP_SYSTEM);
+    serial = GeodeUseDriver(serialName, SERIAL_PROTO_MAJOR,
+			    SERIAL_PROTO_MINOR, &err);
+    if (serial)
+	GeodeFreeDriver(serial);
+    SysSendNotification(SST_MEDIUM, MESN_MEDIUM_AVAILABLE, MUT_NONE, 0,
+			MANUFACTURER_ID_GEOWORKS, GMID_LOOPBACK);
+    FilePopDir();
+    ChangeThreadPriority(PRIORITY_FOCUS);
+}
+
+@method MailboxProcessClass, MSG_GEN_PROCESS_CREATE_NEW_STATE_FILE
+{
+    (void) appInstanceReference;
+    return 0;
+}
+
+@method MailboxProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    VMStoreExit();
+    AdminExit();
+    SysUnhookNotification(SST_MAILBOX, MainMailboxNotify);
+    SysUnhookNotification(SST_MEDIUM, MainMediumNotify);
+    return 0;
+}
+
+/* the mailbox is not quit: acknowledge with the abort flag set */
+@method MailboxProcessClass, MSG_META_QUIT_PROCESS
+{
+    (void) ackODChunk;
+    @send, forceQueue oself::MSG_META_QUIT_ACK(quitLevel,
+					       GeodeGetProcessHandle());
+}
+
+@method MailboxProcessClass, MSG_MP_MAILBOX_NOTIFY
+{
+    MainMailboxNotifyDispatch(p);
+}
+
+@method MailboxProcessClass, MSG_MP_MEDIUM_NOTIFY
+{
+    MainMediumNotifyDispatch(p);
+}

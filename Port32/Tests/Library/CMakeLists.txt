@@ -1056,3 +1056,31 @@ geos_test_program(test_mbmedia
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInterim.c
                   INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
 geos_add_test(library.mailbox.media test_mbmedia)
+
+# the Mailbox library's Main (Library/Mailbox/Main, ABI 13gf): the table of
+# the transmit and receive threads, the client threads of the library
+# entry, the notifications of the system through the hooks (the queue to
+# the process is the test's: the process class is of the geode)
+geos_test_program(test_mbmain
+                  SOURCES ${PROJECT_SOURCE_DIR}/Library/Mailbox/DMap/dmap.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsGlobal.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsCode.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsC.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageUtils.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInfo.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageRegister.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInit.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaStatus.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Main/mainThread.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Main/mainLibrary.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Main/mainNotify.c
+                  INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
+geos_add_test(library.mailbox.main test_mbmain)

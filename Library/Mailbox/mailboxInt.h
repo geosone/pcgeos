@@ -18,10 +18,13 @@
 #include <driver.h>
 #include <lmem.h>
 #include <chunkarr.h>
+#include <library.h>
+#include <system.h>
+#include <object.h>
+#include <thread.h>
 #include "mailboxTypes.h"
 #include <dbase.h>
 #include <hugearr.h>
-#include <thread.h>
 #include <stddef.h>
 
 /* ---------------------------------------------------------------------
@@ -564,13 +567,13 @@ typedef struct GEOS_PACKED {
 } MediaTransportElement;
 
 extern word MediaInit(word *mediaTrans, word media);
-extern void MediaNotifyMediumAvailable(MediumType medium, word unitNum,
+extern void MediaNotifyMediumAvailable(MediumType medium, dword unitNum,
 				       MediumUnitType unitType);
-extern void MediaNotifyMediumNotAvailable(MediumType medium, word unitNum,
+extern void MediaNotifyMediumNotAvailable(MediumType medium, dword unitNum,
 					  MediumUnitType unitType);
-extern void MediaNotifyMediumConnected(MediumType medium, word unitNum,
+extern void MediaNotifyMediumConnected(MediumType medium, dword unitNum,
 				       MediumUnitType unitType);
-extern void MediaNotifyMediumNotConnected(MediumType medium, word unitNum,
+extern void MediaNotifyMediumNotConnected(MediumType medium, dword unitNum,
 					  MediumUnitType unitType);
 extern Boolean MediaCheckMediumAvailableByPtr(const MailboxMediumDesc *m);
 extern void MediaRecordConnectionAddress(
@@ -654,7 +657,120 @@ enum {
     ATTEMPTING_TO_RECORD_ADDRESS_FOR_NON_EXISTENT_UNIT,
     RECORDING_ADDRESS_FOR_NON_CONNECTED_UNIT,
     MESN_MEDIUM_CONNECTED_RECEIVED_WHEN_MEDIUM_NOT_AVAILABLE,
-    MESN_MEDIUM_NOT_CONNECTED_RECEIVED_WHEN_MEDIUM_NOT_YET_CONNECTED_OR_AVAILABLE
+    MESN_MEDIUM_NOT_CONNECTED_RECEIVED_WHEN_MEDIUM_NOT_YET_CONNECTED_OR_AVAILABLE,
+    CURRENT_THREAD_HAS_NO_THREAD_DATA,
+    MULTIPLE_ACK_ODS_FOR_THREAD,
+    THREAD_DATA_TOO_SMALL,
+    MAILBOX_CLIENT_THREADS_UNDERFLOW,
+    UNKNOWN_MAILBOX_NOTIFICATION,
+    UNKNOWN_MEDIUM_NOTIFICATION,
+    MAILBOX_ADMIN_FILE_NOT_OPENED
 };
+
+/* ---------------------------------------------------------------------
+ * Main (mainThread.c, mainLibrary.c, mainNotify.c, mainProcess.goc):
+ * the transmit and receive threads, the library entry, the notifications
+ * from the system and the process class.
+ * ------------------------------------------------------------------- */
+
+/* mailboxMain.def: MainThreadData */
+typedef enum {
+    MTT_TRANSMIT,
+    MTT_RECEIVE
+} MainThreadType;
+
+typedef struct {
+    optr		AD_OD;
+    word		AD_message;
+} MailboxActionDescriptor;
+
+/* the data of a thread; an Inbox or Outbox thread data starts with this */
+typedef struct {
+    ThreadHandle		MTD_thread;
+    word			MTD_gen;
+    MailboxTransport		MTD_transport;
+    MailboxTransportOption	MTD_transOption;
+    optr			MTD_progress;	/* persistent progress box */
+    word			*MTD_cancelFlag;
+    MailboxActionDescriptor	MTD_cancelAction;
+    optr			MTD_ackOD;
+    word			MTD_ackID;
+    MainThreadType		MTD_type;
+} MainThreadData;
+
+extern void MainThreadsInit(void);
+extern void MainThreadsExit(void);
+/* the table is locked from MainThreadLock (and by the Find, Enum calls)
+ * to MainThreadUnlock; Create and Destroy want it locked */
+extern void MainThreadLock(void);
+extern void MainThreadUnlock(void);
+extern MainThreadData *MainThreadCreate(ThreadHandle thread,
+					MainThreadType type, word size);
+/* the Find and Enum calls leave the table locked, found or not */
+extern MainThreadData *MainThreadFindByHandle(ThreadHandle thread);
+extern MainThreadData *MainThreadFindCurrentThread(void);
+/* frees the data and unlocks; the acknowledge to send comes back */
+extern void MainThreadDestroy(MainThreadData *d, word *ackID, optr *ackOD);
+extern void MainThreadEnum(Boolean (*callback)(MainThreadData *d, void *data),
+			   void *data);
+extern void MainThreadCancel(MainThreadData *d, word value, word ackID,
+			     optr ackOD);
+extern Boolean MainThreadCheckForThreads(void);
+
+/* mainLibrary.c: the count of the threads of the clients */
+extern word mainClientThreads;
+extern Boolean MainClientThreadEvent(LibraryCallType ty, GeodeHandle client);
+extern Boolean MainLibraryEntry(LibraryCallType ty, GeodeHandle client,
+				Boolean ownProcess);
+/* MSG_MA_HAVE_CLIENTS_AGAIN, MSG_MA_CLIENTS_ALL_GONE to the application
+ * (mainProcess.goc; Port32: no application object yet) */
+extern void MainTellApp(Boolean haveClients);
+
+/* mainNotify.c: what the process does with a notification */
+typedef struct {
+    word		MNP_notification;
+    MediumType		MNP_medium;
+    dword		MNP_unit;	/* or the handle of its block */
+    byte		MNP_unitType;
+} MediumNotifyParams;
+
+/* MSG_MP_SEND_MESSAGE_AVAILABLE_NOTIFICATION (the Inbox) */
+typedef struct {
+    GeodeToken		SMANP_destApp;
+    MailboxMessage	SMANP_message;
+    Boolean		SMANP_ifLoaded;
+} SendMsgAvailableNotifParams;
+
+typedef struct {
+    word		MBNP_notification;
+    dword		MBNP_ax;
+    dword		MBNP_bx;
+    dword		MBNP_cx;
+    dword		MBNP_dx;
+} MailboxNotifyParams;
+
+extern void MainMailboxNotify(SysSubsystemType subsys,
+			      SysNotificationType notif,
+			      dword w1, dword w2, dword w3, dword w4);
+extern void MainMediumNotify(SysSubsystemType subsys,
+			     SysNotificationType notif,
+			     dword w1, dword w2, dword w3, dword w4);
+extern void MainMailboxNotifyDispatch(const MailboxNotifyParams *p);
+extern void MainMediumNotifyDispatch(const MediumNotifyParams *p);
+/* mainProcess.goc: queue the parameters to the process thread */
+extern void MainQueueNotify(Boolean medium, const void *params, word size);
+
+/* the Inbox's reactions (Port32: no Inbox yet) */
+extern void InboxNotifyAppLoaded(dword ax, dword bx, dword cx, dword dx);
+extern void InboxNotifyAppNotLoaded(dword ax, dword bx, dword cx, dword dx);
+extern void InboxNotifyNewForegroundApp(dword ax, dword bx, dword cx,
+					dword dx);
+extern void InboxNotifyNewIACPBinding(dword ax, dword bx, dword cx, dword dx);
+extern void InboxNotifyRemoveIACPBinding(dword ax, dword bx, dword cx,
+					 dword dx);
+/* the Outbox: a thread that is cancelled (Port32: no Outbox yet) */
+extern void OutboxThreadCancel(MainThreadData *d);
+/* the progress box of a thread (UI layer; Port32: no UI yet) */
+extern void MainProgressBoxRemove(optr progress);
 
 #endif
