@@ -1,0 +1,949 @@
+/*
+ * outboxPanel.goc -- after outboxControlPanel.asm, outboxDetails.asm,
+ * outboxTransportList.asm, outboxTransportMonikerSource.asm and
+ * uiOutPanel.ui: the Outbox's control panel (OutboxPanelUI is duplicated
+ * for each panel), its box with the details of a message, and the list of
+ * transports ("Show:") with where its entries come from.
+ *
+ * The entries of the list of transports are the pairs of medium, transport
+ * and option that messages of the Outbox wait for (and the entry "All");
+ * the name of an entry is that of the Send menu (MediaGetTransportString).
+ * The system panel starts with the criteria of the first message of the
+ * queue (OutboxGetDefaultSystemCriteria).  Texts are in the resource, so that
+ * they are translated with it.  Port32/ABI.md 13gv.
+ */
+@include "mailboxInt.goh"
+@extern object MailboxApp;
+#include <string.h>
+#include <stdio.h>
+
+@classdecl OutboxControlPanelClass;
+@classdecl OutboxDetailsClass;
+@classdecl OutboxTransportMonikerSourceClass;
+@classdecl OutboxTransportListClass;
+
+#define OCP(o)	((OutboxControlPanelInstance *) ObjDerefGen(o))
+#define OD(o)	((OutboxDetailsInstance *) ObjDerefGen(o))
+#define OTMS(o)	((OutboxTransportMonikerSourceInstance *) ObjDerefGen(o))
+#define OTL(o)	((OutboxTransportListInstance *) ObjDerefGen(o))
+
+static optr Child(optr oself, ChunkHandle ch)
+{
+    return ConstructOptr(OptrToHandle(oself), ch);
+}
+
+#define MAX_PAIRS	48
+
+/* ---- OutboxTransportMonikerSourceClass ---- */
+
+@method OutboxTransportMonikerSourceClass, MSG_OTMS_REBUILD
+{
+    MediaTransportPair list[MAX_PAIRS];
+    word n, i;
+    MemHandle mh = OptrToHandle(oself);
+    optr arr;
+    ChunkHandle old = pself->OTMSI_transports, ch;
+    Boolean panel = pself->OTMSI_type == OTMST_PANEL;
+
+    if (panel)
+	n = OMGetAllMediaTransportPairs(list, MAX_PAIRS);
+    else
+	n = MediaGetAllTransports(list, MAX_PAIRS);
+    if (n > MAX_PAIRS)
+	n = MAX_PAIRS;
+    ch = ChunkArrayCreate(mh, sizeof(MailboxMediaTransport), 0, OCF_DIRTY);
+    arr = ConstructOptr(mh, ch);
+    if (panel) {
+	MailboxMediaTransport *e = ChunkArrayAppend(arr, 0);
+
+	memset(e, 0, sizeof(*e));		/* "All" */
+    }
+    for (i = 0; i < n; i++) {
+	MailboxMediaTransport *e = ChunkArrayAppend(arr, 0);
+
+	e->MMT_medium = list[i].MTP_medium;
+	e->MMT_transport = list[i].MTP_transport;
+	e->MMT_transOption = list[i].MTP_transOption;
+    }
+    pself = OTMS(oself);
+    pself->OTMSI_transports = ch;
+    if (old)
+	LMemFree(ConstructOptr(mh, old));
+    return ChunkArrayGetCount(arr);
+}
+
+static MailboxMediaTransport *Entry(optr oself, word index)
+{
+    ChunkHandle ch = OTMS(oself)->OTMSI_transports;
+
+    if (!ch)
+	return NULL;
+    return ChunkArrayElementToPtr(Child(oself, ch), index, NULL);
+}
+
+static Boolean IsAll(const MailboxMediaTransport *e)
+{
+    return e->MMT_transport.MT_id == 0 && e->MMT_transport.MT_manuf == 0;
+}
+
+@method OutboxTransportMonikerSourceClass, MSG_OTMS_GET_MONIKER
+{
+    MailboxMediaTransport *e = Entry(oself, index);
+
+    if (!e)
+	return NULL;
+    if (IsAll(e)) {
+	MemHandle mh = OptrToHandle(oself);
+	char *text, *src;
+
+	MemLock(mh);
+	src = LMemDeref(Child(oself, OTMS(oself)->OTMSI_allMoniker));
+	text = MBAlloc((word) strlen(src) + 1);
+	if (text)
+	    strcpy(text, src);
+	MemUnlock(mh);
+	return text;
+    }
+    return MediaGetTransportString(e->MMT_medium, e->MMT_transport,
+				   e->MMT_transOption);
+}
+
+@method OutboxTransportMonikerSourceClass, MSG_OTMS_GET_TRANSPORT
+{
+    MailboxMediaTransport *e = Entry(oself, a->OTMSG_index);
+
+    if (e)
+	a->OTMSG_mt = *e;
+    else
+	memset(&a->OTMSG_mt, 0, sizeof(a->OTMSG_mt));
+}
+
+@method OutboxTransportMonikerSourceClass, MSG_OTMS_MAP_TRANSPORT
+{
+    ChunkHandle ch = pself->OTMSI_transports;
+    word count, i;
+
+    if (!ch)
+	return GIGS_NONE;
+    count = ChunkArrayGetCount(Child(oself, ch));
+    for (i = 0; i < count; i++) {
+	MailboxMediaTransport *e = Entry(oself, i);
+
+	if (e->MMT_transport.MT_manuf != mt->MMT_transport.MT_manuf ||
+	    e->MMT_transport.MT_id != mt->MMT_transport.MT_id)
+	    continue;
+	if (IsAll(e) ||
+	    (e->MMT_transOption == mt->MMT_transOption &&
+	     e->MMT_medium.MET_manuf == mt->MMT_medium.MET_manuf &&
+	     e->MMT_medium.MET_id == mt->MMT_medium.MET_id))
+	    return i;
+    }
+    return GIGS_NONE;
+}
+
+@method OutboxTransportMonikerSourceClass, MSG_OTMS_SET_TYPE
+{
+    pself->OTMSI_type = (byte) type;
+    pself->OTMSI_filter = type == OTMST_FILTERED ? filter : 0;
+}
+
+@method OutboxTransportMonikerSourceClass, MSG_OTMS_GET_TYPE
+{
+    return pself->OTMSI_type;
+}
+
+/* ---- OutboxTransportListClass ---- */
+
+@method OutboxTransportListClass, MSG_GEN_DYNAMIC_LIST_QUERY_ITEM_MONIKER
+{
+    optr src = Child(oself, pself->OTLI_monikerSource);
+    char *text = @call src::MSG_OTMS_GET_MONIKER(item);
+
+    if (!text)
+	return;
+    @call oself::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, text);
+    MBFree(text);
+}
+
+@method OutboxTransportListClass, MSG_OTL_GET_TRANSPORT
+{
+    word sel = @call oself::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    optr src = Child(oself, OTL(oself)->OTLI_monikerSource);
+    OTMSGetArgs a;
+
+    a.OTMSG_index = sel;
+    @call src::MSG_OTMS_GET_TRANSPORT(&a);
+    *mt = a.OTMSG_mt;
+}
+
+@method OutboxTransportListClass, MSG_OTL_SET_TRANSPORT
+{
+    optr src = Child(oself, pself->OTLI_monikerSource);
+    word index = @call src::MSG_OTMS_MAP_TRANSPORT(mt);
+
+    if (index == GIGS_NONE)
+	return TRUE;
+    @call oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(index, 0);
+    return FALSE;
+}
+
+@method OutboxTransportListClass, MSG_OTL_REBUILD_LIST
+{
+    optr src = Child(oself, pself->OTLI_monikerSource);
+    Boolean first = !(pself->OTLI_attrs & OTLA_INITIALIZED);
+    word sel = first ? GIGS_NONE
+		     : @call oself::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    OTMSGetArgs old;
+    word count, now = GIGS_NONE;
+    Boolean notify = FALSE;
+
+    pself->OTLI_attrs |= OTLA_INITIALIZED;
+    if (sel != GIGS_NONE) {
+	old.OTMSG_index = sel;
+	@call src::MSG_OTMS_GET_TRANSPORT(&old);
+    }
+    count = @call src::MSG_OTMS_REBUILD();
+    @call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(count);
+    if (sel != GIGS_NONE)
+	now = @call src::MSG_OTMS_MAP_TRANSPORT(&old.OTMSG_mt);
+    if (now == GIGS_NONE) {
+	/* (a first build, or the entry is gone: the first one) */
+	if (!count)
+	    return;
+	now = 0;
+	notify = sel != GIGS_NONE ||
+		(OTL(oself)->OTLI_attrs & OTLA_NOTIFY_OF_INITIAL_SET);
+    }
+    @call oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(now, 0);
+    if (notify) {
+	@call oself::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	@call oself::MSG_GEN_APPLY();
+    }
+}
+
+/* ---- OutboxControlPanelClass ---- */
+
+@method OutboxControlPanelClass, MSG_OCP_SET_TRANSPORT
+{
+    MailboxMediaTransport mt;
+    MLCriteria c;
+    optr list = Child(oself, pself->MCPI_messageList);
+    MemHandle block = 0;
+    optr tl;
+
+    if (!numSelections)
+	return;
+    /* (the transport list is the one child of the group) */
+    tl = @call oself::MSG_OCP_GET_TRANSPORT_LIST();
+    @call tl::MSG_OTL_GET_TRANSPORT(&mt);
+    (void) list;
+    if (mt.MMT_transport.MT_id == 0 && mt.MMT_transport.MT_manuf == 0) {
+	c.MLC_primaryType = MDPT_ALL;
+	c.MLC_primary = c.MLC_secondary = 0;
+    } else {
+	MailboxDisplayByMediumData *d;
+
+	block = MemAlloc(sizeof(MailboxDisplayByMediumData),
+			 HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT);
+	d = MemLock(block);
+	d->MDBMD_transport = mt.MMT_transport;
+	d->MDBMD_transOption = mt.MMT_transOption;
+	d->MDBMD_medium.MMD_medium = mt.MMT_medium;
+	d->MDBMD_medium.MMD_unitType = MUT_ANY;
+	d->MDBMD_medium.MMD_unitSize = 0;
+	MemUnlock(block);
+	c.MLC_primaryType = MDPT_BY_MEDIUM;
+	c.MLC_primary = block;
+	c.MLC_secondary = 0;
+    }
+    @call oself::MSG_MCP_SET_CRITERIA(&c);
+    if (block)
+	MemFree(block);
+}
+
+@method OutboxControlPanelClass, MSG_OCP_GET_TRANSPORT_LIST
+{
+    return Child(oself, pself->OCPI_transportList);
+}
+
+@method OutboxControlPanelClass, MSG_MCP_SET_SPECIFIC
+{
+    @callsuper();
+    if (flag == MCP_IS_SYSTEM) {
+	optr tl = @call oself::MSG_OCP_GET_TRANSPORT_LIST();
+
+	@call tl::MSG_OTL_REBUILD_LIST();
+    }
+    GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS, MGCNLT_OUTBOX_CHANGE);
+}
+
+@method OutboxControlPanelClass, MSG_OCP_REBUILD_TRANSPORTS
+{
+    optr tl = @call oself::MSG_OCP_GET_TRANSPORT_LIST();
+
+    @call tl::MSG_OTL_REBUILD_LIST();
+}
+
+@method OutboxControlPanelClass, MSG_META_BLOCK_FREE
+{
+    (void) GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS,
+			 MGCNLT_OUTBOX_CHANGE);
+    @callsuper();
+}
+
+@method OutboxControlPanelClass, MSG_MCP_INITIALIZE_SELECTION_LIST
+{
+    MailboxMediaTransport mt;
+    optr tl = @call oself::MSG_OCP_GET_TRANSPORT_LIST();
+
+    memset(&mt, 0, sizeof(mt));
+    if (pself->MCPI_primaryCriteria) {
+	MailboxDisplayByMediumData *d = MemLock(pself->MCPI_primaryCriteria);
+
+	mt.MMT_medium = d->MDBMD_medium.MMD_medium;
+	mt.MMT_transport = d->MDBMD_transport;
+	mt.MMT_transOption = d->MDBMD_transOption;
+	MemUnlock(pself->MCPI_primaryCriteria);
+    }
+    (void) @call tl::MSG_OTL_SET_TRANSPORT(&mt);
+}
+
+/* the criteria by medium (the primary ones, or the secondary of a panel by
+ * transport); the transport, the option and the medium of it */
+static Boolean CriteriaTransport(OutboxControlPanelInstance *p,
+				 MediumType *medium, MailboxTransport *tr,
+				 word *option)
+{
+    MemHandle b;
+    MailboxDisplayByMediumData *d;
+
+    if (p->MCPI_primaryType == MDPT_BY_MEDIUM)
+	b = p->MCPI_primaryCriteria;
+    else if (p->MCPI_primaryType == MDPT_BY_TRANSPORT)
+	b = p->MCPI_secondaryCriteria;
+    else
+	return FALSE;
+    if (!b)
+	return FALSE;
+    d = MemLock(b);
+    *medium = d->MDBMD_medium.MMD_medium;
+    *tr = d->MDBMD_transport;
+    *option = d->MDBMD_transOption;
+    MemUnlock(b);
+    return TRUE;
+}
+
+@method OutboxControlPanelClass, MSG_MCP_GET_TITLE_STRING
+{
+    MediumType m;
+    MailboxTransport t;
+    word o;
+
+    if (!CriteriaTransport(pself, &m, &t, &o))
+	return NULL;
+    return MediaGetTransportString(m, t, o);
+}
+
+@method OutboxControlPanelClass, MSG_MCP_GET_DELIVERY_VERB
+{
+    MediumType m;
+    MailboxTransport t;
+    word o;
+
+    if (!CriteriaTransport(pself, &m, &t, &o))
+	return NULL;
+    return MediaGetTransportVerb(m, t, o);
+}
+
+/*
+ * OutboxGetDefaultSystemCriteria: the criteria the system panel starts
+ * with: by the medium of the first message's first unsent address, or all.
+ * The block (MDBMD) is the caller's.
+ */
+void OutboxGetDefaultSystemCriteria(word *type, MemHandle *block)
+{
+    VMFileHandle file = MailboxGetAdminFile();
+
+    *type = MDPT_ALL;
+    *block = 0;
+    while (DBQGetCount(file, AdminGetOutbox())) {
+	MailboxMessage msg = DBQGetItem(file, AdminGetOutbox(), 0);
+	optr ref;
+	MailboxMessageDesc *d;
+	word i, count, token = 0xffff;
+	MailboxTransport tr;
+	word option;
+	optr arr;
+
+	if (!msg)
+	    return;
+	d = MessageLock(msg, &ref);
+	if (!d) {
+	    DBQDelRef(file, msg);
+	    return;
+	}
+	tr.MT_id = d->MMD_transportId;
+	tr.MT_manuf = d->MMD_transportManuf;
+	option = d->MMD_transOption;
+	arr = ConstructOptr(OptrToHandle(ref), d->MMD_transAddrs);
+	count = ChunkArrayGetCount(arr);
+	for (i = 0; i < count; i++) {
+	    MailboxInternalTransAddr *a = ChunkArrayElementToPtr(arr, i, NULL);
+
+	    if (MTF_STATE(a) != MAS_SENT) {
+		token = a->MITA_medium;
+		break;
+	    }
+	}
+	MessageUnlock(ref);
+	DBQDelRef(file, msg);
+	if (token != 0xffff) {
+	    word size = OMGetMediumDesc(token, NULL, 0);
+	    MemHandle mh = MemAlloc(sizeof(MailboxDisplayByMediumData) + size,
+				    HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT);
+	    MailboxDisplayByMediumData *b = MemLock(mh);
+
+	    b->MDBMD_transport = tr;
+	    b->MDBMD_transOption = option;
+	    OMGetMediumDesc(token, &b->MDBMD_medium, size);
+	    MemUnlock(mh);
+	    *type = MDPT_BY_MEDIUM;
+	    *block = mh;
+	    return;
+	}
+	/* (a message with nothing to send: it leaves the queue soon; the
+	 * first of the queue is looked at again, the end is an empty list) */
+	return;
+    }
+}
+
+/* ---- OutboxDetailsClass ---- */
+
+#define DUMMY_ENUM_MAX	0xffff
+
+typedef Boolean (*DestCallback)(MailboxInternalTransAddr *a, void *data);
+
+/* the addresses the box is about: the one with its duplicates, or all
+ * unsent ones of its medium */
+static void EnumAddrs(MailboxMessage msg, word curID, word address,
+		      DestCallback cb, void *data)
+{
+    optr ref;
+    MailboxMessageDesc *d = MessageLock(msg, &ref);
+    optr arr;
+    MailboxInternalTransAddr *a;
+
+    if (!d)
+	return;
+    arr = ConstructOptr(OptrToHandle(ref), d->MMD_transAddrs);
+    a = ChunkArrayElementToPtr(arr, address, NULL);
+    if (!a) {
+	MessageUnlock(ref);
+	return;
+    }
+    if (curID) {
+	for (;;) {
+	    word next;
+
+	    cb(a, data);
+	    next = a->MITA_next;
+	    if (next == MITA_NIL)
+		break;
+	    a = ChunkArrayElementToPtr(arr, next, NULL);
+	}
+    } else {
+	word medium = a->MITA_medium, i, count = ChunkArrayGetCount(arr);
+
+	for (i = 0; i < count; i++) {
+	    a = ChunkArrayElementToPtr(arr, i, NULL);
+	    if (MTF_STATE(a) != MAS_SENT && a->MITA_medium == medium)
+		cb(a, data);
+	}
+    }
+    MessageUnlock(ref);
+}
+
+typedef struct {
+    optr	text;
+    Boolean	first;
+} DestData;
+
+static Boolean AppendDest(MailboxInternalTransAddr *a, void *data)
+{
+    DestData *dd = data;
+    const char *user = (const char *) MITA_OPAQUE(a) + a->MITA_opaqueLen;
+
+    if (!dd->first)
+	@call dd->text::MSG_VIS_TEXT_APPEND_PTR("\r", 1);
+    dd->first = FALSE;
+    @call dd->text::MSG_VIS_TEXT_APPEND_PTR(user, 0);
+    return FALSE;
+}
+
+static void ShowDests(optr oself, MailboxMessage msg, word address)
+{
+    optr text = Child(oself, OD(oself)->ODI_destText);
+    DestData dd;
+
+    @call text::MSG_VIS_TEXT_DELETE_ALL();
+    dd.text = text;
+    dd.first = TRUE;
+    EnumAddrs(msg, OD(oself)->ODI_curID, address, AppendDest, &dd);
+}
+
+static void ShowBounds(optr oself, MailboxMessage msg)
+{
+    optr text = Child(oself, OD(oself)->MDI_boundText);
+    optr ref;
+    MailboxMessageDesc *d = MessageLock(msg, &ref);
+    FileDateAndTime open, close;
+    char *s;
+
+    if (!d)
+	return;
+    open = d->MMD_transWinOpen;
+    close = d->MMD_transWinClose;
+    MessageUnlock(ref);
+    s = UtilFormatDateTime(open, UFDTF_SHORT_FORM);
+    if (s) {
+	@call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+	MBFree(s);
+    }
+    {
+	optr and = Child(oself, OD(oself)->ODI_andText);
+	MemHandle mh = OptrToHandle(and);
+
+	MemLock(mh);
+	@call text::MSG_VIS_TEXT_APPEND_PTR((char *) LMemDeref(and), 0);
+	MemUnlock(mh);
+    }
+    s = UtilFormatDateTime(close, UFDTF_SHORT_FORM);
+    if (s) {
+	@call text::MSG_VIS_TEXT_APPEND_PTR(s, 0);
+	MBFree(s);
+    }
+}
+
+static void ListFailuresAndReason(optr oself, MailboxMessage msg, word address)
+{
+    optr ref;
+    MailboxMessageDesc *d = MessageLock(msg, &ref);
+    MailboxInternalTransAddr *a;
+    word tries, reason;
+    char num[8];
+    optr nf = Child(oself, OD(oself)->ODI_numFailuresText);
+    optr rt = Child(oself, OD(oself)->ODI_reasonText);
+
+    if (!d)
+	return;
+    a = ChunkArrayElementToPtr(ConstructOptr(OptrToHandle(ref),
+					     d->MMD_transAddrs), address, NULL);
+    tries = a->MITA_flags & MTF_TRIES_MASK;
+    reason = a->MITA_reason;
+    MessageUnlock(ref);
+    if (tries == MTF_INFINITY)
+	strcpy(num, "> 14");
+    else
+	sprintf(num, "%u", tries);
+    @call nf::MSG_VIS_TEXT_REPLACE_ALL_PTR(num, 0);
+    @call nf::MSG_GEN_SET_USABLE(VUM_NOW);
+    if (!tries) {
+	optr none = Child(oself, OD(oself)->ODI_noReasonText);
+	MemHandle mh = OptrToHandle(none);
+
+	MemLock(mh);
+	@call rt::MSG_VIS_TEXT_REPLACE_ALL_PTR((char *) LMemDeref(none), 0);
+	MemUnlock(mh);
+    } else {
+	char *text = OutboxGetReason(reason);
+
+	if (text) {
+	    @call rt::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+	    MBFree(text);
+	}
+    }
+    @call rt::MSG_GEN_SET_USABLE(VUM_NOW);
+}
+
+typedef struct {
+    word	medium;
+    word	self;
+    word	index;
+    Boolean	other;
+} OtherData;
+
+static Boolean OtherCallback(MailboxInternalTransAddr *a, optr arr, optr msg,
+			     void *data)
+{
+    OtherData *o = data;
+
+    (void) arr; (void) msg;
+    if (MTF_STATE(a) != MAS_SENT && !(a->MITA_flags & MTF_DUP_BIT) &&
+	a->MITA_medium == o->medium && o->index != o->self)
+	o->other = TRUE;
+    o->index++;
+    return o->other;
+}
+
+static Boolean CheckOtherAddresses(MailboxMessage msg, word address)
+{
+    optr ref;
+    MailboxMessageDesc *d = MessageLock(msg, &ref);
+    OtherData o;
+    MailboxInternalTransAddr *a;
+
+    if (!d)
+	return FALSE;
+    a = ChunkArrayElementToPtr(ConstructOptr(OptrToHandle(ref),
+					     d->MMD_transAddrs), address, NULL);
+    o.medium = a->MITA_medium;
+    o.self = address;
+    o.index = 0;
+    o.other = FALSE;
+    MessageUnlock(ref);
+    MessageAddrEnum(msg, OtherCallback, &o);
+    return o.other;
+}
+
+@method OutboxDetailsClass, MSG_MD_SET_MESSAGE
+{
+    MailboxMessage msg = ((dword) msgHigh << 16) | msgLow;
+    Boolean others;
+    optr group;
+
+    OD(oself)->ODI_curID = address | TID_ADDR_INDEX;
+    ListFailuresAndReason(oself, msg, address);
+    ShowBounds(oself, msg);
+    ShowDests(oself, msg, address);
+    others = CheckOtherAddresses(msg, address);
+    group = Child(oself, OD(oself)->ODI_listAllGroup);
+    if (others) {
+	@call group::MSG_GEN_SET_USABLE(VUM_NOW);
+	@call group::MSG_GEN_BOOLEAN_GROUP_SET_BOOLEAN_STATE(ODLS_LIST_ALL, 0);
+    } else {
+	@call group::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    }
+    @callsuper();
+}
+
+@method OutboxDetailsClass, MSG_OD_LIST_ALL_ADDRESSES
+{
+    Boolean all = (selectedBooleans & ODLS_LIST_ALL) != 0;
+    optr nf = Child(oself, pself->ODI_numFailuresText);
+    optr rt = Child(oself, pself->ODI_reasonText);
+    MailboxMessage msg = pself->MDI_message;
+    word address = pself->MDI_address;
+
+    pself->ODI_curID = all ? 0 : (address | TID_ADDR_INDEX);
+    ShowDests(oself, msg, address);
+    if (all) {
+	@call nf::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@call rt::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    } else {
+	@call nf::MSG_GEN_SET_USABLE(VUM_NOW);
+	@call rt::MSG_GEN_SET_USABLE(VUM_NOW);
+    }
+}
+
+typedef struct {
+    word	talID;
+    word	marked;
+} SendData;
+
+static Boolean SendCallback(MailboxInternalTransAddr *a, void *data)
+{
+    SendData *s = data;
+    word state = MTF_STATE(a);
+
+    if (state == MAS_SENDING || state == MAS_QUEUED)
+	return FALSE;
+    a->MITA_addrList = s->talID;
+    s->marked++;
+    return FALSE;
+}
+
+@method OutboxDetailsClass, MSG_OD_SEND_MESSAGE
+{
+    SendData s;
+    MailboxMessage msg = pself->MDI_message;
+    word cur = pself->ODI_curID, address = pself->MDI_address;
+    optr ref;
+
+    s.talID = AdminAllocTALID();
+    s.marked = 0;
+    EnumAddrs(msg, cur, address, SendCallback, &s);
+    if (s.marked) {
+	(void) MessageLock(msg, &ref);
+	MessageDirty(ref);
+	MessageUnlock(ref);
+	(void) OutboxTransmitMessage(msg, s.talID);
+    }
+    @call oself::MSG_GEN_GUP_INTERACTION_COMMAND(IC_INTERACTION_COMPLETE);
+}
+
+@method OutboxDetailsClass, MSG_OD_DELETE_MESSAGE
+{
+    OUDeleteMessage(pself->MDI_message, pself->MDI_address);
+}
+
+/* the transport and the medium of the address */
+static Boolean TransportMedia(optr oself, MediumType *medium,
+			      MailboxTransport *tr, word *option)
+{
+    optr ref;
+    MailboxMessageDesc *d = MessageLock(OD(oself)->MDI_message, &ref);
+    MailboxInternalTransAddr *a;
+
+    if (!d)
+	return FALSE;
+    tr->MT_id = d->MMD_transportId;
+    tr->MT_manuf = d->MMD_transportManuf;
+    *option = d->MMD_transOption;
+    a = ChunkArrayElementToPtr(ConstructOptr(OptrToHandle(ref),
+					     d->MMD_transAddrs),
+			       OD(oself)->MDI_address, NULL);
+    *medium = OMGetMedium(a->MITA_medium);
+    MessageUnlock(ref);
+    return TRUE;
+}
+
+@method OutboxDetailsClass, MSG_MD_GET_TITLE_STRING
+{
+    MediumType m;
+    MailboxTransport t;
+    word o;
+
+    if (!TransportMedia(oself, &m, &t, &o))
+	return NULL;
+    return MediaGetTransportString(m, t, o);
+}
+
+@method OutboxDetailsClass, MSG_MD_GET_DELIVERY_VERB
+{
+    MediumType m;
+    MailboxTransport t;
+    word o;
+
+    if (!TransportMedia(oself, &m, &t, &o))
+	return NULL;
+    return MediaGetTransportVerb(m, t, o);
+}
+
+@method OutboxDetailsClass, MSG_MD_NOTIFY_BOX_CHANGE
+{
+    word addr;
+
+    if (pself->MDI_message != (((dword) msgHigh << 16) | msgLow))
+	return;
+    if (change >> 13)
+	return;
+    addr = change & MABC_ALL;
+    if (addr == MABC_ALL || addr == pself->MDI_address) {
+	@callsuper();
+	return;
+    }
+    /* another address left: the list of all of them shrinks */
+    if (!pself->ODI_curID)
+	ShowDests(oself, pself->MDI_message, pself->MDI_address);
+}
+
+/* ---- the resource ---- */
+
+@start OutboxPanelUI, notDetachable;
+
+@visMoniker OutPanelTitle = "Outbox";
+    @localize {"title of the Outbox control panel"};
+@chunk char OutPanelSpecificStr[] = "\1 Messages";
+    @localize {"title of an outbox control panel that shows up when a group of messages becomes sendable; the \1 character is replaced by the verb of a typical Send menu, such as Fax or Beam or Print" 0-30};
+@chunk char OutPanelDeliverAllStr[] = "\1 All";
+    @localize {"trigger of an outbox control panel that shows the list of messages for one transport; the \1 character is replaced by the delivery verb, such as Fax or Mail or Print" 0-30};
+@chunk char OutPanelAllStr[] = "All";
+    @localize {"entry of the list of transports of the outbox control panel that shows the messages for all of them" 0-20};
+@visMoniker OutPanelShowGlyph = "Show:";
+    @localize {"label of the list of transports of the outbox control panel"};
+@visMoniker OutPanelHelp = "The following can all now be sent:";
+    @localize {"line of an outbox control panel that shows the messages that became sendable"};
+@visMoniker OutPanelDoneMoniker = "Done";
+    @localize {"trigger that closes the outbox control panel"};
+@chunk char OutDetailsTitleStr[] = "\1 Message";
+    @localize {"title of the box with the details of a message of the outbox; the \1 character is replaced by the verb of the transport" 0-30};
+@chunk char OutDetailsNowStr[] = "\1 Now";
+    @localize {"trigger that sends the message of the details box at once; the \1 character is replaced by the verb of the transport" 0-30};
+@chunk char OutDetailsBetweenStr[] = "\1 Between:";
+    @localize {"label of the time bounds of the message in the details box; the \1 character is replaced by the verb of the transport" 0-30};
+@chunk char OutDetailsAndStr[] = " and ";
+    @localize {"between the two times of the bounds of a message" 0-10};
+@chunk char OutDetailsNoReasonStr[] = "None";
+    @localize {"shown as the reason of the last failure of a message that did not fail yet" 0-30};
+@visMoniker OutDetailsSubjectMoniker = "Subject:";
+    @localize {"label of the subject of the message in the details box"};
+@visMoniker OutDetailsDateMoniker = "Date:";
+    @localize {"label of the date of the message in the details box"};
+@visMoniker OutDetailsToMoniker = "To:";
+    @localize {"label of the destinations of the message in the details box"};
+@visMoniker OutDetailsFailuresMoniker = "Number of Failures:";
+    @localize {"label of the number of failed tries in the details box"};
+@visMoniker OutDetailsReasonMoniker = "Reason for Last Failure:";
+    @localize {"label of the reason of the last failure in the details box"};
+@visMoniker OutDetailsListAllMoniker = "List All Addresses";
+    @localize {"boolean of the details box: the addresses of all messages of the same medium are listed"};
+@visMoniker OutDetailsDeleteMoniker = "Delete";
+    @localize {"trigger that deletes the message of the details box"};
+@visMoniker OutDetailsCloseMoniker = "Close";
+    @localize {"trigger that closes the details box of a message"};
+
+@object OutboxControlPanelClass OutboxPanelRoot = {
+    GI_visMoniker = OutPanelTitle;
+    GI_states = @default & ~GS_USABLE;
+    GI_comp = @OutPanelTransportsGroup, @OutPanelHelpText, @OutPanelMessages,
+	      @OutPanelReplyBar, @OutPanelDetails;
+    GII_visibility = GIV_DIALOG;
+    GII_attrs = @default | GIA_NOT_USER_INITIATABLE;
+    MCPI_messageList = @OutPanelMessages;
+    MCPI_detailsBox = @OutPanelDetails;
+    MCPI_specificRoot = @OutPanelHelpText;
+    MCPI_nonSpecificRoot = @OutPanelTransportsGroup;
+    MCPI_deliveryTrigger = @OutPanelDeliverAll;
+    MCPI_deliveryMoniker = @OutPanelDeliverAllStr;
+    MCPI_specificMoniker = @OutPanelSpecificStr;
+    OCPI_transportList = @OutPanelTransports;
+    HINT_ORIENT_CHILDREN_VERTICALLY;
+    ATTR_GEN_WINDOW_CUSTOM_PARENT = 0;
+    ATTR_GEN_WINDOW_CUSTOM_LAYER_PRIORITY = LAYER_PRIO_ON_TOP;
+}
+@object GenInteractionClass OutPanelTransportsGroup = {
+    GI_comp = @OutPanelTransportGlyph, @OutPanelTransports;
+    HINT_ORIENT_CHILDREN_HORIZONTALLY;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+    HINT_CENTER_CHILDREN_HORIZONTALLY;
+    HINT_CENTER_CHILDREN_VERTICALLY;
+}
+@object GenGlyphClass OutPanelTransportGlyph = {
+    GI_visMoniker = OutPanelShowGlyph;
+}
+@object OutboxTransportListClass OutPanelTransports = {
+    GIGI_destination = @OutboxPanelRoot;
+    GIGI_applyMsg = MSG_OCP_SET_TRANSPORT;
+    GDLI_queryMsg = MSG_GEN_DYNAMIC_LIST_QUERY_ITEM_MONIKER;
+    OTLI_monikerSource = @OutPanelTransportMonikers;
+    HINT_ITEM_GROUP_DISPLAY_CURRENT_SELECTION;
+    HINT_ITEM_GROUP_MINIMIZE_SIZE;
+}
+@object OutboxTransportMonikerSourceClass OutPanelTransportMonikers = {
+    OTMSI_type = OTMST_PANEL;
+    OTMSI_allMoniker = @OutPanelAllStr;
+}
+@object GenGlyphClass OutPanelHelpText = {
+    GI_visMoniker = OutPanelHelp;
+    GI_states = @default & ~GS_USABLE;
+}
+@object OutboxMessageListClass OutPanelMessages = {
+    MLI_attrs = MLA_SOURCE_OUTBOX;
+    GIGI_destination = @OutboxPanelRoot;
+    GIGI_applyMsg = MSG_MCP_MESSAGE_SELECTED;
+    GDLI_queryMsg = MSG_GEN_DYNAMIC_LIST_QUERY_ITEM_MONIKER;
+    HINT_ITEM_GROUP_SCROLLABLE;
+    ATTR_GEN_ITEM_GROUP_SET_MODIFIED_ON_REDUNDANT_SELECTION;
+    HINT_MAXIMUM_SIZE = { 0, SST_PCT_OF_FIELD_HEIGHT | PCT_45, 1 };
+}
+@object GenInteractionClass OutPanelReplyBar = {
+    GI_comp = @OutPanelDeliverAll, @OutPanelDone;
+    HINT_MAKE_REPLY_BAR;
+}
+@object GenTriggerClass OutPanelDeliverAll = {
+    GTI_actionMsg = MSG_ML_DELIVER_ALL;
+    GTI_destination = @OutPanelMessages;
+    GI_states = @default & ~GS_USABLE;
+}
+@object GenTriggerClass OutPanelDone = {
+    GI_visMoniker = OutPanelDoneMoniker;
+    GTI_actionMsg = MSG_MA_DESTROY_DIALOG;
+    GTI_destination = @MailboxApp;
+}
+@object OutboxDetailsClass OutPanelDetails = {
+    GI_comp = @OutPanelDetailsSubject, @OutPanelDetailsDate,
+	      @OutPanelDetailsDestination, @OutPanelDetailsNumFailures,
+	      @OutPanelDetailsReason, @OutPanelDetailsBounds,
+	      @OutPanelDetailsListAllGroup, @OutPanelDetailsSend,
+	      @OutPanelDetailsDelete, @OutPanelDetailsClose;
+    GII_visibility = GIV_DIALOG;
+    GII_attrs = @default | GIA_NOT_USER_INITIATABLE;
+    MDI_titleMoniker = @OutDetailsTitleStr;
+    MDI_deliveryMoniker = @OutDetailsNowStr;
+    MDI_boundMoniker = @OutDetailsBetweenStr;
+    MDI_subjectText = @OutPanelDetailsSubject;
+    MDI_dateText = @OutPanelDetailsDate;
+    MDI_actionTrigger = @OutPanelDetailsSend;
+    MDI_boundText = @OutPanelDetailsBounds;
+    ODI_destText = @OutPanelDetailsDestination;
+    ODI_numFailuresText = @OutPanelDetailsNumFailures;
+    ODI_reasonText = @OutPanelDetailsReason;
+    ODI_listAllGroup = @OutPanelDetailsListAllGroup;
+    ODI_andText = @OutDetailsAndStr;
+    ODI_noReasonText = @OutDetailsNoReasonStr;
+    HINT_ORIENT_CHILDREN_VERTICALLY;
+    ATTR_GEN_WINDOW_CUSTOM_PARENT = 0;
+    ATTR_GEN_WINDOW_CUSTOM_LAYER_PRIORITY = LAYER_PRIO_ON_TOP;
+}
+@object GenTextClass OutPanelDetailsSubject = {
+    GI_visMoniker = OutDetailsSubjectMoniker;
+    GI_attrs = @default | GA_READ_ONLY;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+}
+@object GenTextClass OutPanelDetailsDate = {
+    GI_visMoniker = OutDetailsDateMoniker;
+    GI_attrs = @default | GA_READ_ONLY;
+    GTXI_attrs = @default | GTA_SINGLE_LINE_TEXT | GTA_NO_WORD_WRAPPING;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+}
+@object GenTextClass OutPanelDetailsDestination = {
+    GI_visMoniker = OutDetailsToMoniker;
+    GI_attrs = @default | GA_READ_ONLY;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+}
+@object GenTextClass OutPanelDetailsNumFailures = {
+    GI_visMoniker = OutDetailsFailuresMoniker;
+    GI_attrs = @default | GA_READ_ONLY;
+    GTXI_attrs = @default | GTA_SINGLE_LINE_TEXT | GTA_NO_WORD_WRAPPING;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+}
+@object GenTextClass OutPanelDetailsReason = {
+    GI_visMoniker = OutDetailsReasonMoniker;
+    GI_attrs = @default | GA_READ_ONLY;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+    ATTR_GEN_TEXT_NEVER_MAKE_SCROLLABLE;
+}
+@object GenTextClass OutPanelDetailsBounds = {
+    GI_attrs = @default | GA_READ_ONLY;
+    GTXI_attrs = @default | GTA_SINGLE_LINE_TEXT | GTA_NO_WORD_WRAPPING;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+}
+@object GenBooleanGroupClass OutPanelDetailsListAllGroup = {
+    GI_comp = @OutPanelDetailsListAllAddresses;
+    GBGI_destination = @OutPanelDetails;
+    GBGI_applyMsg = MSG_OD_LIST_ALL_ADDRESSES;
+}
+@object GenBooleanClass OutPanelDetailsListAllAddresses = {
+    GI_visMoniker = OutDetailsListAllMoniker;
+    GBI_identifier = ODLS_LIST_ALL;
+}
+@object GenTriggerClass OutPanelDetailsSend = {
+    GTI_actionMsg = MSG_OD_SEND_MESSAGE;
+    GTI_destination = @OutPanelDetails;
+    HINT_DEFAULT_DEFAULT_ACTION;
+    HINT_SEEK_REPLY_BAR;
+}
+@object GenTriggerClass OutPanelDetailsDelete = {
+    GI_visMoniker = OutDetailsDeleteMoniker;
+    GTI_actionMsg = MSG_OD_DELETE_MESSAGE;
+    GTI_destination = @OutPanelDetails;
+    HINT_TRIGGER_DESTRUCTIVE_ACTION;
+    HINT_SEEK_REPLY_BAR;
+}
+@object GenTriggerClass OutPanelDetailsClose = {
+    GI_visMoniker = OutDetailsCloseMoniker;
+    ATTR_GEN_TRIGGER_INTERACTION_COMMAND = IC_DISMISS;
+    HINT_SEEK_REPLY_BAR;
+}
+
+@end OutboxPanelUI;

@@ -690,6 +690,10 @@ enum {
     MULTIPLE_ACK_ODS_FOR_THREAD,
     PROGRESS_SETUP_FOR_INVALID_TRANSPORT_MEDIUM_COMBO,
     DIALOG_NOT_FOUND,
+    MESSAGE_LIST_SUBCLASS_MUST_INTERCEPT_THIS,
+    MESSAGE_LIST_HAS_NO_ARRAY,
+    TITLE_STRING_MUST_BE_PROVIDED_BY_SUBCLASS,
+    UNKNOWN_CONTROL_PANEL_SUBCLASS,
     DUPLICATE_SET_MESSAGE,
     THREAD_DATA_TOO_SMALL,
     MAILBOX_CLIENT_THREADS_UNDERFLOW,
@@ -991,6 +995,23 @@ enum {
 };
 #define MDPT_BY_MEDIUM		0
 #define MDPT_BY_TRANSPORT	1
+#define MDPT_ALL		2	/* no criteria: all messages of the queue */
+#define MDPT_BY_APP_TOKEN	3
+
+/* the lists of messages that the panels show (UI/uiMessageList.goc): one
+ * element for each message and address */
+typedef struct {
+    MailboxMessage	MLM_message;
+    word		MLM_address;
+    MailboxTransport	MLM_transport;
+    word		MLM_medium;
+    dword		MLM_registered;	/* a FileDateAndTime, the time high */
+    byte		MLM_state;
+    byte		MLM_priority;
+} MLMessage;
+
+/* the transport map of the outbox: the pairs there are messages for */
+
 
 /* the outbox media array: the pairs of medium and transport the messages
  * need, and the units of the media (elements of the second array) */
@@ -1100,6 +1121,11 @@ typedef enum {
     MBS_VERB_PASSIVE = MBS_VERB_ACTIVE + 6
 } MailboxString;
 extern const char *MailboxLocalString(MailboxString id);
+/* the moniker of obj: the template chunk with the verb where \1 is */
+extern void MailboxSetTemplateMoniker(optr obj, optr tmplChunk, const char *verb);
+/* the criteria the system panel of the Outbox starts with (a block of
+ * MailboxDisplayByMediumData for MDPT_BY_MEDIUM, the caller frees it) */
+extern void OutboxGetDefaultSystemCriteria(word *type, MemHandle *block);
 extern void MailboxFreeDisplayPanelBlocks(word type, dword b1, dword b2);
 /* the transport map (Media/mediaTransport.c) */
 typedef struct {
@@ -1108,6 +1134,8 @@ typedef struct {
     word		MTP_transOption;
 } MediaTransportPair;
 extern word MediaGetAllTransports(MediaTransportPair *list, word max);
+/* the pairs of medium and transport the messages of the outbox need */
+extern word OMGetAllMediaTransportPairs(MediaTransportPair *list, word max);
 extern word MediaGetAllTransportCapabilities(void);
 extern Boolean MediaCheckSupportedFormat(MailboxTransport transport,
 					 word option,
@@ -1275,5 +1303,10 @@ extern void MessageCreateMoniker(MailboxMessage msg, word talID, word flags,
 				 MessageMoniker *m);
 extern void MessageMonikerFree(MessageMoniker *m);
 extern void MessageEnsureSizes(word *lineWidth, word *lineHeight);
+
+/* the GCN lists (of the application object's manufacturer) the panels are on */
+#define MGCNLT_OUTBOX_CHANGE		0x7e01
+#define MGCNLT_INBOX_CHANGE		0x7e02
+#define MGCNLT_NEW_TRANSPORT		0x7e03
 
 #endif /* MAILBOXINT_H */

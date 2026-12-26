@@ -1,0 +1,321 @@
+/*
+ * uiMessagePanel.goc -- after Message/messageControlPanel.asm and
+ * messageDetails.asm: the bases of the control panels of the Outbox and the
+ * Inbox.  A panel has a list of messages (MessageListClass), a box with the
+ * details of the one selected (MessageDetailsClass), a trigger that
+ * delivers all (the verb of the transport) and the criteria that say which
+ * messages are shown: copies the panel owns (blocks).  A system panel is
+ * the one the user opens; its criteria change with the user's choice and
+ * the application object is told (it keeps them for the next time).  A
+ * specific panel is put up for a group of messages that became sendable:
+ * its criteria were made by the lower layers (and are freed here), its title
+ * is the verb of the transport, and it goes when its list is empty.
+ * Changes of the queue arrive as MSG_MB_NOTIFY_BOX_CHANGE (the application
+ * object's GCN lists).  Port32/ABI.md 13gv.
+ */
+@include "mailboxInt.goh"
+#include <string.h>
+
+@classdecl MessageControlPanelClass;
+@classdecl MessageDetailsClass;
+
+#define PANEL(o)	((MessageControlPanelInstance *) ObjDerefGen(o))
+#define DETAILS(o)	((MessageDetailsInstance *) ObjDerefGen(o))
+
+static optr Child(optr oself, ChunkHandle ch)
+{
+    return ConstructOptr(OptrToHandle(oself), ch);
+}
+
+/* a copy of a block of criteria */
+static MemHandle CopyBlock(MemHandle src)
+{
+    MemHandle dst;
+    dword size;
+    void *s, *d;
+
+    if (!src)
+	return 0;
+    size = MemGetInfo(src, MGIT_SIZE);
+    dst = MemAlloc((word) size, HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT);
+    if (!dst)
+	return 0;
+    s = MemLock(src);
+    d = MemLock(dst);
+    memcpy(d, s, (size_t) size);
+    MemUnlock(dst);
+    MemUnlock(src);
+    return dst;
+}
+
+static void FreeBlock(MemHandle mh)
+{
+    if (mh)
+	MemFree(mh);
+}
+
+static Boolean IsOutbox(optr oself)
+{
+    return ObjIsObjectInClass(oself, &OutboxControlPanelClass);
+}
+
+@method MessageControlPanelClass, MSG_MCP_SET_SPECIFIC
+{
+    MessageControlPanelInstance *p;
+
+    if (flag == MCP_IS_SPECIFIC) {
+	optr non = Child(oself, pself->MCPI_nonSpecificRoot);
+	optr spec = Child(oself, pself->MCPI_specificRoot);
+
+	@call non::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+	@call spec::MSG_GEN_SET_USABLE(VUM_NOW);
+	return;
+    }
+    p = PANEL(oself);
+    p->MCPI_state |= MCPS_IS_SYSTEM;
+}
+
+/* the lists' new criteria are the panel's copies */
+static void PassToList(optr oself)
+{
+    MessageControlPanelInstance *p = PANEL(oself);
+    MLCriteria c;
+    optr list = Child(oself, p->MCPI_messageList);
+
+    c.MLC_primaryType = p->MCPI_primaryType;
+    c.MLC_primary = p->MCPI_primaryCriteria;
+    c.MLC_secondary = p->MCPI_secondaryCriteria;
+    @call list::MSG_ML_SET_CRITERIA(&c);
+}
+
+static void SetupDeliveryTrigger(optr oself)
+{
+    char *verb = @call oself::MSG_MCP_GET_DELIVERY_VERB();
+    MessageControlPanelInstance *p = PANEL(oself);
+    optr trigger = Child(oself, p->MCPI_deliveryTrigger);
+    optr tmpl = Child(oself, p->MCPI_deliveryMoniker);
+
+    if (verb) {
+	MailboxSetTemplateMoniker(trigger, tmpl, verb);
+	MBFree(verb);
+	@call trigger::MSG_GEN_SET_USABLE(VUM_NOW);
+    } else {
+	@call trigger::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    }
+}
+
+@method MessageControlPanelClass, MSG_MCP_SET_CRITERIA
+{
+    MLCriteria mine;
+    Boolean outbox = IsOutbox(oself);
+    Boolean system;
+    MemHandle p1 = c->MLC_primary, p2 = c->MLC_secondary;
+    word type = c->MLC_primaryType;
+
+    FreeBlock(pself->MCPI_primaryCriteria);
+    FreeBlock(pself->MCPI_secondaryCriteria);
+    pself->MCPI_primaryType = type;
+    pself->MCPI_primaryCriteria = 0;
+    pself->MCPI_secondaryCriteria = 0;
+    if (type != MDPT_ALL) {
+	pself->MCPI_primaryCriteria = CopyBlock(p1);
+	if (type == MDPT_BY_TRANSPORT)
+	    pself->MCPI_secondaryCriteria = CopyBlock(p2);
+    }
+    system = (pself->MCPI_state & MCPS_IS_SYSTEM) != 0;
+    mine.MLC_primaryType = type;
+    mine.MLC_primary = pself->MCPI_primaryCriteria;
+    mine.MLC_secondary = pself->MCPI_secondaryCriteria;
+    if (system) {
+	MASysCriteria sc;
+	optr app = MailboxAppObject();
+
+	sc.MASC_outbox = outbox;
+	sc.MASC_criteria = mine;
+	@call app::MSG_MA_SYS_PANEL_CRITERIA_CHANGED(&sc);
+	@call oself::MSG_MCP_INITIALIZE_SELECTION_LIST();
+    } else {
+	/* (the blocks of the caller go) */
+	if (type != MDPT_ALL) {
+	    FreeBlock(p1);
+	    if (type == MDPT_BY_TRANSPORT)
+		FreeBlock(p2);
+	}
+	{
+	    char *title = @call oself::MSG_MCP_GET_TITLE_STRING();
+	    optr tmpl = Child(oself, PANEL(oself)->MCPI_specificMoniker);
+
+	    if (title) {
+		MailboxSetTemplateMoniker(oself, tmpl, title);
+		MBFree(title);
+	    }
+	}
+    }
+    PassToList(oself);
+    SetupDeliveryTrigger(oself);
+}
+
+@method MessageControlPanelClass, MSG_MCP_GET_TITLE_STRING
+{
+    EC_ERROR(TITLE_STRING_MUST_BE_PROVIDED_BY_SUBCLASS);
+    return NULL;
+}
+
+@method MessageControlPanelClass, MSG_MCP_GET_DELIVERY_VERB
+{
+    return NULL;
+}
+
+@method MessageControlPanelClass, MSG_MCP_INITIALIZE_SELECTION_LIST
+{
+}
+
+@method MessageControlPanelClass, MSG_MCP_MESSAGE_SELECTED
+{
+    MLGetArgs a;
+    optr list;
+
+    if (!numSelections)
+	return;
+    list = Child(oself, pself->MCPI_messageList);
+    a.MLGA_index = selection;
+    @call list::MSG_ML_GET_MESSAGE(&a);
+    if (a.MLGA_message)
+	@call oself::MSG_MCP_DISPLAY_DETAILS(&a);
+}
+
+@method MessageControlPanelClass, MSG_MCP_DISPLAY_DETAILS
+{
+    optr details = Child(oself, pself->MCPI_detailsBox);
+
+    @call details::MSG_MD_SET_MESSAGE((word) (a->MLGA_message >> 16),
+				      (word) a->MLGA_message,
+				      a->MLGA_address);
+}
+
+@method MessageControlPanelClass, MSG_META_BLOCK_FREE
+{
+    optr list = Child(oself, pself->MCPI_messageList);
+    optr details = Child(oself, pself->MCPI_detailsBox);
+
+    @call list::MSG_ML_RELEASE_MESSAGES();
+    @call details::MSG_MD_RELEASE_MESSAGE();
+    pself = PANEL(oself);
+    FreeBlock(pself->MCPI_primaryCriteria);
+    FreeBlock(pself->MCPI_secondaryCriteria);
+    pself->MCPI_primaryCriteria = 0;
+    pself->MCPI_secondaryCriteria = 0;
+    @callsuper();
+}
+
+@method MessageControlPanelClass, MSG_MB_NOTIFY_BOX_CHANGE
+{
+    MLUpdateArgs u;
+    optr list = Child(oself, pself->MCPI_messageList);
+    optr details = Child(oself, pself->MCPI_detailsBox);
+    Boolean empty;
+
+    u.MLUA_message = ((dword) msgHigh << 16) | msgLow;
+    u.MLUA_change = change;
+    u.MLUA_skipSort = FALSE;
+    empty = @call list::MSG_ML_UPDATE_LIST(&u);
+    @call details::MSG_MD_NOTIFY_BOX_CHANGE(msgHigh, msgLow, change);
+    if (empty && !(PANEL(oself)->MCPI_state & MCPS_IS_SYSTEM))
+	@send, forceQueue MailboxAppObject()::MSG_MA_DESTROY_DIALOG(oself);
+}
+
+/* ---- MessageDetailsClass ---- */
+
+@method MessageDetailsClass, MSG_MD_SET_MESSAGE
+{
+    optr ref;
+    MailboxMessageDesc *d;
+    MailboxMessage msg = ((dword) msgHigh << 16) | msgLow;
+    VMFileHandle file = MailboxGetAdminFile();
+    optr subject, date, bound, action;
+    char *title, *verb, *when;
+    FileDateAndTime registered;
+
+    if (pself->MDI_message)
+	DBQDelRef(file, pself->MDI_message);
+    DBQAddRef(file, msg);
+    pself->MDI_message = msg;
+    pself->MDI_address = address;
+    subject = Child(oself, pself->MDI_subjectText);
+    date = Child(oself, pself->MDI_dateText);
+    bound = Child(oself, pself->MDI_boundText);
+    action = Child(oself, pself->MDI_actionTrigger);
+    d = MessageLock(msg, &ref);
+    if (!d)
+	return;
+    registered = d->MMD_registered;
+    @call subject::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+	(char *) LMemDeref(ConstructOptr(OptrToHandle(ref), d->MMD_subject)), 0);
+    MessageUnlock(ref);
+    when = UtilFormatDateTime(registered, UFDTF_LONG_FORM);
+    if (when) {
+	@call date::MSG_VIS_TEXT_REPLACE_ALL_PTR(when, 0);
+	MBFree(when);
+    }
+    title = @call oself::MSG_MD_GET_TITLE_STRING();
+    if (title) {
+	MailboxSetTemplateMoniker(oself,
+				  Child(oself, DETAILS(oself)->MDI_titleMoniker),
+				  title);
+	MBFree(title);
+    }
+    verb = @call oself::MSG_MD_GET_DELIVERY_VERB();
+    if (verb) {
+	MailboxSetTemplateMoniker(action,
+				  Child(oself,
+					DETAILS(oself)->MDI_deliveryMoniker),
+				  verb);
+	MailboxSetTemplateMoniker(bound,
+				  Child(oself, DETAILS(oself)->MDI_boundMoniker),
+				  verb);
+	MBFree(verb);
+    }
+    @call oself::MSG_GEN_INTERACTION_INITIATE();
+}
+
+@method MessageDetailsClass, MSG_MD_GET_TITLE_STRING
+{
+    return NULL;
+}
+
+@method MessageDetailsClass, MSG_MD_GET_DELIVERY_VERB
+{
+    return NULL;
+}
+
+@method MessageDetailsClass, MSG_MD_RELEASE_MESSAGE
+{
+    MailboxMessage msg = pself->MDI_message;
+
+    pself->MDI_message = 0;
+    if (msg)
+	DBQDelRef(MailboxGetAdminFile(), msg);
+}
+
+@method MessageDetailsClass, MSG_VIS_CLOSE
+{
+    @callsuper();
+    @call oself::MSG_MD_RELEASE_MESSAGE();
+}
+
+/* the message of the box is gone: the box goes */
+@method MessageDetailsClass, MSG_MD_NOTIFY_BOX_CHANGE
+{
+    if (pself->MDI_message != (((dword) msgHigh << 16) | msgLow))
+	return;
+    if (change >> 13)
+	return;		/* (not removed) */
+    @call oself::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+@method MessageControlPanelClass, MSG_MCP_IS_EMPTY
+{
+    optr list = Child(oself, pself->MCPI_messageList);
+
+    return @call list::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS() == 0;
+}

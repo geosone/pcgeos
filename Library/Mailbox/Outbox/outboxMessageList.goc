@@ -1,0 +1,331 @@
+/*
+ * outboxMessageList.goc -- after outboxMessageList.asm: the list of the
+ * Outbox's messages in a control panel.  Which addresses are taken depends
+ * on the criteria: all of those not sent yet (no criteria), those that go to a
+ * medium, or to a transport (with the first bytes of its address that are
+ * significant).  Duplicate addresses go with their original (they are not
+ * elements of their own).  A message that may be sent at once (the user said
+ * so: MMF_SEND_WITHOUT_QUERY, its window is open, it was not tried yet) is
+ * not shown: its addresses are marked for a queue that is given to the
+ * transmit threads when the list is built, if the medium is available.
+ * The list is ordered by the time of registration.  Port32/ABI.md 13gv.
+ */
+@include "mailboxInt.goh"
+#include <string.h>
+
+@classdecl OutboxMessageListClass;
+
+#define OLIST(o)	((OutboxMessageListInstance *) ObjDerefGen(o))
+
+/* what the select callbacks need (kept in the data of the enumeration) */
+typedef struct {
+    optr		list;
+    MailboxMessage	msg;
+    word		primaryType;
+    MemHandle		primary, secondary;
+    word		xmitID;
+    word		sigAddrBytes;
+    Boolean		canXmit;
+    Boolean		needXmit;
+    word		index;		/* the address being looked at */
+    dword		now;
+    word		count, size;
+    MLMessage		*found;		/* the addresses to add (MBAlloc) */
+} SelectState;
+
+static Boolean AddFound(SelectState *s, const MailboxMessageDesc *d, word idx)
+{
+    if (s->count >= s->size) {
+	word n = s->size ? s->size * 2 : 8;
+	MLMessage *f = s->found ? MBRealloc(s->found, n * sizeof(MLMessage))
+				: MBAlloc(n * sizeof(MLMessage));
+
+	if (!f)
+	    return FALSE;
+	s->found = f;
+	s->size = n;
+    }
+    memset(&s->found[s->count], 0, sizeof(MLMessage));
+    s->found[s->count].MLM_message = s->msg;
+    s->found[s->count].MLM_address = idx;
+    s->found[s->count].MLM_registered = d->MMD_registered;
+    s->count++;
+    return TRUE;
+}
+
+/* the address is to be shown, or sent now */
+static void AddIfNotAlreadyTransmitting(SelectState *s, MailboxInternalTransAddr *a,
+					optr msg, word idx)
+{
+    MailboxMessageDesc *d = MessageDesc(msg);
+    word state = MTF_STATE(a);
+    word next;
+
+    if (state >= MAS_QUEUED)
+	return;
+    if ((d->MMD_flags & MMF_SEND_WITHOUT_QUERY) &&
+	!(a->MITA_flags & MTF_TRIES_MASK) && s->canXmit &&
+	!OutboxFileDateTimeAfter(d->MMD_transWinOpen, s->now)) {
+	/* sent at once: the address and its duplicates go to the queue */
+	optr arr = ConstructOptr(OptrToHandle(msg), d->MMD_transAddrs);
+
+	for (;;) {
+	    a->MITA_addrList = s->xmitID;
+	    next = a->MITA_next;
+	    if (next == MITA_NIL)
+		break;
+	    a = ChunkArrayElementToPtr(arr, next, NULL);
+	}
+	MessageDirty(msg);
+	s->needXmit = TRUE;
+	return;
+    }
+    AddFound(s, d, idx);
+}
+
+static Boolean CheckMedium(optr msg, MailboxInternalTransAddr *a,
+			   const MailboxMediumDesc *m)
+{
+    (void) msg;
+    return OMCompare(a->MITA_medium, m);
+}
+
+static Boolean SelectCallback(MailboxInternalTransAddr *a, optr arr, optr msg,
+			      void *data)
+{
+    SelectState *s = data;
+    word idx = s->index++;
+
+    (void) arr;
+    if (MTF_STATE(a) == MAS_SENT)
+	return FALSE;
+    if (a->MITA_flags & MTF_DUP_BIT)
+	return FALSE;		/* (shown with its original) */
+    if (s->primaryType == MDPT_ALL) {
+	AddIfNotAlreadyTransmitting(s, a, msg, idx);
+    } else if (s->primaryType == MDPT_BY_MEDIUM) {
+	MailboxDisplayByMediumData *p = MemLock(s->primary);
+
+	if (CheckMedium(msg, a, &p->MDBMD_medium))
+	    AddIfNotAlreadyTransmitting(s, a, msg, idx);
+	MemUnlock(s->primary);
+    } else {
+	MailboxDisplayByTransportData *p = MemLock(s->primary);
+	MailboxDisplayByMediumData *m = MemLock(s->secondary);
+
+	if (CheckMedium(msg, a, &m->MDBMD_medium)) {
+	    word n = p->MDBTD_addrSize;
+
+	    if (n > a->MITA_opaqueLen)
+		n = a->MITA_opaqueLen;
+	    if (n > s->sigAddrBytes)
+		n = s->sigAddrBytes;
+	    if (!n || !memcmp(MITA_OPAQUE(a), p->MDBTD_addr, n))
+		AddIfNotAlreadyTransmitting(s, a, msg, idx);
+	}
+	MemUnlock(s->secondary);
+	MemUnlock(s->primary);
+    }
+    return FALSE;
+}
+
+/* the select routine of the list (called for each message of the queue) */
+static void Select(optr list, MailboxMessage msg)
+{
+    OutboxMessageListInstance *p = OLIST(list);
+    SelectState s;
+    optr ref;
+    MailboxMessageDesc *d;
+    Boolean ok = TRUE;
+    word i;
+
+    memset(&s, 0, sizeof(s));
+    s.list = list;
+    s.msg = msg;
+    s.primaryType = p->MLI_primaryType;
+    s.primary = p->MLI_primary;
+    s.secondary = p->MLI_secondary;
+    s.xmitID = p->OMLI_transmitID;
+    s.sigAddrBytes = p->OMLI_sigAddrBytes;
+    s.canXmit = p->OMLI_transmitQueue != 0;
+    s.now = p->OMLI_currentTime;
+    if (s.primaryType != MDPT_ALL) {
+	/* only messages that go with this transport */
+	MailboxDisplayByMediumData *c = MemLock(s.primary);
+
+	d = MessageLock(msg, &ref);
+	if (d)
+	    ok = d->MMD_transportId == (word) c->MDBMD_transport.MT_id &&
+		 d->MMD_transportManuf == (word) c->MDBMD_transport.MT_manuf &&
+		 d->MMD_transOption == c->MDBMD_transOption;
+	else
+	    ok = FALSE;
+	if (d)
+	    MessageUnlock(ref);
+	MemUnlock(s.primary);
+    }
+    if (!ok)
+	return;
+    MessageAddrEnum(msg, SelectCallback, &s);
+    for (i = 0; i < s.count; i++)
+	MessageListAddMessage(list, &s.found[i]);
+    if (s.found)
+	MBFree(s.found);
+    if (s.needXmit)
+	DBQAdd(MailboxGetAdminFile(), OLIST(list)->OMLI_transmitQueue, msg);
+}
+
+static int Compare(const MLMessage *a, const MLMessage *b)
+{
+    if (a->MLM_message == b->MLM_message)
+	return (int) a->MLM_address - (int) b->MLM_address;
+    if (a->MLM_registered != b->MLM_registered)
+	return OutboxFileDateTimeAfter(a->MLM_registered, b->MLM_registered) ? 1 : -1;
+    return a->MLM_message < b->MLM_message ? -1 : 1;
+}
+
+@method OutboxMessageListClass, MSG_ML_GET_SCAN_ROUTINES
+{
+    r->MLSR_select = Select;
+    r->MLSR_compare = Compare;
+}
+
+@method OutboxMessageListClass, MSG_ML_RESCAN
+{
+    word type = pself->MLI_primaryType;
+    MemHandle mediumBlock = 0;
+    Boolean empty;
+    TimerFileDateTime t;
+    VMBlockHandle queue = 0;
+    word id = 0;
+
+    if (type == MDPT_BY_MEDIUM)
+	mediumBlock = pself->MLI_primary;
+    else if (type == MDPT_BY_TRANSPORT)
+	mediumBlock = pself->MLI_secondary;
+    if (mediumBlock) {
+	MailboxDisplayByMediumData *m = MemLock(mediumBlock);
+	Boolean avail = MediaCheckMediumAvailableByPtr(&m->MDBMD_medium);
+
+	MemUnlock(mediumBlock);
+	if (avail) {
+	    id = AdminAllocTALID();
+	    queue = OTCreateQueue();
+	}
+    }
+    pself->OMLI_transmitID = id;
+    pself->OMLI_transmitQueue = queue;
+    t = TimerGetFileDateTime();
+    pself->OMLI_currentTime = ((dword) t.TFDT_fileTime << 16) | t.TFDT_fileDate;
+    pself->OMLI_sigAddrBytes = 0;
+    if (type == MDPT_BY_TRANSPORT) {
+	MailboxDisplayByTransportData *p = MemLock(pself->MLI_primary);
+
+	pself->OMLI_sigAddrBytes = MediaGetTransportSigAddrBytes(
+	    p->MDBTD_medium, p->MDBTD_transport, p->MDBTD_transOption);
+	MemUnlock(pself->MLI_primary);
+    }
+    empty = @callsuper();
+    if (queue) {
+	if (!DBQGetCount(MailboxGetAdminFile(), queue) ||
+	    OutboxTransmitMessageQueue(id, queue))
+	    OutboxCleanupFailedTransmitQueue(id, queue);
+    }
+    return empty;
+}
+
+@method OutboxMessageListClass, MSG_ML_UPDATE_LIST
+{
+    /* (the queue of the build is gone) */
+    pself->OMLI_transmitQueue = 0;
+    return @callsuper();
+}
+
+/* a duplicate that is not sent is still a reason to keep the entry */
+@method OutboxMessageListClass, MSG_ML_CHECK_BEFORE_REMOVAL
+{
+    optr ref;
+    MailboxMessageDesc *d;
+    MailboxInternalTransAddr *e;
+    optr arr;
+    word next;
+
+    if (a->MLCR_change >> 13)
+	return FALSE;
+    d = MessageLock(a->MLCR_message, &ref);
+    if (!d)
+	return FALSE;
+    arr = ConstructOptr(OptrToHandle(ref), d->MMD_transAddrs);
+    e = ChunkArrayElementToPtr(arr, a->MLCR_change & MABC_ALL, NULL);
+    for (;;) {
+	next = e->MITA_next;
+	if (next == MITA_NIL) {
+	    MessageUnlock(ref);
+	    return FALSE;
+	}
+	e = ChunkArrayElementToPtr(arr, next, NULL);
+	if (MTF_STATE(e) != MAS_SENT) {
+	    a->MLCR_address = next;
+	    MessageUnlock(ref);
+	    return TRUE;
+	}
+    }
+}
+
+/* "<Verb> All": every address in the list that is not sent goes to a queue
+ * of its own, with the duplicates */
+typedef struct {
+    word		id;
+    MailboxMessage	last;
+    VMBlockHandle	queue;
+} DeliverData;
+
+@method OutboxMessageListClass, MSG_ML_DELIVER_ALL
+{
+    optr arr = pself->MLI_messages ? ConstructOptr(OptrToHandle(oself),
+						   pself->MLI_messages) : NullOptr;
+    VMBlockHandle queue;
+    word id, count, i;
+    MailboxMessage last = 0;
+    VMFileHandle file = MailboxGetAdminFile();
+
+    if (!OptrToChunk(arr))
+	return;
+    queue = OTCreateQueue();
+    id = AdminAllocTALID();
+    count = ChunkArrayGetCount(arr);
+    for (i = 0; i < count; i++) {
+	MLMessage *e = ChunkArrayElementToPtr(arr, i, NULL);
+	MailboxMessage msg = e->MLM_message;
+	word addr = e->MLM_address;
+	optr ref;
+	MailboxMessageDesc *d = MessageLock(msg, &ref);
+	Boolean any = FALSE;
+	optr aa;
+
+	if (!d)
+	    continue;
+	aa = ConstructOptr(OptrToHandle(ref), d->MMD_transAddrs);
+	for (;;) {
+	    MailboxInternalTransAddr *a = ChunkArrayElementToPtr(aa, addr, NULL);
+
+	    if (MTF_STATE(a) != MAS_SENT) {
+		any = TRUE;
+		a->MITA_addrList = id;
+	    }
+	    if (a->MITA_next == MITA_NIL)
+		break;
+	    addr = a->MITA_next;
+	}
+	if (any)
+	    MessageDirty(ref);
+	MessageUnlock(ref);
+	if (any && msg != last) {
+	    last = msg;
+	    DBQAdd(file, queue, msg);
+	}
+	arr = ConstructOptr(OptrToHandle(oself), OLIST(oself)->MLI_messages);
+    }
+    if (OutboxTransmitMessageQueue(id, queue))
+	OutboxCleanupFailedTransmitQueue(id, queue);
+}

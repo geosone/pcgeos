@@ -40,6 +40,7 @@ typedef struct {
     word	MBU_checks, MBU_fails, MBU_failLine;
     word	MBU_vals[16];
     unsigned	MBU_msg;
+    word	MBU_transport;
 } MBUState;
 static int fails;
 
@@ -363,6 +364,85 @@ int main(int argc, char **argv)
     for (i = 0; i < 100; i++) {
 	TimerSleep(6);
 	step(11);
+	if (!V(0))
+	    break;
+    }
+    CHECK(!V(0));
+
+    /* the system panel of the Outbox */
+    step(16);
+    CHECK(V(0));
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(17);
+	if (V(0) && V(1) && V(2))
+	    break;
+    }
+    printf("outbox panel: panels %u, on screen %u, messages %u, transports %u, "
+	   "selected %u, title %u\n", V(0), V(1), V(2), V(3), V(4), V(5));
+    CHECK(V(0) == 1 && V(1) && V(2) >= 1 && V(3) >= 2 && V(4) == 1 && V(5));
+    Shot("MBUI_SHOT_PANEL");
+    step(18);
+    CHECK(V(0));
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(19);
+	if (V(0) && V(1))
+	    break;
+    }
+    printf("details: on screen %u, subject %u, title %u\n", V(0), V(1), V(2));
+    CHECK(V(0) && V(1) && V(2));
+    TimerSleep(30);
+    Shot("MBUI_SHOT_DETAILS");
+    step(20);
+    CHECK(V(0));
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(21);
+	if (!V(0))
+	    break;
+    }
+    printf("after Done: panels %u\n", V(0));
+    CHECK(!V(0));
+
+    /* a panel for the messages that wait for the unit z1: shown again it is
+     * the same panel; for a transport nobody uses there is none */
+    step(22);
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(23);
+	if (V(0) && V(1) && V(2))
+	    break;
+    }
+    printf("specific panel: panels %u, on screen %u, messages %u, title %u\n",
+	   V(0), V(1), V(2), V(5));
+    CHECK(V(0) == 1 && V(1) && V(2) >= 1 && V(5));
+    step(22);
+    TimerSleep(30);
+    step(23);
+    printf("shown again: panels %u\n", V(0));
+    CHECK(V(0) == 1);
+    st->MBU_transport = 99;
+    step(22);
+    TimerSleep(30);
+    step(23);
+    printf("nobody's transport: panels %u\n", V(0));
+    CHECK(V(0) == 1);
+    st->MBU_transport = 0;
+    /* (by transport: the panel for the medium is another panel) */
+    step(24);
+    TimerSleep(30);
+    step(23);
+    printf("by transport: panels %u, messages %u\n", V(0), V(2));
+    CHECK(V(0) == 2 && V(2) >= 1);
+    step(20);
+    TimerSleep(30);
+    step(20);
+    TimerSleep(30);
+    step(20);
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(21);
 	if (!V(0))
 	    break;
     }

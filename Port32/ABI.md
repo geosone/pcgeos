@@ -18712,3 +18712,42 @@ Found: `ConstructOptr(mh, 0)` is not null: optional chunks of the base class are
 `app.mbui`: a message with a deadline in ten seconds for a unit that is not there: the confirmation box,
 then the deadline box (6 children), Delete. The Inbox box has no display test yet (no inbox message in the
 test geode).
+
+## 13gv. Mailbox library, the Outbox control panels
+
+The list of messages and the panels (all in the library geode, texts localized in the resource
+`OutboxPanelUI`, which is duplicated for each panel):
+
+- `UI/uiMessageList.goc` `MessageListClass` (a GenDynamicList): the elements are `MLMessage`
+  (message, address, registered, state) in a chunk array of the list's block, each with a reference of its
+  message (`DBQAddRef`). The kind of list gives the select and compare routines
+  (`MSG_ML_GET_SCAN_ROUTINES`, `MLScanRoutines`: C function pointers). `MSG_ML_RESCAN` (criteria changed),
+  `MSG_ML_UPDATE_LIST` (a change of the queue; `MLA_CHECK_BEFORE_REMOVAL` keeps an entry whose duplicates
+  are not sent), `MSG_ML_GET_MESSAGE`, `MSG_ML_RELEASE_MESSAGES`. Messages with more than three words go
+  as stack structs (`MLCriteria`, `MLUpdateArgs`, `MLGetArgs`). `pself` is stale after anything that
+  allocates in the object block: the instance data are fetched again (`ObjDerefGen`).
+- `UI/uiMessagePanel.goc` `MessageControlPanelClass` (criteria are copies the panel owns; a system panel
+  tells the application object when they change, a specific one frees the blocks it was given and takes the
+  transport's name as its title; a specific panel with an empty list goes: `MSG_MCP_IS_EMPTY`) and
+  `MessageDetailsClass` (subject, date, the bounds, the verb in the titles).
+- `Outbox/outboxMessageList.goc` `OutboxMessageListClass`: unsent addresses by medium or by transport (the
+  significant address bytes), duplicates with their original, messages that may go at once
+  (`MMF_SEND_WITHOUT_QUERY`) go to a transmit queue when the list is built, "Deliver All".
+- `Outbox/outboxPanel.goc` `OutboxControlPanelClass`, `OutboxDetailsClass` (failures, reason, destinations,
+  "List All Addresses", Send, Delete), `OutboxTransportListClass` + `OutboxTransportMonikerSourceClass`
+  (the pairs of medium, transport and option the Outbox waits for, `OMGetAllMediaTransportPairs`, and "All";
+  the names are `MediaGetTransportString`), `OutboxGetDefaultSystemCriteria`.
+- The application object (`UI/uiApplication.goc`) keeps the panels that are up (`MAX_PANELS` records, one
+  system panel per queue whose criteria stay when it is closed, equivalent displays show the same panel):
+  `MSG_MA_DISPLAY_SYSTEM_OUTBOX_PANEL`, `MSG_MA_DISPLAY_PANEL` (`MAM_DISPLAY_OUTBOX_PANEL`),
+  `MSG_MA_SYS_PANEL_CRITERIA_CHANGED`, `MSG_MA_REBUILD_OUTBOX_TRANSPORT_LIST`, and `MSG_MA_BOX_CHANGED`
+  (`MAM_BOX_CHANGED`), which sends `MSG_MB_NOTIFY_BOX_CHANGE` over the GCN lists `MGCNLT_OUTBOX_CHANGE` /
+  `MGCNLT_INBOX_CHANGE` (panels add themselves; the details box is told by its panel).
+  `MSG_MA_DESTROY_DIALOG` forgets the panel.
+- Not here yet: the transport menu and the tool list (`OTMST_MENU_UI` ...: with the Send control), the
+  Inbox panels, `MSG_MA_UNHIDE_PROGRESS_BOXES`, the new-transport notification of the list.
+
+`app.mbui`: the system panel (one panel on the screen, the list with the waiting message, two transports,
+the transport of the message selected, the title), choosing the message (the details box on the screen with
+the subject), Done; a panel for the messages that wait for the unit z1 (by medium, shown again it is the
+same panel, for a transport nobody uses there is none, by transport a second one).

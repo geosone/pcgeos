@@ -1,0 +1,332 @@
+/*
+ * uiMessageList.goc -- after Message/messageList.asm: the list of messages
+ * that a control panel shows.  The messages (and the address of each that
+ * is in the Outbox) are elements of a chunk array of the list's block, each
+ * with a reference of its message; the kind of list (Outbox, Inbox) tells
+ * which messages of the queue are taken and how they are sorted
+ * (MSG_ML_GET_SCAN_ROUTINES).  MSG_ML_RESCAN builds the array again (the
+ * criteria changed), MSG_ML_UPDATE_LIST follows a change of the queue
+ * (the panel is told by the application object's GCN list).  The monikers
+ * are made when the list asks (MessageCreateMoniker); the minimum size of
+ * the list follows the biggest moniker.
+ *
+ * goc: the instance data (pself) moves when a chunk is allocated in the
+ * block, so it is fetched again (ObjDerefGen) after anything that may do
+ * that.  Port32/ABI.md 13gv.
+ */
+@include "mailboxInt.goh"
+#include <string.h>
+
+@classdecl MessageListClass;
+
+#define LIST(o)	((MessageListInstance *) ObjDerefGen(o))
+
+static optr ListArray(optr oself)
+{
+    ChunkHandle ch = LIST(oself)->MLI_messages;
+
+    return ch ? ConstructOptr(OptrToHandle(oself), ch) : NullOptr;
+}
+
+static VMBlockHandle QueueOf(optr oself)
+{
+    return (LIST(oself)->MLI_attrs & MLA_SOURCE_OUTBOX) ? AdminGetOutbox()
+							: AdminGetInbox();
+}
+
+@method MessageListClass, MSG_ML_SET_CRITERIA
+{
+    word w, h;
+
+    pself->MLI_primaryType = c->MLC_primaryType;
+    pself->MLI_primary = c->MLC_primary;
+    pself->MLI_secondary = c->MLC_secondary;
+    MessageEnsureSizes(&w, &h);
+    @call oself::MSG_GEN_SET_MINIMUM_SIZE(VUM_NOW, 1, h, w);
+    @call oself::MSG_ML_RESCAN();
+}
+
+@method MessageListClass, MSG_ML_GET_SCAN_ROUTINES
+{
+    EC_ERROR(MESSAGE_LIST_SUBCLASS_MUST_INTERCEPT_THIS);
+}
+
+@method MessageListClass, MSG_ML_ADD_MESSAGE
+{
+    optr arr = ListArray(oself);
+    MLMessage *e;
+
+    EC_ERROR_IF(!OptrToChunk(arr), MESSAGE_LIST_HAS_NO_ARRAY);
+    LIST(oself)->MLI_attrs |= MLA_MODIFIED;
+    e = ChunkArrayAppend(arr, 0);
+    *e = *m;
+    DBQAddRef(MailboxGetAdminFile(), m->MLM_message);
+}
+
+void MessageListAddMessage(optr list, const MLMessage *m)
+{
+    MLMessage copy = *m;
+
+    @call list::MSG_ML_ADD_MESSAGE(&copy);
+}
+
+@method MessageListClass, MSG_ML_GET_MESSAGE
+{
+    optr arr = ListArray(oself);
+    MLMessage *e = OptrToChunk(arr) ? ChunkArrayElementToPtr(arr, a->MLGA_index,
+							     NULL) : NULL;
+
+    if (e) {
+	a->MLGA_message = e->MLM_message;
+	a->MLGA_address = e->MLM_address;
+    } else {
+	a->MLGA_message = 0;
+	a->MLGA_address = 0;
+    }
+}
+
+/* the number of items is told to the list, and the earlier selection is
+ * chosen again if the message is still there */
+static void Reinitialize(optr oself, const MLGetArgs *cur, Boolean had)
+{
+    optr arr = ListArray(oself);
+    word count = OptrToChunk(arr) ? ChunkArrayGetCount(arr) : 0, i;
+
+    @call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(count);
+    if (!had)
+	return;
+    for (i = 0; i < count; i++) {
+	MLMessage *e = ChunkArrayElementToPtr(arr, i, NULL);
+
+	if (e->MLM_message == cur->MLGA_message &&
+	    e->MLM_address == cur->MLGA_address) {
+	    @call oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(i, 0);
+	    return;
+	}
+    }
+}
+
+static Boolean CurrentSelection(optr oself, MLGetArgs *cur)
+{
+    word sel = @call oself::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+
+    if (sel == GIGS_NONE)
+	return FALSE;
+    cur->MLGA_index = sel;
+    @call oself::MSG_ML_GET_MESSAGE(cur);
+    return cur->MLGA_message != 0;
+}
+
+/* the array in order (a stable insertion sort: the lists are short) */
+static void Sort(optr arr, int (*compare)(const MLMessage *, const MLMessage *))
+{
+    word count = ChunkArrayGetCount(arr), i, j;
+    MLMessage *base;
+
+    if (count < 2)
+	return;
+    base = ChunkArrayElementToPtr(arr, 0, NULL);
+    for (i = 1; i < count; i++) {
+	MLMessage key = base[i];
+
+	for (j = i; j > 0 && compare(&base[j - 1], &key) > 0; j--)
+	    base[j] = base[j - 1];
+	base[j] = key;
+    }
+}
+
+typedef struct {
+    MLScanRoutines	*routines;
+    optr		list;
+} SelectData;
+
+static Boolean SelectCallback(VMFileHandle file, DBGroupAndItem item,
+			      void *data)
+{
+    SelectData *s = data;
+
+    (void) file;
+    s->routines->MLSR_select(s->list, item);
+    return FALSE;
+}
+
+@method MessageListClass, MSG_ML_RESCAN
+{
+    MLScanRoutines routines;
+    MLGetArgs cur;
+    Boolean had;
+    SelectData sd;
+    optr arr;
+
+    had = CurrentSelection(oself, &cur);
+    @call oself::MSG_ML_RELEASE_MESSAGES();
+    {
+	ChunkHandle ch = ChunkArrayCreate(OptrToHandle(oself), sizeof(MLMessage),
+					  0, OCF_DIRTY);
+
+	LIST(oself)->MLI_messages = ch;
+    }
+    @call oself::MSG_ML_GET_SCAN_ROUTINES(&routines);
+    sd.routines = &routines;
+    sd.list = oself;
+    DBQEnum(MailboxGetAdminFile(), QueueOf(oself), SelectCallback, &sd);
+    arr = ListArray(oself);
+    Sort(arr, routines.MLSR_compare);
+    Reinitialize(oself, &cur, had);
+    return ChunkArrayGetCount(ListArray(oself)) == 0;
+}
+
+static Boolean ReleaseCallback(void *element, void *data)
+{
+    (void) data;
+    DBQDelRef(MailboxGetAdminFile(), ((MLMessage *) element)->MLM_message);
+    return FALSE;
+}
+
+@method MessageListClass, MSG_ML_RELEASE_MESSAGES
+{
+    optr arr = ListArray(oself);
+
+    if (!OptrToChunk(arr))
+	return;
+    LIST(oself)->MLI_messages = 0;
+    ChunkArrayEnum(arr, NULL, ReleaseCallback);
+    LMemFree(arr);
+}
+
+/* ---- a change of the queue ---- */
+
+typedef struct {
+    MailboxMessage	msg;
+    word		address;
+    Boolean		found;
+} KnownData;
+
+static Boolean KnownCallback(void *element, void *data)
+{
+    KnownData *k = data;
+    MLMessage *e = element;
+
+    if (e->MLM_message == k->msg &&
+	(k->address == MABC_ALL || e->MLM_address == k->address)) {
+	e->MLM_state = MAS_EXISTS;
+	k->found = TRUE;
+	return TRUE;
+    }
+    return FALSE;
+}
+
+@method MessageListClass, MSG_ML_UPDATE_LIST
+{
+    MLScanRoutines routines;
+    MLGetArgs cur;
+    Boolean had = CurrentSelection(oself, &cur);
+    optr arr;
+    word type = a->MLUA_change >> 13, count, i;
+    MailboxMessage msg = a->MLUA_message;
+    word addr = a->MLUA_change & MABC_ALL;
+    VMFileHandle file = MailboxGetAdminFile();
+
+    LIST(oself)->MLI_attrs &= ~MLA_MODIFIED;
+    @call oself::MSG_ML_GET_SCAN_ROUTINES(&routines);
+    if (type == MACT_EXISTS) {
+	if (!MessageCheckIfValid(msg) &&
+	    DBQCheckMember(file, QueueOf(oself), msg)) {
+	    KnownData k;
+
+	    k.msg = msg;
+	    k.address = addr;
+	    k.found = FALSE;
+	    arr = ListArray(oself);
+	    ChunkArrayEnum(arr, &k, KnownCallback);
+	    if (k.found)
+		LIST(oself)->MLI_attrs |= MLA_MODIFIED;
+	    else
+		routines.MLSR_select(oself, msg);
+	}
+    } else {
+	arr = ListArray(oself);
+	count = ChunkArrayGetCount(arr);
+	for (i = 0; i < count; ) {
+	    MLMessage *e = ChunkArrayElementToPtr(arr, i, NULL);
+	    Boolean nuke = TRUE;
+
+	    if (e->MLM_message != msg ||
+		(addr != MABC_ALL && e->MLM_address != addr)) {
+		i++;
+		continue;
+	    }
+	    if (LIST(oself)->MLI_attrs & MLA_CHECK_BEFORE_REMOVAL) {
+		MLCheckRemovalArgs r;
+
+		r.MLCR_message = msg;
+		r.MLCR_change = a->MLUA_change;
+		r.MLCR_address = e->MLM_address;
+		if (@call oself::MSG_ML_CHECK_BEFORE_REMOVAL(&r)) {
+		    e = ChunkArrayElementToPtr(arr, i, NULL);
+		    e->MLM_address = r.MLCR_address;
+		    e->MLM_state = (byte) type;
+		    nuke = FALSE;
+		}
+	    }
+	    if (nuke) {
+		if (!MessageCheckIfValid(msg))
+		    DBQDelRef(file, msg);
+		ChunkArrayDelete(arr, ChunkArrayElementToPtr(arr, i, NULL));
+		count--;
+	    } else {
+		i++;
+	    }
+	    LIST(oself)->MLI_attrs |= MLA_MODIFIED;
+	}
+    }
+    if (LIST(oself)->MLI_attrs & MLA_MODIFIED) {
+	if (!a->MLUA_skipSort)
+	    Sort(ListArray(oself), routines.MLSR_compare);
+	Reinitialize(oself, &cur, had);
+    }
+    return ChunkArrayGetCount(ListArray(oself)) == 0;
+}
+
+/* ---- the picture of an item ---- */
+
+@method MessageListClass, MSG_GEN_DYNAMIC_LIST_QUERY_ITEM_MONIKER
+{
+    optr arr = ListArray(oself);
+    MLMessage *e;
+    MessageMoniker m;
+    word flags = MMF_INCLUDE_DUPS;
+
+    if (!OptrToChunk(arr) || !(e = ChunkArrayElementToPtr(arr, item, NULL)))
+	return;
+    if (LIST(oself)->MLI_primaryType == MDPT_ALL)
+	flags |= MMF_ALL_VIEW;
+    MessageCreateMoniker(e->MLM_message, e->MLM_address | TID_ADDR_INDEX,
+			 flags, &m);
+    @call oself::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_MONIKER(
+	item, 0, m.MM_height, m.MM_width, 0, VMDT_GSTRING, VMST_OPTR,
+	ConstructOptr(m.MM_block, m.MM_chunk));
+    MessageMonikerFree(&m);
+    /* the list grows to the biggest picture */
+    if (m.MM_width > LIST(oself)->MLI_width ||
+	m.MM_height > LIST(oself)->MLI_height) {
+	word w = LIST(oself)->MLI_width, h = LIST(oself)->MLI_height;
+
+	if (m.MM_width > w)
+	    w = m.MM_width;
+	if (m.MM_height > h)
+	    h = m.MM_height;
+	LIST(oself)->MLI_width = w;
+	LIST(oself)->MLI_height = h;
+	@call oself::MSG_GEN_SET_MINIMUM_SIZE(VUM_NOW, 1, h, w);
+    }
+}
+
+@method MessageListClass, MSG_SPEC_BUILD
+{
+    word w, h;
+
+    MessageEnsureSizes(&w, &h);
+    @call oself::MSG_GEN_SET_MINIMUM_SIZE(VUM_NOW, 1, h, w);
+    @callsuper();
+}

@@ -316,6 +316,22 @@ dword MailboxAppMessage(word message, dword cx, dword dx, dword bp, word flags)
     case MAM_MESSAGE_NOTIFICATION_NOT_HANDLED:
 	@send, forceQueue app::MSG_MA_MESSAGE_NOTIFICATION_NOT_HANDLED();
 	break;
+    case MAM_BOX_CHANGED:
+	@send, forceQueue app::MSG_MA_BOX_CHANGED((word) cx, (word) dx, (word) bp);
+	break;
+    case MAM_REBUILD_OUTBOX_TRANSPORT_LIST:
+	@send, forceQueue app::MSG_MA_REBUILD_OUTBOX_TRANSPORT_LIST();
+	break;
+    case MAM_DISPLAY_OUTBOX_PANEL: {
+	MASysCriteria c;
+
+	c.MASC_outbox = TRUE;
+	c.MASC_criteria.MLC_primaryType = (word) cx;
+	c.MASC_criteria.MLC_primary = (MemHandle) dx;
+	c.MASC_criteria.MLC_secondary = (MemHandle) bp;
+	@send, forceQueue app::MSG_MA_DISPLAY_PANEL(&c);
+	break;
+    }
     default:
 	/* the panels and dialogs: not there yet */
 	return MailboxAppMessageNoApp(message, cx, dx, bp, flags);
@@ -372,7 +388,10 @@ void MailboxAppStop(void)
 @extern object OutWinOpenRoot;
 @extern object OutWinCloseRoot;
 @extern object InWinCloseRoot;
+@extern object OutboxPanelRoot;
 
+
+static void PanelForget(MemHandle block);
 
 /* a dialog of the resource, a child of the application and on the screen */
 static optr PutUp(optr app, optr root)
@@ -471,6 +490,8 @@ static optr PutUp(optr app, optr root)
 {
     word n = @call oself::MSG_GEN_COUNT_CHILDREN(), i;
 
+    PanelForget(OptrToHandle(trigger));
+
     for (i = 0; i < n; i++) {
 	optr child = @call oself::MSG_GEN_FIND_CHILD_AT_POSITION(i);
 
@@ -480,7 +501,6 @@ static optr PutUp(optr app, optr root)
 	    return;
 	}
     }
-    EC_ERROR(DIALOG_NOT_FOUND);
 }
 
 /* the message can be sent after all (or is gone): its confirmation boxes
@@ -501,4 +521,257 @@ static optr PutUp(optr app, optr root)
 	    i = 0xffff;
 	}
     }
+}
+
+/* ---- the control panels ---- */
+
+/*
+ * The panels that are up: for each queue the system panel (the one the user
+ * opens; its criteria are kept when it is closed) and the specific ones
+ * (for a group of messages that became sendable).  A record has the
+ * criteria as copies: two displays of the same group are one panel.
+ */
+#define MAX_PANELS	24
+
+typedef struct {
+    optr	panel;		/* NullOptr: a system panel that is closed */
+    word	outbox;
+    word	type;
+    MemHandle	primary, secondary;
+    Boolean	system;
+    Boolean	used;
+} PanelRec;
+
+static PanelRec panels[MAX_PANELS];
+
+static MemHandle CopyOf(MemHandle src)
+{
+    MemHandle dst;
+    dword size;
+    void *s, *d;
+
+    if (!src)
+	return 0;
+    size = MemGetInfo(src, MGIT_SIZE);
+    dst = MemAlloc((word) size, HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT);
+    s = MemLock(src);
+    d = MemLock(dst);
+    memcpy(d, s, (size_t) size);
+    MemUnlock(dst);
+    MemUnlock(src);
+    return dst;
+}
+
+static void ReleaseCriteria(PanelRec *r)
+{
+    if (r->primary)
+	MemFree(r->primary);
+    if (r->type == MDPT_BY_TRANSPORT && r->secondary)
+	MemFree(r->secondary);
+    r->primary = r->secondary = 0;
+}
+
+static PanelRec *NewRec(void)
+{
+    word i;
+
+    for (i = 0; i < MAX_PANELS; i++)
+	if (!panels[i].used) {
+	    memset(&panels[i], 0, sizeof(PanelRec));
+	    panels[i].used = TRUE;
+	    return &panels[i];
+	}
+    return NULL;
+}
+
+/* the panel block is gone */
+static void PanelForget(MemHandle block)
+{
+    word i;
+
+    for (i = 0; i < MAX_PANELS; i++) {
+	PanelRec *r = &panels[i];
+
+	if (!r->used || OptrToHandle(r->panel) != block)
+	    continue;
+	if (r->system) {
+	    r->panel = NullOptr;	/* (the criteria stay for the next time) */
+	} else {
+	    ReleaseCriteria(r);
+	    r->used = FALSE;
+	}
+	return;
+    }
+}
+
+static PanelRec *SystemRec(word outbox)
+{
+    word i;
+
+    for (i = 0; i < MAX_PANELS; i++)
+	if (panels[i].used && panels[i].system && panels[i].outbox == outbox)
+	    return &panels[i];
+    return NULL;
+}
+
+/* the same message group (by medium: the medium and its transport; by
+ * transport: the transport and its address) */
+static Boolean SameCriteria(const PanelRec *r, word type, MemHandle p1,
+			    MemHandle p2)
+{
+    Boolean same = FALSE;
+
+    if (r->type != type)
+	return FALSE;
+    if (type == MDPT_ALL)
+	return TRUE;
+    if (type == MDPT_BY_MEDIUM) {
+	MailboxDisplayByMediumData *a = MemLock(r->primary);
+	MailboxDisplayByMediumData *b = MemLock(p1);
+
+	same = a->MDBMD_transport.MT_id == b->MDBMD_transport.MT_id &&
+	       a->MDBMD_transport.MT_manuf == b->MDBMD_transport.MT_manuf &&
+	       a->MDBMD_transOption == b->MDBMD_transOption &&
+	       a->MDBMD_medium.MMD_medium.MET_id ==
+		   b->MDBMD_medium.MMD_medium.MET_id &&
+	       a->MDBMD_medium.MMD_medium.MET_manuf ==
+		   b->MDBMD_medium.MMD_medium.MET_manuf &&
+	       a->MDBMD_medium.MMD_unitSize == b->MDBMD_medium.MMD_unitSize &&
+	       memcmp(a->MDBMD_medium.MMD_unit, b->MDBMD_medium.MMD_unit,
+		      a->MDBMD_medium.MMD_unitSize) == 0;
+	MemUnlock(p1);
+	MemUnlock(r->primary);
+    } else if (type == MDPT_BY_TRANSPORT) {
+	MailboxDisplayByTransportData *a = MemLock(r->primary);
+	MailboxDisplayByTransportData *b = MemLock(p1);
+
+	same = a->MDBTD_transport.MT_id == b->MDBTD_transport.MT_id &&
+	       a->MDBTD_transport.MT_manuf == b->MDBTD_transport.MT_manuf &&
+	       a->MDBTD_transOption == b->MDBTD_transOption &&
+	       a->MDBTD_medium.MET_id == b->MDBTD_medium.MET_id &&
+	       a->MDBTD_medium.MET_manuf == b->MDBTD_medium.MET_manuf &&
+	       a->MDBTD_addrSize == b->MDBTD_addrSize &&
+	       memcmp(a->MDBTD_addr, b->MDBTD_addr, a->MDBTD_addrSize) == 0;
+	MemUnlock(p1);
+	MemUnlock(r->primary);
+    }
+    (void) p2;
+    return same;
+}
+
+@method MailboxApplicationClass, MSG_MA_DISPLAY_SYSTEM_OUTBOX_PANEL
+{
+    PanelRec *r = SystemRec(TRUE);
+    optr panel;
+    MLCriteria c;
+    MemHandle dflt = 0;
+
+    if (r && OptrToHandle(r->panel)) {
+	@call r->panel::MSG_GEN_INTERACTION_INITIATE();
+	return;
+    }
+    if (!r) {
+	r = NewRec();
+	if (!r)
+	    return;
+	r->system = TRUE;
+	r->outbox = TRUE;
+	r->type = MDPT_ALL;
+    }
+    panel = PutUp(oself, @OutboxPanelRoot);
+    r->panel = panel;
+    @call panel::MSG_MCP_SET_SPECIFIC(MCP_IS_SYSTEM);
+    if (r->type == MDPT_ALL) {
+	/* (the first time: the criteria of the first message) */
+	OutboxGetDefaultSystemCriteria(&c.MLC_primaryType, &dflt);
+	c.MLC_primary = dflt;
+	c.MLC_secondary = 0;
+    } else {
+	c.MLC_primaryType = r->type;
+	c.MLC_primary = r->primary;
+	c.MLC_secondary = r->secondary;
+    }
+    @call panel::MSG_MCP_SET_CRITERIA(&c);
+    if (dflt)
+	MemFree(dflt);
+    @call panel::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* the criteria of a system panel changed: kept for the next time */
+@method MailboxApplicationClass, MSG_MA_SYS_PANEL_CRITERIA_CHANGED
+{
+    PanelRec *r = SystemRec(c->MASC_outbox);
+
+    if (!r)
+	return;
+    ReleaseCriteria(r);
+    r->type = c->MASC_criteria.MLC_primaryType;
+    if (r->type != MDPT_ALL) {
+	r->primary = CopyOf(c->MASC_criteria.MLC_primary);
+	if (r->type == MDPT_BY_TRANSPORT)
+	    r->secondary = CopyOf(c->MASC_criteria.MLC_secondary);
+    }
+}
+
+/* a panel for a group of messages: one that shows the same is shown again */
+@method MailboxApplicationClass, MSG_MA_DISPLAY_PANEL
+{
+    MLCriteria cr = c->MASC_criteria;
+    word i;
+    PanelRec *r;
+    optr panel;
+
+    for (i = 0; i < MAX_PANELS; i++) {
+	PanelRec *p = &panels[i];
+
+	if (p->used && !p->system && p->outbox == c->MASC_outbox &&
+	    SameCriteria(p, cr.MLC_primaryType, cr.MLC_primary,
+			 cr.MLC_secondary)) {
+	    @call p->panel::MSG_GEN_INTERACTION_INITIATE();
+	    MailboxFreeDisplayPanelBlocks(cr.MLC_primaryType, cr.MLC_primary,
+					  cr.MLC_secondary);
+	    return;
+	}
+    }
+    r = NewRec();
+    if (!r) {
+	MailboxFreeDisplayPanelBlocks(cr.MLC_primaryType, cr.MLC_primary,
+				      cr.MLC_secondary);
+	return;
+    }
+    r->outbox = c->MASC_outbox;
+    r->type = cr.MLC_primaryType;
+    r->primary = CopyOf(cr.MLC_primary);
+    r->secondary = r->type == MDPT_BY_TRANSPORT ? CopyOf(cr.MLC_secondary) : 0;
+    panel = PutUp(oself, @OutboxPanelRoot);
+    r->panel = panel;
+    @call panel::MSG_MCP_SET_SPECIFIC(MCP_IS_SPECIFIC);
+    /* (the panel frees the blocks) */
+    @call panel::MSG_MCP_SET_CRITERIA(&cr);
+    if (@call panel::MSG_MCP_IS_EMPTY()) {
+	/* nothing to show (the messages are gone already) */
+	@call oself::MSG_MA_DESTROY_DIALOG(panel);
+	return;
+    }
+    @call panel::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/* the changes of the queues reach the panels over the GCN lists */
+@method MailboxApplicationClass, MSG_MA_BOX_CHANGED
+{
+    EventHandle ev = @record null::MSG_MB_NOTIFY_BOX_CHANGE(msgHigh, msgLow,
+							     change);
+
+    GCNListSend(MANUFACTURER_ID_GEOWORKS,
+		(change & MABC_OUTBOX) ? MGCNLT_OUTBOX_CHANGE
+				       : MGCNLT_INBOX_CHANGE,
+		ev, 0, GCNLSF_FORCE_QUEUE);
+}
+
+@method MailboxApplicationClass, MSG_MA_REBUILD_OUTBOX_TRANSPORT_LIST
+{
+    PanelRec *r = SystemRec(TRUE);
+
+    if (r && OptrToHandle(r->panel))
+	@send r->panel::MSG_OCP_REBUILD_TRANSPORTS();
 }

@@ -428,3 +428,41 @@ void OutboxCleanupAddresses(optr msg, optr addrArray)
 	MBFree(tokens);
     }
 }
+
+typedef struct {
+    MediaTransportPair	*list;
+    word		max, count;
+} AllPairs;
+
+static Boolean AllPairsCallback(void *element, void *data)
+{
+    AllPairs *a = data;
+    OutboxMTPair *p = element;
+
+    if (!EH_USED(element) || a->count >= a->max)
+	return FALSE;
+    a->list[a->count].MTP_medium = p->OMTP_medium;
+    a->list[a->count].MTP_transport.MT_id = p->OMTP_transportId;
+    a->list[a->count].MTP_transport.MT_manuf = p->OMTP_transportManuf;
+    a->list[a->count].MTP_transOption = p->OMTP_transOption;
+    a->count++;
+    return FALSE;
+}
+
+/*
+ * OMGetAllMediaTransportPairs: the pairs of medium and transport that
+ * messages in the outbox need (the list of the panel's "Show:").
+ */
+word OMGetAllMediaTransportPairs(MediaTransportPair *list, word max)
+{
+    MemHandle mh;
+    optr units, pairs = OMLock(&mh, &units);
+    AllPairs a;
+
+    a.list = list;
+    a.max = max;
+    a.count = 0;
+    ChunkArrayEnum(pairs, &a, AllPairsCallback);
+    VMUnlock(mh);
+    return a.count;
+}
