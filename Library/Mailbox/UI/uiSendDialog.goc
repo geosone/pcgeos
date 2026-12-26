@@ -1,0 +1,640 @@
+/*
+ * uiSendDialog.goc -- after uiSendDialog.asm: MailboxSendDialog, the dialog
+ * of MailboxSendControl in which the user chooses the addresses and what is
+ * sent.  It follows the transport: for a new transport (and option) the
+ * transport driver is loaded and asked for its address controller
+ * (DR_MBTD_GET_ADDRESS_CONTROLLER; the class comes back in DR_farPtr), the
+ * controller is made, put into the dialog and given the valid action
+ * (MSG_MSD_SET_ADDRESS_VALID); for a new medium the controller is told.  The
+ * Send trigger is enabled when all of the parts the dialog keeps track of
+ * (the address, the data UI) are valid.  The transaction of a message that
+ * is made is a chunk (MSCTransaction) in the block of the send control, the
+ * output of the block of the dialog.  Poof (_POOF_MESSAGE_CREATION), the
+ * Responder state and the outbox feedback (_OUTBOX_FEEDBACK) of the asm are
+ * compile-time off and not ported; the Contents list is there
+ * (_CAN_SELECT_CONTENTS).
+ *
+ * Port32: the classes of the objects of the dialog that the asm named
+ * (the Contents list, the data UI, the page range) are instance data: the
+ * send control's UI sets them.  The title is made from the template chunk
+ * (\1 the transport string, \2 the contents) as text.  The message to be
+ * sent to the valid action receiver has the structure MSDAddressValidArgs.
+ * Port32/ABI.md 13ha.
+ */
+@include "mailboxInt.goh"
+#include <string.h>
+#include <geode.h>
+#include <driver.h>
+
+@classdecl MailboxSendDialogClass;
+
+#define MSD(o)	((MailboxSendDialogInstance *) ObjDerefGen(o))
+
+/* the output of the block of the dialog: the send control (0: none) */
+static optr SendControl(optr oself)
+{
+    return ObjBlockGetOutput(OptrToHandle(oself));
+}
+
+static MSCTransaction *Trans(MemHandle block, ChunkHandle chunk)
+{
+    return (MSCTransaction *) LMemDerefHandles(block, chunk);
+}
+
+/* a chunk of the dialog's block with the text; the old chunk of the field
+ * goes; 0 if there is no text */
+static ChunkHandle ReplaceString(optr oself, ChunkHandle old, const char *text)
+{
+    MemHandle block = OptrToHandle(oself);
+    ChunkHandle ch = 0;
+
+    if (text) {
+	ch = LMemAlloc(block, (word) strlen(text) + 1);
+	strcpy(LMemDerefHandles(block, ch), text);
+    }
+    if (old)
+	LMemFree(ConstructOptr(block, old));
+    return ch;
+}
+
+/* the title: the template with the transport string and the contents in it */
+static void SetMoniker(optr oself)
+{
+    MailboxSendDialogInstance *p = MSD(oself);
+    MemHandle block = OptrToHandle(oself);
+    const char *tmpl, *trans, *cont;
+    char *text, *d;
+    word size;
+
+    if (!p->MSDI_lastTransStr || !p->MSDI_lastContentStr || !p->MSDI_titleMoniker)
+	return;
+    tmpl = LMemDerefHandles(block, p->MSDI_titleMoniker);
+    trans = LMemDerefHandles(block, p->MSDI_lastTransStr);
+    cont = LMemDerefHandles(block, p->MSDI_lastContentStr);
+    size = (word) (strlen(tmpl) + strlen(trans) + strlen(cont) + 1);
+    text = MBAlloc(size);
+    if (!text)
+	return;
+    for (d = text; *tmpl; tmpl++) {
+	if (*tmpl == '\1') {
+	    strcpy(d, trans);
+	    d += strlen(trans);
+	} else if (*tmpl == '\2') {
+	    strcpy(d, cont);
+	    d += strlen(cont);
+	} else {
+	    *d++ = *tmpl;
+	}
+    }
+    *d = 0;
+    @call oself::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(text, VUM_NOW);
+    MBFree(text);
+}
+
+/* ---- the transport ---- */
+
+/* the address controller leaves: the transaction and the dialog each have a
+ * reference */
+static void NukeMAC(optr oself)
+{
+    MailboxSendDialogInstance *p = MSD(oself);
+    MemHandle block = OptrToHandle(oself);
+    ChunkHandle mac = p->MSDI_curMAC, trans = p->MSDI_transaction;
+    optr control, m;
+
+    if (!mac)
+	return;
+    p->MSDI_curMAC = 0;
+    m = ConstructOptr(block, mac);
+    control = SendControl(oself);
+    if (trans) {
+	@call m::MSG_MAILBOX_ADDRESS_CONTROL_DEL_REF();
+	if (control)
+	    Trans(OptrToHandle(control), trans)->MSCT_addrControl = 0;
+    }
+    @call m::MSG_GEN_REMOVE(VUM_NOW, CCF_MARK_DIRTY);
+    @call m::MSG_MAILBOX_ADDRESS_CONTROL_DEL_REF();
+    @call oself::MSG_GEN_RESET_TO_INITIAL_SIZE(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+/* the data the application gave for the transport and option of the dialog
+ * (HINT_MAILBOX_SEND_CONTROL_TRANSPORT_HINT on the send control) go to the
+ * address control */
+static void PassTransportData(optr oself, optr mac)
+{
+    optr control = SendControl(oself);
+    MailboxSendDialogInstance *p = MSD(oself);
+    word *hint;
+    MailboxTransportAndOption *t;
+
+    if (!control)
+	return;
+    hint = ObjVarFindData(control, ATTR_MAILBOX_SEND_CONTROL_TRANSPORT_HINT);
+    if (!hint)
+	return;
+    t = (MailboxTransportAndOption *) hint;
+    if (t->MTAO_transport.MT_manuf != p->MSDI_curTrans.MMT_transport.MT_manuf ||
+	t->MTAO_transport.MT_id != p->MSDI_curTrans.MMT_transport.MT_id ||
+	t->MTAO_transOption != p->MSDI_curTrans.MMT_transOption)
+	return;
+    @call mac::MSG_MAILBOX_ADDRESS_CONTROL_PROCESS_TRANSPORT_HINT(
+	(const void *) (t + 1), OptrToHandle(control));
+}
+
+static void CreateMAC(optr oself, ClassStruct *cls, GeodeHandle driver)
+{
+    MemHandle block = OptrToHandle(oself);
+    optr mac = ObjInstantiate(block, cls);
+    MailboxSendDialogInstance *p;
+    ChunkHandle trans;
+    optr control;
+
+    @call mac::MSG_MAILBOX_ADDRESS_CONTROL_SET_TRANSPORT_DRIVER(driver);
+    PassTransportData(oself, mac);
+    @call oself::MSG_MSD_ADD_ADDRESS_CONTROL(mac);
+    p = MSD(oself);
+    p->MSDI_curMAC = OptrToChunk(mac);
+    trans = p->MSDI_transaction;
+    control = SendControl(oself);
+    if (trans && control) {
+	Trans(OptrToHandle(control), trans)->MSCT_addrControl = OptrToChunk(mac);
+	@call mac::MSG_MAILBOX_ADDRESS_CONTROL_ADD_REF();
+    }
+    @call mac::MSG_MAILBOX_ADDRESS_CONTROL_SET_VALID_ACTION(oself,
+							     MSG_MSD_SET_ADDRESS_VALID);
+    @call mac::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+static void ReplaceTransport(optr oself, const MailboxMediaTransport *mt)
+{
+    MailboxSendDialogInstance *p;
+    MSDAddressValidArgs v;
+    char *str;
+    GeodeLoadError err;
+    GeodeHandle drv;
+    MBTDInfoC *info;
+    DriverRegs regs;
+
+    NukeMAC(oself);
+    p = MSD(oself);
+    p->MSDI_curTrans.MMT_transport = mt->MMT_transport;
+    p->MSDI_curTrans.MMT_medium.MET_manuf = MANUFACTURER_ID_GEOWORKS;
+    p->MSDI_curTrans.MMT_medium.MET_id = GMID_INVALID;
+    p->MSDI_curTrans.MMT_transOption = mt->MMT_transOption;
+    str = MediaGetTransportString(mt->MMT_medium, mt->MMT_transport,
+				  mt->MMT_transOption);
+    EC_ERROR_IF(!str, HOW_CAN_MEDIA_TRANSPORT_BE_INVALID);
+    p->MSDI_lastTransStr = ReplaceString(oself, p->MSDI_lastTransStr, str);
+    if (str)
+	MBFree(str);
+    SetMoniker(oself);
+    v.MSDAVA_valid = 0;
+    v.MSDAVA_controller = NullOptr;
+    @call oself::MSG_MSD_SET_ADDRESS_VALID(&v);
+    drv = MailboxLoadTransportDriver(mt->MMT_transport, &err);
+    if (!drv)
+	return;		/* (no controller: the default address) */
+    info = (MBTDInfoC *) GeodeInfoDriver(drv);
+    memset(&regs, 0, sizeof(regs));
+    regs.DR_cx = mt->MMT_medium.MET_manuf;
+    regs.DR_dx = mt->MMT_medium.MET_id;
+    regs.DR_ax = mt->MMT_transOption;
+    regs.DR_farPtr = NULL;
+    if (!DriverCall(&info->MBTDI_common, DR_MBTD_GET_ADDRESS_CONTROLLER, &regs) &&
+	regs.DR_farPtr) {
+	CreateMAC(oself, (ClassStruct *) regs.DR_farPtr, drv);
+    } else {
+	MailboxFreeDriver(drv);
+	v.MSDAVA_valid = TRUE;
+	@call oself::MSG_MSD_SET_ADDRESS_VALID(&v);
+    }
+}
+
+@method MailboxSendDialogClass, MSG_MSD_SET_TRANSPORT
+{
+    MailboxSendDialogInstance *p = MSD(oself);
+    Boolean changed = FALSE;
+    ChunkHandle mac;
+    MACSetMediumArgs a;
+
+    if (p->MSDI_curTrans.MMT_transport.MT_manuf != mt->MMT_transport.MT_manuf ||
+	p->MSDI_curTrans.MMT_transport.MT_id != mt->MMT_transport.MT_id ||
+	p->MSDI_curTrans.MMT_transOption != mt->MMT_transOption) {
+	ReplaceTransport(oself, mt);
+	p = MSD(oself);
+    }
+    /* (the asm compares the manufacturer twice; the medium differs if either
+     * part does) */
+    if (p->MSDI_curTrans.MMT_medium.MET_manuf != mt->MMT_medium.MET_manuf ||
+	p->MSDI_curTrans.MMT_medium.MET_id != mt->MMT_medium.MET_id) {
+	p->MSDI_curTrans.MMT_medium = mt->MMT_medium;
+	changed = TRUE;
+    }
+    mac = p->MSDI_curMAC;
+    if (mac) {
+	optr m = ConstructOptr(OptrToHandle(oself), mac), moniker;
+
+	a.MACSMA_medium = mt->MMT_medium;
+	a.MACSMA_transOption = mt->MMT_transOption;
+	a.MACSMA_changed = changed;
+	@call m::MSG_MAILBOX_ADDRESS_CONTROL_SET_MEDIUM(&a);
+	moniker = @call m::MSG_MAILBOX_ADDRESS_CONTROL_GET_TRANSMIT_MONIKER();
+	if (MSD(oself)->MSDI_sendTrigger) {
+	    optr trig = ConstructOptr(OptrToHandle(oself), MSD(oself)->MSDI_sendTrigger);
+
+	    @call trig::MSG_GEN_REPLACE_VIS_MONIKER_OPTR(moniker, VUM_NOW);
+	}
+    } else if (p->MSDI_sendTrigger) {
+	optr trig = ConstructOptr(OptrToHandle(oself), p->MSDI_sendTrigger);
+
+	@call trig::MSG_GEN_REPLACE_VIS_MONIKER_OPTR(MailboxDefaultTransmitMoniker(),
+						     VUM_NOW);
+    }
+    return mac;
+}
+
+/* the controller goes in as the first child (a subclass can put it elsewhere) */
+@method MailboxSendDialogClass, MSG_MSD_ADD_ADDRESS_CONTROL
+{
+    @call oself::MSG_GEN_ADD_CHILD(control, CCO_FIRST | CCF_MARK_DIRTY);
+}
+
+/* ---- the contents ---- */
+
+@method MailboxSendDialogClass, MSG_MSD_SET_CONTENTS
+{
+    optr control = SendControl(oself), str;
+    MailboxSendDialogInstance *p = MSD(oself);
+
+    if (p->MSDI_transaction && control)
+	Trans(OptrToHandle(control), p->MSDI_transaction)->MSCT_objType = objType;
+    if (!control)
+	return;
+    str = @call control::MSG_MAILBOX_SEND_CONTROL_GET_CONTENTS_STRING(
+	index, OptrToHandle(oself));
+    p = MSD(oself);
+    if (p->MSDI_lastContentStr)
+	LMemFree(ConstructOptr(OptrToHandle(oself), p->MSDI_lastContentStr));
+    p->MSDI_lastContentStr = OptrToChunk(str);
+    SetMoniker(oself);
+    if (MSD(oself)->MSDI_contentList) {
+	optr list = ConstructOptr(OptrToHandle(oself), MSD(oself)->MSDI_contentList);
+
+	@call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(index, FALSE);
+    }
+}
+
+@method MailboxSendDialogClass, MSG_MSD_ENABLE_DATA_OBJECT_UI
+{
+    MailboxSendDialogInstance *p = MSD(oself);
+    optr ui;
+
+    if (!p->MSDI_dataUI)
+	return;
+    ui = ConstructOptr(OptrToHandle(oself), p->MSDI_dataUI);
+    @call ui::MSG_GEN_ADD_CHILD(root, CCO_LAST | CCF_MARK_DIRTY);
+    @send root::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    @call oself::MSG_MSD_SET_VALID(MSDVS_DATA_UI, 0);
+}
+
+@method MailboxSendDialogClass, MSG_MSD_RESET_DATA_OBJECT_UI
+{
+    MailboxSendDialogInstance *p = MSD(oself);
+    optr ui;
+    word n;
+
+    if (p->MSDI_dataUI) {
+	ui = ConstructOptr(OptrToHandle(oself), p->MSDI_dataUI);
+	for (n = @call ui::MSG_GEN_COUNT_CHILDREN(); n > 0; n--) {
+	    optr kid = @call ui::MSG_GEN_FIND_CHILD_AT_POSITION(n - 1);
+
+	    @call kid::MSG_GEN_REMOVE(VUM_DELAYED_VIA_UI_QUEUE, CCF_MARK_DIRTY);
+	}
+    }
+    @call oself::MSG_MSD_SET_VALID(MSDVS_DATA_UI, 0);
+}
+
+/* ---- what is valid ---- */
+
+@method MailboxSendDialogClass, MSG_MSD_SET_ADDRESS_VALID
+{
+    /* (the address valid bit is set when the address is not valid: the bits
+     * are the ones that stay set when the thing is all right) */
+    if (a->MSDAVA_valid)
+	@call oself::MSG_MSD_SET_VALID(MSDVS_ADDRESS, 0);
+    else
+	@call oself::MSG_MSD_SET_VALID(0, MSDVS_ADDRESS);
+}
+
+@method MailboxSendDialogClass, MSG_MSD_SET_VALID
+{
+    byte flags = (byte) ((pself->MSDI_validFlags & ~(byte) clearBits) | (byte) setBits);
+    ChunkHandle trigger;
+
+    pself->MSDI_validFlags = flags;
+    trigger = pself->MSDI_sendTrigger;
+    if (trigger) {
+	optr t = ConstructOptr(OptrToHandle(oself), trigger);
+
+	if (flags == MSD_VALID_ALL)
+	    @call t::MSG_GEN_SET_ENABLED(VUM_NOW);
+	else
+	    @call t::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+/* ---- the transaction ---- */
+
+@method MailboxSendDialogClass, MSG_MSD_CREATE_TRANSACTION
+{
+    MSCTransaction *t = Trans(block, trans);
+    ChunkHandle mac = pself->MSDI_curMAC;
+
+    t->MSCT_transport = pself->MSDI_curTrans.MMT_transport;
+    t->MSCT_transOption = pself->MSDI_curTrans.MMT_transOption;
+    t->MSCT_addrControl = mac;
+    if (mac) {
+	optr m = ConstructOptr(OptrToHandle(oself), mac);
+
+	@call m::MSG_MAILBOX_ADDRESS_CONTROL_ADD_REF();
+    }
+}
+
+@method MailboxSendDialogClass, MSG_MSD_CREATE_BODY
+{
+    MailboxSendDialogInstance *p = pself;
+    MSCTransaction *t;
+    Boolean ok = FALSE;
+
+    if (objType == MOT_PAGE_RANGE) {
+	optr from = ConstructOptr(OptrToHandle(oself), p->MSDI_pageFrom), to;
+	word first, last;
+
+	to = ConstructOptr(OptrToHandle(oself), p->MSDI_pageTo);
+	first = (word) (@call from::MSG_GEN_VALUE_GET_VALUE() >> 16);
+	last = (word) (@call to::MSG_GEN_VALUE_GET_VALUE() >> 16);
+	t = Trans(block, trans);
+	t->MSCT_objData.MSCOD_pageRange.MSCPRD_start = first;
+	t->MSCT_objData.MSCOD_pageRange.MSCPRD_end = last;
+    } else if (objType == MOT_CURRENT_PAGE) {
+	word *page = ObjVarFindData(oself, TEMP_MAILBOX_SEND_DIALOG_CURRENT_PAGE);
+	word n = page ? *page : 1;
+
+	EC_WARNING_IF(!page, I_DONT_KNOW_WHAT_THE_CURRENT_PAGE_IS);
+	t = Trans(block, trans);
+	t->MSCT_objData.MSCOD_pageRange.MSCPRD_start = n;
+	t->MSCT_objData.MSCOD_pageRange.MSCPRD_end = n;
+    }
+    if (MSD(oself)->MSDI_curMAC) {
+	optr m = ConstructOptr(OptrToHandle(oself), MSD(oself)->MSDI_curMAC);
+	Boolean reentrant = FALSE;
+
+	ok = @call m::MSG_MAILBOX_ADDRESS_CONTROL_CREATE_MESSAGE(
+	    &reentrant, objType, ConstructOptr(block, trans));
+    }
+    (void) ok;
+}
+
+@method MailboxSendDialogClass, MSG_MSD_REMEMBER_CURRENT_PAGE
+{
+    word *d = ObjVarAddData(oself, TEMP_MAILBOX_SEND_DIALOG_CURRENT_PAGE,
+			    sizeof(word));
+
+    *d = page;
+}
+
+/* TRUE if the addresses are not there (the dialog stays, Send can be used
+ * again) */
+@method MailboxSendDialogClass, MSG_MSD_GET_ADDRESSES
+{
+    MemHandle mine = OptrToHandle(oself);
+    ChunkHandle trigger = pself->MSDI_sendTrigger, mac = pself->MSDI_curMAC;
+    Boolean failed = FALSE;
+    optr t;
+
+    if (trigger) {
+	t = ConstructOptr(mine, trigger);
+	@call t::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+    if (!mac) {
+	word bytes = MediaGetTransportSigAddrBytes(
+	    MSD(oself)->MSDI_curTrans.MMT_medium,
+	    MSD(oself)->MSDI_curTrans.MMT_transport,
+	    MSD(oself)->MSDI_curTrans.MMT_transOption);
+	ChunkHandle ch;
+	MSCTransaction *tr;
+
+	if (bytes == MBTD_ALL_BYTES_SIGNIFICANT)
+	    bytes = 1;
+	ch = MACCreateDefaultAddress(block, bytes);
+	tr = Trans(block, trans);
+	tr->MSCT_addresses = ch;
+	tr->MSCT_addrControl = 0;
+	tr->MSCT_transData = 0;
+    } else {
+	optr m = ConstructOptr(mine, mac);
+	dword data;
+	ChunkHandle addrs;
+
+	if (@call m::MSG_MAILBOX_ADDRESS_CONTROL_VALIDATE_ADDRESSES()) {
+	    failed = TRUE;
+	} else {
+	    data = @call m::MSG_MAILBOX_ADDRESS_CONTROL_GET_TRANS_DATA();
+	    Trans(block, trans)->MSCT_transData = data;
+	    addrs = @call m::MSG_MAILBOX_ADDRESS_CONTROL_GET_ADDRESSES(data);
+	    if (!addrs)
+		failed = TRUE;
+	    else
+		Trans(block, trans)->MSCT_addresses = addrs;
+	}
+    }
+    if (failed && MSD(oself)->MSDI_sendTrigger) {
+	t = ConstructOptr(mine, MSD(oself)->MSDI_sendTrigger);
+	@call t::MSG_GEN_SET_ENABLED(VUM_NOW);
+    }
+    return failed;
+}
+
+/* the message is registered or canceled: the address control is told, the
+ * transaction lets go of what it holds */
+static void CleanupTransaction(optr oself, MemHandle block, ChunkHandle trans,
+			       Boolean registered)
+{
+    MailboxSendDialogInstance *p = MSD(oself);
+    MSCTransaction *t;
+    ChunkHandle addrs, mac;
+    dword data;
+
+    if (p->MSDI_transaction == trans)
+	p->MSDI_transaction = 0;
+    t = Trans(block, trans);
+    mac = t->MSCT_addrControl;
+    data = t->MSCT_transData;
+    if (mac) {
+	optr m = ConstructOptr(block, mac);
+
+	if (registered)
+	    @call m::MSG_MAILBOX_ADDRESS_CONTROL_MESSAGE_REGISTERED(data, trans);
+	else
+	    @call m::MSG_MAILBOX_ADDRESS_CONTROL_MESSAGE_CANCELED(data);
+    }
+    t = Trans(block, trans);
+    addrs = t->MSCT_addresses;
+    mac = t->MSCT_addrControl;
+    if (addrs)
+	LMemFree(ConstructOptr(block, addrs));
+    if (mac) {
+	optr m = ConstructOptr(block, mac);
+
+	@call m::MSG_MAILBOX_ADDRESS_CONTROL_DEL_REF();
+    }
+}
+
+@method MailboxSendDialogClass, MSG_MSD_TRANSACTION_COMPLETE
+{
+    CleanupTransaction(oself, block, trans, TRUE);
+}
+
+@method MailboxSendDialogClass, MSG_MSD_CANCEL_TRANSACTION
+{
+    CleanupTransaction(oself, block, trans, FALSE);
+}
+
+@method MailboxSendDialogClass, MSG_GEN_REMOVE
+{
+    NukeMAC(oself);
+    @callsuper();
+}
+
+/* ---- pages ---- */
+
+@method MailboxSendDialogClass, MSG_MSD_PAGE_RANGE_BOUNDS_ADJUSTED
+{
+    MemHandle b = OptrToHandle(oself);
+    optr from = ConstructOptr(b, pself->MSDI_pageFrom);
+    optr to = ConstructOptr(b, pself->MSDI_pageTo);
+    optr list = ConstructOptr(b, pself->MSDI_pageAllFrom);
+    word range;
+
+    WWFixedAsDWord fmin = @call from::MSG_GEN_VALUE_GET_MINIMUM();
+    WWFixedAsDWord fval = @call from::MSG_GEN_VALUE_GET_VALUE();
+    WWFixedAsDWord tmax = @call to::MSG_GEN_VALUE_GET_MAXIMUM();
+    WWFixedAsDWord tval = @call to::MSG_GEN_VALUE_GET_VALUE();
+
+    if (fmin == fval && tmax == tval)
+	range = MSDRT_ALL_PAGES;
+    else
+	range = MSDRT_PAGE_RANGE;
+    @call list::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(range, FALSE);
+}
+
+@method MailboxSendDialogClass, MSG_MSD_ADJUST_ALL_OR_FROM
+{
+    MemHandle b = OptrToHandle(oself);
+    optr from = ConstructOptr(b, pself->MSDI_pageFrom);
+    optr to = ConstructOptr(b, pself->MSDI_pageTo);
+
+    WWFixedAsDWord v;
+
+    if (range != MSDRT_ALL_PAGES)
+	return;
+    v = @call from::MSG_GEN_VALUE_GET_MINIMUM();
+    @call from::MSG_GEN_VALUE_SET_VALUE(v, FALSE);
+    v = @call to::MSG_GEN_VALUE_GET_MAXIMUM();
+    @call to::MSG_GEN_VALUE_SET_VALUE(v, FALSE);
+}
+
+/* ---- addresses to start from (a reply) ---- */
+
+@method MailboxSendDialogClass, MSG_MSD_SET_ADDRESSES
+{
+    MemHandle b = OptrToHandle(oself);
+    ChunkHandle mac = pself->MSDI_curMAC, out;
+    optr ref, src, arr, m;
+    MailboxMessageDesc *d;
+    word n, i;
+
+    if (!mac)
+	return;
+    out = ChunkArrayCreate(b, 0, 0, 0);
+    arr = ConstructOptr(b, out);
+    d = MessageLock(msg, &ref);
+    if (!d) {
+	LMemFree(arr);
+	return;
+    }
+    src = ConstructOptr(OptrToHandle(ref), d->MMD_transAddrs);
+    EC_WARNING_IF(ChunkArrayGetCount(src) != 1,
+		  MESSAGE_TO_REPLY_TO_DOESNT_HAVE_EXACTLY_ONE_ADDR);
+    n = ChunkArrayGetCount(src);
+    for (i = 0; i < n; i++) {
+	word size;
+	MailboxInternalTransAddr *a = ChunkArrayElementToPtr(src, i, &size);
+	word rest = size - sizeof(MailboxInternalTransAddr);
+	MBACAddress *e = ChunkArrayAppend(arr, sizeof(MBACAddress) + rest);
+
+	e->MBACA_opaqueSize = a->MITA_opaqueLen;
+	memcpy(e + 1, MITA_OPAQUE(a), rest);
+    }
+    MessageUnlock(ref);
+    m = ConstructOptr(b, mac);
+    @call m::MSG_MAILBOX_ADDRESS_CONTROL_SET_ADDRESSES(arr);
+    LMemFree(arr);
+}
+
+@method MailboxSendDialogClass, MSG_MSD_SET_ADDRESSES_WITH_TRANSPORT
+{
+    optr m;
+
+    if (!pself->MSDI_curMAC)
+	return FALSE;
+    if (a->MSDSAWTA_transAndOption.MTAO_transport.MT_manuf !=
+	    pself->MSDI_curTrans.MMT_transport.MT_manuf ||
+	a->MSDSAWTA_transAndOption.MTAO_transport.MT_id !=
+	    pself->MSDI_curTrans.MMT_transport.MT_id ||
+	a->MSDSAWTA_transAndOption.MTAO_transOption !=
+	    pself->MSDI_curTrans.MMT_transOption)
+	return TRUE;
+    m = ConstructOptr(OptrToHandle(oself), pself->MSDI_curMAC);
+    @call m::MSG_MAILBOX_ADDRESS_CONTROL_SET_ADDRESSES(a->MSDSAWTA_addresses);
+    return FALSE;
+}
+
+/* ---- starting and ending ---- */
+
+@method MailboxSendDialogClass, MSG_GEN_INTERACTION_INITIATE
+{
+    optr control = SendControl(oself);
+
+    if (control) {
+	optr trans = @call control::MSG_MAILBOX_SEND_CONTROL_CREATE_TRANSACTION();
+
+	MSD(oself)->MSDI_transaction = OptrToChunk(trans);
+    }
+    @callsuper();
+}
+
+@method MailboxSendDialogClass, MSG_MSD_CANCEL
+{
+    optr control;
+    ChunkHandle trans = pself->MSDI_transaction;
+
+    if (!trans)
+	return;
+    control = SendControl(oself);
+    pself->MSDI_transaction = 0;
+    if (control)
+	@call control::MSG_MAILBOX_SEND_CONTROL_CANCEL_MESSAGE(trans, 0);
+}
+
+@method MailboxSendDialogClass, MSG_META_DETACH
+{
+    @call oself::MSG_MSD_CANCEL();
+    @callsuper();
+}
+
+@method MailboxSendDialogClass, MSG_META_QUIT
+{
+    @call oself::MSG_MSD_CANCEL();
+    @callsuper();
+}

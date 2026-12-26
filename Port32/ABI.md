@@ -18815,3 +18815,21 @@ entries in the application list), its details box (subject, size, priority, boun
 - A `GenControl` made by `ObjInstantiate` builds its UI when it is set usable on the screen; calling
   `MSG_GEN_CONTROL_GENERATE_UI` on top of that builds a second copy (the test did and read a list that was not the one the
   controller updated). The test no longer does.
+
+## 13ha: MailboxSendDialog
+
+- `UI/uiSendDialog.goc`: `MailboxSendDialogClass` (exported by mailbox32.gp). `MSG_MSD_SET_TRANSPORT` (`MailboxMediaTransport` as `ss:bp`, returns the chunk of the
+  address control or 0) loads the transport driver, asks it for its address controller with `DR_MBTD_GET_ADDRESS_CONTROLLER` (= `DR_MBTD_FIRST`; **Port32: the
+  class pointer comes back in `DR_farPtr`**, NULL for none, then the default address "Someone Else" is used) and makes the controller in the dialog's block; a new
+  medium goes to the controller with `MSG_MAILBOX_ADDRESS_CONTROL_SET_MEDIUM`. The Send trigger (`MSDI_sendTrigger`) is enabled when `MSDI_validFlags` is `0xff`
+  (`MSDVS_ADDRESS`, `MSDVS_DATA_UI`).
+- The valid action of the address control sends `MSG_MSD_SET_ADDRESS_VALID` the structure `MSDAddressValidArgs {word valid; optr controller}` (`ss:bp`).
+- The transaction (`MSCTransaction`) is a chunk in the block of the send control = the output of the dialog's block; messages that take one have its block and chunk
+  (`dx`, `bp`): `MSG_MSD_CREATE_TRANSACTION`, `CREATE_BODY`, `GET_ADDRESSES` (TRUE: the dialog stays), `TRANSACTION_COMPLETE`, `CANCEL_TRANSACTION`. Calls to the send
+  control use the public messages of mailbox.goh (`CREATE_TRANSACTION`, `GET_CONTENTS_STRING`, `CANCEL_MESSAGE`); the dialog does not check that the output is a send control.
+- The objects the asm named (`MSCContentList`, `MSCDataObjectUI`, `MSCPageRangeFrom/To`, `MSCPageAllFromList`) are instance data of the dialog (`MSDI_contentList`, ...), set by
+  the send control's UI. The title is the template chunk `MSDI_titleMoniker` (`\1` transport string, `\2` contents) set as text.
+- `MACCreateDefaultAddress(block, opaqueBytes)` and `MailboxDefaultTransmitMoniker()` are the address control's, exported inside the library.
+- Not ported (compile-time off in the asm): Poof (`_POOF_MESSAGE_CREATION`), Responder application state, outbox feedback (`_OUTBOX_FEEDBACK`).
+- `app.mbui`: a dialog made with `ObjInstantiate`, a transport without address controller (dmprog): the default address, Send enabled, a transaction made, its addresses read
+  (one entry) and given back. The Stop test: Stop on a message that is not under way changes nothing (the running case is not covered).

@@ -556,6 +556,15 @@ int main(int argc, char **argv)
     }
     printf("delete: messages before %u, after %u\n", before, V(0));
     CHECK(V(0) + 1 == before);
+    /* Stop on a message that is not under way: nothing is asked, nothing
+     * changes, the list keeps its message */
+    step(38);
+    TimerSleep(60);
+    step(35);
+    printf("stop: messages %u\n", V(0));
+    CHECK(V(0) == before - 1);
+    step(32);
+    CHECK(!V(0));
     step(29);
     CHECK(V(0));
 
@@ -564,6 +573,13 @@ int main(int argc, char **argv)
     printf("address control: addresses %u, opaque %u, text %u, done %u\n", V(0), V(1),
 	   V(2), V(3));
     CHECK(V(0) == 1 && V(1) == 1 && V(2) && V(3));
+
+    /* MailboxSendDialog */
+    step(39);
+    printf("send dialog: Send enabled before %u, no control %u, title string %u, valid %u, "
+	   "Send enabled %u, medium %u, default address %u, Send enabled after %u, done %u\n",
+	   V(0), V(1), V(2), V(3), V(4), V(5), V(7), V(8), V(9));
+    CHECK(V(0) && V(1) && V(2) && V(3) && V(4) && V(5) && V(7) && !V(8) && V(9));
 
     printf("geode checks: %u, failed %u\n", st->MBU_checks, st->MBU_fails);
     CHECK(!st->MBU_fails);
