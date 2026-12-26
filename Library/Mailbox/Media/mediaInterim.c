@@ -29,7 +29,11 @@ void OutboxNotifyMediumNotConnected(MediumType medium)
     (void) medium;
 }
 
-void UtilSendToMailboxApp(word message)
+/* MailboxAppMessage: the one way to the application object MailboxApp
+ * (MailboxApplicationClass, UI layer; Port32: no UI yet): nothing is sent */
+dword MailboxAppMessage(word message, dword cx, dword dx, dword bp,
+			word flags)
 {
-    (void) message;
+    (void) message; (void) cx; (void) dx; (void) bp; (void) flags;
+    return 0;
 }

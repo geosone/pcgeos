@@ -18157,3 +18157,16 @@ count; `SysSendNotification` through the hooked routines to the queue and the
 dispatch: the loopback medium available, connected, not connected; a unit that
 is a block (freed after); the five mailbox notifications with their four
 words.
+
+## 13gg. Mailbox library, the way to the application object
+
+Decision (2026-12-26, with the coordinator): Inbox and Outbox only send
+messages to `MailboxApp`; they do not need its class. So Inbox comes first
+and every message to the application object goes through one function,
+`MailboxAppMessage(message, cx, dx, bp, flags)` (`MAPP_FORCE_QUEUE`,
+`MAPP_CALL`; `mailboxInt.h`). `UtilSendToMailboxApp` and
+`UtilForceQueueMailboxApp` are inline wrappers of it. The body is interim
+(`Media/mediaInterim.c`: nothing is sent); the UI layer
+(`UI/uiApplication`, `MailboxApplicationClass`, with the timers and GCN
+lists) replaces that one function, then every caller works. Nothing else
+changed; the eight `library.mailbox.*` tests pass on amd64.

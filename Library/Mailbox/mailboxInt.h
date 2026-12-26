@@ -501,7 +501,17 @@ extern MailboxError InboxStoreAddresses(optr msg, const MailboxTransAddr *a,
 extern MailboxError OutboxStoreAddresses(optr msg, const MailboxTransAddr *a,
 					 word num, word option);
 extern void OutboxCleanupAddresses(optr addrArray);
-extern void UtilForceQueueMailboxApp(word message, MailboxMessage msg);
+/* the application object: one way for every message to it (flags:
+ * MAPP_FORCE_QUEUE, MAPP_CALL; the result of a call is its first return
+ * value) */
+#define MAPP_FORCE_QUEUE	1
+#define MAPP_CALL		2
+extern dword MailboxAppMessage(word message, dword cx, dword dx, dword bp,
+			       word flags);
+static inline void UtilForceQueueMailboxApp(word message, MailboxMessage msg)
+{
+    MailboxAppMessage(message, msg >> 16, msg & 0xffff, 0, MAPP_FORCE_QUEUE);
+}
 
 /* ---------------------------------------------------------------------
  * Media (Media/): which media (cable, modem, network ...) exist and are
@@ -598,7 +608,10 @@ extern void OutboxNotifyMediumAvailable(MediumType medium);
 extern void OutboxNotifyMediumNotAvailable(MediumType medium);
 extern void OutboxNotifyMediumConnected(MediumType medium);
 extern void OutboxNotifyMediumNotConnected(MediumType medium);
-extern void UtilSendToMailboxApp(word message);
+static inline void UtilSendToMailboxApp(word message)
+{
+    MailboxAppMessage(message, 0, 0, 0, 0);
+}
 
 /* the EC errors and warnings of the library's parts */
 enum {

@@ -35,12 +35,6 @@ void OutboxCleanupAddresses(optr addrArray)
     (void) addrArray;
 }
 
-void UtilForceQueueMailboxApp(word message, MailboxMessage msg)
-{
-    (void) message;
-    (void) msg;
-}
-
 /* the message leaves the inbox (Inbox: also tells the application object) */
 void MailboxAcknowledgeMessageReceipt(MailboxMessage msg)
 {
