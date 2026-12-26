@@ -97,7 +97,7 @@ static void AdminInitDriverMaps(AdminMapBlock *m)
 			       MBDD_PROTO_MINOR, UtilNewDataDriver, 0);
     memcpy(tok.GT_chars, "MBTD", 4);
     m->AMB_transMap = DMapAlloc(&tok, MAILBOX_TRANS_DRIVER_DIR, MBTD_PROTO_MAJOR,
-				MBTD_PROTO_MINOR, AdminNewTransport,
+				MBTD_PROTO_MINOR, MediaNewTransport,
 				DMAPF_AUTO_DETECT);
 }
 

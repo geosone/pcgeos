@@ -20,6 +20,8 @@
 
 @classdecl MailboxApplicationClass, neverSaved;
 
+#define MAPP(o)	((MailboxApplicationInstance *) ObjDerefGen(o))
+
 /* the application object: set while it is attached (a library that is not
  * started as an application has none) */
 static optr mailboxAppObj = NullOptr;
@@ -294,6 +296,12 @@ dword MailboxAppMessage(word message, dword cx, dword dx, dword bp, word flags)
 	    @send, forceQueue app::MSG_MA_NOTIFY_UNSENDABLE(&a);
 	break;
     }
+    case MAM_HAVE_CLIENTS_AGAIN:
+	@send, forceQueue app::MSG_MA_HAVE_CLIENTS_AGAIN();
+	break;
+    case MAM_CLIENTS_ALL_GONE:
+	@send, forceQueue app::MSG_MA_CLIENTS_ALL_GONE();
+	break;
     case MAM_DISMISS_CONFIRM_BOXES:
 	@send, forceQueue app::MSG_MA_DISMISS_CONFIRM_BOXES((word) cx, (word) dx);
 	break;
@@ -834,4 +842,86 @@ static void DisplaySystem(optr oself, Boolean outbox)
 
 	@send apps::MSG_IAL_REBUILD_LIST();
     }
+}
+
+/* ---- detach ---- */
+
+static Boolean Detaching(optr oself)
+{
+    return ObjVarFindData(oself, DETACH_DATA) != NULL;
+}
+
+/* MainThreadEnum callback: a thread with a progress box is told by the
+ * box (the box is on the screen until the thread has gone); one without
+ * is cancelled directly; either says when it has stopped (the object is
+ * told) */
+static Boolean DetachThread(MainThreadData *d, void *data)
+{
+    optr app = *(optr *) data;
+
+    ObjIncDetach(app);
+    if (d->MTD_progress) {
+	optr box = d->MTD_progress;
+
+	@send, forceQueue box::MSG_MPB_DETACH_THREAD();
+    } else
+	MainThreadCancel(d, MCA_CANCEL_ALL, 0, app);
+    return FALSE;
+}
+
+/* the library is not asked again for the shutdown, the threads are told to
+ * stop (the detach waits for each of them and for the client threads), the
+ * timers of the event and of the urgent update stop.  (The objects of
+ * other blocks on the GCN lists are not asked to detach: the asm's
+ * MAMetaDetachCallback; Port32 removes the objects of a block that goes
+ * from the lists.) */
+@method MailboxApplicationClass, MSG_META_DETACH
+{
+    TimerHandle h;
+
+    ObjInitDetach(MSG_META_DETACH, oself, callerID, caller);
+    if (mainClientThreads) {
+	ObjIncDetach(oself);
+	(void) ObjVarAddData(oself, TEMP_MA_CLIENTS_REMAINING, 0);
+    }
+    (void) GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS,
+			 GCNSLT_SHUTDOWN_CONTROL);
+    (void) MainThreadEnum(DetachThread, &oself);
+    MainThreadUnlock();
+    if (MAPP(oself)->MAI_adminFileUpdateUrgentTimerID) {
+	h = MAPP(oself)->MAI_adminFileUpdateUrgentTimerHandle;
+	TimerStop(h, MAPP(oself)->MAI_adminFileUpdateUrgentTimerID);
+	MAPP(oself)->MAI_adminFileUpdateUrgentTimerID = 0;
+	MAPP(oself)->MAI_adminFileUpdateUrgentTimerHandle = 0;
+    }
+    h = MAPP(oself)->MAI_nextEventTimerHandle;
+    MAPP(oself)->MAI_nextEventTimerHandle = 0;
+    if (h && h != (TimerHandle) -1)
+	TimerStop(h, MAPP(oself)->MAI_nextEventTimerID);
+    @callsuper();
+    ObjEnableDetach(oself);
+}
+
+@method MailboxApplicationClass, MSG_MA_CLIENTS_ALL_GONE
+{
+    if (Detaching(oself) &&
+	ObjVarDeleteData(oself, TEMP_MA_CLIENTS_REMAINING) == 0)
+	ObjEnableDetach(oself);
+}
+
+@method MailboxApplicationClass, MSG_MA_HAVE_CLIENTS_AGAIN
+{
+    if (Detaching(oself) &&
+	!ObjVarFindData(oself, TEMP_MA_CLIENTS_REMAINING)) {
+	(void) ObjVarAddData(oself, TEMP_MA_CLIENTS_REMAINING, 0);
+	ObjIncDetach(oself);
+    }
+}
+
+/* MainTellApp: the application object hears (queued) that there are client
+ * threads again or none (it may be waiting for them to go: its detach) */
+void MainTellApp(Boolean haveClients)
+{
+    MailboxAppMessage(haveClients ? MAM_HAVE_CLIENTS_AGAIN : MAM_CLIENTS_ALL_GONE,
+		      0, 0, 0, MAPP_FORCE_QUEUE);
 }

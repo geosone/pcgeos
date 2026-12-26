@@ -18881,3 +18881,18 @@ entries in the application list), its details box (subject, size, priority, boun
 - Port32 differences: the hint's optr is used as it is (no `ObjDoRelocation`); no duplicated UI block (the asm's empty `MSACKiddieRepository`); with no hint (no PrintControl) the
   control builds no UI; single-byte strings only. The path is tested together with the transport driver (SpoolTD: the CUPS PDF queue only), not by `app.mbui` (which loads
   `spool.geo` now, because the library imports it).
+
+## 13hd: no interim files in the Mailbox library
+
+- The geode `mailbox.geo` is built from the real layers only. `*Interim.c` ("Port32: no X yet") are gone from `Library/Mailbox`: `Admin/adminInterim.c` (the driver map
+  calls `MediaNewTransport` directly), `Main/mainInterim.c` (`MainTellApp` is in `UI/uiApplication.goc`: it queues `MAM_HAVE_CLIENTS_AGAIN`/`MAM_CLIENTS_ALL_GONE` to the application
+  object), `UI/uiInterim.c` (what is real in it, the way of a message to the application object when there is none and the freeing of the outbox panel's blocks, is
+  `UI/uiNoApp.c`). The Inbox, Outbox, Media, UI-progress and UI-strings interim files were test doubles of the layers above a layer under test: they are
+  `Port32/Tests/Library/mbdoubles/*Interim.c` now and are used by the tests of the layers below (`library.mailbox.*`) only.
+- `MailboxApplicationClass` detaches: `MSG_META_DETACH` takes the library off the shutdown list, tells every transmit/receive thread to stop (the threads with a progress box
+  through the box, `MSG_MPB_DETACH_THREAD`; the detach waits for each thread's acknowledgement), waits for client threads (`TEMP_MA_CLIENTS_REMAINING`, `MSG_MA_HAVE_CLIENTS_AGAIN`
+  and `MSG_MA_CLIENTS_ALL_GONE` from `MainTellApp`) and stops the timers of the next event and of the urgent admin file update. Port32 difference: the objects of other blocks on the
+  GCN lists are not asked to detach (the asm's `MAMetaDetachCallback`); a block that goes takes its objects off the lists. `MSG_META_DETACH_COMPLETE` and the file change
+  callbacks of the asm are not ported (no user of them yet).
+- The test geode `mbtlib` (`Port32/Tests/Geode`) is the headless harness of the library for the driver tests that need its VM files (the real library opens the admin file in the
+  process it starts as an application, which needs a started UI); it is built from the real C parts and the doubles of the UI and no longer from interim files of the library.

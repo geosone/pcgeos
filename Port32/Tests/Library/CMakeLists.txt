@@ -942,19 +942,18 @@ geos_test_program(test_mbadmin
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminFix.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/inboxInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiNoApp.c ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiStringsInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageUtils.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInfo.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageRegister.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/outboxInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaStatus.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/mediaInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                   INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
 geos_add_test(library.mailbox.admin test_mbadmin)
@@ -967,19 +966,18 @@ geos_test_program(test_mbvmstore
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminFix.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/inboxInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiNoApp.c ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiStringsInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageUtils.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInfo.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageRegister.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/outboxInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaStatus.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/mediaInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                   INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
 geos_add_test(library.mailbox.vmstore test_mbvmstore)
@@ -1003,19 +1001,18 @@ if(TARGET geode_dmdrv1 AND TARGET geode_dmdrv3)
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminFix.c
-                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
-                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
-                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiInterim.c
-                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
+                            ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/inboxInterim.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiNoApp.c ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiInterim.c
+                            ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiStringsInterim.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageUtils.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInfo.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageRegister.c
-                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxInterim.c
+                            ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/outboxInterim.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInit.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaStatus.c
-                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInterim.c
+                            ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/mediaInterim.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                     INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox
                     EMBED dmdrv1 dmdrv3)
@@ -1032,10 +1029,9 @@ if(TARGET geode_dmbody AND TARGET geode_dmtrans)
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminFix.c
-                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
-                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
-                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiInterim.c
-                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
+                            ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/inboxInterim.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiNoApp.c ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiInterim.c
+                            ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiStringsInterim.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
@@ -1050,7 +1046,7 @@ if(TARGET geode_dmbody AND TARGET geode_dmtrans)
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxThread.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxTransmit.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxTransmitQ.c
-                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiProgressInterim.c
+                            ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiProgressInterim.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxUtils.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Main/mainThread.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInit.c
@@ -1070,20 +1066,19 @@ geos_test_program(test_mbmedia
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminFix.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/inboxInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiNoApp.c ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiStringsInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageUtils.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInfo.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageRegister.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/outboxInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaStatus.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/mediaInterim.c
                   INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
 geos_add_test(library.mailbox.media test_mbmedia)
 
@@ -1099,18 +1094,17 @@ geos_test_program(test_mbmain
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminFix.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/inboxInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageUtils.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInfo.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageRegister.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/outboxInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaStatus.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/mediaInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Main/mainThread.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Main/mainLibrary.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Main/mainNotify.c
@@ -1122,7 +1116,7 @@ geos_add_test(library.mailbox.main test_mbmain)
 # the system, a thread that fetches through a transport driver; what goes
 # to the application object and the process is the test's
 geos_test_program(test_mbinbox
-                  SOURCES ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
+                  SOURCES ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiStringsInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DMap/dmap.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsGlobal.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsCode.c
@@ -1130,7 +1124,6 @@ geos_test_program(test_mbinbox
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminFix.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
@@ -1145,7 +1138,7 @@ geos_test_program(test_mbinbox
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxThread.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxTransmit.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxTransmitQ.c
-                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiProgressInterim.c
+                            ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiProgressInterim.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxUtils.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaStatus.c
@@ -1170,9 +1163,8 @@ geos_test_program(test_mboutbox
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminFix.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/inboxInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiStringsInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
@@ -1187,7 +1179,7 @@ geos_test_program(test_mboutbox
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxThread.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxTransmit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxTransmitQ.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiProgressInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiProgressInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxUtils.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaStatus.c
@@ -1208,10 +1200,9 @@ geos_test_program(test_mbtransmit
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminFix.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiProgressInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/inboxInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiStringsInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiProgressInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
@@ -1245,16 +1236,15 @@ geos_test_program(test_mbmedtrans
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminFix.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/inboxInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiStringsInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageUtils.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInfo.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageRegister.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxInterim.c
+                          ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/outboxInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaStatus.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaTransport.c
@@ -1285,7 +1275,7 @@ endif()
 
 # the transmission windows (Inbox/inboxTransWin.c, Outbox/outboxTransWin.c, ABI 13go)
 geos_test_program(test_mbtranswin
-                  SOURCES ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
+                  SOURCES ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiStringsInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DMap/dmap.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsGlobal.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsCode.c
@@ -1293,7 +1283,6 @@ geos_test_program(test_mbtranswin
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminFix.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
@@ -1308,7 +1297,7 @@ geos_test_program(test_mbtranswin
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxThread.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxTransmit.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxTransmitQ.c
-                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiProgressInterim.c
+                            ${PROJECT_SOURCE_DIR}/Port32/Tests/Library/mbdoubles/uiProgressInterim.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxUtils.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaStatus.c

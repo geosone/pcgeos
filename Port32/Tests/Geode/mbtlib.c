@@ -48,3 +48,9 @@ MemHandle InboxLocateServer(const GeodeToken *token)
     (void) token;
     return 0;
 }
+
+/* (no application object in this harness) */
+void MainTellApp(Boolean haveClients)
+{
+    (void) haveClients;
+}

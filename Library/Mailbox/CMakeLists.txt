@@ -1,9 +1,8 @@
 # The mailbox library (mailbox.geo) in C, beside the asm: one C file for
 # each asm file (the plain C parts), the goc files for the classes.  The
 # layers are ported bottom-up (Port32/ABI.md 13fy on); the geode builds
-# from what there is, with the interim files (*Interim.c: "Port32: no X
-# yet") for what is missing, and is not part of "all" until the last layer
-# is there.  mailbox32.gp has the parameters; the 16-bit build keeps
+# the whole library (the test doubles of the layers below are in
+# Port32/Tests/Library/mbdoubles).  mailbox32.gp has the parameters; the 16-bit build keeps
 # mailbox.gp.
 if(NOT GEOS_BUILD_GEODES)
   return()
@@ -11,10 +10,10 @@ endif()
 
 set(mb ${CMAKE_CURRENT_SOURCE_DIR})
 geos_geode(mailbox TREE SYSTEM GP mailbox32.gp
-           Admin/adminCode.c Admin/adminFix.c Admin/adminInit.c Admin/adminInterim.c UI/uiInterim.c UI/uiProgressInterim.c
+           Admin/adminCode.c Admin/adminFix.c Admin/adminInit.c UI/uiNoApp.c
            DBQ/dbqCode.c DBQ/dbqEC.c
            DMap/dmap.c
-           Main/mainInterim.c Main/mainLibrary.c Main/mainNotify.c
+           Main/mainLibrary.c Main/mainNotify.c
            Main/mainThread.c
            Media/mediaInit.c Media/mediaStatus.c Media/mediaTransport.c
            Message/messageInfo.c Outbox/outboxInit.c Outbox/outboxMedia.c Outbox/outboxNotify.c Outbox/outboxReason.c Outbox/outboxRegister.c Outbox/outboxThread.c Outbox/outboxTransmit.c Outbox/outboxTransmitQ.c Outbox/outboxUtils.c

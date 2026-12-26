@@ -1,7 +1,8 @@
 /*
- * uiInterim.c -- Port32: no UI layer yet: the way to the application
- * object (MailboxApplicationClass, UI/uiApplication) as nothing; the
- * layer replaces it.
+ * uiNoApp.c -- what the library does with a message to its application
+ * object when there is none (the library was loaded as a library only, the
+ * application is not open): the references that the message would have
+ * handed over are let go, nothing is shown.  Port32/ABI.md 13hd.
  */
 #include "mailboxInt.h"
 
@@ -27,27 +28,6 @@ dword MailboxAppMessageNoApp(word message, dword cx, dword dx, dword bp,
     return 0;
 }
 
-/* tests below the UI layer have no application object: the library geode
- * has the strong one (UI/uiApplication.goc) */
-__attribute__((weak))
-dword MailboxAppMessage(word message, dword cx, dword dx, dword bp, word flags)
-{
-    return MailboxAppMessageNoApp(message, cx, dx, bp, flags);
-}
-
-/* the progress box of a thread (MailboxProgressBoxClass) */
-__attribute__((weak))
-void MainProgressBoxRemove(optr progress)
-{
-    (void) progress;
-}
-
-__attribute__((weak))
-void MainProgressBoxSetup(optr box, ThreadHandle thread, word gen)
-{
-    (void) box; (void) thread; (void) gen;
-}
-
 /* the outbox panel is not there: the blocks of its message are freed */
 void MailboxFreeDisplayPanelBlocks(word type, dword b1, dword b2)
 {
@@ -56,4 +36,3 @@ void MailboxFreeDisplayPanelBlocks(word type, dword b1, dword b2)
     if (type == MDPT_BY_TRANSPORT && b2)
 	MemFree(b2);
 }
-

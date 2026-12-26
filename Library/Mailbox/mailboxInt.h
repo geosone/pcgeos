@@ -226,7 +226,6 @@ extern word OutboxCreate(word *outboxMedia, word *outboxReasons);
 extern void InboxInit(void);
 extern void OutboxInit(void);
 extern void AdminFixFile(void);
-extern void AdminNewTransport(const char *name, dword token, DMapHandle map);
 
 /* the protocols the drivers are asked for (mailbox.def, Internal/mbTrnsDr.h) */
 #define MBDD_PROTO_MAJOR	(DRIVER_PROTO_MAJOR+1)
@@ -811,7 +810,7 @@ extern Boolean MainClientThreadEvent(LibraryCallType ty, GeodeHandle client);
 extern Boolean MainLibraryEntry(LibraryCallType ty, GeodeHandle client,
 				Boolean ownProcess);
 /* MSG_MA_HAVE_CLIENTS_AGAIN, MSG_MA_CLIENTS_ALL_GONE to the application
- * (mainProcess.goc; Port32: no application object yet) */
+ * (MAM_HAVE_CLIENTS_AGAIN, MAM_CLIENTS_ALL_GONE) */
 extern void MainTellApp(Boolean haveClients);
 
 /* mainNotify.c: what the process does with a notification */
@@ -1012,7 +1011,9 @@ enum {
     MAM_INBOX_NOTIFY_TRANS_WIN_CLOSE,	/* cx:dx = message (a reference of it) */
     MAM_OUTBOX_NOTIFY_TRANS_WIN_OPEN,	/* cx:dx = message, bp = talID */
     MAM_OUTBOX_NOTIFY_TRANS_WIN_CLOSE,
-    MAM_DISMISS_CONFIRM_BOXES		/* cx:dx = message */
+    MAM_DISMISS_CONFIRM_BOXES,		/* cx:dx = message */
+    MAM_HAVE_CLIENTS_AGAIN,		/* a client thread is there (detaching: wait) */
+    MAM_CLIENTS_ALL_GONE
 };
 #define MDPT_BY_MEDIUM		0
 #define MDPT_BY_TRANSPORT	1
