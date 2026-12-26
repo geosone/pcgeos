@@ -18680,3 +18680,21 @@ transmit thread): it is `MSG_GEN_APPLICATION_DO_STANDARD_DIALOG`, which returns.
 `app.mbui` now also: a message to a unit that is not there (the confirmation box, OK, gone), a message
 the driver cannot prepare (the unsendable box and the UI's error dialog, both gone after OK). Not
 done: `MAM_OUTBOX_SENDABLE_CONFIRMATION` (the send dialog's, `OutboxSendableConfirmationClass`).
+
+## 13gt. Mailbox library, the sendable confirmation of the Outbox
+
+`UI/uiSendable.goc`: `MessageSendableNotifyDialogClass` (the "<verb> now or later?" base, for the Outbox
+and later the Inbox's transmission-window box) and `OutboxSendableConfirmationClass` (resource
+`OutConfirmSendableUI`): "<message> is ready to <verb>. Would you like to <verb> it now or later?" with
+"<Verb> Now" / "<Verb> Later". The texts are `@localize`d templates in the box's resource (chunk handles
+in the instance data: `MSNDI_textTemplate/nowTemplate/laterTemplate`); `MSG_MSND_SET_MESSAGE` asks the
+subclass for the verb (`MSG_MSND_GET_VERB`: a chunk of the box, from the transport's media table) and
+fills `\1` (the text in lower case). The triggers get their moniker as text, so the mnemonic letters of
+the 16-bit boxes are not there. Idle timeout (`AdminGetAutoDeliveryTimeout`, `SGIT_COUNTER_AT_LAST_INPUT`)
+sends the message by itself. Now: `OutboxTransmitMessage`; Later: `OUUnmarkAddresses` (with an hours/
+minutes pair the end bound of the window moves, for the Inbox/window-close boxes); Delete:
+`OUDeleteMessage` (new, `outboxUtils.c`). The application object: `MSG_MA_OUTBOX_SENDABLE_CONFIRMATION`.
+goc: the instance pointer (`pself`) is stale after a call that allocates in the box: the timer is
+started in its own message (`MSG_OSC_START_TIMER`).
+`app.mbui`: the first message and the unsendable one now go through the box (Now is pressed).
+Not yet: the transmission-window boxes (`OutWinOpenUI`, `OutWinCloseUI`, `InWinCloseUI`).

@@ -23,7 +23,7 @@ geos_geode(mailbox TREE SYSTEM GP mailbox32.gp
            VMStore/vmstoreCode.c
            Inbox/inboxAppToken.c Inbox/inboxFetch.c Inbox/inboxInit.c
            Inbox/inboxRegister.c Inbox/inboxTransWin.c Outbox/outboxTransWin.c
-           GOC ${mb}/Main/mainProcess.goc ${mb}/UI/uiStrings.goc ${mb}/UI/uiApplication.goc ${mb}/Message/messageMoniker.goc ${mb}/Message/messageGlyph.goc ${mb}/UI/uiProgress.goc ${mb}/UI/uiOutDialogs.goc ${mb}/UI/uiConfirm.goc ${mb}/UI/uiProgressBox.goc ${mb}/UI/uiProgressGauge.goc ${mb}/Outbox/outboxProgress.goc
+           GOC ${mb}/Main/mainProcess.goc ${mb}/UI/uiStrings.goc ${mb}/UI/uiApplication.goc ${mb}/Message/messageMoniker.goc ${mb}/Message/messageGlyph.goc ${mb}/UI/uiProgress.goc ${mb}/UI/uiOutDialogs.goc ${mb}/UI/uiConfirm.goc ${mb}/UI/uiSendable.goc ${mb}/UI/uiProgressBox.goc ${mb}/UI/uiProgressGauge.goc ${mb}/Outbox/outboxProgress.goc
            GOC_DEPENDS ${mb}/mailboxInt.goh ${mb}/mailboxInt.h
                        ${mb}/mailboxTypes.h
                        ${PROJECT_SOURCE_DIR}/CInclude/mailbox.goh

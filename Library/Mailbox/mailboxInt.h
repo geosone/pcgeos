@@ -1051,6 +1051,8 @@ extern Boolean OUFindNextAddr(MailboxMessage msg, word talID, word start,
 			      word *found);
 extern void OUUnmarkAddresses(MailboxMessage msg, word talID);
 extern Boolean OUDeleteMessageIfNothingUnsent(MailboxMessage msg);
+/* the addresses of the medium of the address (its index) are deleted */
+extern void OUDeleteMessage(MailboxMessage msg, word addr);
 /* outboxThread.c */
 extern OutboxThreadData *OTCreateTransmitThread(word (*start)(word), word value);
 extern OutboxThreadData *OTFindThread(MailboxTransport transport,

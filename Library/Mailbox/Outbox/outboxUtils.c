@@ -135,3 +135,47 @@ Boolean OUDeleteMessageIfNothingUnsent(MailboxMessage msg)
 		      MABC_MAKE(MACT_REMOVED, TRUE, MABC_ALL), 0);
     return TRUE;
 }
+
+typedef struct {
+    word	medium;
+    MailboxMessage msg;
+} DeleteData;
+
+static Boolean DeleteCallback(MailboxInternalTransAddr *a, optr arr, optr msg,
+			      void *data)
+{
+    DeleteData *d = data;
+
+    (void) arr;
+    if (a->MITA_medium != d->medium)
+	return FALSE;
+    MTF_SET_STATE(a, MAS_SENT);
+    a->MITA_addrList = 0;
+    MessageDirty(msg);
+    MailboxAppMessage(MAM_BOX_CHANGED, d->msg >> 16, d->msg & 0xffff,
+		      MABC_MAKE(MACT_REMOVED, TRUE, MABC_ALL), MAPP_FORCE_QUEUE);
+    return FALSE;
+}
+
+/*
+ * OUDeleteMessage: the user deletes the message: the addresses that go to the
+ * medium of the address are taken as sent, and the message leaves the Outbox
+ * if nothing is left to send.
+ */
+void OUDeleteMessage(MailboxMessage msg, word addr)
+{
+    optr ref;
+    MailboxMessageDesc *d = MessageLock(msg, &ref);
+    DeleteData dd;
+    MailboxInternalTransAddr *a;
+
+    if (!d)
+	return;
+    a = ChunkArrayElementToPtr(ConstructOptr(OptrToHandle(ref),
+					     d->MMD_transAddrs), addr, NULL);
+    dd.medium = a ? a->MITA_medium : 0xffff;
+    dd.msg = msg;
+    MessageUnlock(ref);
+    MessageAddrEnum(msg, DeleteCallback, &dd);
+    (void) OUDeleteMessageIfNothingUnsent(msg);
+}

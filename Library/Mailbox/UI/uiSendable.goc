@@ -1,0 +1,328 @@
+/*
+ * uiSendable.goc -- after Message/messageSendableNotifyDialog.asm,
+ * Outbox/outboxSendableConfirmation.asm and uiOutConfirmSendable.ui: the
+ * box that asks whether a message that can be sent now is to be sent now or
+ * later ("<message> is ready to <verb>. Would you like to <verb> it now or
+ * later?" with the triggers "<Verb> Now", "<Verb> Later").
+ *
+ * The verb of the transport (from the transport's media table) goes where
+ * \1 is in the texts of the box (all of them @localize'd templates; the
+ * triggers get their moniker text when the message is set, so the
+ * mnemonic letters of the 16-bit boxes are not there).  The box asks for
+ * the verb by MSG_MSND_GET_VERB (a chunk of the box).  An idle timeout
+ * sends the message by itself when the user does nothing.
+ * Port32/ABI.md 13gt.
+ */
+@include "mailboxInt.goh"
+#include <string.h>
+#include <ctype.h>
+#include <sysstats.h>
+
+@classdecl MessageSendableNotifyDialogClass;
+@classdecl OutboxSendableConfirmationClass;
+
+@extern object MailboxApp;
+
+@start OutConfirmSendableUI, notDetachable;
+
+@visMoniker OutConfirmSendableTitle = "Outbox Confirmation";
+    @localize {"title of the box that asks whether to send a message now or later"};
+
+@chunk char OutConfirmSendableTextStr[] = "is ready to \1. Would you like to \1 it now or later?";
+    @localize {"the two \1 characters are replaced by the appropriate verb for the transport medium (e.g. 'fax' or 'mail')" 0-120};
+
+@chunk char OutConfirmNowStr[] = "\1 Now";
+    @localize {"the \1 character is replaced by the appropriate verb for the transport medium (e.g. 'fax' or 'mail')" 0-30};
+
+@chunk char OutConfirmLaterStr[] = "\1 Later";
+    @localize {"the \1 character is replaced by the appropriate verb for the transport medium (e.g. 'fax' or 'mail')" 0-30};
+
+@object OutboxSendableConfirmationClass OutConfirmSendableRoot = {
+    GI_visMoniker = OutConfirmSendableTitle;
+    GI_states = @default & ~GS_USABLE;
+    GI_comp = @OutConfirmSendableMessage, @OutConfirmSendableText,
+	      @OutConfirmSendNow, @OutConfirmSendLater;
+    GII_visibility = GIV_DIALOG;
+    GII_type = GIT_MULTIPLE_RESPONSE;
+    GII_attrs = @default | GIA_NOT_USER_INITIATABLE;
+    MSNDI_msgGlyph = @OutConfirmSendableMessage;
+    MSNDI_notifyText = @OutConfirmSendableText;
+    MSNDI_textTemplate = @OutConfirmSendableTextStr;
+    MSNDI_nowTrigger = @OutConfirmSendNow;
+    MSNDI_nowTemplate = @OutConfirmNowStr;
+    MSNDI_laterTrigger = @OutConfirmSendLater;
+    MSNDI_laterTemplate = @OutConfirmLaterStr;
+    OSCI_useIdleTimeout = TRUE;
+    HINT_ORIENT_CHILDREN_VERTICALLY;
+    ATTR_GEN_WINDOW_CUSTOM_PARENT = 0;
+    ATTR_GEN_WINDOW_CUSTOM_LAYER_PRIORITY = LAYER_PRIO_ON_TOP;
+}
+
+@object MessageGlyphClass OutConfirmSendableMessage = {
+    HINT_CAN_CLIP_MONIKER_WIDTH;
+}
+
+@object GenTextClass OutConfirmSendableText = {
+    GI_attrs = @default | GA_READ_ONLY;
+}
+
+@object GenTriggerClass OutConfirmSendNow = {
+    GTI_actionMsg = MSG_MSND_SEND_MESSAGE_NOW;
+    GTI_destination = @OutConfirmSendableRoot;
+    GI_attrs = @default | GA_SIGNAL_INTERACTION_COMPLETE;
+    HINT_DEFAULT_DEFAULT_ACTION;
+    HINT_SEEK_REPLY_BAR;
+}
+
+@object GenTriggerClass OutConfirmSendLater = {
+    GTI_actionMsg = MSG_MSND_SEND_MESSAGE_LATER;
+    GTI_destination = @OutConfirmSendableRoot;
+    GI_attrs = @default | GA_SIGNAL_INTERACTION_COMPLETE;
+    HINT_SEEK_REPLY_BAR;
+}
+
+@end OutConfirmSendableUI;
+
+/* ---- MessageSendableNotifyDialogClass ---- */
+
+/* the template with the verb where \1 is (MBAlloc'ed); `lower' makes the
+ * verb lower case */
+static char *Fill(const char *tmpl, const char *verb, Boolean lower)
+{
+    word n = 0, vlen = verb ? (word) strlen(verb) : 0;
+    const char *t;
+    char *out, *o;
+
+    for (t = tmpl; *t; t++)
+	n += *t == '\1' ? vlen : 1;
+    out = o = MBAlloc(n + 1);
+    if (!out)
+	return NULL;
+    for (t = tmpl; *t; t++) {
+	if (*t == '\1') {
+	    const char *v;
+
+	    for (v = verb; v && *v; v++)
+		*o++ = lower ? (char) tolower((unsigned char) *v) : *v;
+	} else {
+	    *o++ = *t;
+	}
+    }
+    *o = 0;
+    return out;
+}
+
+static void SetText(optr obj, optr tmplChunk, const char *verb, Boolean text,
+		    Boolean lower)
+{
+    MemHandle mh = OptrToHandle(tmplChunk);
+    char *s;
+
+    MemLock(mh);
+    s = Fill(LMemDeref(tmplChunk), verb, lower);
+    MemUnlock(mh);
+    if (!s)
+	return;
+    if (text)
+	@call obj::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+    else
+	@call obj::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(s, VUM_NOW);
+    MBFree(s);
+}
+
+@method MessageSendableNotifyDialogClass, MSG_MSND_SET_MESSAGE
+{
+    MemHandle mh = OptrToHandle(oself);
+    optr glyph = ConstructOptr(mh, pself->MSNDI_msgGlyph);
+    optr text = ConstructOptr(mh, pself->MSNDI_notifyText);
+    optr ttmpl = ConstructOptr(mh, pself->MSNDI_textTemplate);
+    optr now = ConstructOptr(mh, pself->MSNDI_nowTrigger);
+    optr ntmpl = ConstructOptr(mh, pself->MSNDI_nowTemplate);
+    optr later = ConstructOptr(mh, pself->MSNDI_laterTrigger);
+    optr ltmpl = ConstructOptr(mh, pself->MSNDI_laterTemplate);
+    ChunkHandle verbChunk;
+    char *verb = NULL;
+
+    EC_ERROR_IF(pself->MSNDI_message, DUPLICATE_SET_MESSAGE);
+    pself->MSNDI_message = ((dword) msgHigh << 16) | msgLow;
+    pself->MSNDI_talID = talID;
+    verbChunk = @call oself::MSG_MSND_GET_VERB();
+    if (verbChunk) {
+	MemLock(mh);
+	verb = MBAlloc((word) strlen(LMemDeref(ConstructOptr(mh, verbChunk))) + 1);
+	if (verb)
+	    strcpy(verb, LMemDeref(ConstructOptr(mh, verbChunk)));
+	MemUnlock(mh);
+	LMemFree(ConstructOptr(mh, verbChunk));
+    }
+    if (ttmpl && text)
+	SetText(text, ttmpl, verb, TRUE, TRUE);
+    if (ntmpl && now)
+	SetText(now, ntmpl, verb, FALSE, FALSE);
+    if (ltmpl && later)
+	SetText(later, ltmpl, verb, FALSE, FALSE);
+    if (verb)
+	MBFree(verb);
+    /* the glyph lets go of a reference of its own */
+    DBQAddRef(MailboxGetAdminFile(), ((dword) msgHigh << 16) | msgLow);
+    @call glyph::MSG_MG_SET_MESSAGE_ALL_VIEW(msgHigh, msgLow, talID);
+}
+
+@method MessageSendableNotifyDialogClass, MSG_MSND_GET_VERB
+{
+    EC_ERROR(DIALOG_NOT_FOUND);
+    return 0;
+}
+
+/* the box goes (the message's reference with it) */
+static void Destroy(optr oself, MailboxMessage msg)
+{
+    optr app = MailboxAppObject();
+
+    DBQDelRef(MailboxGetAdminFile(), msg);
+    if (app)
+	@send app::MSG_MA_DESTROY_DIALOG(oself);
+}
+
+@method MessageSendableNotifyDialogClass, MSG_MSND_SEND_MESSAGE_LATER
+{
+    MailboxMessage msg = pself->MSNDI_message;
+    ChunkHandle hour = pself->MSNDI_delayHour, minute = pself->MSNDI_delayMinute;
+
+    if (hour && minute) {
+	/* (the "how much later" box: the end bound of the window moves) */
+	optr h = ConstructOptr(OptrToHandle(oself), hour);
+	optr m = ConstructOptr(OptrToHandle(oself), minute);
+	word hv = (word) (@call h::MSG_GEN_VALUE_GET_VALUE() >> 16);
+	word mv = (word) (@call m::MSG_GEN_VALUE_GET_VALUE() >> 16);
+	optr ref;
+	MailboxMessageDesc *d = MessageLock(msg, &ref);
+	FileDateAndTime when = UtilGetFutureFileDateTime(mv, hv);
+
+	if (d) {
+	    d->MMD_transWinClose = when;
+	    d->MMD_flags &= ~MIMF_NOTIFIED_TRANS_WIN_CLOSE;
+	    MessageDirty(ref);
+	    MessageUnlock(ref);
+	    MailboxAppMessage(MAM_START_NEXT_EVENT_TIMER, when, 0, 0, 0);
+	}
+    }
+    Destroy(oself, msg);
+}
+
+@method MessageSendableNotifyDialogClass, MSG_MSND_SEND_MESSAGE_NOW
+{
+    Destroy(oself, pself->MSNDI_message);
+}
+
+@method MessageSendableNotifyDialogClass, MSG_MSND_DELETE_MESSAGE
+{
+    Destroy(oself, pself->MSNDI_message);
+}
+
+/* ---- OutboxSendableConfirmationClass ---- */
+
+/* TRUE if the timer was running (the box is answered the first time) */
+static Boolean StopTimer(OutboxSendableConfirmationInstance *pself)
+{
+    TimerHandle h;
+
+    if (pself->OSCI_useIdleTimeout != TRUE)
+	return TRUE;
+    h = pself->OSCI_idleTimerHandle;
+    if (!h)
+	return FALSE;
+    pself->OSCI_idleTimerHandle = 0;
+    TimerStop(h, pself->OSCI_idleTimerID);
+    return TRUE;
+}
+
+@method OutboxSendableConfirmationClass, MSG_MSND_SET_MESSAGE
+{
+    @callsuper();
+    /* (the instance data may have moved: the timer is started afresh) */
+    @call oself::MSG_OSC_START_TIMER();
+}
+
+@method OutboxSendableConfirmationClass, MSG_OSC_START_TIMER
+{
+    if (pself->OSCI_useIdleTimeout)
+	pself->OSCI_idleTimerHandle =
+	    TimerStart(TIMER_EVENT_ONE_SHOT, oself,
+		       AdminGetAutoDeliveryTimeout(), MSG_OSC_IDLE_TIMEOUT, 0,
+		       &pself->OSCI_idleTimerID);
+}
+
+@method OutboxSendableConfirmationClass, MSG_MSND_GET_VERB
+{
+    word first, medium;
+    optr ref;
+    MailboxMessageDesc *d;
+    MailboxTransport tr;
+    word option;
+    char *verb;
+    ChunkHandle ch = 0;
+
+    if (!OUFindNextAddr(pself->MSNDI_message, pself->MSNDI_talID, 0, &first))
+	return 0;
+    d = MessageLock(pself->MSNDI_message, &ref);
+    if (!d)
+	return 0;
+    {
+	MailboxInternalTransAddr *a = ChunkArrayElementToPtr(
+	    ConstructOptr(OptrToHandle(ref), d->MMD_transAddrs), first, NULL);
+
+	medium = a->MITA_medium;
+    }
+    tr.MT_id = d->MMD_transportId;
+    tr.MT_manuf = d->MMD_transportManuf;
+    option = d->MMD_transOption;
+    MessageUnlock(ref);
+    verb = MediaGetTransportVerb(OMGetMedium(medium), tr, option);
+    if (verb) {
+	ch = LMemAlloc(OptrToHandle(oself), (word) strlen(verb) + 1);
+	if (ch) {
+	    MemLock(OptrToHandle(oself));
+	    strcpy(LMemDeref(ConstructOptr(OptrToHandle(oself), ch)), verb);
+	    MemUnlock(OptrToHandle(oself));
+	}
+	MBFree(verb);
+    }
+    return ch;
+}
+
+@method OutboxSendableConfirmationClass, MSG_MSND_SEND_MESSAGE_NOW
+{
+    if (!StopTimer(pself))
+	return;
+    (void) OutboxTransmitMessage(pself->MSNDI_message, pself->MSNDI_talID);
+    @callsuper();
+}
+
+@method OutboxSendableConfirmationClass, MSG_MSND_SEND_MESSAGE_LATER
+{
+    if (!StopTimer(pself))
+	return;
+    OUUnmarkAddresses(pself->MSNDI_message, pself->MSNDI_talID);
+    @callsuper();
+}
+
+@method OutboxSendableConfirmationClass, MSG_MSND_DELETE_MESSAGE
+{
+    word first;
+
+    if (!StopTimer(pself))
+	return;
+    if (OUFindNextAddr(pself->MSNDI_message, pself->MSNDI_talID, 0, &first))
+	OUDeleteMessage(pself->MSNDI_message, first);
+    @callsuper();
+}
+
+/* nobody has touched the machine for the auto-delivery time: send */
+@method OutboxSendableConfirmationClass, MSG_OSC_IDLE_TIMEOUT
+{
+    dword idle = TimerGetCount() - SysGetInfo(SGIT_COUNTER_AT_LAST_INPUT);
+
+    if (idle >= AdminGetAutoDeliveryTimeout())
+	@call oself::MSG_MSND_SEND_MESSAGE_NOW();
+}

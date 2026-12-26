@@ -107,9 +107,9 @@ static GeodeHandle Find(const char *name)
 {
     return GeodeFind(name, GEODE_NAME_SIZE, 0, 0);
 }
-static void Shot(void)
+static void Shot(const char *env)
 {
-    const char *f = getenv("MBUI_SHOT");
+    const char *f = getenv(env);
     FILE *o;
     int x, y, w = 640, h = 480;
 
@@ -131,6 +131,34 @@ static void Shot(void)
     fclose(o);
 }
 
+/* the sendable confirmation is there, with its texts; "Send Now" is pressed */
+static void SendNow(void (*step)(word), MBUState *st, const char *what)
+{
+    int i;
+
+#define V(i)	(st->MBU_vals[i])
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(11);
+	if (V(0))
+	    break;
+    }
+    printf("%s: sendable boxes %u, on screen %u, children %u, glyph picture %u, "
+	   "Now trigger text %u\n", what, V(0), V(1), V(2), V(3), V(4));
+    CHECK(V(0) == 1 && V(1) && V(2) == 4 && V(3) && V(4));
+    if (!strcmp(what, "first message"))
+	Shot("MBUI_SHOT_SENDABLE");
+    step(12);
+    CHECK(V(0));
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(11);
+	if (!V(0))
+	    break;
+    }
+    CHECK(!V(0));
+}
+
 /* step `reg' registers a message; the box is looked at, OK is pressed, the
  * box is gone */
 static void Confirm(void (*step)(word), MBUState *st, word reg,
@@ -141,6 +169,8 @@ static void Confirm(void (*step)(word), MBUState *st, word reg,
 #define V(i)	(st->MBU_vals[i])
     step(reg);
     CHECK(V(0));
+    if (reg == 8)
+	SendNow(step, st, what);
     for (i = 0; i < 100; i++) {
 	TimerSleep(6);
 	step(5);
@@ -253,6 +283,7 @@ int main(int argc, char **argv)
     step(1);
     printf("message registered: %u, sent: %u\n", V(0), V(1));
     CHECK(V(0));
+    SendNow(step, st, "first message");
 
     /* the driver reports and waits: the box comes up */
     snprintf(path, sizeof(path), "%s%cPRIVDATA%cdmprog.started", top, sep, sep);
@@ -276,7 +307,7 @@ int main(int argc, char **argv)
 	   "gauge children %u, title %u\n", V(1), V(2), V(3), V(4), V(5));
     printf("(child counts %u %u %u %u)\n", V(8), V(9), V(10), V(11));
     CHECK(V(1) >= 1 && V(2) >= 1 && V(3) && V(4) && V(5));
-    Shot();
+    Shot("MBUI_SHOT");
 
     /* let the transmission end: the box goes with the thread */
     {
