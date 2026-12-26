@@ -18698,3 +18698,17 @@ goc: the instance pointer (`pself`) is stale after a call that allocates in the 
 started in its own message (`MSG_OSC_START_TIMER`).
 `app.mbui`: the first message and the unsendable one now go through the box (Now is pressed).
 Not yet: the transmission-window boxes (`OutWinOpenUI`, `OutWinCloseUI`, `InWinCloseUI`).
+
+## 13gu. Mailbox library, the transmission-window boxes
+
+`UI/uiSendable.goc`: the resources `OutWinOpenUI`, `OutWinCloseUI` (with the "how much later" box: hours
+and minutes, moving the end bound of the window) and `InWinCloseUI` (`InboxTransWinCloseClass`: the
+Inbox's deadline box; Now = `IRNotifyDestApp`, Discard = `MailboxDeleteMessage`; the text uses the passive
+verb of the message, the triggers the active one). The verbs of the Inbox (deliver, view, play, accept,
+read, file; active and passive) are localized strings (`MBS_VERB_ACTIVE`, `MBS_VERB_PASSIVE`, indexed by
+`MMF_VERB`). The application object: `MSG_MA_OUTBOX_NOTIFY_TRANS_WIN_OPEN` (no question if the message
+has `MMF_SEND_WITHOUT_QUERY`), `..._WIN_CLOSE`, `MSG_MA_INBOX_NOTIFY_TRANS_WIN_CLOSE`.
+Found: `ConstructOptr(mh, 0)` is not null: optional chunks of the base class are tested by their chunk.
+`app.mbui`: a message with a deadline in ten seconds for a unit that is not there: the confirmation box,
+then the deadline box (6 children), Delete. The Inbox box has no display test yet (no inbox message in the
+test geode).

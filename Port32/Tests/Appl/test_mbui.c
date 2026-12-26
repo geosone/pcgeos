@@ -341,6 +341,33 @@ int main(int argc, char **argv)
     }
     Confirm(step, st, 8, "unsendable");
 
+    /* the end of the transmission window: the message waits for a unit that
+     * is not there, and the deadline comes */
+    for (i = 0; i < 400; i++) {
+	step(15);
+	if (V(0))
+	    break;
+	TimerSleep(6);
+    }
+    Confirm(step, st, 13, "deadline");
+    for (i = 0; i < 400; i++) {
+	TimerSleep(6);
+	step(11);
+	if (V(0))
+	    break;
+    }
+    printf("deadline box: boxes %u, on screen %u, children %u, glyph picture %u\n",
+	   V(0), V(1), V(2), V(3));
+    CHECK(V(0) == 1 && V(1) && V(2) == 6 && V(3));
+    step(14);
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(11);
+	if (!V(0))
+	    break;
+    }
+    CHECK(!V(0));
+
     printf("geode checks: %u, failed %u\n", st->MBU_checks, st->MBU_fails);
     CHECK(!st->MBU_fails);
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);

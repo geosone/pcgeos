@@ -1093,7 +1093,11 @@ typedef enum {
     MBS_ONE_BYTE,
     MBS_BYTES,
     MBS_PROGRESS_TITLE,
-    MBS_UNSENDABLE_TEXT
+    MBS_UNSENDABLE_TEXT,
+    /* the verbs for a message of the Inbox (MMF_VERB: deliver, view, play,
+     * accept, read, file): six in the active form, six in the passive */
+    MBS_VERB_ACTIVE,
+    MBS_VERB_PASSIVE = MBS_VERB_ACTIVE + 6
 } MailboxString;
 extern const char *MailboxLocalString(MailboxString id);
 extern void MailboxFreeDisplayPanelBlocks(word type, dword b1, dword b2);

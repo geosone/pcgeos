@@ -66,6 +66,18 @@ const char *MailboxLocalString(MailboxString id)
 	return "\1 Progress";
     case MBS_UNSENDABLE_TEXT:
 	return "This message cannot be sent: \1 If this condition isn't temporary, you may wish to delete the message.";
+    case MBS_VERB_ACTIVE + 0: return "Deliver";
+    case MBS_VERB_ACTIVE + 1: return "View";
+    case MBS_VERB_ACTIVE + 2: return "Play";
+    case MBS_VERB_ACTIVE + 3: return "Accept";
+    case MBS_VERB_ACTIVE + 4: return "Read";
+    case MBS_VERB_ACTIVE + 5: return "File";
+    case MBS_VERB_PASSIVE + 0: return "delivered";
+    case MBS_VERB_PASSIVE + 1: return "viewed";
+    case MBS_VERB_PASSIVE + 2: return "played";
+    case MBS_VERB_PASSIVE + 3: return "accepted";
+    case MBS_VERB_PASSIVE + 4: return "read";
+    case MBS_VERB_PASSIVE + 5: return "filed";
     }
     return "";
 }
