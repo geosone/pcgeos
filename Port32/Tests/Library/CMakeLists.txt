@@ -945,7 +945,7 @@ geos_test_program(test_mbadmin
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStrings.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageUtils.c
@@ -970,7 +970,7 @@ geos_test_program(test_mbvmstore
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStrings.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageUtils.c
@@ -1006,7 +1006,7 @@ if(TARGET geode_dmdrv1 AND TARGET geode_dmdrv3)
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiInterim.c
-                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStrings.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageUtils.c
@@ -1035,7 +1035,7 @@ if(TARGET geode_dmbody AND TARGET geode_dmtrans)
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiInterim.c
-                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStrings.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
@@ -1073,7 +1073,7 @@ geos_test_program(test_mbmedia
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStrings.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
@@ -1122,7 +1122,7 @@ geos_add_test(library.mailbox.main test_mbmain)
 # the system, a thread that fetches through a transport driver; what goes
 # to the application object and the process is the test's
 geos_test_program(test_mbinbox
-                  SOURCES ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStrings.c
+                  SOURCES ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DMap/dmap.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsGlobal.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsCode.c
@@ -1172,7 +1172,7 @@ geos_test_program(test_mboutbox
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminFix.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStrings.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
@@ -1210,7 +1210,7 @@ geos_test_program(test_mbtransmit
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminFix.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStrings.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiProgressInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
@@ -1247,7 +1247,7 @@ geos_test_program(test_mbmedtrans
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminFix.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStrings.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c

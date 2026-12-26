@@ -11,7 +11,7 @@ endif()
 
 set(mb ${CMAKE_CURRENT_SOURCE_DIR})
 geos_geode(mailbox TREE SYSTEM GP mailbox32.gp
-           Admin/adminCode.c Admin/adminFix.c Admin/adminInit.c Admin/adminInterim.c UI/uiInterim.c UI/uiProgressInterim.c UI/uiStrings.c
+           Admin/adminCode.c Admin/adminFix.c Admin/adminInit.c Admin/adminInterim.c UI/uiInterim.c UI/uiProgressInterim.c
            DBQ/dbqCode.c DBQ/dbqEC.c
            DMap/dmap.c
            Main/mainInterim.c Main/mainLibrary.c Main/mainNotify.c
@@ -23,7 +23,7 @@ geos_geode(mailbox TREE SYSTEM GP mailbox32.gp
            VMStore/vmstoreCode.c
            Inbox/inboxAppToken.c Inbox/inboxFetch.c Inbox/inboxInit.c
            Inbox/inboxRegister.c
-           GOC ${mb}/Main/mainProcess.goc
+           GOC ${mb}/Main/mainProcess.goc ${mb}/UI/uiStrings.goc
            GOC_DEPENDS ${mb}/mailboxInt.goh ${mb}/mailboxInt.h
                        ${mb}/mailboxTypes.h
                        ${PROJECT_SOURCE_DIR}/CInclude/mailbox.goh

@@ -621,7 +621,7 @@ geos_geode(dmtrans dmtrans.c GP dmtrans.gp PROTOCOL 4.0
 set(mbl ${PROJECT_SOURCE_DIR}/Library/Mailbox)
 geos_geode(mbtlib mbtlib.c GP mbtlib.gp
            ${mbl}/Admin/adminCode.c ${mbl}/Admin/adminFix.c ${mbl}/Admin/adminInit.c ${mbl}/Admin/adminInterim.c
-           ${mbl}/UI/uiInterim.c ${mbl}/UI/uiProgressInterim.c ${mbl}/UI/uiStrings.c
+           ${mbl}/UI/uiInterim.c ${mbl}/UI/uiProgressInterim.c ${mbl}/UI/uiStringsInterim.c
            ${mbl}/DBQ/dbqCode.c ${mbl}/DBQ/dbqEC.c
            ${mbl}/DMap/dmap.c
            ${mbl}/Main/mainInterim.c ${mbl}/Main/mainLibrary.c ${mbl}/Main/mainNotify.c ${mbl}/Main/mainThread.c

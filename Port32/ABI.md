@@ -18513,3 +18513,18 @@ chain of two and a DB item; the table, store (the chain, a copy), size,
 integrity, app-ref, the delete, reading all blocks (order, user ids),
 writing them into another file (the trees are equal), a canceled write
 and one that lacks its blocks.
+
+## 13gn. Mailbox library, the strings through the localization path
+
+`UI/uiStrings.goc` replaces the plain strings of `uiStrings.c` in the geode:
+the texts are `@chunk char` strings of the resource `MailboxStrings` with an
+`@localize {"comment" min-max}` each, the way the other ported libraries
+(Library/Mail's `STRINGS`, BckRst's `TextStrings`) do, so that ResEdit shows
+them and a translation can replace them (more languages later).
+`MailboxLocalString(id)` (the same function the layers below call) gets the
+text from the resource. The plain English table stays as
+`UI/uiStringsInterim.c` for the tests that are built without goc objects
+(the layers below the UI layer). **Rule for the UI layer**: no text in code;
+every text the UI layer shows is a chunk of a resource of the geode (the
+objects' monikers and the strings of the `@object` declarations as in the
+other libraries, the rest as `@chunk` with `@localize`).

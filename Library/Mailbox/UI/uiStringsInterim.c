@@ -1,7 +1,7 @@
 /*
- * uiStrings.c -- after uiStrings.asm: the library's strings.  Port32: the
- * English texts until the strings are localized with the UI layer
- * (the localization tables of the 16-bit build).
+ * uiStringsInterim.c -- Port32: the strings of Library/Mailbox/UI/uiStrings.goc
+ * as plain English text, for the tests of the layers below the UI layer
+ * (which are built without the goc object of the resource).
  */
 #include "mailboxInt.h"
 
