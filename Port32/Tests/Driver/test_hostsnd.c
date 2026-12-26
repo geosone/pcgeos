@@ -395,6 +395,23 @@ int main(int argc, char **argv)
 	CHECK(S_PlayToSampleStream(mh, (const word *) sq, sizeof(sq), &d)
 	      == 0);
 	Wait(50);
+	/* on a loaded host the mixer thread may lag behind (an underrun):
+	 * wait until the stream has really ended, 100 ms of silence at the
+	 * end of the capture, at most 3 s more */
+	{
+	    int again;
+
+	    for (again = 0; again < 18; again++) {
+		size_t last = capN;
+
+		while (last > 0 && cap[last - 1] > -4000 &&
+		       cap[last - 1] < 4000)
+		    last--;
+		if (last > 0 && capN - last > RATE / 10)
+		    break;
+		Wait(10);
+	    }
+	}
 	a = Onset(0, 4000);
 	for (b = capN; b > a && cap[b - 1] > -4000 && cap[b - 1] < 4000; b--)
 	    ;
