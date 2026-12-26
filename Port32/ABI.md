@@ -18639,3 +18639,22 @@ modal, texts as localized chunks) and `OutboxQueryCancelMessage` / `OutboxQueryL
 (`MSG_MG_SET_MESSAGE_ALL_VIEW`, `_LOST_CONNECTION`), run with `UserDoDialog`, destroyed; TRUE for
 Yes). The stubs in `uiProgressInterim.c` are weak for the tests below the UI layer
 (`OutboxInterimAnswerYes`). Not tested: needs the display test (with the panels).
+
+## 13gr. Mailbox library, the display test and what it found
+
+`app.mbui` (`Tests/Appl/test_mbui.c`, ctest `DISPLAY`, via `geos-xserver.sh`): the Mailbox library
+started as an application (`[ui] execOnStartup = mailbox`), the driver geode `mbuitest`
+(`Tests/Geode/mbuitest.goc`) registers a message with the transport driver `dmprog`
+(`Tests/Geode/dmprog.c`: reports 30 percent and page 1 of 3, waits for the test, then 100 percent and
+512 bytes) and sends it (`OutboxSendMessage`, new, exported: the user's Send for the first mark of a
+message). Looked at: the progress box is a child of the application object and on the screen, the glyph
+has its picture, the gauge has children for what was reported, the box has its title; after the
+transmission the box is gone. `MBUI_SHOT=<file>` writes the screen as PPM.
+
+What the first run of the library as a real application found (all fixed):
+- `AdminSemsInit` was called by the tests only: `AdminInit` calls it now.
+- `MainThreadsInit`/`MainThreadsExit` likewise: the process opens/closes them.
+- The progress box is duplicated with the burden thread -1 (the resource's thread, the library's
+  process), as the asm: with 0 the box ran on the transmit thread, which has no queue.
+- The public API of the library is exported (`MailboxRegisterMessage`, `MailboxGetTransAddr`, ... : all
+  `Mailbox*` of `mailbox.gp` that exist in C).

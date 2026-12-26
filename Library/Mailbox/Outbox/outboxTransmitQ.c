@@ -424,3 +424,30 @@ void OutboxCleanupFailedTransmitQueue(word talID, VMBlockHandle queue)
     DBQEnum(file, queue, CleanupCallback, &c);
     DBQDestroy(file, queue);
 }
+
+static Boolean FirstMarkCallback(MailboxInternalTransAddr *a, optr arr,
+				 optr msg, void *data)
+{
+    word *talID = data;
+
+    (void) arr; (void) msg;
+    if (!*talID && a->MITA_addrList && MTF_STATE(a) != MAS_SENT) {
+	*talID = a->MITA_addrList;
+	return TRUE;
+    }
+    return FALSE;
+}
+
+/*
+ * OutboxSendMessage: the user's Send for a message (what a panel or a
+ * send dialog does): the addresses of the first mark it has, as above.
+ */
+MailboxError OutboxSendMessage(MailboxMessage msg)
+{
+    word talID = 0;
+
+    (void) MessageAddrEnum(msg, FirstMarkCallback, &talID);
+    if (!talID)
+	return ME_CANNOT_ENQUEUE_MESSAGE;
+    return OutboxTransmitMessage(msg, talID);
+}

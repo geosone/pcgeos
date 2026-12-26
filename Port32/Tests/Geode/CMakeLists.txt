@@ -635,3 +635,16 @@ geos_geode(mbtlib mbtlib.c GP mbtlib.gp
            ${mbl}/Inbox/inboxAppToken.c ${mbl}/Inbox/inboxFetch.c ${mbl}/Inbox/inboxInit.c
            ${mbl}/Inbox/inboxRegister.c
            INCLUDES ${mbl})
+
+# the transport driver of the display test of the Mailbox library's progress
+# boxes (Tests/Appl/test_mbui.c): reports progress, waits for the test
+if(TARGET geode_mailbox)
+  geos_geode(dmprog dmprog.c GP dmprog.gp PROTOCOL 4.0
+             INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
+  geos_geode_depends(dmprog geode_mailbox)
+endif()
+if(TARGET geode_mailbox)
+  geos_geode(mbuitest GP mbuitest.gp GOC mbuitest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
+  geos_geode_depends(mbuitest geode_mailbox)
+endif()

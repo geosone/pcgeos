@@ -1179,6 +1179,7 @@ extern void OTQBoxChanged(MailboxMessage msg, word type, word address);
 /* a is later than b (FileDateAndTime: the date in the low word first) */
 extern Boolean OutboxFileDateTimeAfter(dword a, dword b);
 extern MailboxError OutboxTransmitMessage(MailboxMessage msg, word talID);
+extern MailboxError OutboxSendMessage(MailboxMessage msg);
 extern MailboxError OutboxTransmitMessageQueue(word talID, VMBlockHandle queue);
 extern void OutboxCleanupFailedTransmitQueue(word talID, VMBlockHandle queue);
 /* the first message in the queue that has an address marked with `talID':

@@ -933,3 +933,20 @@ if(TARGET geode_ntaker AND TARGET geode_ntktest)
                     INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
   geos_add_test(app.ntaker test_ntaker DISPLAY)
 endif()
+
+# the display test of the Mailbox library's user interface: the progress box
+# of a transmit thread (test_mbui.c, driver mbuitest, transport dmprog)
+if(TARGET geode_mailbox AND TARGET geode_mbuitest AND TARGET geode_dmprog AND TARGET geode_dmbody)
+  foreach(_e ui motif hostvid vidmem styles text ruler color spool math ansic
+             compress mailbox mbuitest dmbody dmprog berkeley)
+    geos_test_embed(${_e})
+  endforeach()
+  add_executable(test_mbui test_mbui.c)
+  set_target_properties(test_mbui PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${GEOS_TESTS_DIR})
+  target_link_libraries(test_mbui PRIVATE geos_kernel)
+  foreach(_e ui motif hostvid vidmem styles text ruler color spool math ansic
+             compress mailbox mbuitest dmbody dmprog berkeley)
+    target_link_libraries(test_mbui PRIVATE embed_${_e})
+  endforeach()
+  geos_add_test(app.mbui test_mbui DISPLAY)
+endif()

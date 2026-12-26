@@ -149,6 +149,7 @@ Boolean AdminInit(void)
     Boolean created;
     char name[] = MAILBOX_ADMIN_FILE_NAME;
 
+    AdminSemsInit();
     adminInitThread = ThreadGetInfo(0, TGIT_THREAD_HANDLE);
     MailboxPushToMailboxDir();
     for (;;) {
