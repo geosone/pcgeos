@@ -110,7 +110,7 @@ void InboxMessageAdded(VMFileHandle file, VMBlockHandle queue,
     if (newOne || refs == 2)
 	IRSendRebuild();
     MailboxAppMessage(MAM_BOX_CHANGED, item >> 16, item & 0xffff,
-		      MACT_EXISTS, MAPP_FORCE_QUEUE);
+		      MABC_MAKE(MACT_EXISTS, FALSE, MABC_ALL), MAPP_FORCE_QUEUE);
     DoPrioritySpecific(item, &app, appFlags, msgFlags);
 }
 
@@ -123,7 +123,8 @@ void IRMessageRemoved(MailboxMessage msg)
     GeodeToken app;
     word element;
 
-    MailboxAppMessage(MAM_BOX_CHANGED, msg >> 16, msg & 0xffff, MACT_REMOVED,
+    MailboxAppMessage(MAM_BOX_CHANGED, msg >> 16, msg & 0xffff,
+		      MABC_MAKE(MACT_REMOVED, FALSE, MABC_ALL),
 		      MAPP_FORCE_QUEUE);
     d = MessageLock(msg, &ref);
     memcpy(&app.GT_chars, d->MMD_destAppChars, 4);

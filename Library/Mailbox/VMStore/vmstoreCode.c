@@ -16,7 +16,6 @@
 #include <Ansi/string.h>
 #include <system.h>
 
-#define EA_FREE_ELEMENT	((sbyte) 0xff)
 
 /* the data of an element; the name (with its null) follows */
 typedef struct GEOS_PACKED {

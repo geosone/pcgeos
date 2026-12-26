@@ -136,8 +136,21 @@ static void FreeAddrs(optr arr, word index)
  * MSRecord: a notification about a unit.  TRUE if available or connected
  * changed.
  */
+/* the descriptor of a resolved unit (MBFree it) */
+static MailboxMediumDesc *MakeDesc(MediumType medium, const Unit *u)
+{
+    MailboxMediumDesc *d = MBAlloc((word) (sizeof(MailboxMediumDesc) + u->size));
+
+    d->MMD_medium = medium;
+    d->MMD_unitSize = u->size;
+    d->MMD_unitType = u->type;
+    if (u->size)
+	memcpy(d->MMD_unit, u->data, u->size);
+    return d;
+}
+
 static Boolean MSRecord(MediumType medium, dword unitNum, MediumUnitType type,
-			MediumSubsystemNotification what)
+			MediumSubsystemNotification what, MailboxMediumDesc **desc)
 {
     Unit u;
     MemHandle mh;
@@ -218,6 +231,7 @@ static Boolean MSRecord(MediumType medium, dword unitNum, MediumUnitType type,
     }
     VMDirty(mh);
     MSUnlock(mh);
+    *desc = changed ? MakeDesc(medium, &u) : NULL;
     FreeUnit(&u, FALSE);
     return changed;
 }
@@ -225,37 +239,49 @@ static Boolean MSRecord(MediumType medium, dword unitNum, MediumUnitType type,
 void MediaNotifyMediumAvailable(MediumType medium, dword unitNum,
 				MediumUnitType unitType)
 {
-    if (MSRecord(medium, unitNum, unitType, MESN_MEDIUM_AVAILABLE)) {
+    MailboxMediumDesc *desc;
+
+    if (MSRecord(medium, unitNum, unitType, MESN_MEDIUM_AVAILABLE, &desc)) {
 	UtilUpdateAdminFile();
-	OutboxNotifyMediumAvailable(medium);
+	OutboxNotifyMediumAvailable(desc);
 	UtilSendToMailboxApp(0);
+	MBFree(desc);
     }
 }
 
 void MediaNotifyMediumNotAvailable(MediumType medium, dword unitNum,
 				   MediumUnitType unitType)
 {
-    if (MSRecord(medium, unitNum, unitType, MESN_MEDIUM_NOT_AVAILABLE)) {
+    MailboxMediumDesc *desc;
+
+    if (MSRecord(medium, unitNum, unitType, MESN_MEDIUM_NOT_AVAILABLE, &desc)) {
 	UtilUpdateAdminFile();
 	UtilSendToMailboxApp(0);
+	MBFree(desc);
     }
 }
 
 void MediaNotifyMediumConnected(MediumType medium, dword unitNum,
 				MediumUnitType unitType)
 {
-    if (MSRecord(medium, unitNum, unitType, MESN_MEDIUM_CONNECTED)) {
-	OutboxNotifyMediumConnected(medium);
+    MailboxMediumDesc *desc;
+
+    if (MSRecord(medium, unitNum, unitType, MESN_MEDIUM_CONNECTED, &desc)) {
+	OutboxNotifyMediumConnected(desc);
 	UtilSendToMailboxApp(0);
+	MBFree(desc);
     }
 }
 
 void MediaNotifyMediumNotConnected(MediumType medium, dword unitNum,
 				   MediumUnitType unitType)
 {
-    if (MSRecord(medium, unitNum, unitType, MESN_MEDIUM_NOT_CONNECTED)) {
-	OutboxNotifyMediumNotConnected(medium);
+    MailboxMediumDesc *desc;
+
+    if (MSRecord(medium, unitNum, unitType, MESN_MEDIUM_NOT_CONNECTED, &desc)) {
+	OutboxNotifyMediumNotConnected(desc);
 	UtilSendToMailboxApp(0);
+	MBFree(desc);
     }
 }
 

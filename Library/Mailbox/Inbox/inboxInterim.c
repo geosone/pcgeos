@@ -33,3 +33,7 @@ void MailboxAcknowledgeMessageReceipt(MailboxMessage msg)
 {
     DBQRemove(MailboxGetAdminFile(), AdminGetInbox(), msg);
 }
+
+void InboxFix(void)
+{
+}

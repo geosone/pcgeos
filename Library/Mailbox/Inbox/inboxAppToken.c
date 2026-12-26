@@ -55,7 +55,7 @@ static Boolean IATSameToken(const GeodeToken *a, const GeodeToken *b)
 static word IATRefCount(const InboxAppData *d)
 {
     return d->IAD_meta.REH_refCount.WAAH_low |
-	   ((word) d->IAD_meta.REH_refCount.WAAH_high << 16);
+	   ((word) (byte) d->IAD_meta.REH_refCount.WAAH_high << 16);
 }
 
 typedef struct {
@@ -69,7 +69,7 @@ static Boolean FindCallback(void *element, void *data)
     FindData *f = data;
     InboxAppData *d = element;
 
-    if (d->IAD_meta.REH_refCount.WAAH_high != 0xff &&
+    if (d->IAD_meta.REH_refCount.WAAH_high != EA_FREE_ELEMENT &&
 	IATSameToken(&d->IAD_token, f->token)) {
 	f->element = f->count;
 	return TRUE;

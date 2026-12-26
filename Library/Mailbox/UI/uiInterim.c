@@ -7,7 +7,19 @@
 
 dword MailboxAppMessage(word message, dword cx, dword dx, dword bp, word flags)
 {
-    (void) message; (void) cx; (void) dx; (void) bp; (void) flags;
+    (void) bp; (void) flags;
+    switch (message) {
+    case MAM_DISPLAY_OUTBOX_PANEL:
+	MailboxFreeDisplayPanelBlocks(cx, dx, bp);
+	break;
+    case MAM_OUTBOX_CONFIRMATION:
+    case MAM_OUTBOX_SENDABLE_CONFIRMATION:
+	/* the reference that the Outbox added for the confirmation */
+	DBQFree(MailboxGetAdminFile(), (cx << 16) | dx);
+	break;
+    default:
+	break;
+    }
     return 0;
 }
 
@@ -21,3 +33,13 @@ void MainProgressBoxSetup(optr box, ThreadHandle thread, word gen)
 {
     (void) box; (void) thread; (void) gen;
 }
+
+/* the outbox panel is not there: the blocks of its message are freed */
+void MailboxFreeDisplayPanelBlocks(word type, dword b1, dword b2)
+{
+    if (b1)
+	MemFree(b1);
+    if (type == MDPT_BY_TRANSPORT && b2)
+	MemFree(b2);
+}
+

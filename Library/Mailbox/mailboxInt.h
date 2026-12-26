@@ -16,6 +16,7 @@
 #include <fileEnum.h>
 #include <geode.h>
 #include <driver.h>
+#include <geosdriver.h>
 #include <lmem.h>
 #include <chunkarr.h>
 #include <library.h>
@@ -176,6 +177,9 @@ typedef struct {
 
 #define TID_NUMBER		0x7fff	/* TalID: the number (bit 15: address
 					 * index) */
+
+/* the high byte of the reference count of a free element of an element array */
+#define EA_FREE_ELEMENT	((sbyte) 0xff)
 
 /* the names the library gives (UI/uiStrings.asm) */
 #define MAILBOX_DIR_NAME		"MAILBOX"
@@ -407,9 +411,17 @@ typedef struct GEOS_PACKED {
 #define MAS_PREPARING	3
 #define MAS_READY	4
 #define MAS_SENDING	5
-#define MTF_STATE_MASK	0x07
-#define MTF_DUP_BIT	0x08
-#define MTF_TRIES_SHIFT	4
+/* MITA_flags: the state in bits 5-7 (a MailboxTransFlags record), the
+ * duplicate bit 4, the tries 0-3 */
+#define MTF_STATE_SHIFT	5
+#define MTF_STATE_MASK	0xe0
+#define MTF_DUP_BIT	0x10
+#define MTF_TRIES_MASK	0x0f
+#define MTF_INFINITY	15
+#define MTF_STATE(a)	((byte) ((a)->MITA_flags >> MTF_STATE_SHIFT))
+#define MTF_SET_STATE(a, s) \
+    ((a)->MITA_flags = (byte) (((a)->MITA_flags & ~MTF_STATE_MASK) | \
+			       ((s) << MTF_STATE_SHIFT)))
 #define MITA_OPAQUE(a)	((byte *) (a) + sizeof(MailboxInternalTransAddr))
 
 /* the data drivers: the info table after the DMapDriverInfo, the functions */
@@ -502,7 +514,7 @@ extern MailboxError InboxStoreAddresses(optr msg, const MailboxTransAddr *a,
 					word num, word option);
 extern MailboxError OutboxStoreAddresses(optr msg, const MailboxTransAddr *a,
 					 word num, word option);
-extern void OutboxCleanupAddresses(optr addrArray);
+extern void OutboxCleanupAddresses(optr msg, optr addrArray);
 /* the application object: one way for every message to it (flags:
  * MAPP_FORCE_QUEUE, MAPP_CALL; the result of a call is its first return
  * value) */
@@ -606,10 +618,9 @@ extern word MailboxGetFirstMediumUnit(MediumType mediumType,
 
 /* what the layers above give (Outbox, Main, the transport map): interim */
 extern void MediaTransportNewMedium(MediumType medium);
-extern void OutboxNotifyMediumAvailable(MediumType medium);
-extern void OutboxNotifyMediumNotAvailable(MediumType medium);
-extern void OutboxNotifyMediumConnected(MediumType medium);
-extern void OutboxNotifyMediumNotConnected(MediumType medium);
+extern void OutboxNotifyMediumAvailable(const MailboxMediumDesc *unit);
+extern void OutboxNotifyMediumConnected(const MailboxMediumDesc *unit);
+extern void OutboxNotifyMediumNotConnected(const MailboxMediumDesc *unit);
 static inline void UtilSendToMailboxApp(word message)
 {
     MailboxAppMessage(message, 0, 0, 0, 0);
@@ -681,7 +692,21 @@ enum {
     UNKNOWN_MEDIUM_NOTIFICATION,
     MAILBOX_ADMIN_FILE_NOT_OPENED,
     INBOX_APP_TOKEN_MAP_NOT_FIRST_CHUNK,
-    INBOX_APP_NAME_ARRAY_NOT_SECOND_CHUNK
+    INBOX_APP_NAME_ARRAY_NOT_SECOND_CHUNK,
+    OUTBOX_MEDIUM_TRANSPORT_MAP_NOT_FIRST_CHUNK,
+    OUTBOX_MEDIUM_UNIT_ARRAY_NOT_SECOND_CHUNK,
+    OUTBOX_REASON_MAP_NOT_FIRST_CHUNK,
+    OUTBOX_REASON_MAP_INVALID,
+    OUTBOX_MEDIA_MAP_INVALID,
+    OUTBOX_INVALID_REASON_TOKEN,
+    INVALID_OUTBOX_MEDIUM_TOKEN,
+    MEDIUM_AND_TRANSPORT_NOT_IN_OMTP_ARRAY,
+    ADDRESSES_USE_DIFFERENT_MEDIUM,
+    NO_MESSAGE_ADDRESS_MARKED_WITH_GIVEN_ID,
+    NEW_ADDRESS_IS_ALREADY_MARKED,
+    INVALID_DUPLICATE_ADDR_LIST,
+    CANNOT_CHANGE_SIGNIFICANT_ADDRESS_BYTES,
+    DS_DI_NOT_DATA_FOR_CURRENT_THREAD
 };
 
 /* ---------------------------------------------------------------------
@@ -809,9 +834,18 @@ typedef enum {
     MAM_MESSAGE_NOTIFICATION_NOT_HANDLED,
     MAM_REBUILD_INBOX_APP_LIST
 } MailboxAppMsg;
-#define MABC_ALL_ADDRESS	0
+/* mailboxUI.def: MAChangeType and MABoxChange (the type in bits 13-15, the
+ * outbox bit 12, the address number in 0-11) */
+#define MACT_REMOVED		0
 #define MACT_EXISTS		1
-#define MACT_REMOVED		2
+#define MACT_QUEUED		2
+#define MACT_PREPARING		3
+#define MACT_READY		4
+#define MACT_SENDING		5
+#define MABC_OUTBOX		0x1000
+#define MABC_ALL		0x0fff
+#define MABC_MAKE(type, outbox, addr) \
+    ((word) (((type) << 13) | ((outbox) ? MABC_OUTBOX : 0) | ((addr) & 0x0fff)))
 
 /* (iacp.goh, a goh) */
 #ifndef IACPSM_USER_INTERACTIBLE
@@ -874,5 +908,138 @@ extern void MailboxUnregisterReceiptThread(void);
 extern GeodeHandle MainOwner(void);
 extern MemHandle InboxLocateServer(const GeodeToken *token);
 extern void MainProgressBoxSetup(optr box, ThreadHandle thread, word gen);
+
+/* ---------------------------------------------------------------------
+ * Outbox (Outbox/outbox*.c): the messages to send; which medium and
+ * transport each address needs (the outbox media array), why a message
+ * waits (the reasons), the threads that transmit.
+ * ------------------------------------------------------------------- */
+
+#define MBTC_REPORTS_PROGRESS		0x8000
+#define MBTC_PREPARATION_NEEDS_FEEDBACK	0x2000
+#define MBTC_CAN_SEND_QUICK_MESSAGE	0x1000
+#define MBTC_CAN_SEND_FILE		0x0800
+#define MBTC_CAN_SEND_CLIPBOARD		0x0400
+#define MBTC_SINGLE_MESSAGE		0x0100
+#define MBTC_PICKY			0x0080
+#define MBTC_CAN_PREPARE_WHILE_CONNECTED 0x0040
+
+#define DR_MBTD_CHECK_MEDIUM			22
+#define DR_MBTD_GET_MAX_ADDRESS_SIZE		24
+#define DR_MBTD_CHECK_MEDIUM_CONNECTION		26
+#define DR_MBTD_GET_ADDRESS_MEDIUM		28
+#define DR_MBTD_GET_MEDIUM_PARAMS		30
+
+/* MBTDMediumMapArgs (DR_farPtr): DR_MBTD_GET_ADDRESS_MEDIUM gets the
+ * address and the option, gives the medium and the unit (a MUT_INT value
+ * or the handle of a block the caller frees); the carry is set if the
+ * address is invalid */
+typedef struct {
+    MediumType		MBTDMMA_medium;
+    dword		MBTDMMA_unit;
+    MediumUnitType	MBTDMMA_unitType;
+    word		MBTDMMA_transOption;
+    word		MBTDMMA_transAddrLen;
+    void		*MBTDMMA_transAddr;
+} MBTDMediumMapArgs;
+
+
+/* the messages to the application object (appended to MailboxAppMsg:
+ * MAM_* in the Inbox section is the first part of the numbers) */
+enum {
+    MAM_REBUILD_OUTBOX_TRANSPORT_LIST = 100,
+    MAM_OUTBOX_CONFIRMATION,		/* cx:dx = message, bp = addr list */
+    MAM_OUTBOX_SENDABLE_CONFIRMATION,
+    MAM_DISPLAY_OUTBOX_PANEL		/* cx = MDPT_*, dx = block */
+};
+#define MDPT_BY_MEDIUM		0
+#define MDPT_BY_TRANSPORT	1
+
+/* the outbox media array: the pairs of medium and transport the messages
+ * need, and the units of the media (elements of the second array) */
+typedef struct GEOS_PACKED {
+    RefElementHeader	OMTP_meta;
+    MediumType		OMTP_medium;
+    word		OMTP_transportId;
+    word		OMTP_transportManuf;
+    word		OMTP_transOption;
+} OutboxMTPair;
+
+typedef struct {
+    MainThreadData	OTD_meta;
+    word		OTD_dbq;	/* the queue of messages being sent */
+    word		OTD_medium;	/* the medium it uses (outbox media) */
+    word		OTD_queuedID;	/* the TalID of the addresses queued */
+    word		OTD_xmitID;	/* ... being sent */
+    word		OTD_waiting;	/* blocked on OTD_mediaSem */
+    SemaphoreHandle	OTD_mediaSem;
+} OutboxThreadData;
+
+#define OUTBOX_DEADLINE_EXTENSION	10
+
+/* outboxMedia.c */
+extern word OMRegister(MediumType medium, MediumUnitType unitType, dword unit,
+		       MailboxTransport transport, word transOption);
+extern void OMUnregister(MailboxTransport transport, word transOption,
+			 word token);
+extern MediumType OMGetMedium(word token);
+/* the descriptor of the medium (the size is the real one); copied if it fits */
+extern word OMGetMediumDesc(word token, MailboxMediumDesc *buf, word bufSize);
+extern Boolean OMCompare(word token, const MailboxMediumDesc *medium);
+extern Boolean OMCheckMediumAvailable(word token);
+extern Boolean OMCheckConnectable(word token, MailboxTransport transport,
+				  word transOption, const void *addr,
+				  word addrSize);
+extern word OMGetSigAddrBytes(word token, MailboxTransport transport,
+			      word transOption);
+extern void OMSendRebuild(void);
+extern void OutboxMediaInitRefCounts(void);
+extern void OutboxMediaAddRefForMsg(MailboxMessage msg);
+extern void OutboxMediaDecRefCounts(void);
+/* the media a message has: take one reference less of each (a deleted
+ * message) */
+/* outboxReason.c (the text is copied) */
+extern word ORStoreReason(const char *text);
+extern char *OutboxGetReason(word token);	/* MBAlloc'ed text; MBFree it */
+/* outboxInit.c */
+extern void OutboxFix(void);
+/* outboxRegister.c */
+extern void OutboxMessageAdded(VMFileHandle file, VMBlockHandle queue,
+			       DBGroupAndItem item);
+extern void ORMarkAddresses(optr arr, word medium, word talID);
+/* outboxUtils.c */
+extern Boolean OUCompareAddresses(const MailboxInternalTransAddr *a,
+				  const MailboxInternalTransAddr *b, word sigBytes);
+extern Boolean OUFindNextAddr(MailboxMessage msg, word talID, word start,
+			      word *found);
+extern void OUUnmarkAddresses(MailboxMessage msg, word talID);
+extern Boolean OUDeleteMessageIfNothingUnsent(MailboxMessage msg);
+/* outboxThread.c */
+extern OutboxThreadData *OTCreateTransmitThread(word (*start)(word), word value);
+extern OutboxThreadData *OTFindThread(MailboxTransport transport,
+				      word transOption, word medium);
+extern VMBlockHandle OTCreateQueue(void);
+extern void OTExitThread(OutboxThreadData *d, word *ackID, optr *ackOD);
+extern word *MailboxGetCancelFlag(void);
+extern void MailboxSetCancelAction(optr dest, word message);
+extern void OTMaybeWakeup(OutboxThreadData *d);
+/* the strings of the library (UI/uiStrings.asm; Port32: English only
+ * until the strings come with the UI layer) */
+typedef enum {
+    MBS_SENT_UPON_REQUEST,
+    MBS_MEDIUM_NOT_AVAILABLE,
+    MBS_MEDIUM_BUSY,
+    MBS_NOT_TIME_FOR_TRANSMISSION
+} MailboxString;
+extern const char *MailboxLocalString(MailboxString id);
+extern void MailboxFreeDisplayPanelBlocks(word type, dword b1, dword b2);
+/* the transport map (Media/mediaTransport.asm; Port32: no map yet) */
+extern void MediaEnsureTransportInfo(MailboxTransport transport,
+				     word transOption, MediumType medium);
+extern word MediaGetTransportSigAddrBytes(MediumType medium,
+					  MailboxTransport transport,
+					  word transOption);
+extern word MediaGetTransports(MediumType medium, MailboxTransport *list,
+			       word *options, word max);
 
 #endif

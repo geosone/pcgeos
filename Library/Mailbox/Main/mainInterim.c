@@ -4,11 +4,6 @@
  */
 #include "mailboxInt.h"
 
-void OutboxThreadCancel(MainThreadData *d)
-{
-    (void) d;
-}
-
 void MainTellApp(Boolean haveClients)
 {
     (void) haveClients;

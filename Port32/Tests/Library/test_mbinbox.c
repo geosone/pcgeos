@@ -125,12 +125,6 @@ MemHandle InboxLocateServer(const GeodeToken *token)
     return serverBlock;
 }
 
-void OutboxThreadCancel(MainThreadData *d)
-{
-    (void) d;
-    outboxCancels++;
-}
-
 void MainProgressBoxRemove(optr progress)
 {
     (void) progress;
@@ -322,7 +316,7 @@ int main(int argc, char **argv)
     CHECK(DBQGetCount(MailboxGetAdminFile(), AdminGetInbox()) == 6);
     MailboxAcknowledgeMessageReceipt(m2);
     CHECK(DBQGetCount(MailboxGetAdminFile(), AdminGetInbox()) == 5);
-    CHECK(CountApp(MAM_BOX_CHANGED) == 1 && appMsgs[0].bp == MACT_REMOVED);
+    CHECK(CountApp(MAM_BOX_CHANGED) == 1 && appMsgs[0].bp == MABC_MAKE(MACT_REMOVED, 0, MABC_ALL));
     MailboxAcknowledgeMessageReceipt(m2);		/* not there any more */
     CHECK(DBQGetCount(MailboxGetAdminFile(), AdminGetInbox()) == 5);
     /* the last message of an application: the list is built again */

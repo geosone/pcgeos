@@ -21,6 +21,12 @@ extern const unsigned long dmbody_geode_size, dmtrans_geode_size;
 
 static int fails;
 
+/* the owner of the threads: the test is no geode */
+GeodeHandle MainOwner(void)
+{
+    return GeodeGetProcessHandle();
+}
+
 #define CHECK(c) \
     do { if (!(c)) { fails++; printf("FAIL line %d: %s\n", __LINE__, #c); } \
     } while (0)

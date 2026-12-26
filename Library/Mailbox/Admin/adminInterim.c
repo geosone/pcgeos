@@ -7,21 +7,6 @@
 
 
 
-word OutboxCreate(word *outboxMedia, word *outboxReasons)
-{
-    *outboxMedia = 0;
-    *outboxReasons = 0;
-    return MessageCreateQueue(DBQ_NO_ADD_ROUTINE);
-}
-
-void OutboxInit(void)
-{
-}
-
-void AdminFixFile(void)
-{
-}
-
 /* the init routines of the driver maps: Utils and Media will give them */
 
 void AdminNewTransport(const char *name, dword token, DMapHandle map)

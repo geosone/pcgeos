@@ -226,7 +226,7 @@ Boolean MessageStoreAddress(optr msg, const MailboxTransAddr *addr, word medium)
 	return TRUE;
     memset(e, 0, sizeof(*e));
     e->MITA_medium = medium;
-    e->MITA_flags = MAS_EXISTS;
+    e->MITA_flags = MAS_EXISTS << MTF_STATE_SHIFT;
     e->MITA_next = MITA_NIL;
     e->MITA_reason = 0xffff;
     e->MITA_opaqueLen = (word) addr->MTA_transAddrLen;

@@ -187,7 +187,7 @@ void MessageCleanup(VMFileHandle file, DBGroupAndItem item)
     MUCleanupDeleteBody(ref);
     d = MessageDesc(ref);
     if (!IsLocal(d) && d->MMD_transAddrs)
-	OutboxCleanupAddresses(ConstructOptr(OptrToHandle(ref),
+	OutboxCleanupAddresses(ref, ConstructOptr(OptrToHandle(ref),
 					     d->MMD_transAddrs));
     for (i = (int) (sizeof(mmdChunks) / sizeof(mmdChunks[0])) - 1; i >= 0; i--) {
 	word ch = *(word *) ((byte *) MessageDesc(ref) + mmdChunks[i]);

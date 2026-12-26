@@ -18244,3 +18244,76 @@ application, the loaded-application notification, names (not found and not
 asked again, found), retargeting, acknowledging, the alias binding, a
 thread that retrieves through the driver and is gone afterwards, the stop of
 the timer.
+
+## 13gi. Mailbox library, Outbox core (`Library/Mailbox/Outbox`)
+
+`outboxMedia.c`, `outboxReason.c`, `outboxInit.c`, `outboxThread.c`,
+`outboxUtils.c`, `outboxRegister.c`, `outboxNotify.c` after the asm files of
+the same names, and `Admin/adminFix.c` (`AdminFixFile`, the repair after a
+crash, which needs both boxes). `outboxTransmit`, `outboxTransmitQ`,
+`outboxControlMessageList`, `outboxControlPanel`, `outboxDetails`,
+`outboxErrorRetry`, `outboxFeedback*`, `outboxMessageList`, `outboxPoofMenu`,
+`outboxProgress`, `outboxSendableConfirmation`, `outboxTransWin`,
+`outboxTransport*`, `outboxConfirmation` (and `OUDeleteMessage` of
+`outboxUtils.asm`) are not ported yet; the transmit files come next, the
+rest is the UI layer. The empty stand-in for the tests of the layers
+below the Outbox is `Outbox/outboxInterim.c`, for the Inbox
+`Inbox/inboxInterim.c`.
+
+- **Medium of an address** (`OutboxStoreAddresses`): the transport driver
+  tells medium and unit of each address (`DR_MBTD_GET_ADDRESS_MEDIUM`, an
+  `MBTDMediumMapArgs`; the unit is an INT value or the handle of a block
+  the Outbox frees); `OMRegister` finds or makes the unit element (outbox
+  media block, `MBVMID_OUTBOX_MEDIA`: the first chunk is the array of
+  pairs medium/transport/option, the second the array of the units, each a
+  `MailboxMediumDesc`), the address stores its token in `MITA_medium`. A
+  new pair is told to the UI list (`MAM_REBUILD_OUTBOX_TRANSPORT_LIST`).
+  An address that is equal in the significant bytes of an earlier one is
+  its duplicate (`MTF_DUP`, the earlier ones' `MITA_next`).
+  `OutboxCleanupAddresses(msg, array)` (new argument: the message, for the
+  transport) gives the references back.
+- **`MITA_flags`** now is the 16-bit record: state in bits 5-7, the
+  duplicate bit 4, the tries 0-3 (13gd-13gh had it wrong in the C
+  constants only; `MTF_*` macros).
+- **`OutboxMessageAdded`** (DBQ add routine 3): every address that is not
+  marked gets a new TalID (with the others of its medium); the window
+  (`MMD_transWinOpen`, the next-event timer), then the medium: available →
+  `MAM_OUTBOX_SENDABLE_CONFIRMATION`, otherwise the address waits with a
+  reason (stored in the name array, `ORStoreReason`: "not available", "in
+  use" or the reason of the medium; the time not reached) and
+  `MAM_OUTBOX_CONFIRMATION`; each message to the application object holds
+  a reference to the message, which its receiver frees. `MAM_BOX_CHANGED`.
+- **API**: `MailboxGetTransAddr`, `MailboxGetNumTransAddrs`,
+  `MailboxSetTransAddr` (the user text stays), `MailboxGetUserTransAddrLMem`
+  (the C signatures of mailbox.goh), `MailboxGetCancelFlag`,
+  `MailboxSetCancelAction`; `OUFindNextAddr`, `OUUnmarkAddresses`,
+  `OUDeleteMessageIfNothingUnsent`.
+- **Threads**: `OTCreateTransmitThread`/`OTFindThread`/`OTExitThread`,
+  `OutboxThreadCancel` (wakes a thread that waits for its medium).
+- **Notifications of the medium status** (`Outbox*Notify`): the media layer
+  now gives the whole unit (`MailboxMediumDesc`); every transport of the
+  medium (`MediaGetTransports`) is asked: by medium (a medium there or no
+  longer connected: `MAM_DISPLAY_OUTBOX_PANEL` with a block that the panel
+  frees), by transport (a medium connected: `DR_MBTD_CHECK_MEDIUM_CONNECTION`
+  gives the address, `MediaRecordConnectionAddress`).
+- **`AdminFixFile`**: all queues are counted again by a temporary one, the
+  media references made anew, the queues nobody needs destroyed,
+  `OutboxFix` (addresses that were sent are no longer being sent, a
+  message with nothing to send or a body that is gone is removed),
+  `InboxFix`. `VMInfoVMChain` is not in the Port32 kernel: the chains of
+  the huge arrays are taken as they are.
+- **Not ported / interim**: the transport map (`Media/mediaTransport.asm`:
+  `MediaEnsureTransportInfo`, `MediaGetTransportSigAddrBytes` (an address
+  counts as a whole), `MediaGetTransports` (none) are in
+  `Media/mediaInterim.c`); the strings (`UI/uiStrings.c`, English);
+  `_OUTBOX_SEND_WITHOUT_QUERY` and `_AUTO_RETRY_AFTER_TEMP_FAILURE` (FALSE);
+  `OMGetAllMediaTransportPairs`, the transport string and verb of the
+  outbox (the UI lists).
+- **Bug found on the way (Inbox, 13gh)**: the test for a free element of an
+  element array (`WAAH_high` is signed) was always true.
+
+Test `library.mailbox.outbox` (`Tests/Library/test_mboutbox.c`, dmtrans now
+makes media of addresses; an address starting with `x` is invalid): the
+duplicate chain, the units and pairs, the reason texts, the confirmations,
+the API, the marks, the delete, the repair, and closing and opening the
+admin file again with messages in the outbox.
