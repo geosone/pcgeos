@@ -337,3 +337,43 @@ void MailboxDoneWithBody(MailboxMessage msg, const void *appRef,
     DriverCall(&info->DMDI_common, DR_MBDD_DONE_WITH_BODY, &regs);
     DMapUnload(AdminGetDataDriverMap(), token);
 }
+
+/*
+ * MessageGetBodySize: the size of the message's body (the data driver
+ * tells); FALSE if it cannot be told, *invalid if the message is bad.
+ */
+Boolean MessageGetBodySize(MailboxMessage msg, dword *size, Boolean *invalid)
+{
+    optr ref;
+    MailboxMessageDesc *d = MessageLock(msg, &ref);
+    GeodeHandle gh;
+    word mboxSize, appSize;
+    DriverRegs regs;
+    DMapDriverInfo *info;
+    Boolean failed;
+
+    *invalid = FALSE;
+    if (!d)
+	return FALSE;
+    if (!d->MMD_bodyRef ||
+	MessageLoadDataDriver((MailboxStorage) { d->MMD_bodyStorageId,
+						 d->MMD_bodyStorageManuf },
+			      &gh, &mboxSize, &appSize)) {
+	MessageUnlock(ref);
+	return FALSE;
+    }
+    info = (DMapDriverInfo *) GeodeInfoDriver(gh);
+    memset(&regs, 0, sizeof(regs));
+    regs.DR_farPtr = MessageChunk(ref, d->MMD_bodyRef);
+    failed = DriverCall(&info->DMDI_common, DR_MBDD_BODY_SIZE, &regs);
+    MailboxFreeDriver(gh);
+    MessageUnlock(ref);
+    if (failed) {
+	*invalid = TRUE;
+	return FALSE;
+    }
+    if ((dword) regs.DR_ax == (dword) -1)
+	return FALSE;
+    *size = (dword) regs.DR_ax;
+    return TRUE;
+}

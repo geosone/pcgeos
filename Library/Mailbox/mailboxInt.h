@@ -542,6 +542,11 @@ typedef struct {
     byte		MMD_unit[1];	/* MMD_unitSize bytes */
 } MailboxMediumDesc;
 
+/* the criteria by application (MDPT_BY_APP_TOKEN) */
+typedef struct {
+    GeodeToken	MDBAD_token;
+} MailboxDisplayByAppData;
+
 /* who a medium is connected to: the transport, the option, the address */
 typedef struct {
     MailboxTransport	MDBTD_transport;
@@ -915,6 +920,8 @@ extern void IRNotifyDestApp(MailboxMessage msg);
 extern GeodeToken inboxFocusApp;
 extern word inboxNumFirstClassMessages;
 
+extern word IATGetAppsWithMessages(GeodeToken *tokens, word max);
+extern Boolean MessageGetBodySize(MailboxMessage msg, dword *size, Boolean *invalid);
 extern Boolean IATFindTokenInArray(const GeodeToken *token, word *element);
 extern word IATEnsureTokenExists(const GeodeToken *token);
 extern Boolean IATGetAppName(const GeodeToken *token, char *name, word size);
@@ -1118,7 +1125,11 @@ typedef enum {
     /* the verbs for a message of the Inbox (MMF_VERB: deliver, view, play,
      * accept, read, file): six in the active form, six in the passive */
     MBS_VERB_ACTIVE,
-    MBS_VERB_PASSIVE = MBS_VERB_ACTIVE + 6
+    MBS_VERB_PASSIVE = MBS_VERB_ACTIVE + 6,
+    /* the priorities (MMP_*: emergency, urgent, first class, third class) */
+    MBS_PRIORITY = MBS_VERB_PASSIVE + 6,
+    MBS_UNAVAILABLE = MBS_PRIORITY + 4,
+    MBS_MESSAGE_INVALID
 } MailboxString;
 extern const char *MailboxLocalString(MailboxString id);
 /* the moniker of obj: the template chunk with the verb where \1 is */
@@ -1126,6 +1137,7 @@ extern void MailboxSetTemplateMoniker(optr obj, optr tmplChunk, const char *verb
 /* the criteria the system panel of the Outbox starts with (a block of
  * MailboxDisplayByMediumData for MDPT_BY_MEDIUM, the caller frees it) */
 extern void OutboxGetDefaultSystemCriteria(word *type, MemHandle *block);
+extern void InboxGetDefaultSystemCriteria(word *type, MemHandle *block);
 extern void MailboxFreeDisplayPanelBlocks(word type, dword b1, dword b2);
 /* the transport map (Media/mediaTransport.c) */
 typedef struct {

@@ -78,6 +78,12 @@ const char *MailboxLocalString(MailboxString id)
     case MBS_VERB_PASSIVE + 3: return "accepted";
     case MBS_VERB_PASSIVE + 4: return "read";
     case MBS_VERB_PASSIVE + 5: return "filed";
+    case MBS_PRIORITY + 0: return "Emergency";
+    case MBS_PRIORITY + 1: return "Urgent";
+    case MBS_PRIORITY + 2: return "First class";
+    case MBS_PRIORITY + 3: return "Third class";
+    case MBS_UNAVAILABLE: return "Unavailable";
+    case MBS_MESSAGE_INVALID: return "Message is invalid";
     }
     return "";
 }

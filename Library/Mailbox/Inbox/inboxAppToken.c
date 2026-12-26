@@ -466,3 +466,42 @@ Boolean IATReleaseReference(word element)
     IATUnlock(mh, TRUE);
     return last;
 }
+
+/* ---------------------------------------------------------------------
+ * the list of the Inbox panel: the applications that have messages
+ * ---------------------------------------------------------------------*/
+
+typedef struct {
+    GeodeToken	*out;
+    word	max, count;
+} AppsData;
+
+static Boolean AppsCallback(void *element, void *data)
+{
+    AppsData *a = data;
+    InboxAppData *d = element;
+
+    /* (one reference is the entry's own: another one is a message) */
+    if (d->IAD_meta.REH_refCount.WAAH_high != EA_FREE_ELEMENT &&
+	IATRefCount(d) >= 2 && a->count < a->max)
+	a->out[a->count++] = d->IAD_token;
+    return FALSE;
+}
+
+/*
+ * IATGetAppsWithMessages: the tokens of the applications that messages in
+ * the Inbox are for, in the order of the array (at most `max').
+ */
+word IATGetAppsWithMessages(GeodeToken *tokens, word max)
+{
+    MemHandle mh;
+    optr arr = IATLock(&mh);
+    AppsData a;
+
+    a.out = tokens;
+    a.max = max;
+    a.count = 0;
+    ChunkArrayEnum(arr, &a, AppsCallback);
+    IATUnlock(mh, FALSE);
+    return a.count;
+}

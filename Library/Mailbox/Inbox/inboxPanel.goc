@@ -1,0 +1,719 @@
+/*
+ * inboxPanel.goc -- after inboxMessageList.asm, inboxApplicationList.asm,
+ * inboxControlPanel.asm, inboxDetails.asm and uiInPanel.ui: the Inbox's
+ * control panel (the resource InboxPanelUI is duplicated for each panel),
+ * its list of messages, the list of the applications that have messages
+ * ("Show:"), and the box with the details of a message.
+ *
+ * The messages are ordered by priority and time; a message that is listed
+ * for the first time is marked as told (MIMF_NOTIFIED).  A system panel shows
+ * the messages for the application the user chooses ("All" is the last entry);
+ * a specific panel was put up for an application whose messages became
+ * available (its title is the name of the application, the help line the
+ * passive verb of the first message).  "Get New" asks a transport that can
+ * retrieve messages to do so.  Texts are in the resource.  Port32/ABI.md 13gw.
+ */
+@include "mailboxInt.goh"
+@extern object MailboxApp;
+#include <string.h>
+#include <stdio.h>
+
+@classdecl InboxMessageListClass;
+@classdecl InboxApplicationListClass;
+@classdecl InboxControlPanelClass;
+@classdecl InboxDetailsClass;
+
+#define IAL(o)	((InboxApplicationListInstance *) ObjDerefGen(o))
+#define ICP(o)	((InboxControlPanelInstance *) ObjDerefGen(o))
+#define IDT(o)	((InboxDetailsInstance *) ObjDerefGen(o))
+#define MAX_APPS	64
+
+static optr Child(optr oself, ChunkHandle ch)
+{
+    return ConstructOptr(OptrToHandle(oself), ch);
+}
+
+/* ---- InboxMessageListClass ---- */
+
+static void Select(optr list, MailboxMessage msg)
+{
+    MemHandle crit = ((MessageListInstance *) ObjDerefGen(list))->MLI_primary;
+    optr ref;
+    MailboxMessageDesc *d;
+    MLMessage m;
+    word flags;
+
+    d = MessageLock(msg, &ref);
+    if (!d)
+	return;
+    if (crit) {
+	MailboxDisplayByAppData *a = MemLock(crit);
+	GeodeToken t;
+	Boolean same;
+
+	memcpy(t.GT_chars, d->MMD_destAppChars, 4);
+	t.GT_manufID = d->MMD_destAppManuf;
+	same = !memcmp(&t, &a->MDBAD_token, sizeof(GeodeToken));
+	MemUnlock(crit);
+	if (!same) {
+	    MessageUnlock(ref);
+	    return;
+	}
+    }
+    if (!(d->MMD_flags & MIMF_NOTIFIED)) {
+	/* (the first time the message is looked at: the application is told
+	 * if the user said so, if it is loaded) */
+	d->MMD_flags |= MIMF_NOTIFIED;
+	MessageDirty(ref);
+	if (d->MMD_flags & MMF_SEND_WITHOUT_QUERY) {
+	    SendMsgAvailableNotifParams p;
+
+	    DBQAddRef(MailboxGetAdminFile(), msg);
+	    memset(&p, 0, sizeof(p));
+	    memcpy(p.SMANP_destApp.GT_chars, d->MMD_destAppChars, 4);
+	    p.SMANP_destApp.GT_manufID = d->MMD_destAppManuf;
+	    p.SMANP_message = msg;
+	    p.SMANP_ifLoaded = TRUE;
+	    MainQueueSendAvailable(&p);
+	}
+    }
+    flags = d->MMD_flags;
+    memset(&m, 0, sizeof(m));
+    m.MLM_message = msg;
+    m.MLM_address = 0;
+    m.MLM_registered = d->MMD_registered;
+    m.MLM_priority = (byte) ((flags & MMF_PRIORITY) >> MMF_PRIORITY_OFFSET);
+    MessageUnlock(ref);
+    MessageListAddMessage(list, &m);
+}
+
+static int Compare(const MLMessage *a, const MLMessage *b)
+{
+    if (a->MLM_priority != b->MLM_priority)
+	return a->MLM_priority < b->MLM_priority ? -1 : 1;
+    if (a->MLM_registered != b->MLM_registered)
+	return OutboxFileDateTimeAfter(a->MLM_registered, b->MLM_registered)
+	    ? 1 : -1;
+    return 0;
+}
+
+@method InboxMessageListClass, MSG_ML_GET_SCAN_ROUTINES
+{
+    r->MLSR_select = Select;
+    r->MLSR_compare = Compare;
+}
+
+@method InboxMessageListClass, MSG_ML_DELIVER_ALL
+{
+    optr arr = pself->MLI_messages ? ConstructOptr(OptrToHandle(oself),
+						   pself->MLI_messages) : NullOptr;
+    word count, i;
+
+    if (!OptrToChunk(arr))
+	return;
+    count = ChunkArrayGetCount(arr);
+    for (i = 0; i < count; i++) {
+	MLMessage *e = ChunkArrayElementToPtr(arr, i, NULL);
+
+	IRNotifyDestApp(e->MLM_message);
+    }
+}
+
+/* ---- InboxApplicationListClass ---- */
+
+static void ToToken(const InboxApplicationListInstance *p, GeodeToken *t)
+{
+    dword c = p->IALI_chars;
+
+    memcpy(t->GT_chars, &c, 4);
+    t->GT_manufID = p->IALI_manuf;
+}
+
+@method InboxApplicationListClass, MSG_IAL_GET_APPLICATION
+{
+    GeodeToken tokens[MAX_APPS];
+    word n = IATGetAppsWithMessages(tokens, MAX_APPS);
+
+    if (a->IALG_index >= n) {
+	a->IALG_found = FALSE;
+	return;
+    }
+    a->IALG_found = TRUE;
+    a->IALG_token = tokens[a->IALG_index];
+}
+
+static word IndexOf(const GeodeToken *t, word n, const GeodeToken *tokens)
+{
+    word i;
+
+    for (i = 0; i < n; i++)
+	if (!memcmp(&tokens[i], t, sizeof(GeodeToken)))
+	    return i;
+    return GIGS_NONE;
+}
+
+@method InboxApplicationListClass, MSG_IAL_SET_APPLICATION
+{
+    GeodeToken tokens[MAX_APPS];
+    word n = IATGetAppsWithMessages(tokens, MAX_APPS), index;
+
+    if (a->IALS_all) {
+	index = n;
+	pself->IALI_state = 1;
+    } else {
+	index = IndexOf(&a->IALS_token, n, tokens);
+	if (index == GIGS_NONE)
+	    return;
+	memcpy(&pself->IALI_chars, a->IALS_token.GT_chars, 4);
+	pself->IALI_manuf = a->IALS_token.GT_manufID;
+	pself->IALI_state = 2;
+    }
+    @call oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(index, 0);
+}
+
+/* the choice is kept by what it is (a number changes when applications come
+ * and go) */
+@method InboxApplicationListClass, MSG_GEN_APPLY
+{
+    word sel = pself->GIGI_selection;
+    GeodeToken tokens[MAX_APPS];
+    word n = IATGetAppsWithMessages(tokens, MAX_APPS);
+
+    if (sel != GIGS_NONE) {
+	if (sel >= n) {
+	    pself->IALI_state = 1;
+	} else {
+	    memcpy(&pself->IALI_chars, tokens[sel].GT_chars, 4);
+	    pself->IALI_manuf = tokens[sel].GT_manufID;
+	    pself->IALI_state = 2;
+	}
+    }
+    @callsuper();
+}
+
+@method InboxApplicationListClass, MSG_IAL_REBUILD_LIST
+{
+    GeodeToken tokens[MAX_APPS], want;
+    word n = IATGetAppsWithMessages(tokens, MAX_APPS);
+    word state = pself->IALI_state, index = GIGS_NONE;
+    Boolean notify = FALSE;
+
+    if (state == 2) {
+	ToToken(pself, &want);
+	index = IndexOf(&want, n, tokens);
+    } else if (state == 1) {
+	index = n;
+    }
+    @call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(n + 1);
+    if (index == GIGS_NONE) {
+	/* (the first one; the panel is told) */
+	index = 0;
+	notify = TRUE;
+    }
+    @call oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(index, 0);
+    if (notify) {
+	@call oself::MSG_GEN_ITEM_GROUP_SET_MODIFIED_STATE(TRUE);
+	@call oself::MSG_GEN_APPLY();
+    }
+}
+
+@method InboxApplicationListClass, MSG_GEN_DYNAMIC_LIST_QUERY_ITEM_MONIKER
+{
+    GeodeToken tokens[MAX_APPS];
+    word n = IATGetAppsWithMessages(tokens, MAX_APPS);
+    char name[80];
+
+    if (item == n) {
+	optr all = Child(oself, pself->IALI_allMoniker);
+	MemHandle mh = OptrToHandle(all);
+
+	MemLock(mh);
+	@call oself::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(
+	    item, (char *) LMemDeref(all));
+	MemUnlock(mh);
+	return;
+    }
+    if (item > n)
+	return;
+    if (!IATGetAppName(&tokens[item], name, sizeof(name)))
+	strcpy(name, MailboxLocalString(MBS_UNKNOWN_APP));
+    @call oself::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item, name);
+}
+
+/* ---- InboxControlPanelClass ---- */
+
+/* the criteria the system panel starts with: by the application of the
+ * first message, or all */
+void InboxGetDefaultSystemCriteria(word *type, MemHandle *block)
+{
+    VMFileHandle file = MailboxGetAdminFile();
+    MailboxMessage msg;
+    optr ref;
+    MailboxMessageDesc *d;
+
+    *type = MDPT_ALL;
+    *block = 0;
+    if (!DBQGetCount(file, AdminGetInbox()))
+	return;
+    msg = DBQGetItem(file, AdminGetInbox(), 0);
+    if (!msg)
+	return;
+    d = MessageLock(msg, &ref);
+    if (d) {
+	MemHandle mh = MemAlloc(sizeof(MailboxDisplayByAppData),
+				HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT);
+	MailboxDisplayByAppData *b = MemLock(mh);
+
+	memcpy(b->MDBAD_token.GT_chars, d->MMD_destAppChars, 4);
+	b->MDBAD_token.GT_manufID = d->MMD_destAppManuf;
+	MemUnlock(mh);
+	MessageUnlock(ref);
+	*type = MDPT_BY_APP_TOKEN;
+	*block = mh;
+    }
+    DBQDelRef(file, msg);
+}
+
+@method InboxControlPanelClass, MSG_ICP_GET_APP_LIST
+{
+    return Child(oself, pself->ICPI_appList);
+}
+
+@method InboxControlPanelClass, MSG_ICP_SET_APPLICATION
+{
+    IALGetArgs g;
+    MLCriteria c;
+    MemHandle block = 0;
+    optr apps;
+
+    if (!numSelections)
+	return;
+    apps = Child(oself, pself->ICPI_appList);
+    g.IALG_index = selection;
+    @call apps::MSG_IAL_GET_APPLICATION(&g);
+    if (!g.IALG_found) {
+	c.MLC_primaryType = MDPT_ALL;
+	c.MLC_primary = c.MLC_secondary = 0;
+    } else {
+	MailboxDisplayByAppData *b;
+
+	block = MemAlloc(sizeof(MailboxDisplayByAppData),
+			 HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT);
+	b = MemLock(block);
+	b->MDBAD_token = g.IALG_token;
+	MemUnlock(block);
+	c.MLC_primaryType = MDPT_BY_APP_TOKEN;
+	c.MLC_primary = block;
+	c.MLC_secondary = 0;
+    }
+    @call oself::MSG_MCP_SET_CRITERIA(&c);
+    if (block)
+	MemFree(block);
+}
+
+@method InboxControlPanelClass, MSG_MCP_SET_SPECIFIC
+{
+    optr apps;
+
+    @callsuper();
+    if (flag == MCP_IS_SYSTEM) {
+	apps = @call oself::MSG_ICP_GET_APP_LIST();
+	@call apps::MSG_IAL_REBUILD_LIST();
+	if (MediaGetAllTransportCapabilities() & MBTC_MESSAGE_RETRIEVE)
+	    @call oself::MSG_ICP_MESSAGE_RETRIEVAL_NOW_POSSIBLE();
+    }
+    GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS, MGCNLT_INBOX_CHANGE);
+}
+
+/* the verb of the first message of the list (a copy; the flags say which) */
+static char *FirstVerb(optr oself, Boolean passive)
+{
+    MLGetArgs g;
+    MailboxMessageFlags flags;
+    const char *v;
+    char *copy;
+    optr list = Child(oself, ((MessageControlPanelInstance *)
+			      ObjDerefGen(oself))->MCPI_messageList);
+
+    g.MLGA_index = 0;
+    @call list::MSG_ML_GET_MESSAGE(&g);
+    if (!g.MLGA_message || MailboxGetMessageFlags(g.MLGA_message, &flags))
+	return NULL;
+    v = MailboxLocalString((MailboxString) ((passive ? MBS_VERB_PASSIVE
+						     : MBS_VERB_ACTIVE) +
+					   ((flags & MMF_VERB) >> MMF_VERB_OFFSET)));
+    copy = MBAlloc((word) strlen(v) + 1);
+    if (copy)
+	strcpy(copy, v);
+    return copy;
+}
+
+@method InboxControlPanelClass, MSG_MCP_SET_CRITERIA
+{
+    @callsuper();
+    if (!(((MessageControlPanelInstance *) ObjDerefGen(oself))->MCPI_state &
+	  MCPS_IS_SYSTEM)) {
+	char *verb = FirstVerb(oself, TRUE);
+
+	if (verb) {
+	    MessageControlPanelInstance *p = ObjDerefGen(oself);
+
+	    MailboxSetTemplateMoniker(Child(oself, p->MCPI_specificRoot),
+				      Child(oself, ICP(oself)->ICPI_helpTemplate),
+				      verb);
+	    MBFree(verb);
+	}
+    }
+}
+
+@method InboxControlPanelClass, MSG_META_BLOCK_FREE
+{
+    (void) GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS, MGCNLT_INBOX_CHANGE);
+    @callsuper();
+}
+
+@method InboxControlPanelClass, MSG_ICP_MESSAGE_RETRIEVAL_NOW_POSSIBLE
+{
+    optr menu = Child(oself, pself->ICPI_getNew);
+
+    @call menu::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_APP_QUEUE);
+    @call menu::MSG_OTM_REBUILD_LIST();
+}
+
+@method InboxControlPanelClass, MSG_ICP_RETRIEVE_MESSAGES
+{
+    optr menu = Child(oself, pself->ICPI_getNew);
+    OTMSGetArgs a;
+
+    a.OTMSG_index = @call menu::MSG_GEN_FIND_CHILD(trigger);
+    @call menu::MSG_OTM_GET_TRANSPORT(&a);
+    MailboxRetrieveMessages(a.OTMSG_mt.MMT_transport, a.OTMSG_mt.MMT_medium,
+			    a.OTMSG_mt.MMT_transOption);
+}
+
+/* the application the criteria are about */
+static Boolean CriteriaToken(const InboxControlPanelInstance *p, GeodeToken *t)
+{
+    MailboxDisplayByAppData *b;
+
+    if (p->MCPI_primaryType != MDPT_BY_APP_TOKEN || !p->MCPI_primaryCriteria)
+	return FALSE;
+    b = MemLock(p->MCPI_primaryCriteria);
+    *t = b->MDBAD_token;
+    MemUnlock(p->MCPI_primaryCriteria);
+    return TRUE;
+}
+
+@method InboxControlPanelClass, MSG_MCP_GET_TITLE_STRING
+{
+    GeodeToken t;
+    char name[80], *copy;
+
+    if (!CriteriaToken(pself, &t))
+	return NULL;
+    if (!IATGetAppName(&t, name, sizeof(name)))
+	strcpy(name, MailboxLocalString(MBS_UNKNOWN_APP));
+    copy = MBAlloc((word) strlen(name) + 1);
+    if (copy)
+	strcpy(copy, name);
+    return copy;
+}
+
+@method InboxControlPanelClass, MSG_MCP_GET_DELIVERY_VERB
+{
+    optr list;
+
+    if (pself->MCPI_primaryType == MDPT_ALL)
+	return NULL;
+    list = Child(oself, pself->MCPI_messageList);
+    if (!(@call list::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS()))
+	return NULL;
+    return FirstVerb(oself, FALSE);
+}
+
+@method InboxControlPanelClass, MSG_MCP_INITIALIZE_SELECTION_LIST
+{
+    IALSetArgs s;
+    GeodeToken t;
+    optr apps = Child(oself, pself->ICPI_appList);
+
+    if (CriteriaToken(pself, &t)) {
+	s.IALS_all = FALSE;
+	s.IALS_token = t;
+    } else {
+	memset(&s, 0, sizeof(s));
+	s.IALS_all = TRUE;
+    }
+    @call apps::MSG_IAL_SET_APPLICATION(&s);
+}
+
+/* ---- InboxDetailsClass ---- */
+
+@method InboxDetailsClass, MSG_MD_SET_MESSAGE
+{
+    MailboxMessage msg = ((dword) msgHigh << 16) | msgLow;
+    optr ref;
+    MailboxMessageDesc *d = MessageLock(msg, &ref);
+    optr bound = Child(oself, pself->MDI_boundText);
+    optr prio = Child(oself, pself->IDI_priorityText);
+    optr size = Child(oself, pself->IDI_sizeText);
+    FileDateAndTime close;
+    word priority;
+    char *s, num[16];
+    dword bytes;
+    Boolean invalid;
+    const char *text;
+
+    if (d) {
+	close = d->MMD_transWinClose;
+	priority = (d->MMD_flags & MMF_PRIORITY) >> MMF_PRIORITY_OFFSET;
+	MessageUnlock(ref);
+	s = UtilFormatDateTime(close, UFDTF_SHORT_FORM);
+	if (s) {
+	    @call bound::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+	    MBFree(s);
+	}
+	@call prio::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+	    MailboxLocalString((MailboxString) (MBS_PRIORITY + priority)), 0);
+    }
+    if (MessageGetBodySize(msg, &bytes, &invalid)) {
+	sprintf(num, "%lu", (unsigned long) bytes);
+	text = num;
+    } else {
+	text = MailboxLocalString(invalid ? MBS_MESSAGE_INVALID
+					  : MBS_UNAVAILABLE);
+    }
+    @call size::MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+    @callsuper();
+}
+
+@method InboxDetailsClass, MSG_MD_GET_TITLE_STRING
+{
+    GeodeToken t;
+    char name[80], *copy;
+
+    if (MailboxGetDestApp(pself->MDI_message, &t))
+	return NULL;
+    if (!IATGetAppName(&t, name, sizeof(name)))
+	strcpy(name, MailboxLocalString(MBS_UNKNOWN_APP));
+    copy = MBAlloc((word) strlen(name) + 1);
+    if (copy)
+	strcpy(copy, name);
+    return copy;
+}
+
+@method InboxDetailsClass, MSG_MD_GET_DELIVERY_VERB
+{
+    MailboxMessageFlags flags;
+    const char *v;
+    char *copy;
+
+    if (MailboxGetMessageFlags(pself->MDI_message, &flags))
+	return NULL;
+    v = MailboxLocalString((MailboxString) (MBS_VERB_ACTIVE +
+				((flags & MMF_VERB) >> MMF_VERB_OFFSET)));
+    copy = MBAlloc((word) strlen(v) + 1);
+    if (copy)
+	strcpy(copy, v);
+    return copy;
+}
+
+@method InboxDetailsClass, MSG_ID_SEND_MESSAGE
+{
+    IRNotifyDestApp(pself->MDI_message);
+}
+
+@method InboxDetailsClass, MSG_ID_DELETE_MESSAGE
+{
+    (void) MailboxDeleteMessage(pself->MDI_message);
+}
+
+/* ---- the resource ---- */
+
+@start InboxPanelUI, notDetachable;
+
+@visMoniker InPanelTitle = "Inbox";
+    @localize {"title of the Inbox control panel"};
+@chunk char InPanelSpecificStr[] = "\1 Messages";
+    @localize {"title of an inbox control panel that shows up when messages for an application become available; the \1 character is replaced by the name of the application" 0-40};
+@chunk char InPanelDeliverAllStr[] = "\1 All";
+    @localize {"trigger of an inbox control panel that shows the messages for one application; the \1 character is replaced by the verb of the messages, such as View or Deliver" 0-30};
+@chunk char InPanelAllStr[] = "All";
+    @localize {"entry of the list of applications of the inbox control panel that shows the messages for all of them" 0-20};
+@visMoniker InPanelShowGlyph = "Show:";
+    @localize {"label of the list of applications of the inbox control panel"};
+@chunk char InPanelHelpStr[] = "The following can all now be \1:";
+    @localize {"line of an inbox control panel that shows the messages that became available; the \1 character is replaced by the passive verb of the messages, such as viewed or delivered" 0-60};
+@visMoniker InPanelHelp = "The following can all now be delivered:";
+    @localize {"line of an inbox control panel before the messages are known"};
+@visMoniker InPanelGetNewMoniker = "Get New";
+    @localize {"menu of the inbox control panel that asks a transport to fetch new messages"};
+@visMoniker InPanelDoneMoniker = "Done";
+    @localize {"trigger that closes the inbox control panel"};
+@chunk char InDetailsTitleStr[] = "\1 Message";
+    @localize {"title of the box with the details of a message of the inbox; the \1 character is replaced by the name of the application" 0-40};
+@chunk char InDetailsActionStr[] = "\1";
+    @localize {"trigger that delivers the message of the details box; the \1 character is replaced by the verb of the message" 0-30};
+@chunk char InDetailsByStr[] = "\1 By:";
+    @localize {"label of the deadline of the message in the details box; the \1 character is replaced by the verb of the message" 0-30};
+@visMoniker InDetailsSubjectMoniker = "Subject:";
+    @localize {"label of the subject of the message in the details box"};
+@visMoniker InDetailsDateMoniker = "Date:";
+    @localize {"label of the date of the message in the details box"};
+@visMoniker InDetailsSizeMoniker = "Size:";
+    @localize {"label of the size of the message in the details box"};
+@visMoniker InDetailsPriorityMoniker = "Priority:";
+    @localize {"label of the priority of the message in the details box"};
+@visMoniker InDetailsDeleteMoniker = "Delete";
+    @localize {"trigger that deletes the message of the details box"};
+@visMoniker InDetailsCloseMoniker = "Close";
+    @localize {"trigger that closes the details box of a message"};
+
+@object InboxControlPanelClass InboxPanelRoot = {
+    GI_visMoniker = InPanelTitle;
+    GI_states = @default & ~GS_USABLE;
+    GI_comp = @InPanelAppGroup, @InPanelHelpText, @InPanelMessages,
+	      @InPanelReplyBar, @InPanelDetails;
+    GII_visibility = GIV_DIALOG;
+    GII_attrs = @default | GIA_NOT_USER_INITIATABLE;
+    MCPI_messageList = @InPanelMessages;
+    MCPI_detailsBox = @InPanelDetails;
+    MCPI_specificRoot = @InPanelHelpText;
+    MCPI_nonSpecificRoot = @InPanelAppGroup;
+    MCPI_deliveryTrigger = @InPanelDeliverAll;
+    MCPI_deliveryMoniker = @InPanelDeliverAllStr;
+    MCPI_specificMoniker = @InPanelSpecificStr;
+    ICPI_appList = @InPanelApps;
+    ICPI_getNew = @InPanelGetNew;
+    ICPI_helpTemplate = @InPanelHelpStr;
+    HINT_ORIENT_CHILDREN_VERTICALLY;
+    ATTR_GEN_WINDOW_CUSTOM_PARENT = 0;
+    ATTR_GEN_WINDOW_CUSTOM_LAYER_PRIORITY = LAYER_PRIO_ON_TOP;
+}
+@object GenInteractionClass InPanelAppGroup = {
+    GI_comp = @InPanelAppGlyph, @InPanelApps;
+    HINT_ORIENT_CHILDREN_HORIZONTALLY;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+    HINT_CENTER_CHILDREN_HORIZONTALLY;
+    HINT_CENTER_CHILDREN_VERTICALLY;
+}
+@object GenGlyphClass InPanelAppGlyph = {
+    GI_visMoniker = InPanelShowGlyph;
+}
+@object InboxApplicationListClass InPanelApps = {
+    GIGI_destination = @InboxPanelRoot;
+    GIGI_applyMsg = MSG_ICP_SET_APPLICATION;
+    GDLI_queryMsg = MSG_GEN_DYNAMIC_LIST_QUERY_ITEM_MONIKER;
+    IALI_allMoniker = @InPanelAllStr;
+    HINT_ITEM_GROUP_DISPLAY_CURRENT_SELECTION;
+    HINT_ITEM_GROUP_MINIMIZE_SIZE;
+}
+@object GenGlyphClass InPanelHelpText = {
+    GI_visMoniker = InPanelHelp;
+    GI_states = @default & ~GS_USABLE;
+}
+@object InboxMessageListClass InPanelMessages = {
+    GIGI_destination = @InboxPanelRoot;
+    GIGI_applyMsg = MSG_MCP_MESSAGE_SELECTED;
+    GDLI_queryMsg = MSG_GEN_DYNAMIC_LIST_QUERY_ITEM_MONIKER;
+    HINT_ITEM_GROUP_SCROLLABLE;
+    ATTR_GEN_ITEM_GROUP_SET_MODIFIED_ON_REDUNDANT_SELECTION;
+    HINT_MAXIMUM_SIZE = { 0, SST_PCT_OF_FIELD_HEIGHT | PCT_45, 1 };
+}
+@object GenInteractionClass InPanelReplyBar = {
+    GI_comp = @InPanelGetNew, @InPanelDeliverAll, @InPanelDone;
+    HINT_MAKE_REPLY_BAR;
+}
+@object OutboxTransportMenuClass InPanelGetNew = {
+    GI_visMoniker = InPanelGetNewMoniker;
+    GI_states = @default & ~GS_USABLE;
+    GII_visibility = GIV_POPUP;
+    OTMI_monikerSource = @InPanelGetNewMonikers;
+    OTMI_destination = @InboxPanelRoot;
+    OTMI_actionMsg = MSG_ICP_RETRIEVE_MESSAGES;
+    HINT_AVOID_MENU_BAR;
+    HINT_SEEK_REPLY_BAR;
+}
+@object OutboxTransportMonikerSourceClass InPanelGetNewMonikers = {
+    OTMSI_type = OTMST_FILTERED;
+    OTMSI_filter = MBTC_MESSAGE_RETRIEVE;
+}
+@object GenTriggerClass InPanelDeliverAll = {
+    GTI_actionMsg = MSG_ML_DELIVER_ALL;
+    GTI_destination = @InPanelMessages;
+    GI_states = @default & ~GS_USABLE;
+    HINT_SEEK_REPLY_BAR;
+}
+@object GenTriggerClass InPanelDone = {
+    GI_visMoniker = InPanelDoneMoniker;
+    GTI_actionMsg = MSG_MA_DESTROY_DIALOG;
+    GTI_destination = @MailboxApp;
+    HINT_SEEK_REPLY_BAR;
+}
+@object InboxDetailsClass InPanelDetails = {
+    GI_comp = @InPanelDetailsSubject, @InPanelDetailsDate, @InPanelDetailsSize,
+	      @InPanelDetailsPriority, @InPanelDetailsBounds,
+	      @InPanelDetailsSend, @InPanelDetailsDelete, @InPanelDetailsClose;
+    GII_visibility = GIV_DIALOG;
+    GII_attrs = @default | GIA_NOT_USER_INITIATABLE;
+    MDI_titleMoniker = @InDetailsTitleStr;
+    MDI_deliveryMoniker = @InDetailsActionStr;
+    MDI_boundMoniker = @InDetailsByStr;
+    MDI_subjectText = @InPanelDetailsSubject;
+    MDI_dateText = @InPanelDetailsDate;
+    MDI_actionTrigger = @InPanelDetailsSend;
+    MDI_boundText = @InPanelDetailsBounds;
+    IDI_sizeText = @InPanelDetailsSize;
+    IDI_priorityText = @InPanelDetailsPriority;
+    HINT_ORIENT_CHILDREN_VERTICALLY;
+    ATTR_GEN_WINDOW_CUSTOM_PARENT = 0;
+    ATTR_GEN_WINDOW_CUSTOM_LAYER_PRIORITY = LAYER_PRIO_ON_TOP;
+}
+@object GenTextClass InPanelDetailsSubject = {
+    GI_visMoniker = InDetailsSubjectMoniker;
+    GI_attrs = @default | GA_READ_ONLY;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+}
+@object GenTextClass InPanelDetailsDate = {
+    GI_visMoniker = InDetailsDateMoniker;
+    GI_attrs = @default | GA_READ_ONLY;
+    GTXI_attrs = @default | GTA_SINGLE_LINE_TEXT | GTA_NO_WORD_WRAPPING;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+}
+@object GenTextClass InPanelDetailsSize = {
+    GI_visMoniker = InDetailsSizeMoniker;
+    GI_attrs = @default | GA_READ_ONLY;
+    GTXI_attrs = @default | GTA_SINGLE_LINE_TEXT | GTA_NO_WORD_WRAPPING;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+}
+@object GenTextClass InPanelDetailsPriority = {
+    GI_visMoniker = InDetailsPriorityMoniker;
+    GI_attrs = @default | GA_READ_ONLY;
+    GTXI_attrs = @default | GTA_SINGLE_LINE_TEXT | GTA_NO_WORD_WRAPPING;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+}
+@object GenTextClass InPanelDetailsBounds = {
+    GI_attrs = @default | GA_READ_ONLY;
+    GTXI_attrs = @default | GTA_SINGLE_LINE_TEXT | GTA_NO_WORD_WRAPPING;
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+}
+@object GenTriggerClass InPanelDetailsSend = {
+    GTI_actionMsg = MSG_ID_SEND_MESSAGE;
+    GTI_destination = @InPanelDetails;
+    HINT_DEFAULT_DEFAULT_ACTION;
+    HINT_SEEK_REPLY_BAR;
+}
+@object GenTriggerClass InPanelDetailsDelete = {
+    GI_visMoniker = InDetailsDeleteMoniker;
+    GTI_actionMsg = MSG_ID_DELETE_MESSAGE;
+    GTI_destination = @InPanelDetails;
+    HINT_TRIGGER_DESTRUCTIVE_ACTION;
+    HINT_SEEK_REPLY_BAR;
+}
+@object GenTriggerClass InPanelDetailsClose = {
+    GI_visMoniker = InDetailsCloseMoniker;
+    ATTR_GEN_TRIGGER_INTERACTION_COMMAND = IC_DISMISS;
+    HINT_SEEK_REPLY_BAR;
+}
+
+@end InboxPanelUI;

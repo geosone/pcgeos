@@ -448,6 +448,41 @@ int main(int argc, char **argv)
     }
     CHECK(!V(0));
 
+    /* the Inbox: a message for TEST, the system panel, the details */
+    step(25);
+    CHECK(V(0));
+    step(26);
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(17);
+	if (V(0) && V(1) && V(2))
+	    break;
+    }
+    printf("inbox panel: panels %u, on screen %u, messages %u, applications %u, "
+	   "selected %u, title %u\n", V(0), V(1), V(2), V(3), V(4), V(5));
+    CHECK(V(0) == 1 && V(1) && V(2) == 1 && V(3) == 2 && V(4) == 0 && V(5));
+    Shot("MBUI_SHOT_INBOX");
+    step(18);
+    CHECK(V(0));
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(19);
+	if (V(0) && V(1))
+	    break;
+    }
+    printf("inbox details: on screen %u, subject %u, title %u\n", V(0), V(1), V(2));
+    CHECK(V(0) && V(1) && V(2));
+    TimerSleep(30);
+    Shot("MBUI_SHOT_INBOX_DETAILS");
+    step(20);
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(21);
+	if (!V(0))
+	    break;
+    }
+    CHECK(!V(0));
+
     printf("geode checks: %u, failed %u\n", st->MBU_checks, st->MBU_fails);
     CHECK(!st->MBU_fails);
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);

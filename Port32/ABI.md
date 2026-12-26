@@ -18751,3 +18751,24 @@ The list of messages and the panels (all in the library geode, texts localized i
 the transport of the message selected, the title), choosing the message (the details box on the screen with
 the subject), Done; a panel for the messages that wait for the unit z1 (by medium, shown again it is the
 same panel, for a transport nobody uses there is none, by transport a second one).
+
+## 13gw: the Inbox panels
+
+- New goc file `Inbox/inboxPanel.goc` with the resource `InboxPanelUI` (all texts localized) and the classes
+  `InboxMessageListClass` (messages for an application or all; ordered by priority, then time; a message
+  listed for the first time is marked `MIMF_NOTIFIED`, `MMF_SEND_WITHOUT_QUERY` tells a loaded application at
+  once; `MSG_ML_DELIVER_ALL`), `InboxApplicationListClass` (the "Show:" list: the applications that have
+  messages plus "All"; the choice is kept by token), `InboxControlPanelClass` (system and specific panels,
+  title = application name, help line = passive verb of the first message, "Get New") and `InboxDetailsClass`
+  (bound, priority, body size through `DR_MBDD_BODY_SIZE`, Deliver/Delete).
+- `Outbox/outboxTransportMenu.goc`: `OutboxTransportMenuClass`, a popup of triggers built from a moniker
+  source; `OTMST_FILTERED` keeps the transports whose driver attributes contain all of the filter bits
+  (`MBTC_MESSAGE_RETRIEVE` for "Get New").
+- Criteria by application: `MDPT_BY_APP_TOKEN` with a block holding `MailboxDisplayByAppData` (a `GeodeToken`).
+  New app messages `MSG_MA_DISPLAY_SYSTEM_INBOX_PANEL`, `MSG_MA_REBUILD_INBOX_APP_LIST`; `MAM_DISPLAY_INBOX_PANEL`
+  and `MAM_REBUILD_INBOX_APP_LIST` are handled; `MSG_MA_DISPLAY_PANEL` takes the Inbox (`!MASC_outbox`).
+- New C helpers: `IATGetAppsWithMessages`, `MessageGetBodySize`; new strings `MBS_PRIORITY`, `MBS_UNAVAILABLE`,
+  `MBS_MESSAGE_INVALID`.
+
+`app.mbui`: a first-class message for the application TEST, the system panel of the Inbox (one message, two
+entries in the application list), its details box (subject, size, priority, bound), Done.
