@@ -16,6 +16,16 @@ const char *MailboxLocalString(MailboxString id)
 	return "Transmission medium in use";
     case MBS_NOT_TIME_FOR_TRANSMISSION:
 	return "Transmit time not reached";
+    case MBS_CANNOT_LOAD_DRIVER:
+	return "Transport driver cannot be loaded";
+    case MBS_COULDNT_PREPARE:
+	return "Message could not be prepared for sending";
+    case MBS_MESSAGE_UNSENDABLE:
+	return "Message cannot be sent";
+    case MBS_NOT_ENOUGH_DISK_SPACE:
+	return "Not enough disk space to prepare the message";
+    case MBS_USER_CANCELED:
+	return "Canceled by the user";
     }
     return "";
 }

@@ -79,7 +79,7 @@ static void StoreWait(MailboxInternalTransAddr *a, const char *text)
 }
 
 /* a is later than b (the date first) */
-static Boolean FileDateTimeAfter(dword a, dword b)
+Boolean OutboxFileDateTimeAfter(dword a, dword b)
 {
     if ((a & 0xffff) != (b & 0xffff))
 	return (a & 0xffff) > (b & 0xffff);
@@ -107,7 +107,7 @@ static Boolean AddedCallback(MailboxInternalTransAddr *a, optr arr, optr msg,
 	/* a FileDateAndTime has the date in its low word, the time above */
 	now = ((dword) t.TFDT_fileTime << 16) | t.TFDT_fileDate;
     }
-    if (FileDateTimeAfter(d->MMD_transWinOpen, now)) {
+    if (OutboxFileDateTimeAfter(d->MMD_transWinOpen, now)) {
 	/* the window is not open yet: the timer wakes us then */
 	MailboxAppMessage(MAM_START_NEXT_EVENT_TIMER, d->MMD_transWinOpen, 0, 0,
 			  0);

@@ -706,7 +706,20 @@ enum {
     NEW_ADDRESS_IS_ALREADY_MARKED,
     INVALID_DUPLICATE_ADDR_LIST,
     CANNOT_CHANGE_SIGNIFICANT_ADDRESS_BYTES,
-    DS_DI_NOT_DATA_FOR_CURRENT_THREAD
+    DS_DI_NOT_DATA_FOR_CURRENT_THREAD,
+    MUST_HAVE_AT_LEAST_ONE_MARKED_ADDRESS,
+    ALL_ADDRESSES_MUST_BE_FOR_SAME_TRANSPORT_AND_MEDIUM,
+    INVALID_ADDRESS_NUMBER,
+    OVERWRITING_EXISTING_ADDRESS_MARK,
+    ALL_DUPLICATES_NOT_MARKED_THE_SAME,
+    TRANSMIT_THREAD_DATA_HAS_VANISHED,
+    SENDABLE_MESSAGE_REMAINS_ON_QUEUE,
+    TRANSMIT_THREAD_STARTED_WITH_NOTHING_TO_DO,
+    NO_MESSAGES_LEFT_TO_SEND,
+    FIRST_MESSAGE_HAS_NO_XMIT_ADDR,
+    MESSAGE_NOT_READY_FOR_SENDING,
+    DUP_ADDRESS_SENT_BEFORE_ORIGINAL,
+    WHY_IS_ADDR_LIST_NON_ZERO_WHEN_ADDRESS_HAS_BEEN_SENT
 };
 
 /* ---------------------------------------------------------------------
@@ -950,7 +963,9 @@ enum {
     MAM_REBUILD_OUTBOX_TRANSPORT_LIST = 100,
     MAM_OUTBOX_CONFIRMATION,		/* cx:dx = message, bp = addr list */
     MAM_OUTBOX_SENDABLE_CONFIRMATION,
-    MAM_DISPLAY_OUTBOX_PANEL		/* cx = MDPT_*, dx = block */
+    MAM_DISPLAY_OUTBOX_PANEL,		/* cx = MDPT_*, dx = block */
+    MAM_NOTIFY_UNSENDABLE		/* cx:dx = message (the receiver frees its
+				 * reference), bp = talID << 16 | MBS_* */
 };
 #define MDPT_BY_MEDIUM		0
 #define MDPT_BY_TRANSPORT	1
@@ -1029,7 +1044,12 @@ typedef enum {
     MBS_SENT_UPON_REQUEST,
     MBS_MEDIUM_NOT_AVAILABLE,
     MBS_MEDIUM_BUSY,
-    MBS_NOT_TIME_FOR_TRANSMISSION
+    MBS_NOT_TIME_FOR_TRANSMISSION,
+    MBS_CANNOT_LOAD_DRIVER,
+    MBS_COULDNT_PREPARE,
+    MBS_MESSAGE_UNSENDABLE,
+    MBS_NOT_ENOUGH_DISK_SPACE,
+    MBS_USER_CANCELED
 } MailboxString;
 extern const char *MailboxLocalString(MailboxString id);
 extern void MailboxFreeDisplayPanelBlocks(word type, dword b1, dword b2);
@@ -1041,5 +1061,92 @@ extern word MediaGetTransportSigAddrBytes(MediumType medium,
 					  word transOption);
 extern word MediaGetTransports(MediumType medium, MailboxTransport *list,
 			       word *options, word max);
+
+/* ---------------------------------------------------------------------
+ * Outbox transmit (Outbox/outboxTransmitQ.c, outboxTransmit.c): the queue
+ * of a transmit thread and the thread itself.  The messages of a thread
+ * are those in its queue (OTD_dbq); an address of one is marked with
+ * OTD_queuedID while it waits, with the thread's OTD_xmitID (the TalID the
+ * thread takes at its start) while it is in the batch being sent.
+ * ------------------------------------------------------------------- */
+
+/* the transport driver functions the thread calls (mbTrnsDr.def; the
+ * messages are DR_cx, the address number DR_ax, the connection DR_si;
+ * the reason an error gives is a text in DR_farPtr, copied; carry set
+ * is an error) */
+#define DR_MBTD_PREPARE_FOR_TRANSPORT	10
+#define DR_MBTD_DONE_WITH_TRANSPORT	12
+#define DR_MBTD_CONNECT			14
+#define DR_MBTD_TRANSMIT_MESSAGE	16
+#define DR_MBTD_END_CONNECT		18
+/* DR_cx = the number of failures; gives the minutes in the low byte of
+ * DR_cx, the hours in the next */
+#define DR_MBTD_ESC_GET_DEADLINE_EXTENSION	0x8102
+
+/* MBTDPrepareError */
+#define MBTDPE_OK		0
+#define MBTDPE_UNSENDABLE	1
+#define MBTDPE_TRY_LATER	2
+#define MBTDPE_USER_CANCELED	3
+
+/* MailboxCancelAction (the goh's enum; the cancel flag of a thread) */
+#define MBX_CANCEL_NONE		0
+#define MBX_CANCEL_MESSAGE	1
+#define MBX_CANCEL_CONNECT	2
+#define MBX_CANCEL_ALL		3
+
+#define MAX_TEMPORARY_ERRORS	10
+
+/* OTQ: the queue (outboxTransmitQ.c) */
+extern void OTQBoxChanged(MailboxMessage msg, word type, word address);
+/* a is later than b (FileDateAndTime: the date in the low word first) */
+extern Boolean OutboxFileDateTimeAfter(dword a, dword b);
+extern MailboxError OutboxTransmitMessage(MailboxMessage msg, word talID);
+extern MailboxError OutboxTransmitMessageQueue(word talID, VMBlockHandle queue);
+extern void OutboxCleanupFailedTransmitQueue(word talID, VMBlockHandle queue);
+/* the first message in the queue that has an address marked with `talID':
+ * its transport, option and medium (FALSE if none; a message without such
+ * an address is taken off the queue first (`dequeue': OTrDequeue) */
+extern Boolean OTQGetFirstTransport(VMFileHandle file, VMBlockHandle queue,
+				    word talID, Boolean dequeue,
+				    MailboxTransport *transport, word *option,
+				    word *medium);
+/* the addresses marked `oldID' (or the one with TID_ADDR_INDEX and the
+ * ones that follow it) are marked `newID' and get the state of the box
+ * change type (MACT_*); the application object is told */
+extern void OTQChangeAddressMarks(MailboxMessage msg, word oldID, word newID,
+				  word type);
+/* outboxTransmit.c: the thread's main; the message is taken off the queue
+ * of the thread (and its transport driver told if it can be loaded) */
+extern word OTrMain(word value);
+extern void OTrDequeue(VMFileHandle file, VMBlockHandle queue,
+		       MailboxMessage msg);
+extern word MailboxGetRemainingMessages(void);
+extern dword MailboxGetRemainingDestinations(MailboxMessage msg);
+
+/* the progress box of a transmit thread (UI/uiProgress; Port32: interim,
+ * no box).  The box adds a reference of its own to a message it keeps. */
+typedef struct {
+    ThreadHandle	OPA_thread;
+    word		OPA_gen;
+    Boolean		OPA_showProgress;
+    MailboxTransport	OPA_transport;
+    word		OPA_transOption;
+    MediumType		OPA_medium;
+} OutboxProgressArgs;
+typedef enum {
+    OPM_SET_ERROR,		/* bp = the reason's token */
+    OPM_SET_MESSAGE,		/* msg, bp = address number */
+    OPM_SET_PREPARING_MESSAGE,
+    OPM_SET_CONNECTING
+} OutboxProgressMsg;
+extern optr OutboxProgressCreate(void);
+extern void OutboxProgressSetup(optr box, const OutboxProgressArgs *args);
+extern void OutboxProgressSend(optr box, OutboxProgressMsg what,
+			       MailboxMessage msg, word bp);
+/* the questions of the user after a cancel and a lost connection (the
+ * dialogs of the UI layer); TRUE for yes.  Interim: OutboxUserAnswer */
+extern Boolean OutboxQueryCancelMessage(MailboxMessage msg, word talID);
+extern Boolean OutboxQueryLostConnection(MailboxMessage msg, word address);
 
 #endif

@@ -17,6 +17,9 @@ dword MailboxAppMessage(word message, dword cx, dword dx, dword bp, word flags)
 	/* the reference that the Outbox added for the confirmation */
 	DBQFree(MailboxGetAdminFile(), (cx << 16) | dx);
 	break;
+    case MAM_NOTIFY_UNSENDABLE:
+	DBQFree(MailboxGetAdminFile(), (cx << 16) | dx);
+	break;
     default:
 	break;
     }

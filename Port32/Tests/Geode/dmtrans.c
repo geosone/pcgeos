@@ -13,6 +13,94 @@
 
 static Boolean TransStrategy(word function, DriverRegs *r);
 
+/*
+ * The transmit side: every call is a line in PRIVDATA/dmtrans.log (P<addr>
+ * prepare, C connect, T<addr> transmit, E end connect, D done with
+ * transport); PRIVDATA/dmtrans.mode says what goes wrong: three lines (prepare,
+ * connect, transmit), one character for each call of that kind so far: o ok;
+ * prepare: u unsendable, c canceled, d no room; connect: f fails; transmit:
+ * x canceled, l lost connection, f fails.  The mode of a call beyond its
+ * line is o.
+ */
+/* a line of the log: the kind and a digit */
+static void Log(const char *line);
+static void LogNum(char kind, int n)
+{
+    char line[4];
+
+    line[0] = kind;
+    line[1] = (char) ('0' + n % 10);
+    line[2] = '\n';
+    line[3] = 0;
+    Log(line);
+}
+
+static void Log(const char *line)
+{
+    FileHandle fh;
+
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    fh = FileOpen("dmtrans.log", FILE_ACCESS_RW | FILE_DENY_NONE);
+    if (!fh)
+	fh = FileCreate("dmtrans.log", FILE_CREATE_TRUNCATE | FCF_NATIVE |
+				       FILE_ACCESS_RW | FILE_DENY_NONE, 0);
+    FilePos(fh, 0, FILE_POS_END);
+    {
+	word n = 0;
+
+	while (line[n])
+	    n++;
+	FileWrite(fh, line, n, FALSE);
+    }
+    FileClose(fh, FALSE);
+}
+
+/* the number of lines of the log that start with `kind' */
+static int LogCount(char kind)
+{
+    FileHandle fh;
+    char buf[512];
+    int n = 0, got, i, start = 1;
+
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    fh = FileOpen("dmtrans.log", FILE_ACCESS_R | FILE_DENY_NONE);
+    if (!fh)
+	return 0;
+    got = FileRead(fh, buf, sizeof(buf), TRUE);
+    FileClose(fh, FALSE);
+    for (i = 0; i < got; i++) {
+	if (start && buf[i] == kind)
+	    n++;
+	start = buf[i] == '\n';
+    }
+    return n;
+}
+
+/* the mode character for the nth call of the line's kind */
+static char Mode(int line, int nth)
+{
+    FileHandle fh;
+    char buf[256];
+    int got, i, l = 0, col = 0;
+
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    fh = FileOpen("dmtrans.mode", FILE_ACCESS_R | FILE_DENY_NONE);
+    if (!fh)
+	return 'o';
+    got = FileRead(fh, buf, sizeof(buf), TRUE);
+    FileClose(fh, FALSE);
+    for (i = 0; i < got; i++) {
+	if (buf[i] == '\n') {
+	    l++;
+	    col = 0;
+	    continue;
+	}
+	if (l == line && col++ == nth)
+	    return buf[i];
+    }
+    return 'o';
+}
+
 struct {
     DriverInfoStruct	info;
     dword		token;
@@ -52,6 +140,54 @@ static Boolean TransStrategy(word function, DriverRegs *r)
     }
     case DR_MBTD_GET_MAX_ADDRESS_SIZE:
 	r->DR_ax = 8;
+	return FALSE;
+    case DR_MBTD_PREPARE_FOR_TRANSPORT: {
+	char m = Mode(0, LogCount('P'));
+
+	LogNum('P', (int) r->DR_ax);
+	if (m == 'u') { r->DR_ax = MBTDPE_UNSENDABLE; return TRUE; }
+	if (m == 'c') { r->DR_ax = MBTDPE_USER_CANCELED; return TRUE; }
+	if (m == 'd') { r->DR_ax = MBTDPE_TRY_LATER; return TRUE; }
+	return FALSE;
+    }
+    case DR_MBTD_CONNECT: {
+	char m = Mode(1, LogCount('C'));
+
+	Log("C\n");
+	if (m == 'f') {
+	    r->DR_ax = 0x30;
+	    r->DR_farPtr = (void *) "no connection";
+	    return TRUE;
+	}
+	r->DR_si = 77;
+	return FALSE;
+    }
+    case DR_MBTD_TRANSMIT_MESSAGE: {
+	char m = Mode(2, LogCount('T'));
+
+	LogNum('T', (int) r->DR_ax);
+	if (m == 'x') {
+	    r->DR_ax = ME_USER_CANCELED;
+	    r->DR_farPtr = (void *) "stopped";
+	    return TRUE;
+	}
+	if (m == 'l') {
+	    r->DR_ax = ME_LOST_CONNECTION;
+	    r->DR_farPtr = (void *) "line dropped";
+	    return TRUE;
+	}
+	if (m == 'f') {
+	    r->DR_ax = 0x31;
+	    r->DR_farPtr = (void *) "rejected";
+	    return TRUE;
+	}
+	return FALSE;
+    }
+    case DR_MBTD_END_CONNECT:
+	Log("E\n");
+	return FALSE;
+    case DR_MBTD_DONE_WITH_TRANSPORT:
+	Log("D\n");
 	return FALSE;
     case DR_MBTD_DELETE:
 	FileSetStandardPath(SP_PRIVATE_DATA);

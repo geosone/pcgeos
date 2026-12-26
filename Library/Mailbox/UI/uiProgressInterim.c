@@ -1,0 +1,37 @@
+/*
+ * uiProgressInterim.c -- Port32: no UI layer yet: the progress box of a
+ * transmit thread and the questions to the user (MailboxProgressBoxClass,
+ * OutboxCancelRoot, OutboxLostConnectionRoot of the UI layer): no box, no
+ * dialog.  The answer to both questions is the global (a test sets it).
+ */
+#include "mailboxInt.h"
+
+int OutboxInterimAnswerYes = 1;
+
+optr OutboxProgressCreate(void)
+{
+    return 0;
+}
+
+void OutboxProgressSetup(optr box, const OutboxProgressArgs *args)
+{
+    (void) box; (void) args;
+}
+
+void OutboxProgressSend(optr box, OutboxProgressMsg what, MailboxMessage msg,
+			word bp)
+{
+    (void) box; (void) what; (void) msg; (void) bp;
+}
+
+Boolean OutboxQueryCancelMessage(MailboxMessage msg, word talID)
+{
+    (void) msg; (void) talID;
+    return OutboxInterimAnswerYes;
+}
+
+Boolean OutboxQueryLostConnection(MailboxMessage msg, word address)
+{
+    (void) msg; (void) address;
+    return OutboxInterimAnswerYes;
+}

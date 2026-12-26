@@ -94,6 +94,7 @@ dword MailboxAppMessage(word message, dword cx, dword dx, dword bp, word flags)
 	break;
     case MAM_OUTBOX_CONFIRMATION:
     case MAM_OUTBOX_SENDABLE_CONFIRMATION:
+    case MAM_NOTIFY_UNSENDABLE:
 	DBQFree(MailboxGetAdminFile(), (cx << 16) | dx);
 	break;
     }

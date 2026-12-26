@@ -11,13 +11,13 @@ endif()
 
 set(mb ${CMAKE_CURRENT_SOURCE_DIR})
 geos_geode(mailbox TREE SYSTEM GP mailbox32.gp
-           Admin/adminCode.c Admin/adminFix.c Admin/adminInit.c Admin/adminInterim.c UI/uiInterim.c UI/uiStrings.c
+           Admin/adminCode.c Admin/adminFix.c Admin/adminInit.c Admin/adminInterim.c UI/uiInterim.c UI/uiProgressInterim.c UI/uiStrings.c
            DBQ/dbqCode.c DBQ/dbqEC.c
            DMap/dmap.c
            Main/mainInterim.c Main/mainLibrary.c Main/mainNotify.c
            Main/mainThread.c
            Media/mediaInit.c Media/mediaInterim.c Media/mediaStatus.c
-           Message/messageInfo.c Outbox/outboxInit.c Outbox/outboxMedia.c Outbox/outboxNotify.c Outbox/outboxReason.c Outbox/outboxRegister.c Outbox/outboxThread.c Outbox/outboxUtils.c
+           Message/messageInfo.c Outbox/outboxInit.c Outbox/outboxMedia.c Outbox/outboxNotify.c Outbox/outboxReason.c Outbox/outboxRegister.c Outbox/outboxThread.c Outbox/outboxTransmit.c Outbox/outboxTransmitQ.c Outbox/outboxUtils.c
            Message/messageRegister.c Message/messageUtils.c
            Utils/utilsC.c Utils/utilsCode.c Utils/utilsGlobal.c
            VMStore/vmstoreCode.c

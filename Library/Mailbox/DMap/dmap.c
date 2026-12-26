@@ -439,9 +439,8 @@ Boolean DMapUnload(DMapHandle map, dword token)
     gh = e->DME_handle;
     VMaps();
     {
-	word refs = 0;
+	word refs = GeodeGetInfo(gh, GGIT_GEODE_REF_COUNT, NULL);
 
-	GeodeGetInfo(gh, GGIT_GEODE_REF_COUNT, &refs);
 	exited = refs <= 1;
 	GeodeFreeDriver(gh);
     }

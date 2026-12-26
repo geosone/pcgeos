@@ -18317,3 +18317,72 @@ makes media of addresses; an address starting with `x` is invalid): the
 duplicate chain, the units and pairs, the reason texts, the confirmations,
 the API, the marks, the delete, the repair, and closing and opening the
 admin file again with messages in the outbox.
+
+## 13gj. Mailbox library, the transmit thread (`Library/Mailbox/Outbox`)
+
+`outboxTransmitQ.c` and `outboxTransmit.c` after the asm files of the
+same names. The 16-bit thread keeps its variables in the frame of `OTrMain`
+(`.enter inherit`); here they are one `Tx` structure of the thread's stack.
+Not built are the variants of the product that its constants switch off
+(`_TRANSMIT_THREADS_KEYED_BY_MEDIUM`, `_QUERY_DELETE_AFTER_PERMANENT_ERROR`,
+`_CONFIRM_AFTER_FIRST_FAILURE` / `_OUTBOX_FEEDBACK`,
+`_AUTO_RETRY_AFTER_TEMP_FAILURE`).
+
+- **The queue** (`outboxTransmitQ.c`): `OutboxTransmitMessage(msg, talID)`
+  (the addresses marked `talID` go to the thread of their transport and
+  option, made if there is none; the table of threads is locked while the
+  message is put on its queue, so that a thread that is about to end
+  cannot miss it), `OutboxTransmitMessageQueue(talID, queue)` (a queue of
+  messages sorted by transport; the queue is destroyed),
+  `OutboxCleanupFailedTransmitQueue`, `OTQChangeAddressMarks(msg, oldID,
+  newID, MACT_*)` (the marks and states of the addresses, by TalID or by
+  `TID_ADDR_INDEX | number` with the duplicates; `MAM_BOX_CHANGED`),
+  `OTQGetFirstTransport`. The C signatures return `MailboxError`
+  instead of a carry; a message without a marked address gives
+  `ME_CANNOT_ENQUEUE_MESSAGE`.
+- **The thread** (`OTrMain`): takes the messages of its queue with an
+  address queued (`OTD_queuedID`), makes a batch of the ones for the same
+  destination (the addresses marked with its own `OTD_xmitID`, the
+  duplicates with them), calls the driver: `DR_MBTD_PREPARE_FOR_TRANSPORT`
+  for each address, `DR_MBTD_CONNECT`, `DR_MBTD_TRANSMIT_MESSAGE` for
+  each, `DR_MBTD_END_CONNECT` (not if the driver can prepare while
+  connected: the connection stays for the next batch), and
+  `DR_MBTD_DONE_WITH_TRANSPORT` when a message leaves the queue. A
+  driver that cannot be loaded gives the queue's messages up; the
+  deadline of a message that was not sent moves on by the driver's
+  extension (`DR_MBTD_ESC_GET_DEADLINE_EXTENSION` = 0x8102, minutes in the
+  low byte of `DR_cx`, hours in the next; not supported: 10 minutes) once
+  its window is over. The thread ends when its queue is empty, looked at
+  with the table of threads locked.
+- **Driver calls in C**: the message is `DR_cx`, the address number `DR_ax`,
+  the connection `DR_si`, the address for CONNECT `DR_farPtr` with its
+  size in `DR_bx` and the option in `DR_ax`. An error (carry): `DR_ax` is
+  the `MailboxError` (bit 15: permanent), the reason is a text in
+  `DR_farPtr` (copied at once, NULL: none). `MBTDPrepareError` in `DR_ax`.
+- **Cancel**: the cancel flag of the thread (`MailboxGetCancelFlag`) is
+  checked before each transmit (`MBX_CANCEL_*`). After a cancel and after a
+  lost connection the user is asked (`_QUERY_AFTER_CANCEL`,
+  `_QUERY_AFTER_LOST_CONNECTION` are TRUE): `OutboxQueryCancelMessage`,
+  `OutboxQueryLostConnection` of the UI layer, interim in
+  `UI/uiProgressInterim.c` (a global answers), as are the progress box
+  calls (`OutboxProgressCreate/Setup/Send`).
+- **Improvement over the asm**: a driver that cannot be loaded stores the
+  reason on the addresses queued for the thread (the asm stored it on the
+  ones marked with the batch's TalID, which none has at that point).
+- **API for drivers**: `MailboxGetRemainingMessages`,
+  `MailboxGetRemainingDestinations` (addresses in the batch or queued in
+  the high word, all unsent in the low one).
+- **Bug found on the way (13fy)**: `DMapUnload` took the reference count of
+  `GeodeGetInfo` from an out parameter (it is the return value), so every
+  unload exited the driver; a driver loaded twice was unloaded twice.
+- New messages to the application object: `MAM_NOTIFY_UNSENDABLE` (cx:dx
+  the message with a reference the receiver frees, bp = TalID << 16 |
+  `MBS_*` of the text; a call).
+
+Test `library.mailbox.transmit` (`Tests/Library/test_mbtransmit.c`): dmtrans
+logs its calls (`PRIVDATA/dmtrans.log`) and fails as `dmtrans.mode` says;
+a message through prepare, connect, transmit, end and done; two messages
+for one unit; a failed transmit, a failed connect, an unsendable and a
+cancelled preparation, a cancel while sending, a lost connection with the
+user's yes (sent the second time) and no; a queue of messages; the clean-up
+of a queue; marks by number with duplicates.
