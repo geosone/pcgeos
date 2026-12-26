@@ -19,11 +19,11 @@ geos_geode(mailbox TREE SYSTEM GP mailbox32.gp
            Media/mediaInit.c Media/mediaStatus.c Media/mediaTransport.c
            Message/messageInfo.c Outbox/outboxInit.c Outbox/outboxMedia.c Outbox/outboxNotify.c Outbox/outboxReason.c Outbox/outboxRegister.c Outbox/outboxThread.c Outbox/outboxTransmit.c Outbox/outboxTransmitQ.c Outbox/outboxUtils.c
            Message/messageRegister.c Message/messageUtils.c
-           Utils/utilsC.c Utils/utilsCode.c Utils/utilsGlobal.c
+           Utils/utilsC.c Utils/utilsCode.c Utils/utilsFormat.c Utils/utilsGlobal.c
            VMStore/vmstoreCode.c
            Inbox/inboxAppToken.c Inbox/inboxFetch.c Inbox/inboxInit.c
            Inbox/inboxRegister.c Inbox/inboxTransWin.c Outbox/outboxTransWin.c
-           GOC ${mb}/Main/mainProcess.goc ${mb}/UI/uiStrings.goc ${mb}/UI/uiApplication.goc
+           GOC ${mb}/Main/mainProcess.goc ${mb}/UI/uiStrings.goc ${mb}/UI/uiApplication.goc ${mb}/Message/messageMoniker.goc ${mb}/Message/messageGlyph.goc ${mb}/UI/uiProgress.goc ${mb}/UI/uiProgressBox.goc ${mb}/UI/uiProgressGauge.goc ${mb}/Outbox/outboxProgress.goc
            GOC_DEPENDS ${mb}/mailboxInt.goh ${mb}/mailboxInt.h
                        ${mb}/mailboxTypes.h
                        ${PROJECT_SOURCE_DIR}/CInclude/mailbox.goh

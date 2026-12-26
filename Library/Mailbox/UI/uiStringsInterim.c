@@ -26,6 +26,44 @@ const char *MailboxLocalString(MailboxString id)
 	return "Not enough disk space to prepare the message";
     case MBS_USER_CANCELED:
 	return "Canceled by the user";
+    case MBS_CONNECTING:
+	return "Connecting...";
+    case MBS_PREPARING:
+	return "Preparing:";
+    case MBS_LOST_CONNECTION:
+	return "Lost Connection To...";
+    case MBS_TO_DESTINATION:
+	return "To: ";
+    case MBS_TRANSPORT_SEPARATOR:
+	return ": ";
+    case MBS_NOW:
+	return "Now";
+    case MBS_ETERNITY:
+	return "Eternity";
+    case MBS_RETRY:
+	return "Retry";
+    case MBS_SEND_AT:
+	return "At";
+    case MBS_UPON_REQUEST:
+	return "Upon request";
+    case MBS_WAITING:
+	return "Waiting";
+    case MBS_SHORT_DATE_SEPARATOR:
+	return " ";
+    case MBS_LONG_DATE_SEPARATOR:
+	return " at ";
+    case MBS_UNKNOWN_APP:
+	return "Unknown Application";
+    case MBS_PAGE_N:
+	return "Page \1";
+    case MBS_PAGE_N_OF_M:
+	return "Page \1 of \2";
+    case MBS_ONE_BYTE:
+	return "1 byte";
+    case MBS_BYTES:
+	return "\1 bytes";
+    case MBS_PROGRESS_TITLE:
+	return "\1 Progress";
     }
     return "";
 }

@@ -10,10 +10,11 @@
  * (DR_MBTD_CHECK_MEDIUM) and, if it does, for the verb, the abbreviation and
  * the number of bytes of an address that count (DR_MBTD_GET_MEDIUM_PARAMS).
  *
- * Port32: the monikers of the medium/transport pair are the UI layer's
- * (the driver's MBTDGMPA_monikers is ignored, MTMR_monikers stays 0, there
- * is no MediaGetTransportMoniker / MediaGetTransportString yet); the verb
- * and the abbreviation are C strings of the driver (copied into chunks).
+ * Port32: the moniker of the medium/transport pair is a text (the driver's
+ * MBTDGMPA_moniker, or its verb), not a list of monikers; the verb, the
+ * abbreviation and the moniker are C strings of the driver (copied into
+ * chunks).  MediaGetTransportString gives the text; the UI makes its
+ * monikers from it.
  * The notifications to the application (the lists have a new transport;
  * messages can be retrieved or poof messages be sent now) go through
  * MailboxAppMessage.  Port32/ABI.md 13gk.
@@ -25,7 +26,7 @@ typedef struct GEOS_PACKED {
     word	MTMR_transport;		/* element number in the transports */
     word	MTMR_verb;		/* chunk: the verb */
     word	MTMR_abbrev;		/* chunk: the abbreviation */
-    word	MTMR_monikers;		/* UI layer */
+    word	MTMR_monikers;		/* chunk: the text of the moniker */
     word	MTMR_sigAddrBytes;
 } MediaTransportMediaRef;
 
@@ -264,6 +265,8 @@ static void MTGetMediumParams(MemHandle mh, GeodeHandle driver,
     memset(&ref, 0, sizeof(ref));
     ref.MTMR_verb = MTStoreText(mh, args.MBTDGMPA_verb);
     ref.MTMR_abbrev = MTStoreText(mh, args.MBTDGMPA_abbrev);
+    ref.MTMR_monikers = MTStoreText(mh, args.MBTDGMPA_moniker ?
+				    args.MBTDGMPA_moniker : args.MBTDGMPA_verb);
     ref.MTMR_sigAddrBytes = args.MBTDGMPA_significantAddrBytes;
     ref.MTMR_transport = MTAddTransport(mh, transport, option);
     ChunkArrayElementToPtr(MediaArr(mh), mediumNum, &size);
@@ -434,6 +437,28 @@ char *MediaGetTransportVerb(MediumType medium, MailboxTransport transport,
     r = MTGetRef(mh, medium, transport, transOption);
     if (r && r->MTMR_verb) {
 	const char *v = LMemDerefHandles(mh, r->MTMR_verb);
+
+	text = MBAlloc((word) strlen(v) + 1);
+	if (text)
+	    strcpy(text, v);
+    }
+    VMUnlock(mh);
+    return text;
+}
+
+/* the text of the moniker of the pair (MBAlloc'ed; MBFree it); NULL if the
+ * pair is not known */
+char *MediaGetTransportString(MediumType medium, MailboxTransport transport,
+			     word transOption)
+{
+    MemHandle mh;
+    MediaTransportMediaRef *r;
+    char *text = NULL;
+
+    MTLock(&mh);
+    r = MTGetRef(mh, medium, transport, transOption);
+    if (r && r->MTMR_monikers) {
+	const char *v = LMemDerefHandles(mh, r->MTMR_monikers);
 
 	text = MBAlloc((word) strlen(v) + 1);
 	if (text)

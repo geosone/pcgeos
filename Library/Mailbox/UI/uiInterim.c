@@ -36,11 +36,13 @@ dword MailboxAppMessage(word message, dword cx, dword dx, dword bp, word flags)
 }
 
 /* the progress box of a thread (MailboxProgressBoxClass) */
+__attribute__((weak))
 void MainProgressBoxRemove(optr progress)
 {
     (void) progress;
 }
 
+__attribute__((weak))
 void MainProgressBoxSetup(optr box, ThreadHandle thread, word gen)
 {
     (void) box; (void) thread; (void) gen;

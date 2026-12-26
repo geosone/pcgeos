@@ -206,6 +206,9 @@ int main(int argc, char **argv)
     text = MediaGetTransportAbbrev(m7, tr, 0);
     CHECK(text && !strcmp(text, "T"));
     MBFree(text);
+    text = MediaGetTransportString(m7, tr, 0);		/* no moniker: the verb */
+    CHECK(text && !strcmp(text, "Test"));
+    MBFree(text);
     CHECK(MediaGetTransportVerb(m8, tr, 0) == NULL);
 
     /* the same medium again: no change; another transport option for
@@ -223,6 +226,10 @@ int main(int argc, char **argv)
     text = MediaGetTransportVerb(m8, tr, 1);
     CHECK(text && !strcmp(text, "Beep"));
     MBFree(text);
+    text = MediaGetTransportString(m8, tr, 1);
+    CHECK(text && !strcmp(text, "Beep (send)"));
+    MBFree(text);
+    CHECK(MediaGetTransportString(m9, tr, 1) == NULL);
 
     /* a medium nobody uses: known, no transports */
     MediaTransportNewMedium(m9);

@@ -1,0 +1,106 @@
+/*
+ * uiProgress.goc -- the way of the other layers to the progress boxes:
+ * the box of a transmit thread (made from the OutProg resource, set up,
+ * told the message and the errors), the boxes of the receiving threads
+ * (MainProgressBoxSetup/Remove) and MailboxReportProgress of the drivers.
+ * What the library does without the box (tests below the UI layer) is in
+ * the Interim files, which these replace.  Port32/ABI.md 13gp.
+ */
+@include "mailboxInt.goh"
+
+@extern object OutProgRoot;
+
+/* the box of a transmit thread: a copy of the OutProg resource, owned by
+ * the library, run by the thread that asks */
+optr OutboxProgressCreate(void)
+{
+    MemHandle mh = ObjDuplicateResource(OptrToHandle(@OutProgRoot),
+					NullHandle, NullHandle);
+
+    return ConstructOptr(mh, OptrToChunk(@OutProgRoot));
+}
+
+void OutboxProgressSetup(optr box, const OutboxProgressArgs *args)
+{
+    OPSetupArgs a;
+
+    if (!box)
+	return;
+    a.OPSA_meta.MPBSA_thread = args->OPA_thread;
+    a.OPSA_meta.MPBSA_gen = args->OPA_gen;
+    a.OPSA_meta.MPBSA_showProgress = args->OPA_showProgress;
+    a.OPSA_transport = args->OPA_transport;
+    a.OPSA_transOption = args->OPA_transOption;
+    a.OPSA_medium = args->OPA_medium;
+    @send box::MSG_OP_SETUP(&a);
+}
+
+/* tell the box (of the thread) what is going on; what the box shows of the
+ * message it lets go of itself, so it gets a reference */
+void OutboxProgressSend(optr box, OutboxProgressMsg what, MailboxMessage msg,
+			word bp)
+{
+    if (!box)
+	return;
+    if (what == OPM_SET_ERROR) {
+	@send, forceQueue box::MSG_OP_SET_ERROR(bp);
+	return;
+    }
+    DBQAddRef(MailboxGetAdminFile(), msg);
+    switch (what) {
+    case OPM_SET_MESSAGE:
+	@send, forceQueue box::MSG_OP_SET_MESSAGE((word) (msg >> 16),
+						  (word) msg,
+						  bp | TID_ADDR_INDEX);
+	break;
+    case OPM_SET_PREPARING_MESSAGE:
+	@send, forceQueue box::MSG_OP_SET_PREPARING_MESSAGE((word) (msg >> 16),
+							    (word) msg, bp);
+	break;
+    default:
+	@send, forceQueue box::MSG_OP_SET_CONNECTING((word) (msg >> 16),
+						     (word) msg, bp);
+	break;
+    }
+}
+
+/* the box of a receiving thread (given by the application that receives) */
+void MainProgressBoxSetup(optr box, ThreadHandle thread, word gen)
+{
+    MPBSetupArgs a;
+
+    a.MPBSA_thread = thread;
+    a.MPBSA_gen = gen;
+    a.MPBSA_showProgress = TRUE;
+    @send, forceQueue box::MSG_MPB_SETUP(&a);
+}
+
+/* take the box off the screen and free its block (called, so that the
+ * class is safe by the time we return) */
+void MainProgressBoxRemove(optr progress)
+{
+    @send progress::MSG_GEN_REMOVE(VUM_DELAYED_VIA_APP_QUEUE, 0);
+    @call progress::MSG_META_BLOCK_FREE();
+}
+
+/* MailboxReportProgress: what the driver reports goes to the box of the
+ * thread; a string and a graphic are called (the caller may free them) */
+void _pascal MailboxReportProgress(MailboxProgressType type,
+				   MailboxProgressData data,
+				   MailboxProgressAction action)
+{
+    MPBSetProgressArgs a;
+    MainThreadData *d = MainThreadFindCurrentThread();
+    optr box = d->MTD_progress;
+
+    MainThreadUnlock();
+    if (!box)
+	return;
+    a.MPBSPA_type = type;
+    a.MPBSPA_data = data;
+    a.MPBSA_action = action;
+    if (type == MPT_PERCENTAGE || type == MPT_PAGES || type == MPT_BYTES)
+	@send box::MSG_MPB_SET_PROGRESS(&a);
+    else
+	@call box::MSG_MPB_SET_PROGRESS(&a);
+}

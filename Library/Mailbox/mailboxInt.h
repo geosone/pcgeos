@@ -256,6 +256,8 @@ extern VMFileHandle MailboxGetVMFile(word expectedNumBlocks, word *vmStatus);
 
 /* Utils: the admin file onto the disk */
 extern void UtilUpdateAdminFile(void);
+typedef enum { UFDTF_SHORT_FORM, UFDTF_LONG_FORM, UFDTF_RETRY, UFDTF_SEND } UtilFormatDateTimeFormat;
+extern char *UtilFormatDateTime(FileDateAndTime dt, UtilFormatDateTimeFormat fmt);
 
 /* ---------------------------------------------------------------------
  * DBQ (DBQ/): queues of DB items in a VM file
@@ -686,6 +688,7 @@ enum {
     MESN_MEDIUM_NOT_CONNECTED_RECEIVED_WHEN_MEDIUM_NOT_YET_CONNECTED_OR_AVAILABLE,
     CURRENT_THREAD_HAS_NO_THREAD_DATA,
     MULTIPLE_ACK_ODS_FOR_THREAD,
+    PROGRESS_SETUP_FOR_INVALID_TRANSPORT_MEDIUM_COMBO,
     THREAD_DATA_TOO_SMALL,
     MAILBOX_CLIENT_THREADS_UNDERFLOW,
     UNKNOWN_MAILBOX_NOTIFICATION,
@@ -741,7 +744,7 @@ typedef enum {
 
 typedef struct {
     optr		AD_OD;
-    word		AD_message;
+    Message		AD_message;
 } MailboxActionDescriptor;
 
 /* the data of a thread; an Inbox or Outbox thread data starts with this */
@@ -832,6 +835,7 @@ extern void InboxNotifyRemoveIACPBinding(dword ax, dword bx, dword cx,
 extern void OutboxThreadCancel(MainThreadData *d);
 /* the progress box of a thread (UI layer; Port32: no UI yet) */
 extern void MainProgressBoxRemove(optr progress);
+extern optr MailboxAppObject(void);
 
 /* ---------------------------------------------------------------------
  * Inbox (Inbox/inbox*.c): the messages that arrive, the applications they
@@ -1052,7 +1056,7 @@ extern OutboxThreadData *OTFindThread(MailboxTransport transport,
 extern VMBlockHandle OTCreateQueue(void);
 extern void OTExitThread(OutboxThreadData *d, word *ackID, optr *ackOD);
 extern word *MailboxGetCancelFlag(void);
-extern void MailboxSetCancelAction(optr dest, word message);
+extern void MailboxSetCancelAction(optr dest, Message message);
 extern void OTMaybeWakeup(OutboxThreadData *d);
 /* the strings of the library (UI/uiStrings.asm; Port32: English only
  * until the strings come with the UI layer) */
@@ -1065,7 +1069,26 @@ typedef enum {
     MBS_COULDNT_PREPARE,
     MBS_MESSAGE_UNSENDABLE,
     MBS_NOT_ENOUGH_DISK_SPACE,
-    MBS_USER_CANCELED
+    MBS_USER_CANCELED,
+    MBS_CONNECTING,
+    MBS_PREPARING,
+    MBS_LOST_CONNECTION,
+    MBS_TO_DESTINATION,
+    MBS_TRANSPORT_SEPARATOR,
+    MBS_NOW,
+    MBS_ETERNITY,
+    MBS_RETRY,
+    MBS_SEND_AT,
+    MBS_UPON_REQUEST,
+    MBS_WAITING,
+    MBS_SHORT_DATE_SEPARATOR,
+    MBS_LONG_DATE_SEPARATOR,
+    MBS_UNKNOWN_APP,
+    MBS_PAGE_N,
+    MBS_PAGE_N_OF_M,
+    MBS_ONE_BYTE,
+    MBS_BYTES,
+    MBS_PROGRESS_TITLE
 } MailboxString;
 extern const char *MailboxLocalString(MailboxString id);
 extern void MailboxFreeDisplayPanelBlocks(word type, dword b1, dword b2);
@@ -1080,6 +1103,8 @@ extern word MediaGetAllTransportCapabilities(void);
 extern Boolean MediaCheckSupportedFormat(MailboxTransport transport,
 					 word option,
 					 const MailboxDataFormat *possible);
+extern char *MediaGetTransportString(MediumType medium, MailboxTransport transport,
+				    word transOption);
 extern char *MediaGetTransportVerb(MediumType medium, MailboxTransport transport,
 				   word transOption);
 extern char *MediaGetTransportAbbrev(MediumType medium,
@@ -1130,6 +1155,8 @@ typedef struct {
     const char	*MBTDGMPA_verb;
     const char	*MBTDGMPA_abbrev;
     word	MBTDGMPA_significantAddrBytes;
+    const char	*MBTDGMPA_moniker;	/* the text of the Send menu entry and the title of
+				 * the progress box; NULL: the verb */
 } MBTDGetMediumParamsArgs;
 #define MBTD_ALL_BYTES_SIGNIFICANT	0xffff
 
@@ -1221,5 +1248,22 @@ extern dword MailboxAppMessageNoApp(word message, dword cx, dword dx, dword bp,
 extern void MailboxAppStart(void);
 extern void MailboxAppAdminReady(void);
 extern void MailboxAppStop(void);
+
+/* Message/messageMoniker.goc: the picture of a message (MessageMonikerFlags of
+ * the asm: the record is in the 11 high bits of the word) */
+#define MMF_ALL_VIEW		0x8000
+#define MMF_INCLUDE_DUPS	0x4000
+#define MMF_CONNECTING		0x2000
+#define MMF_PREPARING		0x1000
+#define MMF_LOST_CONNECTION	0x0800
+typedef struct {
+    MemHandle	MM_block;	/* the gstring is the chunk MM_chunk of it */
+    ChunkHandle	MM_chunk;
+    word	MM_width, MM_height;
+} MessageMoniker;
+extern void MessageCreateMoniker(MailboxMessage msg, word talID, word flags,
+				 MessageMoniker *m);
+extern void MessageMonikerFree(MessageMoniker *m);
+extern void MessageEnsureSizes(word *lineWidth, word *lineHeight);
 
 #endif /* MAILBOXINT_H */

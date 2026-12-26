@@ -202,6 +202,7 @@ static Boolean TransStrategy(word function, DriverRegs *r)
 
 	if (r->DR_ax) {
 	    p->MBTDGMPA_verb = "Beep";
+	    p->MBTDGMPA_moniker = "Beep (send)";
 	    p->MBTDGMPA_abbrev = "B";
 	    p->MBTDGMPA_significantAddrBytes = 1;
 	} else {

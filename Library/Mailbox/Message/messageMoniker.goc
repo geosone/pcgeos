@@ -1,0 +1,313 @@
+/*
+ * messageMoniker.goc -- after messageMoniker.asm: the picture of a
+ * message that the lists and boxes show (a gstring moniker).  The first
+ * line has the subject and the time the message was registered, the next
+ * lines, for an outbox message, the addresses it goes to ("To: " and the
+ * address as the user wrote it, one line each), or, in the list of all
+ * messages (MMF_ALL_VIEW), the subject of an inbox message on the second
+ * line and the transport before the subject of an outbox message.  While
+ * a message is being prepared, connected or the connection lost
+ * (MMF_PREPARING, MMF_CONNECTING, MMF_LOST_CONNECTION) the first line says
+ * so instead (its text is a localized string of the library) and the
+ * address(es) follow.  (The Responder outbox control of the asm,
+ * _RESPONDER_OUTBOX_CONTROL, is off and not ported.)
+ *
+ * Port32: the gstring is made into a chunk of a block of its own
+ * (MessageMoniker) that the caller hands to MSG_GEN_REPLACE_VIS_MONIKER as
+ * the gstring (VMDT_GSTRING, VMST_OPTR) with the size; the block is the
+ * caller's to free afterwards (MessageMonikerFree).  The widths are
+ * those of the average character of the UI's font.  Port32/ABI.md 13gp.
+ */
+@include "mailboxInt.goh"
+#include <string.h>
+
+#define MM_SUBJECT_LENGTH		45	/* average-width characters */
+#define MM_TINY_SUBJECT_LENGTH		25
+#define MM_TIMESTAMP_LENGTH		15
+#define MM_TINY_TIMESTAMP_LENGTH	12
+#define MM_DESTINATION_INDENT		3
+#define MM_SUBJECT_SEPARATION		2	/* points */
+
+static word mmSubjectWidth, mmTimestampWidth, mmDestinationIndent;
+static word mmLineHeight;
+
+/* MessageEnsureSizes: the widths of the fields from the UI's font; the
+ * width of a line and its height are returned */
+void MessageEnsureSizes(word *lineWidth, word *lineHeight)
+{
+    if (!mmSubjectWidth) {
+	GStateHandle gs = GrCreateState(0);
+	FontID id;
+	word size, avg;
+	Boolean tiny = ((UserGetDisplayType() >> 8) & DT_DISP_SIZE) == 0;
+
+	UserGetDefaultMonikerFont(&id, &size);
+	if (size)
+	    GrSetFont(gs, id, MakeWWFixed(size));
+	avg = (word) (GrFontMetrics(gs, GFMI_AVERAGE_WIDTH) >> 16);
+	if (!avg)
+	    avg = 1;
+	mmSubjectWidth = (tiny ? MM_TINY_SUBJECT_LENGTH : MM_SUBJECT_LENGTH) * avg;
+	mmTimestampWidth = (tiny ? MM_TINY_TIMESTAMP_LENGTH
+				 : MM_TIMESTAMP_LENGTH) * avg;
+	mmDestinationIndent = MM_DESTINATION_INDENT * avg;
+	mmLineHeight = (word) (GrFontMetrics(gs, GFMI_MAX_ADJUSTED_HEIGHT) >> 16);
+	GrDestroyState(gs);
+    }
+    *lineWidth = mmSubjectWidth + MM_SUBJECT_SEPARATION + mmTimestampWidth;
+    *lineHeight = mmLineHeight;
+}
+
+typedef struct {
+    word	flags;
+    word	talID;
+    GStateHandle gs;
+    word	cury, lineWidth, lineHeight, subjectWidth, destIndent;
+} Draw;
+
+/* the number of characters of the text up to a carriage return */
+static word OneLine(const char *s)
+{
+    word n = 0;
+
+    while (s[n] && s[n] != '\r')
+	n++;
+    return n;
+}
+
+/* the medium of the address the talID marks (the first one of its list) */
+static Boolean GetMedium(MailboxMessage msg, word talID, word *medium)
+{
+    optr ref;
+    MailboxMessageDesc *d = MessageLock(msg, &ref);
+    optr arr;
+    word i, n;
+    Boolean found = FALSE;
+
+    if (!d || !d->MMD_transAddrs)
+	return FALSE;
+    arr = ConstructOptr(OptrToHandle(ref), d->MMD_transAddrs);
+    if (talID & TID_ADDR_INDEX) {
+	MailboxInternalTransAddr *a = ChunkArrayElementToPtr(
+	    arr, talID & TID_NUMBER, NULL);
+
+	*medium = a->MITA_medium;
+	found = TRUE;
+    } else {
+	n = ChunkArrayGetCount(arr);
+	for (i = 0; i < n && !found; i++) {
+	    MailboxInternalTransAddr *a = ChunkArrayElementToPtr(arr, i, NULL);
+
+	    if (MTF_STATE(a) != MAS_SENT && a->MITA_addrList == talID) {
+		*medium = a->MITA_medium;
+		found = TRUE;
+	    }
+	}
+    }
+    MessageUnlock(ref);
+    return found;
+}
+
+static void DrawText(Draw *c, sword x, sword y, const char *s, word len)
+{
+    if (len)
+	GrDrawText(c->gs, x, y, s, len);
+}
+
+static void DrawSpecialSubject(Draw *c)
+{
+    const char *s = MailboxLocalString(
+	(c->flags & MMF_CONNECTING) ? MBS_CONNECTING :
+	(c->flags & MMF_PREPARING) ? MBS_PREPARING : MBS_LOST_CONNECTION);
+
+    GrDrawText(c->gs, 0, 0, s, 0);
+}
+
+static void DrawInboxSubject(Draw *c, const MailboxMessageDesc *d)
+{
+    if (c->flags & MMF_ALL_VIEW) {
+	GeodeToken t;
+	char name[64];
+
+	memcpy(t.GT_chars, d->MMD_destAppChars, 4);
+	t.GT_manufID = d->MMD_destAppManuf;
+	if (!IATGetAppName(&t, name, sizeof(name)))
+	    strcpy(name, MailboxLocalString(MBS_UNKNOWN_APP));
+	GrDrawText(c->gs, 0, 0, name, 0);
+    }
+}
+
+/* the destinations: one line each */
+static void DrawOneDestination(Draw *c, const MailboxInternalTransAddr *a)
+{
+    const char *text = (const char *) MITA_OPAQUE(a) + a->MITA_opaqueLen;
+    word len = OneLine(text);
+
+    GrSetClipRect(c->gs, PCT_REPLACE, c->destIndent, c->cury, c->lineWidth,
+		  c->cury + c->lineHeight);
+    if (!(c->flags & MMF_LOST_CONNECTION)) {
+	const char *to = MailboxLocalString(MBS_TO_DESTINATION);
+
+	GrDrawText(c->gs, c->destIndent, c->cury, to, 0);
+	if (len)
+	    GrDrawTextAtCP(c->gs, text, len);
+    } else {
+	GrMoveTo(c->gs, c->destIndent, c->cury);
+	if (len)
+	    GrDrawTextAtCP(c->gs, text, len);
+    }
+    c->cury += c->lineHeight;
+}
+
+static void DrawOutboxDestinations(Draw *c, optr ref)
+{
+    optr arr = ConstructOptr(OptrToHandle(ref),
+			     MessageDesc(ref)->MMD_transAddrs);
+    word i, n = ChunkArrayGetCount(arr);
+
+    for (i = 0; i < n; i++) {
+	MailboxInternalTransAddr *a = ChunkArrayElementToPtr(arr, i, NULL);
+	word id = c->talID;
+
+	if ((a->MITA_flags & MTF_DUP_BIT) && !(c->flags & MMF_INCLUDE_DUPS))
+	    continue;
+	if (MTF_STATE(a) == MAS_SENT)
+	    continue;
+	if (id) {
+	    word cmp = (id & TID_ADDR_INDEX) ? i : a->MITA_addrList;
+
+	    if (cmp != (id & TID_NUMBER))
+		continue;
+	}
+	DrawOneDestination(c, a);
+	if (id && (c->flags & MMF_INCLUDE_DUPS)) {
+	    word next = a->MITA_next;
+
+	    while (next != MITA_NIL) {
+		MailboxInternalTransAddr *dup =
+		    ChunkArrayElementToPtr(arr, next, NULL);
+
+		if (MTF_STATE(dup) != MAS_SENT)
+		    DrawOneDestination(c, dup);
+		next = dup->MITA_next;
+	    }
+	}
+    }
+}
+
+/*
+ * MessageCreateMoniker: the moniker of the message for the address(es)
+ * the talID names (0: all of them; TID_ADDR_INDEX: one by its number)
+ */
+void MessageCreateMoniker(MailboxMessage msg, word talID, word flags,
+			  MessageMoniker *m)
+{
+    Draw c;
+    optr ref;
+    MailboxMessageDesc *d;
+    Boolean outbox;
+    word chunk;
+    dword reg;
+    char *when;
+
+    memset(m, 0, sizeof(*m));
+    c.flags = flags;
+    c.talID = talID;
+    MessageEnsureSizes(&c.lineWidth, &c.lineHeight);
+    c.subjectWidth = mmSubjectWidth;
+    c.destIndent = mmDestinationIndent;
+    m->MM_block = MemAllocLMem(LMEM_TYPE_GSTRING, 0);
+    c.gs = GrCreateGString(m->MM_block, GST_CHUNK, &chunk);
+    m->MM_chunk = chunk;
+    GrSetClipRect(c.gs, PCT_REPLACE, 0, 0, c.subjectWidth, c.lineHeight);
+    c.cury = c.lineHeight;
+    d = MessageLock(msg, &ref);
+    if (!d)
+	goto done;
+    outbox = !(d->MMD_transportManuf == 0 && d->MMD_transportId == GMTID_LOCAL);
+    if (flags & (MMF_PREPARING | MMF_CONNECTING | MMF_LOST_CONNECTION)) {
+	DrawSpecialSubject(&c);
+	if (flags & MMF_PREPARING)
+	    goto second;
+	goto destinations;
+    }
+    {
+	const char *subj = LMemDeref(ConstructOptr(OptrToHandle(ref),
+						   d->MMD_subject));
+	word len = OneLine(subj);
+
+	if (!outbox) {
+	    if (flags & MMF_ALL_VIEW)
+		DrawInboxSubject(&c, d);
+	    else
+		DrawText(&c, 0, 0, subj, len);
+	} else {
+	    if (flags & MMF_ALL_VIEW) {
+		word medium;
+		MailboxTransport t;
+		char *name;
+
+		t.MT_id = d->MMD_transportId;
+		t.MT_manuf = d->MMD_transportManuf;
+		if (GetMedium(msg, talID, &medium)) {
+		    name = MediaGetTransportString(OMGetMedium(medium), t,
+						   d->MMD_transOption);
+		    d = MessageDesc(ref);
+		    if (name) {
+			GrDrawText(c.gs, 0, 0, name, 0);
+			GrDrawTextAtCP(c.gs, MailboxLocalString(
+					   MBS_TRANSPORT_SEPARATOR), 0);
+			MBFree(name);
+		    }
+		}
+		subj = LMemDeref(ConstructOptr(OptrToHandle(ref),
+					       d->MMD_subject));
+		if (len)
+		    GrDrawTextAtCP(c.gs, subj, len);
+	    } else {
+		GrMoveTo(c.gs, 0, 0);
+		if (len)
+		    GrDrawTextAtCP(c.gs, subj, len);
+	    }
+	}
+    }
+    /* the time */
+    reg = d->MMD_registered;
+    GrSetClipRect(c.gs, PCT_NULL, 0, 0, 0, 0);
+    when = UtilFormatDateTime(reg, UFDTF_SHORT_FORM);
+    if (when) {
+	GrDrawText(c.gs, c.subjectWidth + MM_SUBJECT_SEPARATION, 0, when, 0);
+	MBFree(when);
+    }
+    if (outbox)
+	goto destinations;
+second:
+    if (flags & MMF_ALL_VIEW) {
+	const char *subj = LMemDeref(ConstructOptr(OptrToHandle(ref),
+						   MessageDesc(ref)->MMD_subject));
+	word len = OneLine(subj);
+
+	GrSetClipRect(c.gs, PCT_REPLACE, c.destIndent, c.cury, c.lineWidth,
+		      c.cury + c.lineHeight);
+	if (len)
+	    GrDrawText(c.gs, c.destIndent, c.cury, subj, len);
+	c.cury += c.lineHeight;
+    }
+    goto unlock;
+destinations:
+    DrawOutboxDestinations(&c, ref);
+unlock:
+    MessageUnlock(ref);
+done:
+    GrEndGString(c.gs);
+    GrDestroyGString(c.gs, 0, GSKT_LEAVE_DATA);
+    m->MM_width = c.lineWidth;
+    m->MM_height = c.cury;
+}
+
+void MessageMonikerFree(MessageMoniker *m)
+{
+    if (m->MM_block)
+	MemFree(m->MM_block);
+    m->MM_block = 0;
+}

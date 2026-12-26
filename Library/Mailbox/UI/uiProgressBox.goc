@@ -1,0 +1,116 @@
+/*
+ * uiProgressBox.goc -- after uiProgressBox.asm: MailboxProgressBoxClass,
+ * the box that tells the user how a transmit or receive thread comes
+ * along.  The box of a thread is set up by the thread (MSG_MPB_SETUP: it
+ * remembers the thread and the generation of its data, gets its title,
+ * attaches to the application object and comes up on screen), shows the
+ * progress the driver reports (MailboxReportProgress -> MSG_MPB_SET_PROGRESS
+ * -> the gauge) and passes the user's Stop on to the thread.  The title is
+ * the template of MBS_PROGRESS_TITLE with \1 replaced by what the subclass
+ * says (MSG_MPB_GET_MONIKER_STRING).  Port32/ABI.md 13gp.
+ */
+@include "mailboxInt.goh"
+#include <string.h>
+
+@classdecl MailboxProgressBoxClass;
+
+
+
+/* the template with \1 replaced */
+static void MangleTitle(optr oself, const char *name)
+{
+    const char *tmpl = MailboxLocalString(MBS_PROGRESS_TITLE);
+    char out[160], *o = out;
+
+    for (; *tmpl && o < out + sizeof(out) - 1; tmpl++) {
+	if (*tmpl == '\1') {
+	    for (; *name && o < out + sizeof(out) - 1; name++)
+		*o++ = *name;
+	} else {
+	    *o++ = *tmpl;
+	}
+    }
+    *o = 0;
+    @call oself::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(out, VUM_NOW);
+}
+
+@method MailboxProgressBoxClass, MSG_MPB_GET_MONIKER_STRING
+{
+    return 0;
+}
+
+@method MailboxProgressBoxClass, MSG_MPB_SETUP
+{
+    ChunkHandle str;
+    optr app = MailboxAppObject();
+
+    pself->MPBI_thread = args->MPBSA_thread;
+    pself->MPBI_gen = args->MPBSA_gen;
+    str = @call oself::MSG_MPB_GET_MONIKER_STRING(args);
+    if (str) {
+	char *s = LMemDeref(ConstructOptr(OptrToHandle(oself), str));
+
+	MangleTitle(oself, s);
+	LMemFree(ConstructOptr(OptrToHandle(oself), str));
+    }
+    pself = ObjDerefGen(oself);
+    if (app)
+	@call app::MSG_MA_ADD_PROGRESS_BOX(oself, pself->MPBI_type);
+    if (!args->MPBSA_showProgress && pself->MPBI_progressGauge) {
+	optr gauge = ConstructOptr(OptrToHandle(oself),
+				   pself->MPBI_progressGauge);
+
+	@call gauge::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    }
+    @call oself::MSG_GEN_INTERACTION_INITIATE();
+}
+
+@method MailboxProgressBoxClass, MSG_MPB_HIDE_THYSELF
+{
+    @call oself::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+/*
+ * MPBSetCancelFlag: the cancel of the thread (the data of the thread must
+ * still be the same generation: its number is recycled); a thread that is
+ * gone has nothing to cancel, and the one who waits for the cancel (the
+ * destination in dx:bp) is told
+ */
+static void MPBSetCancelFlag(MailboxProgressBoxInstance *pself,
+			     word value, word ackID, optr ackOD)
+{
+    MainThreadData *d = MainThreadFindByHandle(pself->MPBI_thread);
+
+    if (d && d->MTD_gen == pself->MPBI_gen) {
+	MainThreadCancel(d, value, ackID, ackOD);
+    } else if (ackOD) {
+	@send, forceQueue ackOD::MSG_META_ACK(ackID, ConstructOptr(value, 0));
+    }
+    MainThreadUnlock();
+}
+
+@method MailboxProgressBoxClass, MSG_GEN_GUP_INTERACTION_COMMAND
+{
+    if (command == IC_STOP) {
+	MPBSetCancelFlag(pself, MCA_CANCEL_MESSAGE, 0, 0);
+	return TRUE;
+    }
+    return @callsuper();
+}
+
+/* the application detaches: every thread is told to stop, and to say when
+ * it has (the application object is told) */
+@method MailboxProgressBoxClass, MSG_MPB_DETACH_THREAD
+{
+    MPBSetCancelFlag(pself, MCA_CANCEL_ALL, 0, MailboxAppObject());
+}
+
+@method MailboxProgressBoxClass, MSG_MPB_SET_PROGRESS
+{
+    if (pself->MPBI_progressGauge) {
+	optr gauge = ConstructOptr(OptrToHandle(oself),
+				   pself->MPBI_progressGauge);
+
+	@call gauge::MSG_MPG_SET_PROGRESS(args);
+    }
+}

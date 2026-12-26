@@ -1,0 +1,152 @@
+/*
+ * outboxProgress.goc -- after outboxProgress.asm and uiOutProgress.ui:
+ * OutboxProgressClass, the progress box of a transmit thread, and the
+ * OutProg resource it is made from (duplicated for every thread by
+ * OutboxProgressCreate).  The box shows the message in transit
+ * (OutProgMessage), the progress of the driver (OutProgPercent) and
+ * Hide and Stop.  Port32/ABI.md 13gp.
+ */
+@include "mailboxInt.goh"
+#include <string.h>
+
+@classdecl OutboxProgressClass;
+
+/* ---- the OutProg resource ---- */
+
+@start OutProg, notDetachable;
+
+@visMoniker OutProgHideMoniker = "Hide";
+    @localize "Hides the progress box of a transmission until the next message";
+
+@object OutboxProgressClass OutProgRoot = {
+    GI_states = @default & ~GS_USABLE;
+    GI_comp = @OutProgMessage, @OutProgPercent, @OutProgHide, @OutProgStop;
+    GII_visibility = GIV_DIALOG;
+    GII_type = GIT_PROGRESS;
+    GII_attrs = @default | GIA_NOT_USER_INITIATABLE;
+    MPBI_progressGauge = @OutProgPercent;
+    MPBI_type = MPBT_OUTBOX;
+    HINT_ORIENT_CHILDREN_VERTICALLY;
+    ATTR_GEN_WINDOW_CUSTOM_PARENT = 0;
+    ATTR_GEN_WINDOW_CUSTOM_LAYER_PRIORITY = LAYER_PRIO_ON_TOP;
+}
+
+/* the picture of the message is set by the box when it is told the message
+ * and the address */
+@object MessageGlyphClass OutProgMessage = {
+}
+
+@object MailboxProgressGaugeClass OutProgPercent = {
+    HINT_EXPAND_WIDTH_TO_FIT_PARENT;
+}
+
+@object GenTriggerClass OutProgHide = {
+    GI_visMoniker = OutProgHideMoniker;
+    GTI_actionMsg = MSG_MPB_HIDE_THYSELF;
+    GTI_destination = @OutProgRoot;
+    HINT_SEEK_REPLY_BAR;
+}
+
+/* the trigger that is the Stop of the box: IC_STOP, so it does not
+ * complete the interaction by itself */
+@object GenTriggerClass OutProgStop = {
+    ATTR_GEN_TRIGGER_INTERACTION_COMMAND = IC_STOP;
+    HINT_SEEK_REPLY_BAR;
+    HINT_TRIGGER_DESTRUCTIVE_ACTION;
+}
+
+@end OutProg;
+
+/* ---- the methods ---- */
+
+@method OutboxProgressClass, MSG_OP_SETUP
+{
+    pself->OPI_transport = args->OPSA_transport;
+    pself->OPI_transOption = args->OPSA_transOption;
+    pself->OPI_medium = args->OPSA_medium;
+    @call oself::MSG_MPB_SETUP(&args->OPSA_meta);
+}
+
+/* the name of the transport (a Send-menu entry) is what \1 stands for */
+@method OutboxProgressClass, MSG_MPB_GET_MONIKER_STRING
+{
+    const char *s = MediaGetTransportString(pself->OPI_medium,
+					    pself->OPI_transport,
+					    pself->OPI_transOption);
+    ChunkHandle ch;
+
+    EC_ERROR_IF(!s, PROGRESS_SETUP_FOR_INVALID_TRANSPORT_MEDIUM_COMBO);
+    if (!s)
+	return 0;
+    ch = LMemAlloc(OptrToHandle(oself), (word) (strlen(s) + 1));
+    strcpy(LMemDeref(ConstructOptr(OptrToHandle(oself), ch)), s);
+    return ch;
+}
+
+/* the message of the glyph, and the gauge cleared (destroyed if the
+ * kind of line the glyph shows changed: connecting, preparing, sending) */
+static void SetMessageCommon(optr oself, word mode, word msgHigh,
+			     word msgLow, word bp)
+{
+    OutboxProgressInstance *pself;
+    optr glyph = @OutProgMessage;
+    optr gauge;
+    Boolean changed;
+
+    glyph = ConstructOptr(OptrToHandle(oself), OptrToChunk(glyph));
+    switch (mode) {
+    case 1:
+	@call glyph::MSG_MG_SET_MESSAGE_PREPARING(msgHigh, msgLow, bp);
+	break;
+    case 2:
+	@call glyph::MSG_MG_SET_MESSAGE_CONNECTING(msgHigh, msgLow, bp);
+	break;
+    default:
+	@call glyph::MSG_MG_SET_MESSAGE(msgHigh, msgLow, bp);
+	break;
+    }
+    pself = ObjDerefGen(oself);
+    changed = pself->OPI_lastMode != mode;
+    pself->OPI_lastMode = mode;
+    if (!pself->MPBI_progressGauge)
+	return;
+    gauge = ConstructOptr(OptrToHandle(oself), pself->MPBI_progressGauge);
+    @call gauge::MSG_MPG_RESET(changed);
+}
+
+@method OutboxProgressClass, MSG_OP_SET_MESSAGE
+{
+    SetMessageCommon(oself, 0, msgHigh, msgLow, addr);
+}
+
+@method OutboxProgressClass, MSG_OP_SET_PREPARING_MESSAGE
+{
+    SetMessageCommon(oself, 1, msgHigh, msgLow, addr | TID_ADDR_INDEX);
+}
+
+@method OutboxProgressClass, MSG_OP_SET_CONNECTING
+{
+    SetMessageCommon(oself, 2, msgHigh, msgLow, addr | TID_ADDR_INDEX);
+}
+
+/* an error of the transmission: the box comes up, and the reason is told
+ * in a dialog of the application */
+@method OutboxProgressClass, MSG_OP_SET_ERROR
+{
+    char *text;
+    optr app = MailboxAppObject();
+
+    @call oself::MSG_GEN_INTERACTION_INITIATE();
+    text = OutboxGetReason(reason);
+    if (text && app) {
+	/* blocks until the user has seen it: the thread of the box is the
+	 * burden thread of the application, the dialog waits for its own */
+	(void) UserStandardDialog(NULL, NULL, NULL, NULL, text,
+				  (CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+				  (GIT_NOTIFICATION <<
+				   CDBF_INTERACTION_TYPE_OFFSET));
+    }
+    if (text)
+	MBFree(text);
+}
+

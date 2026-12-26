@@ -31,3 +31,10 @@ export	MailboxGetVMFile
 export	MailboxOpenVMFile
 export	MailboxGetVMFileName
 export	MailboxDoneWithVMFile
+export	MailboxReportProgress
+export	MailboxSetCancelAction
+export	MailboxGetCancelFlag
+export	MailboxProgressBoxClass
+export	MailboxProgressGaugeClass
+export	MailboxPagesClass
+export	MessageGlyphClass

@@ -18579,3 +18579,54 @@ inbox timers at `AdminInit`, the next event of both boxes, the one notification
 per window with its references and flags, the marks that hold a second one
 back. Not tested yet: the class itself (the object is not attached in a test
 without the UI): a display test comes with the panels.
+
+## 13gp. Mailbox library, monikers, the progress boxes
+
+The picture of a message (subject, time, destinations) is drawn into a GString chunk of its own
+block (`Message/messageMoniker.goc`: `MessageCreateMoniker`, `MessageMonikerFree`,
+`MessageEnsureSizes`; `MessageMoniker {MM_block, MM_chunk, MM_width, MM_height}`) and given to a
+`MessageGlyphClass` (`Message/messageGlyph.goc`, exported) with `MSG_MG_SET_MESSAGE` and its
+variants (`_NO_DUPS`, `_ALL_VIEW`, `_PREPARING`, `_CONNECTING`, `_LOST_CONNECTION`); the glyph lets go
+of the reference it was given. The text of the lines is from the string table (18 new `MBS_*`
+entries in `uiStrings.goc` with `@localize`, `uiStringsInterim.c` for the tests below the UI);
+`UtilFormatDateTime` (`Utils/utilsFormat.c`) formats the times by the user's locale (24-hour on a
+tiny display).
+
+A transport's name in a Send menu is plain text now, not a moniker list: the transport driver
+gives it in `MBTDGMPA_moniker` (new field of `MBTDGetMediumParamsArgs`; the verb is the fallback)
+and `MediaGetTransportString(medium, transport, option)` finds it again. `dmtrans.c` sets
+"Beep (send)"; `library.mailbox.mediatransport` checks the three cases.
+
+The progress boxes (`MAILBOX_PERSISTENT_PROGRESS_BOXES`, TRUE in both products):
+
+- `UI/uiProgressBox.goc` `MailboxProgressBoxClass` (exported): `MSG_MPB_SETUP` takes thread and
+  generation, makes the title from the string `MBS_PROGRESS_TITLE` ("\1 Progress"; `\1` is what
+  `MSG_MPB_GET_MONIKER_STRING` of the subclass gives), adds itself to the application object
+  (`MSG_MA_ADD_PROGRESS_BOX`: child, usable) and comes up; `IC_STOP` cancels the message of the
+  thread (`MainThreadCancel`; a thread of another generation, or gone, is not touched and the one
+  who waits for the cancel is acknowledged), `MSG_MPB_DETACH_THREAD` cancels all.
+- `UI/uiProgressGauge.goc` `MailboxProgressGaugeClass`, `MailboxPagesClass` (exported): children
+  for string, percentage, pages, graphic and bytes are made when first needed; `MPA_REPLACE`
+  destroys the others. "Page n of m" and "n bytes" are localized templates with the numbers at
+  `\1`/`\2`.
+- `Outbox/outboxProgress.goc` `OutboxProgressClass` and the resource `OutProg` (duplicated for each
+  transmit thread: `OutboxProgressCreate`): the glyph with the message in transit, the gauge,
+  Hide (localized) and the Stop trigger (`IC_STOP`). `MSG_OP_SETUP` is `MSG_MPB_SETUP` with
+  transport, option and medium. `OutboxProgressSend` gives the box a reference of the message
+  (it is let go by the glyph). An error (`OPM_SET_ERROR`) brings the box up and shows the reason
+  text (`OutboxGetReason`) in a standard dialog.
+- `UI/uiProgress.goc`: `OutboxProgressCreate/Setup/Send`, `MainProgressBoxSetup/Remove`, and
+  `MailboxReportProgress`, now in C (public; exported with `MailboxSetCancelAction` and
+  `MailboxGetCancelFlag`). On Port32 `MailboxProgressData` is 64 bits: an optr fits (string and
+  graphic); percentage, pages and bytes are queued, string and graphic are called.
+  `MPBSetProgressArgs` has `MPBSPA_data` instead of cx/dx there.
+- `Message` (the type of `AD_message`, `MailboxSetCancelAction`) is 32 bits on Port32: both now
+  use it.
+- The `*Interim.c` stubs of the box are `weak`: the tests below the UI layer keep them, the
+  geode has the strong ones. The two questions of the user (`OutboxQueryCancelMessage`,
+  `OutboxQueryLostConnection`) stay interim until the dialogs.
+- `MSG_MA_UNHIDE_PROGRESS_BOXES` (the boxes the user hid) comes with the panels.
+
+Not tested yet: the classes and the monikers (graphics, a display test comes with the panels via
+`ctest`/`geos-xserver.sh`); the C side and the test suite are unchanged and run on
+amd64/i686/arm64/armhf ×20. djgpp/dos32 is untested.

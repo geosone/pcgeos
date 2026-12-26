@@ -8,16 +8,19 @@
 
 int OutboxInterimAnswerYes = 1;
 
+__attribute__((weak))
 optr OutboxProgressCreate(void)
 {
     return 0;
 }
 
+__attribute__((weak))
 void OutboxProgressSetup(optr box, const OutboxProgressArgs *args)
 {
     (void) box; (void) args;
 }
 
+__attribute__((weak))
 void OutboxProgressSend(optr box, OutboxProgressMsg what, MailboxMessage msg,
 			word bp)
 {

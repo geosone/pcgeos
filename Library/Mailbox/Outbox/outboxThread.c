@@ -99,7 +99,7 @@ word *MailboxGetCancelFlag(void)
 }
 
 /* the message to send when the thread is cancelled */
-void MailboxSetCancelAction(optr dest, word message)
+void MailboxSetCancelAction(optr dest, Message message)
 {
     MainThreadData *d = MainThreadFindCurrentThread();
 

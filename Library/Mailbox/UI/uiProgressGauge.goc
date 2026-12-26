@@ -1,0 +1,250 @@
+/*
+ * uiProgressGauge.goc -- after uiProgressGauge.asm: MailboxProgressGaugeClass
+ * and MailboxPagesClass, the progress display of a progress box.  The gauge
+ * is an interaction that makes a child for each kind of progress the first
+ * time it is given (a text for a string, a value with a percentage bar, a
+ * text for pages ("Page 3 of 7") and bytes ("1024 bytes"), a glyph for a
+ * graphic); the progress goes into the child.  The templates of pages and
+ * bytes are localized strings (the \1 and \2 are replaced by the numbers).
+ * Port32/ABI.md 13gp.
+ */
+@include "mailboxInt.goh"
+@include <Internal/mboxInt.goh>
+#include <string.h>
+
+@classdecl MailboxProgressGaugeClass;
+@classdecl MailboxPagesClass;
+
+/* ---- MailboxPagesClass: "Page 3 of 7", "1024 bytes" ---- */
+
+static char *Number(dword n, char *end)
+{
+    *--end = 0;
+    do {
+	*--end = (char) ('0' + n % 10);
+	n /= 10;
+    } while (n);
+    return end;
+}
+
+/* the template with \1 and \2 replaced; the text is set in the object */
+static void SetFromTemplate(optr oself, const char *tmpl, dword n1, dword n2)
+{
+    char digits1[16], digits2[16], out[160];
+    const char *s1 = Number(n1, digits1 + sizeof(digits1));
+    const char *s2 = Number(n2, digits2 + sizeof(digits2));
+    char *o = out;
+
+    for (; *tmpl && o < out + sizeof(out) - 12; tmpl++) {
+	if (*tmpl == '\1' || *tmpl == '\2') {
+	    const char *s = *tmpl == '\1' ? s1 : s2;
+
+	    while (*s)
+		*o++ = *s++;
+	} else {
+	    *o++ = *tmpl;
+	}
+    }
+    *o = 0;
+    @call oself::MSG_VIS_TEXT_REPLACE_ALL_PTR(out, 0);
+}
+
+@method MailboxPagesClass, MSG_MP_SET_PAGE
+{
+    SetFromTemplate(oself,
+		    MailboxLocalString(totalPages ? MBS_PAGE_N_OF_M
+						  : MBS_PAGE_N),
+		    currentPage, totalPages);
+}
+
+@method MailboxPagesClass, MSG_MP_SET_BYTES
+{
+    SetFromTemplate(oself, MailboxLocalString(num == 1 ? MBS_ONE_BYTE
+						       : MBS_BYTES),
+		    num, 0);
+}
+
+/* ---- MailboxProgressGaugeClass ---- */
+
+/* the kinds of progress (MailboxProgressType) and the child each has */
+enum { PK_STRING, PK_PERCENT, PK_PAGES, PK_GRAPHIC, PK_BYTES, PK_COUNT };
+
+static ChunkHandle *KidSlot(MailboxProgressGaugeInstance *pself, word kind)
+{
+    switch (kind) {
+    case PK_STRING:	return &pself->MPGI_text;
+    case PK_PERCENT:	return &pself->MPGI_percent;
+    case PK_PAGES:	return &pself->MPGI_pages;
+    case PK_GRAPHIC:	return &pself->MPGI_graphic;
+    default:		return &pself->MPGI_bytes;
+    }
+}
+
+static void AddHint(optr o, word hint)
+{
+    ObjVarAddData(o, hint, 0);
+}
+
+static void InitText(optr kid)
+{
+    AddHint(kid, ATTR_GEN_TEXT_NEVER_MAKE_SCROLLABLE);
+    AddHint(kid, HINT_TEXT_NO_FRAME);
+}
+
+static void InitPages(optr kid)
+{
+    VisTextDefaultParaAttr *p;
+
+    InitText(kid);
+    /* centered, an inch between the tabs: DEF_PARA_ATTR_CENTER (the
+     * record is justification:2, tabs:2, three margins of 4 bits) */
+    p = ObjVarAddData(kid, ATTR_GEN_TEXT_DEFAULT_PARA_ATTR,
+		      sizeof(VisTextDefaultParaAttr));
+    *p = (J_CENTER << 14) | (2 << 12);
+}
+
+/* MPGEnsureObject: the child of the kind, made if it is not there yet */
+static optr EnsureKid(optr oself, word kind)
+{
+    MailboxProgressGaugeInstance *pself = ObjDerefGen(oself);
+    ChunkHandle *slot = KidSlot(pself, kind);
+    ChunkHandle ch = *slot;
+    optr kid;
+    ClassStruct *cls;
+
+    if (ch)
+	return ConstructOptr(OptrToHandle(oself), ch);
+    switch (kind) {
+    case PK_STRING:	cls = &GenTextClass; break;
+    case PK_PERCENT:	cls = &GenValueClass; break;
+    case PK_GRAPHIC:	cls = &GenGlyphClass; break;
+    default:		cls = &MailboxPagesClass; break;
+    }
+    kid = ObjInstantiate(OptrToHandle(oself), cls);
+    @call kid::MSG_GEN_SET_ATTRS(GA_READ_ONLY);
+    AddHint(kid, HINT_EXPAND_WIDTH_TO_FIT_PARENT);
+    switch (kind) {
+    case PK_STRING:
+	InitText(kid);
+	break;
+    case PK_PERCENT:
+	AddHint(kid, HINT_VALUE_ANALOG_DISPLAY);
+	AddHint(kid, HINT_VALUE_MERGE_ANALOG_AND_DIGITAL_DISPLAYS);
+	@call kid::MSG_GEN_VALUE_SET_DISPLAY_FORMAT(GVDF_PERCENTAGE);
+	@call kid::MSG_GEN_VALUE_SET_MAXIMUM(MakeWWFixed(100));
+	break;
+    case PK_GRAPHIC:
+	AddHint(kid, HINT_CENTER_MONIKER);
+	AddHint(kid, HINT_EXPAND_WIDTH_TO_FIT_PARENT);
+	break;
+    default:
+	InitPages(kid);
+	break;
+    }
+    pself = ObjDerefGen(oself);
+    *KidSlot(pself, kind) = OptrToChunk(kid);
+    @call oself::MSG_GEN_ADD_CHILD(kid, CCO_LAST | CCF_MARK_DIRTY);
+    @call kid::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    return kid;
+}
+
+/* MSG_MPG_RESET: clear what is shown; destroy is TRUE if the children go
+ * (the kind of message the box shows changed) */
+@method MailboxProgressGaugeClass, MSG_MPG_RESET
+{
+    word kind;
+    ChunkHandle ch[PK_COUNT];
+
+    for (kind = 0; kind < PK_COUNT; kind++) {
+	ch[kind] = *KidSlot(pself, kind);
+	if (destroy)
+	    *KidSlot(pself, kind) = 0;
+    }
+    for (kind = 0; kind < PK_COUNT; kind++) {
+	optr kid;
+
+	if (!ch[kind])
+	    continue;
+	kid = ConstructOptr(OptrToHandle(oself), ch[kind]);
+	if (destroy) {
+	    @call kid::MSG_GEN_DESTROY(VUM_DELAYED_VIA_UI_QUEUE,
+				       CCF_MARK_DIRTY);
+	    continue;
+	}
+	switch (kind) {
+	case PK_PERCENT:
+	    @call kid::MSG_GEN_VALUE_SET_INTEGER_VALUE(0, FALSE);
+	    break;
+	case PK_GRAPHIC:
+	    @call kid::MSG_GEN_USE_VIS_MONIKER(0, VUM_DELAYED_VIA_UI_QUEUE);
+	    break;
+	default:
+	    @call kid::MSG_VIS_TEXT_DELETE_ALL();
+	    break;
+	}
+    }
+}
+
+/* MSG_MPG_SET_PROGRESS: with MPA_REPLACE the other kinds are destroyed
+ * first; then the progress of the kind goes into its child */
+@method MailboxProgressGaugeClass, MSG_MPG_SET_PROGRESS
+{
+    word type = args->MPBSPA_type;
+    word kind = type / 2;		/* MailboxProgressType: 0, 2, 4, 6, 8 */
+    MailboxProgressData data = args->MPBSPA_data;
+    optr kid;
+
+    if (args->MPBSA_action & (1 << MPA_REPLACE_SHIFT)) {
+	word k;
+	VisUpdateMode mode = args->MPBSA_action & 3;
+	ChunkHandle gone[PK_COUNT];
+
+	for (k = 0; k < PK_COUNT; k++) {
+	    gone[k] = 0;
+	    if (k != kind) {
+		MailboxProgressGaugeInstance *p = ObjDerefGen(oself);
+
+		gone[k] = *KidSlot(p, k);
+		*KidSlot(p, k) = 0;
+	    }
+	}
+	for (k = 0; k < PK_COUNT; k++)
+	    if (gone[k]) {
+		optr g = ConstructOptr(OptrToHandle(oself), gone[k]);
+
+		@call g::MSG_GEN_DESTROY(mode, CCF_MARK_DIRTY);
+	    }
+    }
+    kid = EnsureKid(oself, kind);
+    switch (kind) {
+    case PK_STRING: {
+	/* an optr of a string in an lmem block, or a plain string in
+	 * another block (the chunk is its offset) */
+	optr s = (optr) data;
+	MemHandle mh = OptrToHandle(s);
+
+	if (MemGetInfo(mh, MGIT_FLAGS_AND_LOCK_COUNT) & HF_LMEM) {
+	    @call kid::MSG_VIS_TEXT_REPLACE_ALL_OPTR(s, 0);
+	} else {
+	    char *p = MemLock(mh);
+
+	    @call kid::MSG_VIS_TEXT_REPLACE_ALL_PTR(p + OptrToChunk(s), 0);
+	    MemUnlock(mh);
+	}
+	break;
+    }
+    case PK_PERCENT:
+	@call kid::MSG_GEN_VALUE_SET_INTEGER_VALUE((word) data, FALSE);
+	break;
+    case PK_PAGES:
+	@call kid::MSG_MP_SET_PAGE((word) data, (word) (data >> 16));
+	break;
+    case PK_GRAPHIC:
+	@call kid::MSG_GEN_REPLACE_VIS_MONIKER_OPTR((optr) data,
+						    args->MPBSA_action & 3);
+	break;
+    default:
+	@call kid::MSG_MP_SET_BYTES((dword) data);
+	break;
+    }
+}
