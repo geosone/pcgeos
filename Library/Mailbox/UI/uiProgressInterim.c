@@ -27,12 +27,14 @@ void OutboxProgressSend(optr box, OutboxProgressMsg what, MailboxMessage msg,
     (void) box; (void) what; (void) msg; (void) bp;
 }
 
+__attribute__((weak))
 Boolean OutboxQueryCancelMessage(MailboxMessage msg, word talID)
 {
     (void) msg; (void) talID;
     return OutboxInterimAnswerYes;
 }
 
+__attribute__((weak))
 Boolean OutboxQueryLostConnection(MailboxMessage msg, word address)
 {
     (void) msg; (void) address;

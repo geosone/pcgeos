@@ -18630,3 +18630,12 @@ The progress boxes (`MAILBOX_PERSISTENT_PROGRESS_BOXES`, TRUE in both products):
 Not tested yet: the classes and the monikers (graphics, a display test comes with the panels via
 `ctest`/`geos-xserver.sh`); the C side and the test suite are unchanged and run on
 amd64/i686/arm64/armhf ×20. djgpp/dos32 is untested.
+
+## 13gq. Mailbox library, the questions of the transmit thread
+
+`UI/uiOutDialogs.goc`: the resources `OutCancel` and `OutLostConnect` (affirmation dialogs, system
+modal, texts as localized chunks) and `OutboxQueryCancelMessage` / `OutboxQueryLostConnection`
+(made with `UserCreateDialog`, the message in the `MessageGlyph` with a reference of its own
+(`MSG_MG_SET_MESSAGE_ALL_VIEW`, `_LOST_CONNECTION`), run with `UserDoDialog`, destroyed; TRUE for
+Yes). The stubs in `uiProgressInterim.c` are weak for the tests below the UI layer
+(`OutboxInterimAnswerYes`). Not tested: needs the display test (with the panels).
