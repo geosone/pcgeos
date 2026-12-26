@@ -85,6 +85,9 @@ const char *MailboxLocalString(MailboxString id)
     case MBS_PRIORITY + 3: return "Third class";
     case MBS_UNAVAILABLE: return "Unavailable";
     case MBS_MESSAGE_INVALID: return "Message is invalid";
+    case MBS_NO_FORMAT_ACCEPTABLE:
+	return "This application cannot create a message that is acceptable to the transport means you selected.";
+    case MBS_CANNOT_LOAD_TRANSPORT: return "Unable to load the transporter you selected.";
     }
     return "";
 }

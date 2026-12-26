@@ -581,6 +581,21 @@ int main(int argc, char **argv)
 	   V(0), V(1), V(2), V(3), V(4), V(5), V(7), V(8), V(9));
     CHECK(V(0) && V(1) && V(2) && V(3) && V(4) && V(5) && V(7) && !V(8) && V(9));
 
+    /* MailboxSendControl */
+    step(40);
+    printf("send control: menu %u, triggers %u, dialog %u, transaction %u, body wanted %u (out %u flags %x)\n",
+	   V(0), V(1), V(2), V(3), V(4), V(6), V(8));
+    CHECK(V(0) && V(1) && V(2) && V(3) && V(4));
+    for (int tries = 0; tries < 50; tries++) {
+	step(41);
+	if (V(2) && V(0))
+	    break;
+	TimerSleep(6);
+    }
+    printf("send control: done %u, body made %u, registered %u, output told %u (calls %u, trans %u, types %u, def %u)\n",
+	   V(0), V(1), V(2), V(3), V(14), V(5), V(6), V(7));
+    CHECK(V(0) && V(1) && V(2) && V(3));
+
     printf("geode checks: %u, failed %u\n", st->MBU_checks, st->MBU_fails);
     CHECK(!st->MBU_fails);
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);

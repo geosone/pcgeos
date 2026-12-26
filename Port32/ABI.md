@@ -18833,3 +18833,34 @@ entries in the application list), its details box (subject, size, priority, boun
 - Not ported (compile-time off in the asm): Poof (`_POOF_MESSAGE_CREATION`), Responder application state, outbox feedback (`_OUTBOX_FEEDBACK`).
 - `app.mbui`: a dialog made with `ObjInstantiate`, a transport without address controller (dmprog): the default address, Send enabled, a transaction made, its addresses read
   (one entry) and given back. The Stop test: Stop on a message that is not under way changes nothing (the running case is not covered).
+
+## 13hb: MailboxSendControl
+
+- `UI/uiSendControl.goc`: `MailboxSendControlClass` (exported by mailbox32.gp) with its UI resources `SendControlUI` (transport menu `MSCTransportMenu`), `SendControlToolboxUI`
+  (`MSCToolMenu`), `SendControlStrings` (names, the monikers of the contents `MSCDocumentMoniker` ...) and the dialog template `SendDialogUI` (`MSCSendDialog`, the Contents
+  list, the data UI, the page range group, Send/Cancel). All texts have `@localize`.
+- **The transport menu sends the index.** `OutboxTransportMenuClass`: a trigger's action is `MSG_OTM_TRANSPORT_SELECTED` to the menu, which finds the child index and sends
+  `OTMI_actionMsg` with `cx` = index to `OTMI_destination` (0: `ObjBlockGetOutput` of the menu's block). `MSG_ICP_RETRIEVE_MESSAGES` (Inbox) takes the index, too.
+  `OTMI_attrs`/`OTMA_BRINGS_UP_WINDOW` gives the triggers `HINT_TRIGGER_BRINGS_UP_WINDOW`. `MSG_OTMS_SET_AVAILABLE_FORMATS` + `MSG_OTMS_IS_SELECTABLE`: a transport that takes
+  none of the formats is shown disabled. The menu is built on `MSG_SPEC_BUILD` and again by `MSG_MB_NOTIFY_NEW_TRANSPORT` (new meta message after `MSG_MB_NOTIFY_BOX_CHANGE`,
+  sent over `MGCNLT_NEW_TRANSPORT` by the new `MAM_NEW_TRANSPORT` case of `MailboxAppMessage`).
+- The dialog is made from the template `SendDialogUI` with `UserCreateDialog` when it is first needed (`TEMP_MAILBOX_SEND_CONTROL_CURRENT_DIALOG` is added then; the asm's
+  `MSG_META_INITIALIZE_VAR_DATA` hook is not used), its block output is the control. `MSG_MAILBOX_SEND_CONTROL_TRANSPORT_SELECTED` -> `INITIATE_DIALOG_WITH_TRANSPORT` (the
+  `@stack` struct arrives as `mediaTransport`) -> `MSG_MSD_SET_TRANSPORT`, the dialog is initiated (its `GEN_INTERACTION_INITIATE` makes the transaction through
+  `CREATE_TRANSACTION`). Send is `MSG_MAILBOX_SEND_CONTROL_GET_ADDRESSES`: the dialog gives the addresses, the transaction is marked `MSCTF_DIALOG_COMPLETE`, then `CREATE_BODY`
+  (the address control makes the body, else `MSG_META_MAILBOX_CREATE_MESSAGE` goes to the control's output; the output answers with `REGISTER_MESSAGE`), then
+  `COMPLETE_TRANSACTION`: `MailboxRegisterMessage`, `MSG_META_MAILBOX_MESSAGE_REGISTERED` (a shared block with `MSCMessageRegisteredArgs` and the body ref, ref count 1, freed by
+  the control's `MSG_META_DEC_BLOCK_REF_COUNT`), `TRANSACTION_FINISHED`. The transaction is in the control's block; `MSCT_addresses` and `MSCT_addrControl` are chunks of the dialog block
+  (`MSCT_dataBlock`).
+- Port32 differences: (1) The Contents list of the dialog is served by the dialog (`MSG_MSD_QUERY_CONTENTS_MONIKER` with the `GEN_DYNAMIC_LIST_QUERY_MSG` prototype,
+  `MSG_MSD_CONTENTS_SELECTED`), which asks the control for `GET_CONTENTS_STRING`; the public `GET_CONTENTS_MONIKER(word)` has another prototype than a list sends and does nothing.
+  (2) The library's contents monikers are text monikers (copied into the control's block); no relocation of the moniker lists. (3) `REGISTER_MESSAGE`'s result `dx:ax` is not
+  returned (the prototype is `void`); `GET_PAGE_RANGE` returns `start << 16 | end`. (4) `GWNT_MAILBOX_SEND_CONTEXT`'s formats are not read (use
+  `MSG_MAILBOX_SEND_CONTROL_SET_AVAILABLE_FORMATS`); pointers into the control's chunks that `REGISTER_MESSAGE` and the registration receive are copied first (chunks move).
+  (5) `DR_MBTD_CHOOSE_FORMAT`: `DR_farPtr` = the formats, `DR_bx` = their number, `DR_ax` = the index (-1: none; a driver that does not know it: the first).
+  (6) `MSCI_curTrans` is the last instance field of `MailboxSendDialogClass`: a structure default of a static object initializes only its first field and would shift the
+  initializers of the fields after it.
+- The Poof menu, the message feedback and the Poof/File/Clipboard/Quick Message dialogs (`_POOF_MESSAGE_CREATION`, `_OUTBOX_FEEDBACK`) are compile-time off in the asm and not ported;
+  `MSG_MAILBOX_SEND_CONTROL_POOF_SELECTED` does nothing.
+- `app.mbui`: a send control (`ATTR_MAILBOX_SEND_CONTROL_SEND_DOCUMENT`) with the menu (one transport), the transport chosen (the dialog is made and initiated, the transaction there),
+  Send (addresses, body requested), the output (the test process) makes the body and registers the message, is told of it, and the transaction is gone.

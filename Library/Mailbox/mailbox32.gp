@@ -40,6 +40,7 @@ export	MailboxOutboxControlClass
 export	OutboxControlMessageListClass
 export	OutboxTransportMenuClass
 export	MailboxSendDialogClass
+export	MailboxSendControlClass
 export	MailboxAddressControlClass
 export	MailboxPagesClass
 export	MessageGlyphClass
