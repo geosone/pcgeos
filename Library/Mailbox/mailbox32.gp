@@ -37,6 +37,8 @@ export	MailboxGetCancelFlag
 export	MailboxProgressBoxClass
 export	MailboxProgressGaugeClass
 export	MailboxOutboxControlClass
+export	OutboxControlMessageListClass
+export	OutboxTransportMenuClass
 export	MailboxAddressControlClass
 export	MailboxPagesClass
 export	MessageGlyphClass

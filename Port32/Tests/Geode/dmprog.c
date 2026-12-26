@@ -29,7 +29,7 @@ struct {
     word		maxAddressSize;
 } DriverTable = {
     { DRIVER_STRATEGY(TransStrategy), 0, DRIVER_TYPE_MAILBOX_TRANSPORT },
-    0x00040006, MBTC_REPORTS_PROGRESS, 0
+    0x00040006, MBTC_REPORTS_PROGRESS | MBTC_MESSAGE_RETRIEVE, 0
 };
 
 static int FileThere(const char *name)
@@ -127,6 +127,9 @@ static Boolean TransStrategy(word function, DriverRegs *r)
 	p->MBTDGMPA_significantAddrBytes = MBTD_ALL_BYTES_SIGNIFICANT;
 	return FALSE;
     }
+    case DR_MBTD_RETRIEVE_MESSAGES:
+	Mark("dmprog.retrieved");
+	return FALSE;
     case DR_MBTD_DELETE:
 	Mark("dmprog.deleted");
 	return FALSE;

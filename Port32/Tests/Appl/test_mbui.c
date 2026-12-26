@@ -219,6 +219,7 @@ int main(int argc, char **argv)
     void (*step)(word);
     char path[300];
     int i;
+    unsigned before;
 
     (void) argc;
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -462,6 +463,25 @@ int main(int argc, char **argv)
 	   "selected %u, title %u\n", V(0), V(1), V(2), V(3), V(4), V(5));
     CHECK(V(0) == 1 && V(1) && V(2) == 1 && V(3) == 2 && V(4) == 0 && V(5));
     Shot("MBUI_SHOT_INBOX");
+    /* the Get New menu: one trigger for the driver that can fetch; choosing it
+     * has the driver called on a thread of its own */
+    step(36);
+    printf("get new menu: triggers %u\n", V(0));
+    CHECK(V(0) == 1);
+    snprintf(path, sizeof(path), "%s%cPRIVDATA%cdmprog.retrieved", top, sep, sep);
+    step(37);
+    {
+	ghal_file *f = NULL;
+
+	for (i = 0; i < 600; i++) {
+	    TimerSleep(6);
+	    if (ghal_fs_open(path, GHAL_FS_READ, &f) == GHAL_OK)
+		break;
+	}
+	CHECK(f != NULL);
+	if (f)
+	    ghal_fs_close(f);
+    }
     step(18);
     CHECK(V(0));
     for (i = 0; i < 600; i++) {
@@ -493,8 +513,49 @@ int main(int argc, char **argv)
 	    break;
     }
     printf("outbox control: children %u, messages %u, selected %u, Delete enabled %u, "
-	   "features %u\n", V(0), V(1), V(2), V(3), V(4));
+	   "features %u, child 0 is the list %u\n", V(0), V(1), V(2), V(3), V(4), V(5));
     CHECK(V(0) >= 2 && V(1) >= 1 && V(2) == 0 && V(3) && V(4) == 4);
+    /* Start: the medium of the message is not there, the user is told */
+    step(31);
+    CHECK(V(0));
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(32);
+	if (V(0))
+	    break;
+    }
+    printf("start: dialogs %u, type %u, on screen %u\n", V(0), V(1), V(2));
+    CHECK(V(0) == 1 && V(2));
+    Shot("MBUI_SHOT_CANTSTART");
+    step(33);
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(32);
+	if (!V(0))
+	    break;
+    }
+    CHECK(!V(0));
+    /* Delete: asked, answered Yes, the message leaves the list */
+    step(34);
+    before = V(0);
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(32);
+	if (V(0))
+	    break;
+    }
+    printf("delete: dialogs %u, type %u (affirmation), on screen %u\n", V(0), V(1), V(2));
+    CHECK(V(0) == 1 && V(2));
+    Shot("MBUI_SHOT_CONFIRMDELETE");
+    step(33);
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(35);
+	if (V(0) + 1 == before)
+	    break;
+    }
+    printf("delete: messages before %u, after %u\n", before, V(0));
+    CHECK(V(0) + 1 == before);
     step(29);
     CHECK(V(0));
 

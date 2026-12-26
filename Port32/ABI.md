@@ -18785,7 +18785,7 @@ entries in the application list), its details box (subject, size, priority, boun
 - `MSG_MB_NOTIFY_BOX_CHANGE` is now an imported meta message (`@importMessage MetaMailboxMessages`, the fourth after the three of
   mailbox.goh) so that controllers and panels both handle it. `ORGetMediumNotAvailReason` is exported inside the library.
 - `app.mbui` puts the control into the application object: two children at least, the list shows the Outbox messages with the
-  first selected, the Delete trigger is enabled, features = Delete. Delete/Stop/Start and their two dialogs are not exercised yet.
+  first selected, the Delete trigger is enabled, features = Delete. Delete/Stop/Start and their dialogs: see 13gz.
 
 ## 13gy: MailboxAddressControl
 
@@ -18799,3 +18799,19 @@ entries in the application list), its details box (subject, size, priority, boun
   until the object is freed.
 - Still open of the send side: `MailboxSendControl`, `MailboxSendDialog`, `PoofSendDialog`, `MailboxSpoolAddressControl` and the
   Poof menu and feedback notes.
+
+## 13gz: tests of the Outbox control and the Get New menu; two bugs they found
+
+- `app.mbui` now starts a message from the Outbox control with the medium unit unavailable (the "Cannot start transmission" box
+  comes up on the screen and is answered), and deletes a message (the "About to cancel sending operation" question comes up, Yes is
+  answered, the list shrinks by one). It chooses the first trigger of the Inbox panel's Get New menu: the test transport `dmprog`
+  now has `MBTC_MESSAGE_RETRIEVE` and marks `dmprog.retrieved` in `DR_MBTD_RETRIEVE_MESSAGES`, which the fetch thread calls.
+- `OutboxTransportMonikerSourceClass` is a `MetaClass` descendant: its instance data are reached with `ObjDeref(o, 0)` (as
+  `ObjDerefMeta`), not `ObjDerefGen`, which pointed into the wrong place and made `MSG_OTMS_GET_TRANSPORT` read a garbage chunk
+  handle (fatal `LMEM_HANDLE_BEYOND_HANDLE_TABLE` when the Get New trigger was chosen).
+- `OTMI_destination` of `OutboxTransportMenuClass` is a chunk handle of the menu's own block, not an `optr`: the optr of a panel
+  that is a duplicate of the resource still named the template's block, so the triggers sent to nowhere. `OutboxTransportMenuClass`
+  and `OutboxControlMessageListClass` are exported by mailbox32.gp for the test geode.
+- A `GenControl` made by `ObjInstantiate` builds its UI when it is set usable on the screen; calling
+  `MSG_GEN_CONTROL_GENERATE_UI` on top of that builds a second copy (the test did and read a list that was not the one the
+  controller updated). The test no longer does.
