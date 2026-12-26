@@ -18772,3 +18772,17 @@ same panel, for a transport nobody uses there is none, by transport a second one
 
 `app.mbui`: a first-class message for the application TEST, the system panel of the Inbox (one message, two
 entries in the application list), its details box (subject, size, priority, bound), Done.
+
+## 13gx: MailboxOutboxControl
+
+- `UI/uiOutboxControl.goc`: `MailboxOutboxControlClass` (declared in mailbox.goh, now exported by mailbox32.gp) with the
+  build info (features Start/Stop/Delete, Delete by default; children list + triggers; GCN list `MGCNLT_OUTBOX_CHANGE` while
+  interactable), `MSG_MAILBOX_OUTBOX_CONTROL_ENABLE_FEATURES` and the resources `OutboxControlUI` (localized monikers and
+  feature names) and `OutControlDialogs` (the delete question, the "cannot start" box with the reason of the medium).
+- `Outbox/outboxControlMessageList.goc`: `OutboxControlMessageListClass` (Delete with confirmation and cancel of a running
+  transmission, Stop, Start, selection tells the controller which triggers fit). The Responder and auto-retry variants of the
+  asm are compile-time off in the build and are not ported.
+- `MSG_MB_NOTIFY_BOX_CHANGE` is now an imported meta message (`@importMessage MetaMailboxMessages`, the fourth after the three of
+  mailbox.goh) so that controllers and panels both handle it. `ORGetMediumNotAvailReason` is exported inside the library.
+- `app.mbui` puts the control into the application object: two children at least, the list shows the Outbox messages with the
+  first selected, the Delete trigger is enabled, features = Delete. Delete/Stop/Start and their two dialogs are not exercised yet.

@@ -1052,6 +1052,8 @@ extern MediumType OMGetMedium(word token);
 extern word OMGetMediumDesc(word token, MailboxMediumDesc *buf, word bufSize);
 extern Boolean OMCompare(word token, const MailboxMediumDesc *medium);
 extern Boolean OMCheckMediumAvailable(word token);
+/* why the medium is not there (text to MBFree) */
+extern char *ORGetMediumNotAvailReason(word medium);
 extern Boolean OMCheckConnectable(word token, MailboxTransport transport,
 				  word transOption, const void *addr,
 				  word addrSize);

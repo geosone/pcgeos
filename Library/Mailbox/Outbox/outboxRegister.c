@@ -17,7 +17,7 @@
 
 /* the reason a medium is not there: its own (MediaGetReason), or by what
  * is the matter; the text to MBFree */
-static char *MediumNotAvailReason(word medium)
+char *ORGetMediumNotAvailReason(word medium)
 {
     word size = OMGetMediumDesc(medium, NULL, 0);
     MailboxMediumDesc *d = MBAlloc(size + sizeof(MailboxMediumDesc));
@@ -121,7 +121,7 @@ static Boolean AddedCallback(MailboxInternalTransAddr *a, optr arr, optr msg,
 	if (OMCheckMediumAvailable(a->MITA_medium)) {
 	    appMessage = MAM_OUTBOX_SENDABLE_CONFIRMATION;
 	} else {
-	    char *reason = MediumNotAvailReason(a->MITA_medium);
+	    char *reason = ORGetMediumNotAvailReason(a->MITA_medium);
 
 	    StoreWait(a, reason);
 	    MBFree(reason);

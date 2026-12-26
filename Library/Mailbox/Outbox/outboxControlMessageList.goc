@@ -1,0 +1,231 @@
+/*
+ * outboxControlMessageList.goc -- after outboxControlMessageList.asm: the
+ * list of MailboxOutboxControl.  The selected address can be deleted (after
+ * a question; a transmission under way is canceled first), stopped (taken
+ * out of the queue or canceled while sending) or started (put in the
+ * transmission queue; if its medium is not there the user is told why).
+ * The controller is told which of its triggers fit the selected address.
+ * The Responder variants of the asm (_RESPONDER_OUTBOX_CONTROL false) and
+ * the automatic retry (_AUTO_RETRY_AFTER_TEMP_FAILURE false) are not in the
+ * build.  Port32/ABI.md 13gx.
+ */
+@include "mailboxInt.goh"
+#include <string.h>
+
+@classdecl OutboxControlMessageListClass;
+
+/* what is asked of the user: resource OutControlDialogs (uiOutboxControl.goc) */
+extern Boolean OutboxControlConfirmDelete(void);
+extern void OutboxControlTellCantStart(const char *reason);
+
+/* the selected message and the number of its address */
+static Boolean Selected(optr oself, MLGetArgs *g)
+{
+    word sel = @call oself::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+
+    if (sel == GIGS_NONE)
+	return FALSE;
+    g->MLGA_index = sel;
+    @call oself::MSG_ML_GET_MESSAGE(g);
+    return g->MLGA_message != 0;
+}
+
+/*
+ * OCMLCancelSend: the transmission of the selected address is stopped: one
+ * that waits in a queue leaves it (the message stays in the Outbox), one
+ * that is under way is canceled.  FALSE if nothing is selected.
+ */
+static Boolean CancelSend(optr oself, MLGetArgs *g)
+{
+    optr ref;
+    MailboxMessageDesc *d;
+    MailboxInternalTransAddr *a;
+    MailboxTransport tr;
+    word option, medium, state;
+    OutboxThreadData *t;
+
+    if (!Selected(oself, g))
+	return FALSE;
+    d = MessageLock(g->MLGA_message, &ref);
+    if (!d)
+	return FALSE;
+    tr.MT_id = d->MMD_transportId;
+    tr.MT_manuf = d->MMD_transportManuf;
+    option = d->MMD_transOption;
+    a = ChunkArrayElementToPtr(ConstructOptr(OptrToHandle(ref),
+					     d->MMD_transAddrs),
+			       g->MLGA_address, NULL);
+    medium = a->MITA_medium;
+    state = MTF_STATE(a);
+    MessageUnlock(ref);
+
+    t = OTFindThread(tr, option, medium);	/* (the table is locked now) */
+    if (state == MAS_QUEUED || state == MAS_READY) {
+	MainThreadUnlock();
+	OTQChangeAddressMarks(g->MLGA_message, g->MLGA_address | TID_ADDR_INDEX,
+			      0, MACT_EXISTS);
+	return TRUE;
+    }
+    if ((state == MAS_SENDING || state == MAS_PREPARING) && t)
+	MainThreadCancel(&t->OTD_meta, MCA_CANCEL_MESSAGE, 0, 0);
+    MainThreadUnlock();
+    return TRUE;
+}
+
+/* the address and the duplicates that go with it are taken as sent */
+@method OutboxControlMessageListClass, MSG_OCML_DELETE_MESSAGE
+{
+    MLGetArgs g;
+    optr ref;
+    MailboxMessageDesc *d;
+    optr arr;
+    word number, first;
+
+    if (!Selected(oself, &g))
+	return;
+    if (!OutboxControlConfirmDelete())
+	return;
+    if (!CancelSend(oself, &g))
+	return;
+    d = MessageLock(g.MLGA_message, &ref);
+    if (!d)
+	return;
+    arr = ConstructOptr(OptrToHandle(ref), d->MMD_transAddrs);
+    first = number = g.MLGA_address;
+    for (;;) {
+	MailboxInternalTransAddr *a = ChunkArrayElementToPtr(arr, number, NULL);
+	word next;
+
+	if (!a)
+	    break;
+	next = a->MITA_next;
+	MTF_SET_STATE(a, MAS_SENT);
+	MailboxAppMessage(MAM_BOX_CHANGED, g.MLGA_message >> 16,
+			  g.MLGA_message & 0xffff,
+			  MABC_MAKE(MACT_REMOVED, TRUE, number), MAPP_FORCE_QUEUE);
+	if (next == MITA_NIL)
+	    break;
+	number = next;
+    }
+    (void) first;
+    MessageDirty(ref);
+    MessageUnlock(ref);
+    (void) OUDeleteMessageIfNothingUnsent(g.MLGA_message);
+}
+
+@method OutboxControlMessageListClass, MSG_OCML_STOP_MESSAGE
+{
+    MLGetArgs g;
+
+    (void) CancelSend(oself, &g);
+}
+
+@method OutboxControlMessageListClass, MSG_OCML_SEND_MESSAGE
+{
+    MLGetArgs g;
+    optr ref;
+    MailboxMessageDesc *d;
+    MailboxInternalTransAddr *a;
+    word medium, state;
+
+    if (!Selected(oself, &g))
+	return;
+    d = MessageLock(g.MLGA_message, &ref);
+    if (!d)
+	return;
+    a = ChunkArrayElementToPtr(ConstructOptr(OptrToHandle(ref),
+					     d->MMD_transAddrs),
+			       g.MLGA_address, NULL);
+    state = MTF_STATE(a);
+    medium = a->MITA_medium;
+    MessageUnlock(ref);
+    if (state != MAS_EXISTS)
+	return;
+    if (OMCheckMediumAvailable(medium)) {
+	(void) OutboxTransmitMessage(g.MLGA_message,
+				     g.MLGA_address | TID_ADDR_INDEX);
+    } else {
+	char *reason = ORGetMediumNotAvailReason(medium);
+
+	OutboxControlTellCantStart(reason);
+	MBFree(reason);
+    }
+}
+
+/* the features of the controller that fit the selected address */
+static void NotifyController(optr oself, word features)
+{
+    MemHandle block = OptrToHandle(oself);
+    optr output = ObjBlockGetOutput(block);
+
+    if (output)
+	@call output::MSG_MAILBOX_OUTBOX_CONTROL_ENABLE_FEATURES(features, 0);
+}
+
+@method OutboxControlMessageListClass, MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED
+{
+    NotifyController(oself, 0);
+    @callsuper();
+    @send, forceQueue oself::MSG_OCML_ENSURE_SELECTION();
+}
+
+@method OutboxControlMessageListClass, MSG_OCML_ENSURE_SELECTION
+{
+    if (@call oself::MSG_GEN_ITEM_GROUP_GET_SELECTION() != GIGS_NONE)
+	return;
+    if (!(@call oself::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS()))
+	return;
+    @call oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, 0);
+}
+
+@method OutboxControlMessageListClass, MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION
+{
+    MLGetArgs g;
+    word features = MOCF_DELETE_MESSAGE | MOCF_STOP_SENDING | MOCF_START_SENDING;
+
+    g.MLGA_index = identifier;
+    @call oself::MSG_ML_GET_MESSAGE(&g);
+    if (g.MLGA_message) {
+	optr ref;
+	MailboxMessageDesc *d = MessageLock(g.MLGA_message, &ref);
+
+	if (d) {
+	    MailboxInternalTransAddr *a = ChunkArrayElementToPtr(
+		ConstructOptr(OptrToHandle(ref), d->MMD_transAddrs),
+		g.MLGA_address, NULL);
+	    word state = MTF_STATE(a);
+
+	    /* a message that is being prepared or sent can be stopped, one
+	     * that is not yet there can be started; the others only deleted */
+	    if (state >= MAS_PREPARING)
+		features &= ~MOCF_START_SENDING;
+	    else if (state == MAS_QUEUED)
+		features &= ~MOCF_START_SENDING;
+	    else
+		features &= ~MOCF_STOP_SENDING;
+	    MessageUnlock(ref);
+	}
+    }
+    NotifyController(oself, features);
+    @callsuper();
+}
+
+@method OutboxControlMessageListClass, MSG_ML_RESCAN
+{
+    Boolean empty = @callsuper();
+
+    if (empty)
+	@call oself::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(0);
+    else
+	@call oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(0, 0);
+    return empty;
+}
+
+/* a change that is not a removal keeps the address that changed */
+@method OutboxControlMessageListClass, MSG_ML_CHECK_BEFORE_REMOVAL
+{
+    if (!(a->MLCR_change >> 13))
+	return FALSE;
+    a->MLCR_address = a->MLCR_change & MABC_ALL;
+    return TRUE;
+}

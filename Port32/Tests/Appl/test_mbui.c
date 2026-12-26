@@ -483,6 +483,21 @@ int main(int argc, char **argv)
     }
     CHECK(!V(0));
 
+    /* MailboxOutboxControl */
+    step(27);
+    CHECK(V(0));
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(28);
+	if (V(0) >= 2 && V(1) >= 1 && V(2) == 0)
+	    break;
+    }
+    printf("outbox control: children %u, messages %u, selected %u, Delete enabled %u, "
+	   "features %u\n", V(0), V(1), V(2), V(3), V(4));
+    CHECK(V(0) >= 2 && V(1) >= 1 && V(2) == 0 && V(3) && V(4) == 4);
+    step(29);
+    CHECK(V(0));
+
     printf("geode checks: %u, failed %u\n", st->MBU_checks, st->MBU_fails);
     CHECK(!st->MBU_fails);
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
