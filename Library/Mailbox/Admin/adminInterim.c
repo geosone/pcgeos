@@ -1,17 +1,12 @@
 /*
- * adminInterim.c -- Port32: no Media, Inbox, Outbox yet.
- * What Admin starts in the layers above it, as an empty structure; each
- * goes when its layer is ported.
+ * adminInterim.c -- Port32: no Media layer yet in a test of a layer below
+ * it.  The init routine of the transport driver map is the media layer's
+ * (Media/mediaTransport.c: MediaNewTransport; Media/mediaInterim.c has an
+ * empty one for the tests below it).
  */
 #include "mailboxInt.h"
 
-
-
-/* the init routines of the driver maps: Utils and Media will give them */
-
 void AdminNewTransport(const char *name, dword token, DMapHandle map)
 {
-    (void) name;
-    (void) token;
-    (void) map;
+    MediaNewTransport(name, token, map);
 }

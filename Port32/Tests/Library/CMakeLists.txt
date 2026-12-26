@@ -1055,7 +1055,7 @@ if(TARGET geode_dmbody AND TARGET geode_dmtrans)
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Main/mainThread.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInit.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaStatus.c
-                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInterim.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaTransport.c
                     INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox
                     EMBED dmbody dmtrans)
   geos_add_test(library.mailbox.message test_mbmessage)
@@ -1149,7 +1149,7 @@ geos_test_program(test_mbinbox
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxUtils.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaStatus.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaTransport.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Main/mainThread.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxAppToken.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxFetch.c
@@ -1191,7 +1191,7 @@ geos_test_program(test_mboutbox
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxUtils.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaStatus.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaTransport.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Main/mainThread.c
                   INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox
                   EMBED dmbody dmtrans)
@@ -1229,8 +1229,36 @@ geos_test_program(test_mbtransmit
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxUtils.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaStatus.c
-                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaTransport.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Main/mainThread.c
                   INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox
                   EMBED dmbody dmtrans)
 geos_add_test(library.mailbox.transmit test_mbtransmit)
+
+# the Mailbox library's transport map (Library/Mailbox/Media/mediaTransport.c,
+# ABI 13gk): which transports use a medium, asked of dmtrans
+geos_test_program(test_mbmedtrans
+                  SOURCES ${PROJECT_SOURCE_DIR}/Library/Mailbox/DMap/dmap.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsGlobal.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsCode.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsC.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminFix.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStrings.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageUtils.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInfo.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageRegister.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInit.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaStatus.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaTransport.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Main/mainThread.c
+                  INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox
+                  EMBED dmbody dmtrans)
+geos_add_test(library.mailbox.mediatransport test_mbmedtrans)

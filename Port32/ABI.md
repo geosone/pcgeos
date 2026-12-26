@@ -18386,3 +18386,52 @@ for one unit; a failed transmit, a failed connect, an unsendable and a
 cancelled preparation, a cancel while sending, a lost connection with the
 user's yes (sent the second time) and no; a queue of messages; the clean-up
 of a queue; marks by number with duplicates.
+
+## 13gk. Mailbox library, the transport map (`Library/Mailbox/Media`)
+
+`mediaTransport.c` after `mediaTransport.asm`; it replaces the stand-ins
+of `Media/mediaInterim.c` (kept, empty, for the tests of the layers below
+the Outbox) and the empty `AdminNewTransport` (now calls
+`MediaNewTransport`).
+
+- **The map** (`MBVMID_MEDIA_TRANSPORT`, made by `MediaInit`): a chunk
+  array of the media (medium, then one `MediaTransportMediaRef` for each
+  transport option that works with it: element number in the transports,
+  verb, abbreviation, monikers, significant address bytes) and an element
+  array of the transports (transport, option, the chunk of the formats a
+  picky transport takes). A new medium (`MediaTransportNewMedium`) or a
+  pair that is not known (`MediaEnsureTransportInfo`) asks every transport
+  driver, each option from the last: `DR_MBTD_GET_TRANSPORT_OPTIONS_INFO`
+  (36, number in `DR_cx`), `DR_MBTD_CHECK_MEDIUM` (**the carry set means
+  the option uses the medium**; the medium in `DR_cx` = manufacturer,
+  `DR_dx` = id, the option in `DR_ax`), `DR_MBTD_GET_MEDIUM_PARAMS` (an
+  `MBTDGetMediumParamsArgs` in `DR_farPtr`, the option in `DR_ax`: the
+  verb, the abbreviation (C strings, copied) and the significant address
+  bytes, 0xffff = all).
+- **Read**: `MediaGetTransports(medium, list, options, max)`,
+  `MediaGetAllTransports` (`MediaTransportPair`),
+  `MediaGetTransportSigAddrBytes` (0xffff if the pair is not known),
+  `MediaGetTransportVerb`/`Abbrev` (MBAlloc'ed text),
+  `MediaGetAllTransportCapabilities`, `MediaCheckSupportedFormat` (a
+  transport that is not picky takes any format, one that is not known none;
+  a picky one is asked `DR_MBTD_ESC_GET_FORMATS` = 0x8101 once, with a
+  buffer of `DR_ax` formats; with none the driver only counts).
+- **Notifications** (`MailboxAppMessage`): `MAM_NEW_TRANSPORT` once for all
+  that a call added (the transport lists are out of date),
+  `MAM_MESSAGE_RETRIEVAL_POSSIBLE` and `MAM_NEW_POOF_MESSAGE_POSSIBLE` when
+  the capabilities of all transports gain retrieve or quick message / file /
+  clipboard sending.
+- **A new transport driver** (`MediaNewTransport` as the init routine of
+  the driver map): `MSG_MP_NEW_TRANSPORT` (queued to the process, a method
+  in `Main/mainProcess.goc`) has it asked about all media; the driver gets
+  `DR_MBTD_ESC_FIRST_TIME_LOADED` (0x8103) when it is first loaded.
+- **Not here (UI layer)**: the monikers (`MediaGetTransportMoniker`,
+  `MediaGetTransportString`; `MTMR_monikers` stays 0, the driver's moniker
+  list is ignored); a moniker is a graphic of the UI.
+
+Test `library.mailbox.mediatransport` (`Tests/Library/test_mbmedtrans.c`; dmtrans
+option 0 uses the medium 7, option 1 the medium 8): the pairs, the
+verbs, the significant bytes, the notifications once, the known pair not
+asked again, the capabilities, the formats, the map after the admin file is
+closed and opened. The tests of the Message layer and above now use the
+real map (their media are asked of dmtrans).

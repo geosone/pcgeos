@@ -719,7 +719,12 @@ enum {
     FIRST_MESSAGE_HAS_NO_XMIT_ADDR,
     MESSAGE_NOT_READY_FOR_SENDING,
     DUP_ADDRESS_SENT_BEFORE_ORIGINAL,
-    WHY_IS_ADDR_LIST_NON_ZERO_WHEN_ADDRESS_HAS_BEEN_SENT
+    WHY_IS_ADDR_LIST_NON_ZERO_WHEN_ADDRESS_HAS_BEEN_SENT,
+    MEDIA_TRANSPORT_MAP_INVALID,
+    FAILED_TO_GET_FORMATS_FROM_PICKY_DRIVER,
+    HOW_CAN_TRANSPORT_DRIVER_BE_INVALID,
+    UNABLE_TO_LOAD_TRANSPORT_DRIVER_WHEN_ADDING_MEDIUM,
+    ASKED_FOR_FORMATS_OF_UNKNOWN_TRANSPORT
 };
 
 /* ---------------------------------------------------------------------
@@ -964,8 +969,11 @@ enum {
     MAM_OUTBOX_CONFIRMATION,		/* cx:dx = message, bp = addr list */
     MAM_OUTBOX_SENDABLE_CONFIRMATION,
     MAM_DISPLAY_OUTBOX_PANEL,		/* cx = MDPT_*, dx = block */
-    MAM_NOTIFY_UNSENDABLE		/* cx:dx = message (the receiver frees its
+    MAM_NOTIFY_UNSENDABLE,		/* cx:dx = message (the receiver frees its
 				 * reference), bp = talID << 16 | MBS_* */
+    MAM_NEW_TRANSPORT,			/* the lists of the transports are out of date */
+    MAM_MESSAGE_RETRIEVAL_POSSIBLE,	/* the inbox panel can fetch now */
+    MAM_NEW_POOF_MESSAGE_POSSIBLE	/* the outbox panel can send quick messages */
 };
 #define MDPT_BY_MEDIUM		0
 #define MDPT_BY_TRANSPORT	1
@@ -1053,7 +1061,26 @@ typedef enum {
 } MailboxString;
 extern const char *MailboxLocalString(MailboxString id);
 extern void MailboxFreeDisplayPanelBlocks(word type, dword b1, dword b2);
-/* the transport map (Media/mediaTransport.asm; Port32: no map yet) */
+/* the transport map (Media/mediaTransport.c) */
+typedef struct {
+    MediumType		MTP_medium;
+    MailboxTransport	MTP_transport;
+    word		MTP_transOption;
+} MediaTransportPair;
+extern word MediaGetAllTransports(MediaTransportPair *list, word max);
+extern word MediaGetAllTransportCapabilities(void);
+extern Boolean MediaCheckSupportedFormat(MailboxTransport transport,
+					 word option,
+					 const MailboxDataFormat *possible);
+extern char *MediaGetTransportVerb(MediumType medium, MailboxTransport transport,
+				   word transOption);
+extern char *MediaGetTransportAbbrev(MediumType medium,
+				     MailboxTransport transport, word transOption);
+/* the init routine of the transport driver map; the process thread asks
+ * the driver about the media (MSG_MP_NEW_TRANSPORT) */
+extern void MediaNewTransport(const char *name, dword token, DMapHandle map);
+extern void MediaTransportNewTransport(dword token);
+extern void MediaQueueNewTransport(dword token);
 extern void MediaEnsureTransportInfo(MailboxTransport transport,
 				     word transOption, MediumType medium);
 extern word MediaGetTransportSigAddrBytes(MediumType medium,
@@ -1082,6 +1109,21 @@ extern word MediaGetTransports(MediumType medium, MailboxTransport *list,
 /* DR_cx = the number of failures; gives the minutes in the low byte of
  * DR_cx, the hours in the next */
 #define DR_MBTD_ESC_GET_DEADLINE_EXTENSION	0x8102
+#define DR_MBTD_GET_TRANSPORT_OPTIONS_INFO	36
+/* DR_farPtr = a buffer of MailboxDataFormat, DR_ax = how many fit; gives the
+ * number the driver has in DR_ax (no buffer: only that) */
+#define DR_MBTD_ESC_GET_FORMATS		0x8101
+#define DR_MBTD_ESC_FIRST_TIME_LOADED	0x8103
+
+/* DR_MBTD_GET_MEDIUM_PARAMS: DR_farPtr = this, DR_ax the option; the texts
+ * stay the driver's (copied at once); the monikers are the UI layer's */
+typedef struct {
+    MediumType	MBTDGMPA_medium;
+    const char	*MBTDGMPA_verb;
+    const char	*MBTDGMPA_abbrev;
+    word	MBTDGMPA_significantAddrBytes;
+} MBTDGetMediumParamsArgs;
+#define MBTD_ALL_BYTES_SIGNIFICANT	0xffff
 
 /* MBTDPrepareError */
 #define MBTDPE_OK		0

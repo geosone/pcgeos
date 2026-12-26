@@ -189,6 +189,28 @@ static Boolean TransStrategy(word function, DriverRegs *r)
     case DR_MBTD_DONE_WITH_TRANSPORT:
 	Log("D\n");
 	return FALSE;
+    case DR_MBTD_GET_TRANSPORT_OPTIONS_INFO:
+	r->DR_cx = 2;
+	return FALSE;
+    case DR_MBTD_CHECK_MEDIUM:
+	/* the carry set: the option uses the medium; option 0 the medium 7,
+	 * option 1 the medium 8 (manufacturer 4) */
+	return (word) r->DR_cx == 4 &&
+	       (word) r->DR_dx == (r->DR_ax ? 8 : 7);
+    case DR_MBTD_GET_MEDIUM_PARAMS: {
+	MBTDGetMediumParamsArgs *p = r->DR_farPtr;
+
+	if (r->DR_ax) {
+	    p->MBTDGMPA_verb = "Beep";
+	    p->MBTDGMPA_abbrev = "B";
+	    p->MBTDGMPA_significantAddrBytes = 1;
+	} else {
+	    p->MBTDGMPA_verb = "Test";
+	    p->MBTDGMPA_abbrev = "T";
+	    p->MBTDGMPA_significantAddrBytes = MBTD_ALL_BYTES_SIGNIFICANT;
+	}
+	return FALSE;
+    }
     case DR_MBTD_DELETE:
 	FileSetStandardPath(SP_PRIVATE_DATA);
 	FileClose(FileCreate("dmtrans.deleted",
