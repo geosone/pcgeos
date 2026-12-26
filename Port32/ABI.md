@@ -18435,3 +18435,81 @@ verbs, the significant bytes, the notifications once, the known pair not
 asked again, the capabilities, the formats, the map after the admin file is
 closed and opened. The tests of the Message layer and above now use the
 real map (their media are asked of dmtrans).
+
+## 13gl. Mailbox drivers, the File Data Driver (`Driver/Mailbox/Data/FileDD`)
+
+`filedd.drvr` in C after the asm (`fileddEntry.c`, `fileddUtils.c`,
+`fileddBody.c`, `fileddRead.c`, `fileddWrite.c`, the header
+`fileddInt.h`; `filedd32.gp`, the 16-bit build keeps `filedd.gp`). A
+geode in `SYSTEM/MBDATA` (protocol 3.0) that imports `ansic` and `mailbox`;
+the library exports `MailboxPushToMailboxDir` for it (more exports with the
+layers).
+
+- **Registers** of the driver functions (`mbDataDr.def`, Port32): a pointer
+  is `DR_farPtr`; dwords are whole in `DR_cx`/`DR_ax`; the token of a
+  read or write is `DR_si` (the handle of a block of the state). Store/Get/
+  Steal: `DR_farPtr` = `MBDDBodyRefs` (`MBDDBR_mboxRef` is an optr, the
+  driver resizes the chunk); Delete/Integrity/Size/Read init:
+  `DR_farPtr` = the mbox-ref; Done with body (and delete):
+  `DR_farPtr` = the app-ref. `BODY_SIZE` gives the dword in `DR_ax` (a GEOS
+  file counts its 256 bytes of header). `READ_INITIALIZE`: `DR_si`,
+  `DR_bx` blocks, `DR_cx` bytes. `READ_NEXT_BLOCK`: `DR_bx` block (0 at the
+  end), `DR_cx` bytes, `DR_dx` word. `WRITE_NEXT_BLOCK`: `DR_ax` 1, the caller
+  frees its block (the driver copies what it keeps). `WRITE_COMPLETE`:
+  `DR_farPtr` = app-ref buffer.
+- **The body is a file**; the mbox-ref has the same layout as the
+  16-bit build (four words, name, `DiskSave` data); the app-ref is
+  `FileDDAppRef` (disk handle, name). A volatile body is copied into the
+  library's directory (`FileCreateTempFile` there, then `FileCopy`).
+  The disk and the path are real (`FileConstructFullPath`), so that
+  a standard path's name is stored as the disk it is on.
+- **The attributes** are the first block of a body, in the wire format of the
+  16-bit build (`FileDDWireAttr`, 12 bytes: attribute, offset and segment of
+  the value, size, offset and segment of the name; the values after the
+  descriptors in the block), so that a 16-bit GEOS can receive them. The
+  receiver makes a native file if the file type is not a GEOS file.
+  Blocks of the data have 50 bytes (as in the 16-bit build).
+
+Test `library.mailbox.filedd` (`Tests/Library/test_mbfiledd.c`): loads the
+mailbox geode and the driver from the embedded files; the table, storing
+(the file, a copy, a file that is not there), integrity, size, app-ref (buffer
+too small), delete (only a body of the library's), reading and writing a GEOS
+file (sizes 130, 50, 1) and a native file with their attributes, a
+canceled write.
+
+## 13gm. Mailbox drivers, the VM Tree Data Driver (`Driver/Mailbox/Data/VMTree`)
+
+`vmtree.drvr` in C after the asm (`vmtreeEntry.c`, `vmtreeUtils.c`,
+`vmtreeStack.c`, `vmtreeCode.c`, `vmtreeRead.c`, `vmtreeWrite.c`, the
+header `vmtreeInt.h`; `vmtree32.gp`; a geode in `SYSTEM/MBDATA`, protocol
+3.0). The registers are those of 13gl.
+
+- **The body is a VM chain** (a tree of VM blocks and DB items) in a VM file
+  of the library: the mbox-ref is the chain (a dword, kept as bytes) and the
+  name of the file, the app-ref is `VMTreeAppRef` (chain, open file). A
+  volatile body is copied to a file of the library (`VMCopyVMChain`).
+  The size and the number of blocks come from `VMInfoVMChain`.
+- **The wire format** is the 16-bit one: VM handles and chains keep their
+  sizes (a word handle, a dword chain: high word the block or group, low
+  word the item). `READ_NEXT_BLOCK` gives the blocks in the order of the
+  chain (a block, then its next block; a tree: its children, the first on
+  top; a child that is a DB item as a tree header with the count -1 and the data
+  of the item), `DR_dx` is the user id of the block. `WRITE_NEXT_BLOCK`
+  links each block to the place the stack of the receiver names (the head is
+  held in a block of its own; the links of a block are cleared and filled
+  by the following blocks); a VM block is taken (`DR_ax` 0), a DB item is
+  copied (`DR_ax` 1). A stack that is not empty at the end:
+  `ME_MESSAGE_BLOCKS_ARE_MISMATCHED`; a huge array in the chain is set right
+  (`VMHugeArrayFixup`, which the kernel now exports: `geos.gp`).
+- **The library** exports what the driver imports (`mailbox32.gp`:
+  `MailboxPushToMailboxDir`, `MailboxGetVMFile`, `MailboxOpenVMFile`,
+  `MailboxGetVMFileName`, `MailboxDoneWithVMFile`).
+
+Test `library.mailbox.vmtree` (`Tests/Library/test_mbvmtree.c`) loads the driver
+with `mbtlib` (`Tests/Geode/mbtlib.c`), a stand-in for the library geode
+made of the same C files with an entry that opens the admin file (the real
+library does it in its process, which needs the UI): a tree of a leaf, a
+chain of two and a DB item; the table, store (the chain, a copy), size,
+integrity, app-ref, the delete, reading all blocks (order, user ids),
+writing them into another file (the trees are equal), a canceled write
+and one that lacks its blocks.

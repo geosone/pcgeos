@@ -614,3 +614,24 @@ geos_geode(dmbody dmbody.c GP dmbody.gp PROTOCOL 3.0
            INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
 geos_geode(dmtrans dmtrans.c GP dmtrans.gp PROTOCOL 4.0
            INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
+
+# a stand-in for the Mailbox library geode (the C parts of Library/Mailbox with
+# an entry that opens the admin file) for the tests of the mailbox drivers
+# that need its VM files
+set(mbl ${PROJECT_SOURCE_DIR}/Library/Mailbox)
+geos_geode(mbtlib mbtlib.c GP mbtlib.gp
+           ${mbl}/Admin/adminCode.c ${mbl}/Admin/adminFix.c ${mbl}/Admin/adminInit.c ${mbl}/Admin/adminInterim.c
+           ${mbl}/UI/uiInterim.c ${mbl}/UI/uiProgressInterim.c ${mbl}/UI/uiStrings.c
+           ${mbl}/DBQ/dbqCode.c ${mbl}/DBQ/dbqEC.c
+           ${mbl}/DMap/dmap.c
+           ${mbl}/Main/mainInterim.c ${mbl}/Main/mainLibrary.c ${mbl}/Main/mainNotify.c ${mbl}/Main/mainThread.c
+           ${mbl}/Media/mediaInit.c ${mbl}/Media/mediaStatus.c ${mbl}/Media/mediaTransport.c
+           ${mbl}/Message/messageInfo.c ${mbl}/Message/messageRegister.c ${mbl}/Message/messageUtils.c
+           ${mbl}/Outbox/outboxInit.c ${mbl}/Outbox/outboxMedia.c ${mbl}/Outbox/outboxNotify.c
+           ${mbl}/Outbox/outboxReason.c ${mbl}/Outbox/outboxRegister.c ${mbl}/Outbox/outboxThread.c
+           ${mbl}/Outbox/outboxTransmit.c ${mbl}/Outbox/outboxTransmitQ.c ${mbl}/Outbox/outboxUtils.c
+           ${mbl}/Utils/utilsC.c ${mbl}/Utils/utilsCode.c ${mbl}/Utils/utilsGlobal.c
+           ${mbl}/VMStore/vmstoreCode.c
+           ${mbl}/Inbox/inboxAppToken.c ${mbl}/Inbox/inboxFetch.c ${mbl}/Inbox/inboxInit.c
+           ${mbl}/Inbox/inboxRegister.c
+           INCLUDES ${mbl})

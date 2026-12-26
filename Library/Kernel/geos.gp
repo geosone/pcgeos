@@ -2639,3 +2639,11 @@ incminor LMemFromDOS16
 export LMemFromDOS16
 export LMemToDOS16
 export LMemDOS16Size
+
+#
+# The routine that sets a received huge array right (Port32: the C name of
+# the kernel's FixupHugeArrayChain, for the VM Tree Data Driver of the
+# Mailbox library, which gets a chain of blocks from another machine).
+#
+incminor VMHugeArrayFixup
+export VMHugeArrayFixup

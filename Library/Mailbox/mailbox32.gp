@@ -25,3 +25,8 @@ library ansic
 nosort
 
 export	MailboxProcessClass
+export	MailboxPushToMailboxDir
+export	MailboxGetVMFile
+export	MailboxOpenVMFile
+export	MailboxGetVMFileName
+export	MailboxDoneWithVMFile

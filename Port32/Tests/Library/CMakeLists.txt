@@ -1262,3 +1262,23 @@ geos_test_program(test_mbmedtrans
                   INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox
                   EMBED dmbody dmtrans)
 geos_add_test(library.mailbox.mediatransport test_mbmedtrans)
+
+# the File Data Driver (Driver/Mailbox/Data/FileDD, ABI 13gl), loaded with the
+# mailbox library it imports from
+if(TARGET geode_filedd AND TARGET geode_mailbox)
+  geos_test_program(test_mbfiledd
+                    INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox
+                            ${PROJECT_SOURCE_DIR}/Driver/Mailbox/Data/FileDD
+                    EMBED mailbox filedd ansic math ui)
+  geos_add_test(library.mailbox.filedd test_mbfiledd)
+endif()
+
+# the VM Tree Data Driver (Driver/Mailbox/Data/VMTree, ABI 13gm), loaded with
+# the mailbox library it imports from
+if(TARGET geode_vmtree AND TARGET geode_mbtlib)
+  geos_test_program(test_mbvmtree
+                    INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox
+                            ${PROJECT_SOURCE_DIR}/Driver/Mailbox/Data/VMTree
+                    EMBED mbtlib vmtree ansic math ui)
+  geos_add_test(library.mailbox.vmtree test_mbvmtree)
+endif()
