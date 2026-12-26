@@ -25,9 +25,9 @@
 #include "fileddInt.h"
 
 extern const unsigned char mailbox_geode[], filedd_geode[], ansic_geode[],
-    math_geode[], ui_geode[];
+    math_geode[], ui_geode[], spool_geode[];
 extern const unsigned long mailbox_geode_size, filedd_geode_size,
-    ansic_geode_size, math_geode_size, ui_geode_size;
+    ansic_geode_size, math_geode_size, ui_geode_size, spool_geode_size;
 
 static int fails;
 
@@ -494,6 +494,7 @@ int main(int argc, char **argv)
     Put("SYSTEM/math.geo", math_geode, math_geode_size);
     Put("SYSTEM/ui.geo", ui_geode, ui_geode_size);
     Put("SYSTEM/mailbox.geo", mailbox_geode, mailbox_geode_size);
+    Put("SYSTEM/spool.geo", spool_geode, spool_geode_size);
     Put("SYSTEM/MBDATA/filedd.geo", filedd_geode, filedd_geode_size);
     sprintf(ini, "%s%cgeos.ini", top, sep);
     remove(ini);

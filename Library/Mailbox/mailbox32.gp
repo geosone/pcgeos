@@ -22,6 +22,7 @@ library	geos
 library	ui
 # (Port32: the C library of the port; ABI.md section 13bf)
 library ansic
+library spool
 
 nosort
 
@@ -42,6 +43,7 @@ export	OutboxTransportMenuClass
 export	MailboxSendDialogClass
 export	MailboxSendControlClass
 export	MailboxAddressControlClass
+export	MailboxSpoolAddressControlClass
 export	MailboxPagesClass
 export	MessageGlyphClass
 export	MailboxAcknowledgeMessageReceipt

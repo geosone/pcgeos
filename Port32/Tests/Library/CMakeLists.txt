@@ -1269,7 +1269,7 @@ if(TARGET geode_filedd AND TARGET geode_mailbox)
   geos_test_program(test_mbfiledd
                     INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox
                             ${PROJECT_SOURCE_DIR}/Driver/Mailbox/Data/FileDD
-                    EMBED mailbox filedd ansic math ui)
+                    EMBED mailbox spool filedd ansic math ui)
   geos_add_test(library.mailbox.filedd test_mbfiledd)
 endif()
 

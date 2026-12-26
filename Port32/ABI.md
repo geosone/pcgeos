@@ -18864,3 +18864,20 @@ entries in the application list), its details box (subject, size, priority, boun
   `MSG_MAILBOX_SEND_CONTROL_POOF_SELECTED` does nothing.
 - `app.mbui`: a send control (`ATTR_MAILBOX_SEND_CONTROL_SEND_DOCUMENT`) with the menu (one transport), the transport chosen (the dialog is made and initiated, the transaction there),
   Send (addresses, body requested), the output (the test process) makes the body and registers the message, is told of it, and the transaction is gone.
+
+## 13hc: MailboxSpoolAddressControl
+
+- `UI/uiSpoolAddress.goc`: `MailboxSpoolAddressControlClass` (exported by mailbox32.gp; mailbox32.gp now has `library spool`, as mailbox.gp had, for `PrintControlClass`) and the
+  resource `SpoolAddressUI` with the text moniker "Print" (`@localize`) of the dialog's transmit trigger. The control is the address control of the print spooler's transport driver:
+  the application's PrintControl (`MailboxSpoolTransportHint.MSTH_pc` in `mailboxInt.goh`, the data after the transport and option of
+  `ATTR_MAILBOX_SEND_CONTROL_TRANSPORT_HINT`) becomes its child and the UI of the send dialog; `TEMP_PRINT_CONTROL_ADDRESS_CONTROL` makes the PrintControl work for the address control
+  (the Spool library's `PrintControlClass` already does: `MSG_MSAC_PRINTING_COMPLETE`/`_CANCELED`, `GET_PAGE_RANGE`, `GET_OBJECT_TYPE`, `GET_EXTRA_TOP_SPACE`).
+  `CREATE_MESSAGE` sends `MSG_PRINT_CONTROL_PRINT` (queued) and answers "handled, reentrant flag TRUE" as the asm; the job comes back through `MSG_MSAC_PRINTING_COMPLETE`.
+- The finished job: the spool file `spoolNNN.dat` is renamed to `spoolNNN.msg` (next number on a name clash), the address of the transaction becomes `[printer name padded to
+  MAXIMUM_PRINTER_NAME_LENGTH][the whole JobParameters block]` with the printer name as the user's text, the body is the file (`GMSID_FILE`, `GMDFID_STREAM_GSTRING`, `FileDDAppRef`
+  with `SP_SPOOL` followed by the 13-byte name) deleted after the transmission, first class, sent without a query unless the printer has `intermittent = true` in its ini category
+  (a file port always sends without query). The summary is the document name. The job parameters block is freed here; a registration error is the send control's business (the
+  asm deleted the file; the control's `COMPLETE_TRANSACTION` cancels the message and the body is deleted with it).
+- Port32 differences: the hint's optr is used as it is (no `ObjDoRelocation`); no duplicated UI block (the asm's empty `MSACKiddieRepository`); with no hint (no PrintControl) the
+  control builds no UI; single-byte strings only. The path is tested together with the transport driver (SpoolTD: the CUPS PDF queue only), not by `app.mbui` (which loads
+  `spool.geo` now, because the library imports it).

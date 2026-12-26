@@ -1,0 +1,303 @@
+/*
+ * uiSpoolAddress.goc -- after uiSpoolAddress.asm: MailboxSpoolAddressControl,
+ * the address control of the print spooler's transport driver.  The
+ * "address" of a print message is a printer; the control takes no input of
+ * its own: it puts the application's PrintControl (the object the
+ * application gave as the transport hint, MailboxSpoolTransportHint) into
+ * the send dialog as its UI, and the "Print" trigger of the dialog prints
+ * (MSG_PRINT_CONTROL_PRINT).  When the PrintControl has the job (the
+ * application has drawn it into a spool file) it calls
+ * MSG_MSAC_PRINTING_COMPLETE with the job parameters: the spool file is
+ * renamed to "spoolNNN.msg" (so that the spooler does not print it), the
+ * address of the message becomes the printer (name, then the whole job
+ * parameters as opaque data, for the transport driver) and the file is the
+ * body of the message (the file data driver, format GMDFID_STREAM_GSTRING,
+ * deleted after the transmission).  A printer with "intermittent = true"
+ * (a printer that is not always there) makes the message ask before it is
+ * sent.
+ *
+ * Port32: the PrintControl of the hint is used as it is (no relocation of
+ * the optr); the class has no duplicated UI block (the asm's empty
+ * MSACKiddieRepository); the transmit moniker "Print" is a text moniker;
+ * single-byte strings only.  Port32/ABI.md 13hc.
+ */
+@include "mailboxInt.goh"
+@include <spool.goh>
+#include <string.h>
+#include <geode.h>
+#include <initfile.h>
+#include <Mailbox/filedd.h>
+#include <Internal/spoolInt.h>
+
+@classdecl MailboxSpoolAddressControlClass;
+
+#define MSAC_P(o)	((MailboxSpoolAddressControlInstance *) ObjDerefGen(o))
+
+@start SpoolAddressUI, notDetachable;
+
+@visMoniker uiSpoolAddressTransmitMoniker = "Print";
+    @localize {"trigger of a send dialog that prints the document"};
+
+@end SpoolAddressUI;
+
+static GenControlBuildInfo MSAC_info;
+
+@method MailboxSpoolAddressControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    memset(&MSAC_info, 0, sizeof(MSAC_info));
+    MSAC_info.GCBI_flags = GCBF_NOT_REQUIRED_TO_BE_ON_SELF_LOAD_OPTIONS_LIST;
+    MSAC_info.GCBI_initFileKey = "spoolAddressControl";
+    memcpy(info, &MSAC_info, sizeof(*info));
+}
+
+@method MailboxSpoolAddressControlClass, MSG_GEN_CONTROL_GET_NORMAL_FEATURES
+{
+    ret->GCSR_features = ret->GCSR_required = ret->GCSR_supported = 0xffff;
+    ret->GCSR_prohibited = 0;
+}
+
+@method MailboxSpoolAddressControlClass, MSG_GEN_CONTROL_GET_TOOLBOX_FEATURES
+{
+    ret->GCSR_features = ret->GCSR_required = ret->GCSR_supported = 0xffff;
+    ret->GCSR_prohibited = 0;
+}
+
+@method MailboxSpoolAddressControlClass, MSG_MSAC_GET_DRIVER_TYPE
+{
+    return PDT_PRINTER;
+}
+
+/* no page controls: the send dialog has the page range */
+@method MailboxSpoolAddressControlClass, MSG_MSAC_MODIFY_PRINT_CONTROL_ATTRS
+{
+    return attrs & ~PCA_PAGE_CONTROLS;
+}
+
+@method MailboxSpoolAddressControlClass, MSG_MSAC_GET_EXTRA_TOP_SPACE
+{
+    return 0;
+}
+
+/* the PrintControl is a part of the address control's UI */
+@method MailboxSpoolAddressControlClass, MSG_MSAC_ATTACH_PRINT_CONTROL
+{
+    optr pc = pself->MSACI_pc;
+
+    (void) @call oself::MSG_GEN_ADD_CHILD(pc, CCO_LAST);
+    @call oself::MSG_MAILBOX_ADDRESS_CONTROL_SET_VALID_STATE(TRUE);
+    @call pc::MSG_GEN_SET_USABLE(VUM_NOW);
+}
+
+/* the UI: the PrintControl for printers (no page controls) with a
+ * pointer back to this control */
+@method MailboxSpoolAddressControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    optr pc;
+    PrinterDriverType type;
+    PrintControlAttrs attrs;
+    TempPrintAddressControlData *a;
+
+    (void) pself;
+    @callsuper();
+    pc = MSAC_P(oself)->MSACI_pc;
+    if (!pc)
+	return;
+    type = @call oself::MSG_MSAC_GET_DRIVER_TYPE();
+    attrs = @call pc::MSG_PRINT_CONTROL_GET_ATTRS();
+    MSAC_P(oself)->MSACI_pcAttrs = attrs;
+    attrs = @call oself::MSG_MSAC_MODIFY_PRINT_CONTROL_ATTRS(attrs);
+    @call pc::MSG_PRINT_CONTROL_SET_ATTRS(attrs);
+    a = ObjVarAddData(pc, TEMP_PRINT_CONTROL_ADDRESS_CONTROL,
+		      sizeof(TempPrintAddressControlData));
+    a->TPACD_addrControl = oself;
+    a->TPACD_driverType = type;
+    @call oself::MSG_MSAC_ATTACH_PRINT_CONTROL();
+}
+
+@method MailboxSpoolAddressControlClass, MSG_GEN_CONTROL_DESTROY_UI
+{
+    optr pc = pself->MSACI_pc;
+    word attrs = pself->MSACI_pcAttrs;
+
+    if (pc) {
+	@call pc::MSG_PRINT_CONTROL_SET_ATTRS(attrs);
+	@call pc::MSG_GEN_REMOVE(VUM_NOW, CCF_MARK_DIRTY);
+	(void) @call pc::MSG_META_DELETE_VAR_DATA(
+				TEMP_PRINT_CONTROL_ADDRESS_CONTROL);
+    }
+    @callsuper();
+}
+
+/* the transport hint is the PrintControl */
+@method MailboxSpoolAddressControlClass,
+	MSG_MAILBOX_ADDRESS_CONTROL_PROCESS_TRANSPORT_HINT
+{
+    pself->MSACI_pc = ((const MailboxSpoolTransportHint *) data)->MSTH_pc;
+}
+
+@method MailboxSpoolAddressControlClass, MSG_MAILBOX_ADDRESS_CONTROL_GET_TRANSMIT_MONIKER
+{
+    return @uiSpoolAddressTransmitMoniker;
+}
+
+/* the send control of the dialog this control is in (and the transaction
+ * chunk of the control's block) */
+static optr SendControl(optr oself)
+{
+    return ObjBlockGetOutput(OptrToHandle(oself));
+}
+
+/* the print dialog does the work: it comes back with the job */
+@method MailboxSpoolAddressControlClass, MSG_MAILBOX_ADDRESS_CONTROL_CREATE_MESSAGE
+{
+    optr pc = pself->MSACI_pc;
+
+    pself->MSACI_trans = OptrToChunk(mscTransaction);
+    @send, forceQueue pc::MSG_PRINT_CONTROL_PRINT();
+    *reentrantPtr = TRUE;
+    return TRUE;
+}
+
+@method MailboxSpoolAddressControlClass, MSG_MSAC_PRINTING_CANCELED
+{
+    optr control = SendControl(oself);
+
+    @call control::MSG_MAILBOX_SEND_CONTROL_CANCEL_MESSAGE(pself->MSACI_trans,
+							    TRUE);
+}
+
+/* the addresses of a message that has no printer yet: one empty address
+ * (MSG_MSAC_ADJUST_ADDRESS fills the printer in) */
+@method MailboxSpoolAddressControlClass, MSG_MAILBOX_ADDRESS_CONTROL_GET_ADDRESSES
+{
+    MemHandle block = OptrToHandle(oself);
+    ChunkHandle ch = ChunkArrayCreate(block, 0, 0, 0);
+    MBACAddress *a = ChunkArrayAppend(ConstructOptr(block, ch),
+				      sizeof(MBACAddress) + 1);
+
+    a->MBACA_opaqueSize = 0;
+    *(char *) (a + 1) = 0;
+    return ch;
+}
+
+@method MailboxSpoolAddressControlClass, MSG_MSAC_GET_PAGE_RANGE
+{
+    optr control = SendControl(oself);
+
+    return @call control::MSG_MAILBOX_SEND_CONTROL_GET_PAGE_RANGE(
+							    pself->MSACI_trans);
+}
+
+@method MailboxSpoolAddressControlClass, MSG_MSAC_GET_OBJECT_TYPE
+{
+    optr control = SendControl(oself);
+    MSCTransaction *t = (MSCTransaction *)
+	LMemDerefHandles(OptrToHandle(control), pself->MSACI_trans);
+
+    return t->MSCT_objType;
+}
+
+/* the spool file "spoolNNN.dat" becomes "spoolNNN.msg" (the spooler does not
+ * print it); a name that is there already gets the next number.  The name
+ * in the job parameters follows. */
+static void RenameSpoolFile(JobParameters *jp)
+{
+    SpoolFileName newName;
+    int i;
+
+    FilePushDir();
+    FileSetStandardPath(SP_SPOOL);
+    memcpy(&newName, jp->JP_fname, sizeof(newName));
+    memcpy(newName.SFN_ext, ".msg", 5);
+    for (;;) {
+	if (!FileRename(jp->JP_fname, (const char *) &newName)) {
+	    memcpy(jp->JP_fname, &newName, sizeof(newName));
+	    break;
+	}
+	for (i = sizeof(newName.SFN_num) - 1; i >= 0; i--) {
+	    if (++newName.SFN_num[i] < '9' + 1)
+		break;
+	    newName.SFN_num[i] = '0';
+	}
+	if (i < 0)
+	    break;
+    }
+    FilePopDir();
+}
+
+/* the address of the message is the printer: [printer name, padded to
+ * MAXIMUM_PRINTER_NAME_LENGTH][the job parameters] as opaque data, then the
+ * name as the text for the user */
+@method MailboxSpoolAddressControlClass, MSG_MSAC_ADJUST_ADDRESS
+{
+    JobParameters *jp = MemLock(jobParams);
+    word jpSize = (word) MemGetInfo(jobParams, MGIT_SIZE);
+    word nameLen = (word) strlen(jp->JP_printerName) + 1;
+    word opaque = MAXIMUM_PRINTER_NAME_LENGTH + jpSize;
+    MemHandle mine = OptrToHandle(oself);
+    optr control = SendControl(oself);
+    MSCTransaction *t = (MSCTransaction *)
+	LMemDerefHandles(OptrToHandle(control), pself->MSACI_trans);
+    optr arr = ConstructOptr(mine, t->MSCT_addresses);
+    MBACAddress *a;
+    byte *p;
+
+    ChunkArrayElementResize(arr, 0, sizeof(MBACAddress) + opaque + nameLen);
+    a = ChunkArrayElementToPtr(arr, 0, NULL);
+    a->MBACA_opaqueSize = opaque;
+    p = (byte *) (a + 1);
+    memset(p, 0, MAXIMUM_PRINTER_NAME_LENGTH);
+    memcpy(p, jp->JP_printerName, nameLen);
+    memcpy(p + MAXIMUM_PRINTER_NAME_LENGTH, jp, jpSize);
+    memcpy(p + opaque, jp->JP_printerName, nameLen);
+    MemUnlock(jobParams);
+}
+
+typedef struct {
+    FileDDAppRef	appRef;
+    char		fname[sizeof(((JobParameters *) 0)->JP_fname)];
+} SpoolBodyRef;
+
+/* the job is done: the spool file is the body of the message */
+@method MailboxSpoolAddressControlClass, MSG_MSAC_PRINTING_COMPLETE
+{
+    optr control;
+    JobParameters *jp;
+    MSCRegisterMessageArgs rma;
+    SpoolBodyRef ref;
+    Boolean intermittent = FALSE;
+    ChunkHandle trans;
+
+    (void) printControl;
+    jp = MemLock(jobParams);
+    RenameSpoolFile(jp);
+    MemUnlock(jobParams);
+    @call oself::MSG_MSAC_ADJUST_ADDRESS(jobParams);
+    trans = MSAC_P(oself)->MSACI_trans;
+    control = SendControl(oself);
+    jp = MemLock(jobParams);
+    memset(&rma, 0, sizeof(rma));
+    rma.MSCRMA_bodyStorage.MS_manuf = MANUFACTURER_ID_GEOWORKS;
+    rma.MSCRMA_bodyStorage.MS_id = GMSID_FILE;
+    rma.MSCRMA_bodyFormat.MDF_manuf = MANUFACTURER_ID_GEOWORKS;
+    rma.MSCRMA_bodyFormat.MDF_id = GMDFID_STREAM_GSTRING;
+    rma.MSCRMA_bodyRef = &ref;
+    rma.MSCRMA_bodyRefLen = sizeof(ref);
+    rma.MSCRMA_flags = MMF_DELETE_BODY_AFTER_TRANSMISSION |
+		       (MMP_FIRST_CLASS << MMF_PRIORITY_OFFSET) |
+		       MMF_SEND_WITHOUT_QUERY;
+    /* (a printer that is not always there: the user is asked before the
+     * message goes) */
+    if (jp->JP_portInfo.PPI_type != PPT_FILE &&
+	!InitFileReadBoolean(jp->JP_printerName, "intermittent",
+			     &intermittent) && intermittent)
+	rma.MSCRMA_flags &= ~MMF_SEND_WITHOUT_QUERY;
+    rma.MSCRMA_summary = jp->JP_documentName;
+    rma.MSCRMA_startBound = MAILBOX_NOW;
+    rma.MSCRMA_endBound = MAILBOX_ETERNITY;
+    ref.appRef.FAR_diskHandle = SP_SPOOL;
+    memcpy(ref.fname, jp->JP_fname, sizeof(ref.fname));
+    @call control::MSG_MAILBOX_SEND_CONTROL_REGISTER_MESSAGE(&rma, trans);
+    MemUnlock(jobParams);
+    MemFree(jobParams);
+}
