@@ -18658,3 +18658,25 @@ What the first run of the library as a real application found (all fixed):
   process), as the asm: with 0 the box ran on the transmit thread, which has no queue.
 - The public API of the library is exported (`MailboxRegisterMessage`, `MailboxGetTransAddr`, ... : all
   `Mailbox*` of `mailbox.gp` that exist in C).
+
+## 13gs. Mailbox library, the notification boxes of the Outbox
+
+`UI/uiConfirm.goc`: `OutboxConfirmationClass` ("<message> cannot currently be sent and is now in the
+Outbox.", resource `OutConfirmUI`) and the unsendable box (resource `UnsendableUI`: the message and the
+reason of the transport driver, text template `MBS_UNSENDABLE_TEXT`), the texts and titles localized.
+The application object (`uiApplication.goc`) makes them: a duplicate of the resource (burden thread
+-1), a child of the application, usable, initiated (`MSG_MA_OUTBOX_CONFIRMATION`,
+`MSG_MA_NOTIFY_UNSENDABLE` with `MANotifyUnsendableArgs` on the stack: called if the thread asked with
+`MAPP_CALL`); OK sends `MSG_OC_DISMISS` / `MSG_MA_DESTROY_DIALOG` (the child in the block of the
+trigger is removed and the block freed); `MAM_DISMISS_CONFIRM_BOXES` dismisses the boxes that show a
+message. The confirmation boxes are found among the application's children (the asm keeps an array;
+with the panels there is a GCN list for them too, MSG_MA_REMOVE_BLOCK_OBJECTS_FROM_ALL_GCN_LISTS comes
+with it). The reference the Outbox adds for the box goes with `MSG_OC_DISMISS`.
+
+Found by the display test: the error dialog of the progress box (`MSG_OP_SET_ERROR`) must not block
+(`UserStandardDialog` on the thread of the application held up the unsendable box, called from the
+transmit thread): it is `MSG_GEN_APPLICATION_DO_STANDARD_DIALOG`, which returns.
+
+`app.mbui` now also: a message to a unit that is not there (the confirmation box, OK, gone), a message
+the driver cannot prepare (the unsendable box and the UI's error dialog, both gone after OK). Not
+done: `MAM_OUTBOX_SENDABLE_CONFIRMATION` (the send dialog's, `OutboxSendableConfirmationClass`).

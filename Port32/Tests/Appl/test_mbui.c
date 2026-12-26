@@ -131,6 +131,37 @@ static void Shot(void)
     fclose(o);
 }
 
+/* step `reg' registers a message; the box is looked at, OK is pressed, the
+ * box is gone */
+static void Confirm(void (*step)(word), MBUState *st, word reg,
+		    const char *what)
+{
+    int i;
+
+#define V(i)	(st->MBU_vals[i])
+    step(reg);
+    CHECK(V(0));
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(5);
+	if (V(0) && V(1))
+	    break;
+    }
+    printf("%s: boxes %u, on screen %u, children %u, glyph picture %u, "
+	   "notification %u\n", what, V(0), V(1), V(2), V(3), V(4));
+    CHECK(V(0) == 1 && V(1) && V(2) == 3 && V(3) && V(4));
+    step(6);
+    step(7);
+    for (i = 0; i < 100; i++) {
+	TimerSleep(6);
+	step(5);
+	if (!V(0) && !V(5))
+	    break;
+    }
+    printf("%s: after OK, boxes %u\n", what, V(0));
+    CHECK(!V(0) && !V(5));
+}
+
 int main(int argc, char **argv)
 {
     static const char ini[] =
@@ -243,6 +274,7 @@ int main(int argc, char **argv)
     }
     printf("box: children %u, on screen %u, glyph picture %u, "
 	   "gauge children %u, title %u\n", V(1), V(2), V(3), V(4), V(5));
+    printf("(child counts %u %u %u %u)\n", V(8), V(9), V(10), V(11));
     CHECK(V(1) >= 1 && V(2) >= 1 && V(3) && V(4) && V(5));
     Shot();
 
@@ -262,6 +294,21 @@ int main(int argc, char **argv)
     }
     printf("after: children %u\n", V(1));
     CHECK(V(0) && !V(1));
+
+    /* a message to a unit that is not there: it waits in the Outbox, and the
+     * user is told (OutboxConfirmation); OK takes the box away */
+    Confirm(step, st, 4, "outbox confirmation");
+
+    /* the driver cannot prepare the message: the user is told why */
+    {
+	ghal_file *f;
+
+	snprintf(path, sizeof(path), "%s%cPRIVDATA%cdmprog.unsend", top, sep,
+		 sep);
+	CHECK(ghal_fs_open(path, GHAL_FS_WRITE | GHAL_FS_CREATE, &f) == GHAL_OK);
+	ghal_fs_close(f);
+    }
+    Confirm(step, st, 8, "unsendable");
 
     printf("geode checks: %u, failed %u\n", st->MBU_checks, st->MBU_fails);
     CHECK(!st->MBU_fails);

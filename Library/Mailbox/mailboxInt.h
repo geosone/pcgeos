@@ -689,6 +689,8 @@ enum {
     CURRENT_THREAD_HAS_NO_THREAD_DATA,
     MULTIPLE_ACK_ODS_FOR_THREAD,
     PROGRESS_SETUP_FOR_INVALID_TRANSPORT_MEDIUM_COMBO,
+    DIALOG_NOT_FOUND,
+    DUPLICATE_SET_MESSAGE,
     THREAD_DATA_TOO_SMALL,
     MAILBOX_CLIENT_THREADS_UNDERFLOW,
     UNKNOWN_MAILBOX_NOTIFICATION,
@@ -1088,7 +1090,8 @@ typedef enum {
     MBS_PAGE_N_OF_M,
     MBS_ONE_BYTE,
     MBS_BYTES,
-    MBS_PROGRESS_TITLE
+    MBS_PROGRESS_TITLE,
+    MBS_UNSENDABLE_TEXT
 } MailboxString;
 extern const char *MailboxLocalString(MailboxString id);
 extern void MailboxFreeDisplayPanelBlocks(word type, dword b1, dword b2);

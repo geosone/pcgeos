@@ -89,6 +89,12 @@ static Boolean TransStrategy(word function, DriverRegs *r)
     case DR_MBTD_GET_MAX_ADDRESS_SIZE:
 	r->DR_ax = 8;
 	return FALSE;
+    case DR_MBTD_PREPARE_FOR_TRANSPORT:
+	if (FileThere("dmprog.unsend")) {
+	    r->DR_ax = MBTDPE_UNSENDABLE;
+	    return TRUE;
+	}
+	return FALSE;
     case DR_MBTD_CONNECT:
 	r->DR_si = 77;
 	return FALSE;

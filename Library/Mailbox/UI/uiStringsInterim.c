@@ -64,6 +64,8 @@ const char *MailboxLocalString(MailboxString id)
 	return "\1 bytes";
     case MBS_PROGRESS_TITLE:
 	return "\1 Progress";
+    case MBS_UNSENDABLE_TEXT:
+	return "This message cannot be sent: \1 If this condition isn't temporary, you may wish to delete the message.";
     }
     return "";
 }
