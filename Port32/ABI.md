@@ -18786,3 +18786,16 @@ entries in the application list), its details box (subject, size, priority, boun
   mailbox.goh) so that controllers and panels both handle it. `ORGetMediumNotAvailReason` is exported inside the library.
 - `app.mbui` puts the control into the application object: two children at least, the list shows the Outbox messages with the
   first selected, the Delete trigger is enabled, features = Delete. Delete/Stop/Start and their two dialogs are not exercised yet.
+
+## 13gy: MailboxAddressControl
+
+- `UI/uiAddressControl.goc`: `MailboxAddressControlClass` (the base class of the transport drivers' address controllers; exported by
+  mailbox32.gp): reference count (an object made with `ObjInstantiate` has no instance defaults, so `MSG_META_INITIALIZE` sets it to 1),
+  GCN list `MGCNLT_ADDRESS_CONTROLS`, default address "Someone Else" (localized, `MBS_SOMEONE_ELSE`) as a one-entry `MBACAddress`
+  array, `SET_ADDRESSES`/`GET_ADDRESSES`, all features, the driver is freed after the object (in `MSG_META_FINAL_OBJ_FREE`).
+- The valid action (`MSG_MAILBOX_ADDRESS_CONTROL_SET_VALID_ACTION`: destination and message) is called with the parameter structure
+  `{word valid; optr controller}` (the asm's cx and dx:bp); the receiver is the send dialog's `MSG_MSD_SET_ADDRESS_VALID`.
+- `app.mbui`: an address control made, its default address read (one entry, one opaque byte, the text), references added and dropped
+  until the object is freed.
+- Still open of the send side: `MailboxSendControl`, `MailboxSendDialog`, `PoofSendDialog`, `MailboxSpoolAddressControl` and the
+  Poof menu and feedback notes.

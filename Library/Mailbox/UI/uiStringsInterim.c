@@ -78,6 +78,7 @@ const char *MailboxLocalString(MailboxString id)
     case MBS_VERB_PASSIVE + 3: return "accepted";
     case MBS_VERB_PASSIVE + 4: return "read";
     case MBS_VERB_PASSIVE + 5: return "filed";
+    case MBS_SOMEONE_ELSE: return "Someone Else";
     case MBS_PRIORITY + 0: return "Emergency";
     case MBS_PRIORITY + 1: return "Urgent";
     case MBS_PRIORITY + 2: return "First class";

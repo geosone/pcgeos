@@ -498,6 +498,12 @@ int main(int argc, char **argv)
     step(29);
     CHECK(V(0));
 
+    /* MailboxAddressControl */
+    step(30);
+    printf("address control: addresses %u, opaque %u, text %u, done %u\n", V(0), V(1),
+	   V(2), V(3));
+    CHECK(V(0) == 1 && V(1) == 1 && V(2) && V(3));
+
     printf("geode checks: %u, failed %u\n", st->MBU_checks, st->MBU_fails);
     CHECK(!st->MBU_fails);
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);

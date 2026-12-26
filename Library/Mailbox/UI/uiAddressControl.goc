@@ -1,0 +1,170 @@
+/*
+ * uiAddressControl.goc -- after uiAddressControl.asm: MailboxAddressControl,
+ * the base class of the controllers a transport driver gives the send
+ * dialog for its addresses.  This class knows no addresses: the default
+ * address is "Someone Else"; a subclass (the driver's) keeps the real ones.
+ * It counts its users (a send dialog and each transaction; at zero the
+ * object frees itself), is on the GCN list MGCNLT_ADDRESS_CONTROLS, tells
+ * the send dialog whether the addresses are valid, and frees the driver of
+ * its subclass when it goes (after the object is gone, so that no class of
+ * the driver is used any more).
+ *
+ * Port32: the valid action message gets its parameters as the structure
+ * {word valid; optr controller} (the asm's cx and dx:bp); the receiver is
+ * the send dialog (MSG_MSD_SET_ADDRESS_VALID).  Port32/ABI.md 13gy.
+ */
+@include "mailboxInt.goh"
+#include <string.h>
+
+@classdecl MailboxAddressControlClass;
+
+#define MAC(o)	((MailboxAddressControlInstance *) ObjDerefGen(o))
+
+@start AddressControlUI, notDetachable;
+
+@visMoniker uiDefaultTransmitMoniker = "Send";
+    @localize {"trigger of a send dialog that sends the message"};
+
+@end AddressControlUI;
+
+@method MailboxAddressControlClass, MSG_META_INITIALIZE
+{
+    /* (an object made with ObjInstantiate has no instance defaults: the creator
+     * is the first user) */
+    pself->MACI_refCount = 1;
+    @callsuper();
+    GCNListAdd(oself, MANUFACTURER_ID_GEOWORKS, MGCNLT_ADDRESS_CONTROLS);
+}
+
+/* the default address: one entry, no opaque data but a byte, the user's
+ * text "Someone Else" */
+static ChunkHandle CreateDefaultAddress(optr oself)
+{
+    MemHandle block = OptrToHandle(oself);
+    const char *text = MailboxLocalString(MBS_SOMEONE_ELSE);
+    word len = (word) strlen(text) + 1;
+    ChunkHandle ch = ChunkArrayCreate(block, 0, 0, 0);
+    optr arr = ConstructOptr(block, ch);
+    MBACAddress *a;
+
+    a = ChunkArrayAppend(arr, sizeof(MBACAddress) + 1 + len);
+    a->MBACA_opaqueSize = 1;
+    ((byte *) (a + 1))[0] = 0;
+    memcpy((byte *) (a + 1) + 1, text, len);
+    return ch;
+}
+
+@method MailboxAddressControlClass, MSG_MAILBOX_ADDRESS_CONTROL_GET_ADDRESSES
+{
+    ChunkHandle def = pself->MACI_defaultAddrs;
+
+    if (def)
+	return UtilCopyChunk(OptrToHandle(oself),
+			     ConstructOptr(OptrToHandle(oself), def));
+    return CreateDefaultAddress(oself);
+}
+
+@method MailboxAddressControlClass, MSG_MAILBOX_ADDRESS_CONTROL_SET_ADDRESSES
+{
+    ChunkHandle old = pself->MACI_defaultAddrs, ch = 0;
+
+    pself->MACI_defaultAddrs = 0;
+    if (old)
+	LMemFree(ConstructOptr(OptrToHandle(oself), old));
+    if (addr) {
+	ch = UtilCopyChunk(OptrToHandle(oself), addr);
+	MAC(oself)->MACI_defaultAddrs = ch;
+    }
+}
+
+@method MailboxAddressControlClass, MSG_MAILBOX_ADDRESS_CONTROL_GET_TRANS_DATA
+{
+    return 0;
+}
+
+@method MailboxAddressControlClass, MSG_MAILBOX_ADDRESS_CONTROL_ADD_REF
+{
+    pself->MACI_refCount++;
+}
+
+@method MailboxAddressControlClass, MSG_MAILBOX_ADDRESS_CONTROL_DEL_REF
+{
+    EC_ERROR_IF(!pself->MACI_refCount, ADDRESS_CONTROL_REF_COUNT_ZERO);
+    if (--pself->MACI_refCount == 0)
+	@call oself::MSG_META_OBJ_FREE();
+}
+
+/* the driver goes after the object (its subclass is not used any more) */
+@method MailboxAddressControlClass, MSG_META_FINAL_OBJ_FREE
+{
+    GeodeHandle driver = pself->MACI_driver;
+
+    (void) GCNListRemove(oself, MANUFACTURER_ID_GEOWORKS,
+			 MGCNLT_ADDRESS_CONTROLS);
+    @callsuper();
+    if (driver)
+	MailboxFreeDriver(driver);
+}
+
+typedef struct {
+    word	valid;
+    optr	controller;
+} ValidParams;
+
+@method MailboxAddressControlClass, MSG_MAILBOX_ADDRESS_CONTROL_SET_VALID_STATE
+{
+    ValidParams p;
+    optr dest = pself->MACI_validDest;
+    Message msg = pself->MACI_validMsg;
+
+    EC_ERROR_IF(valid != 0 && valid != (word) TRUE,
+		VALID_STATE_FLAG_NEITHER_TRUE_NOR_FALSE);
+    if (!dest || !msg)
+	return;
+    p.valid = valid;
+    p.controller = oself;
+    CObjMessageP(0, dest, msg, &p, sizeof(p), NULL, 0);
+}
+
+@method MailboxAddressControlClass, MSG_MAILBOX_ADDRESS_CONTROL_SET_VALID_ACTION
+{
+    pself->MACI_validDest = notifOD;
+    pself->MACI_validMsg = mesg;
+}
+
+@method MailboxAddressControlClass, MSG_MAILBOX_ADDRESS_CONTROL_GET_TRANSMIT_MONIKER
+{
+    return @uiDefaultTransmitMoniker;
+}
+
+@method MailboxAddressControlClass, MSG_MAILBOX_ADDRESS_CONTROL_CREATE_MESSAGE
+{
+    /* (the default: the dialog creates the message itself) */
+    return FALSE;
+}
+
+@method MailboxAddressControlClass, MSG_MAILBOX_ADDRESS_CONTROL_SET_TRANSPORT_DRIVER
+{
+    pself->MACI_driver = driverHandle;
+}
+
+/* every feature, normal and toolbox */
+@method MailboxAddressControlClass, MSG_GEN_CONTROL_GET_NORMAL_FEATURES
+{
+    ret->GCSR_features = ret->GCSR_required = ret->GCSR_supported = 0xffff;
+    ret->GCSR_prohibited = 0;
+}
+
+@method MailboxAddressControlClass, MSG_GEN_CONTROL_GET_TOOLBOX_FEATURES
+{
+    ret->GCSR_features = ret->GCSR_required = ret->GCSR_supported = 0xffff;
+    ret->GCSR_prohibited = 0;
+}
+
+/* nothing is detached with a state: the detach is complete */
+@method MailboxAddressControlClass, MSG_META_DETACH
+{
+    if (!ObjVarFindData(oself, DETACH_DATA))
+	@call oself::MSG_META_DETACH_COMPLETE();
+}
+
