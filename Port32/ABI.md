@@ -17962,3 +17962,68 @@ the map announcing both drivers with `UtilNewDataDriver`, the stored error
 string heard by the query when the driver's file is gone. Not covered: the
 `UtilFix*InBlock` and huge array variants, the month and year roll-over of
 the future date (one month at most).
+
+## 13gd. Mailbox library, Message (`Library/Mailbox/Message`)
+
+`messageUtils.c`, `messageInfo.c`, `messageRegister.c` after the asm files
+of the same names (`messageC.asm` is only stubs: the public functions of
+`mailbox.goh` are the C functions). The UI files of the directory
+(`messageMoniker`, `messageList`, `messageControlPanel`, `messageDetails`,
+`messageGlyph`, `messageSendableNotifyDialog`) wait for the UI layer.
+
+A message is a DB item of the admin file in the inbox or the outbox queue
+(two references: its own and the queue's); the item is a chunk of an lmem
+block with the asm's `MailboxMessageDesc` (packed, 16-bit lptrs for the
+subject, the body reference and the address array, which are chunks of the
+same block). `MessageLock` gives the pointer and the optr of the chunk
+(`MessageDesc(ref)` dereferences it again: it moves when a chunk of the
+block is allocated). `MessageCleanup` is the DBQ cleanup routine
+(number `MBDBQR_MESSAGE_CLEANUP`, registered by `MessageCreateQueue`): the
+transport driver is told (`DR_MBTD_DELETE` with the transData; if it cannot
+be loaded, a load callback of the transport map does it later), the body is
+deleted by its data driver if the flags ask (`MMF_DELETE_BODY_AFTER_-
+TRANSMISSION`, `MMF_BODY_DATA_VOLATILE`; else a copy of the reference
+waits in the admin file for the driver), the chunks are freed.
+
+Public: `MailboxRegisterMessage` (the body stored by the data driver, for
+a non-local transport the format asked of the transport driver with
+`DR_MBTD_CHOOSE_FORMAT`, the addresses), `MailboxChangeBodyFormat`,
+`MailboxBodyReformatted`, `MailboxDeleteMessage`, `MailboxReplyToMessage`
+(the transport is in the transData of the original), and the getters
+(`MailboxGetStorageType`, `...BodyFormat`, `...MessageFlags`, `...DestApp`,
+`...StartBound`, `...EndBound`, `...TransData`/`SetTransData`,
+`...Transport`, `...SubjectLMem`/`Block`, `...BodyMboxRefBlock`,
+`MailboxGetBodyRef`, `MailboxStealBody`, `MailboxDoneWithBody`). Each
+answers `ME_INVALID_MESSAGE` for a message that is not there.
+
+Differences: the data driver functions are numbered after the asm
+(`DR_MBDD_*` = 8 + 2 * index) and take `DR_farPtr` = an `MBDDBodyRefs`
+(`MBDDBR_mboxRef` is the *optr* of the reference chunk, which the driver
+may resize with `LMemReAlloc`; for get/steal `MBDDBR_mboxPtr` is the
+reference); delete and integrity check get the reference in `DR_farPtr` and
+its size in `DR_cx`; the error is `DR_ax`. The info table of a data driver
+is `MBDDInfo` (DriverInfoStruct, 32-bit storage token, capabilities, mbox-ref
+size, app-ref size), a transport's is `MBTDInfoC` (the transport token as a
+32-bit value, capabilities, the unused address size; the `MBTDInfo` of
+`mbTrnsDr.h` has `MailboxTransport` with a 32-bit id and cannot be the
+table). `mailboxTypes.h` is mailbox.goh's plain C part copied for C files.
+`MailboxAcknowledgeMessageReceipt` is the Inbox's.
+
+Interim until their layers are ported (`Message/messageInterim.c`,
+`Admin/adminInterim.c`): the Inbox and Outbox queues are created without
+add routines; `InboxStoreAddresses` and `OutboxStoreAddresses` store the
+addresses as they are (medium 0, no duplicate detection);
+`OutboxCleanupAddresses` does nothing; `UtilForceQueueMailboxApp` (the
+message to the application object) does nothing;
+`MailboxAcknowledgeMessageReceipt` only takes the message out of the inbox.
+
+Test `library.mailbox.message` (`Tests/Library/test_mbmessage.c`, with the
+drivers `dmbody` (data, storage 1/4) and `dmtrans` (transport 5/4) in
+`Tests/Geode`): register in inbox and outbox, getters, subject copies, the
+addresses, get/done/steal of the body, a buffer that is too small, an
+unknown storage, a body the driver cannot store, the transport refusing a
+format, no address for a transport, change and reformat, integrity, reply,
+delete (the body deleted by the driver, the transport told).
+Not covered: the delayed notifications for drivers that cannot be loaded,
+`MailboxReplyToMessage` for a message without addresses, the disk-error
+paths of the registration.

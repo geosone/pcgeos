@@ -137,7 +137,8 @@ int main(int argc, char **argv)
     VMUnlock(mh);
     dm = AdminGetDataDriverMap();
     CHECK(dm != 0 && AdminGetTransportDriverMap() != 0 && dm != AdminGetTransportDriverMap());
-    CHECK(AdminGetInbox() == 0 && AdminGetOutbox() == 0);
+    CHECK(AdminGetInbox() != 0 && AdminGetOutbox() != 0 &&
+	  AdminGetInbox() != AdminGetOutbox());
     CHECK(AdminGetAutoDeliveryTimeout() == 30 * 60);
 
     /* TALIDs: 1, 2, ... and the wrap skips 0 */

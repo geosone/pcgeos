@@ -290,9 +290,10 @@ static Boolean VMSFindFileCallback(void *element, void *enumData)
 }
 
 /* MailboxGetVMFileName: the name of a file that the store opened */
-void MailboxGetVMFileName(VMFileHandle file, char *name)
+void MailboxGetVMFileName(VMFileHandle file, FileLongName *namep)
 {
     MemHandle mh;
+    char *name = (char *) namep;
     optr arr = VMSLock(&mh);
     FindFileData d;
 
@@ -348,9 +349,10 @@ void MailboxDoneWithVMFile(VMFileHandle file)
  * again if nobody has it now); 0 with *vmStatus on error
  * (VM_FILE_NOT_FOUND: not in the store).
  */
-VMFileHandle MailboxOpenVMFile(const char *name, word *vmStatus)
+VMFileHandle MailboxOpenVMFile(FileLongName *namep, word *vmStatus)
 {
     MemHandle mh;
+    const char *name = (const char *) namep;
     optr arr = VMSLock(&mh);
     word token, size;
     VMStoreElement *e;

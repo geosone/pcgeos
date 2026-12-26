@@ -942,6 +942,12 @@ geos_test_program(test_mbadmin
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageUtils.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInfo.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageRegister.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                   INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
 geos_add_test(library.mailbox.admin test_mbadmin)
@@ -954,6 +960,12 @@ geos_test_program(test_mbvmstore
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageUtils.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInfo.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageRegister.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInterim.c
                           ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                   INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
 geos_add_test(library.mailbox.vmstore test_mbvmstore)
@@ -977,8 +989,36 @@ if(TARGET geode_dmdrv1 AND TARGET geode_dmdrv3)
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageUtils.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInfo.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageRegister.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInterim.c
                             ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
                     INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox
                     EMBED dmdrv1 dmdrv3)
   geos_add_test(library.mailbox.utils test_mbutils)
+endif()
+
+# the Mailbox library's messages (Library/Mailbox/Message, ABI 13gd)
+if(TARGET geode_dmbody AND TARGET geode_dmtrans)
+  geos_test_program(test_mbmessage
+                    SOURCES ${PROJECT_SOURCE_DIR}/Library/Mailbox/DMap/dmap.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsGlobal.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsCode.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsC.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageUtils.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInfo.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageRegister.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInterim.c
+                    INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox
+                    EMBED dmbody dmtrans)
+  geos_add_test(library.mailbox.message test_mbmessage)
 endif()

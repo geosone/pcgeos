@@ -18,6 +18,7 @@
 #include <driver.h>
 #include <lmem.h>
 #include <chunkarr.h>
+#include "mailboxTypes.h"
 #include <dbase.h>
 #include <hugearr.h>
 #include <thread.h>
@@ -245,9 +246,6 @@ extern void AdminNewTransport(const char *name, dword token, DMapHandle map);
 
 extern void VMStoreExit(void);
 extern VMFileHandle MailboxGetVMFile(word expectedNumBlocks, word *vmStatus);
-extern VMFileHandle MailboxOpenVMFile(const char *name, word *vmStatus);
-extern void MailboxGetVMFileName(VMFileHandle file, char *name);
-extern void MailboxDoneWithVMFile(VMFileHandle file);
 
 /* Utils: the admin file onto the disk */
 extern void UtilUpdateAdminFile(void);
@@ -328,15 +326,6 @@ extern void DBQCheckGroupAndItem(VMFileHandle file, DBGroupAndItem item);
 #define DR_MBDD_FIRST			8
 #define DR_MBDD_GET_CUSTOM_ERROR_STRING	(DR_MBDD_FIRST + 2 * 14)
 
-/* the types of mailbox.goh (a goc header, not for C files), as they are */
-typedef struct {
-    word		MS_id;
-    ManufacturerID	MS_manuf;
-} MailboxStorage;
-typedef struct {
-    unsigned		MT_id;
-    ManufacturerID	MT_manuf;
-} MailboxTransport;
 
 extern dword MailboxMakeToken(word id, word manuf);
 extern Boolean MailboxLoadTransportDriverByToken(dword token,
@@ -354,6 +343,162 @@ extern void UtilFixTwoChunkArraysInBlock(VMFileHandle file,
 					 VMBlockHandle block);
 extern void UtilFixHugeArray(VMFileHandle file, VMBlockHandle array);
 extern void UtilNewDataDriver(const char *name, dword token, DMapHandle map);
+
+/* ---------------------------------------------------------------------
+ * Message (Message/): the messages in the inbox and the outbox
+ * ------------------------------------------------------------------- */
+
+/* the flags of MMD_flags: the external MailboxMessageFlags in the low byte */
+#define MIMF_BODY_STOLEN		0x8000
+#define MIMF_DELIVERED			0x4000
+#define MIMF_NOTIFIED			0x2000
+#define MIMF_NOTIFIED_TRANS_WIN_OPEN	0x1000
+#define MIMF_NOTIFIED_TRANS_WIN_CLOSE	0x0800
+#define MIMF_APPLICATION_NOTIFIED	0x0400
+#define MIMF_EXTERNAL			0x00ff
+
+#define TID_ADDR_INDEX			0x8000
+#define MITA_NIL			0xffff
+
+/*
+ * A message: a DB item of the admin file.  The item is a chunk of an lmem
+ * block; the lptrs are chunks of that block (the subject, the body
+ * reference, the address array).  The layout is the asm's (16-bit lptrs,
+ * packed).
+ */
+typedef struct GEOS_PACKED {
+    DBQData	MMD_dbqData;
+    word	MMD_subject;
+    word	MMD_bodyStorageId;
+    word	MMD_bodyStorageManuf;
+    word	MMD_bodyFormatId;
+    word	MMD_bodyFormatManuf;
+    word	MMD_bodyRef;
+    byte	MMD_destAppChars[4];
+    word	MMD_destAppManuf;
+    word	MMD_flags;
+    word	MMD_transportId;
+    word	MMD_transportManuf;
+    word	MMD_transOption;
+    word	MMD_transAddrs;
+    dword	MMD_transData;
+    dword	MMD_transWinOpen;
+    dword	MMD_transWinClose;
+    dword	MMD_registered;
+} MailboxMessageDesc;
+
+/* one address of a message in the MMD_transAddrs array */
+typedef struct GEOS_PACKED {
+    word	MITA_addrList;
+    word	MITA_reason;
+    word	MITA_next;
+    byte	MITA_flags;		/* MTF_STATE (3 bits), MTF_DUP, MTF_TRIES */
+    word	MITA_medium;
+    word	MITA_opaqueLen;
+    /* MITA_opaqueLen bytes follow, then the null-terminated user text */
+} MailboxInternalTransAddr;
+
+#define MAS_SENT	0
+#define MAS_EXISTS	1
+#define MAS_QUEUED	2
+#define MAS_PREPARING	3
+#define MAS_READY	4
+#define MAS_SENDING	5
+#define MTF_STATE_MASK	0x07
+#define MTF_DUP_BIT	0x08
+#define MTF_TRIES_SHIFT	4
+#define MITA_OPAQUE(a)	((byte *) (a) + sizeof(MailboxInternalTransAddr))
+
+/* the data drivers: the info table after the DMapDriverInfo, the functions */
+typedef struct {
+    DriverInfoStruct	MBDDI_common;
+    dword		MBDDI_storage;
+    word		MBDDI_capabilities;
+    word		MBDDI_mboxRefSize;
+    word		MBDDI_appRefSize;
+} MBDDInfo;
+
+#define DR_MBDD_STORE_BODY			(DR_MBDD_FIRST + 2 * 0)
+#define DR_MBDD_READ_INITIALIZE			(DR_MBDD_FIRST + 2 * 1)
+#define DR_MBDD_READ_NEXT_BLOCK			(DR_MBDD_FIRST + 2 * 2)
+#define DR_MBDD_READ_COMPLETE			(DR_MBDD_FIRST + 2 * 3)
+#define DR_MBDD_WRITE_INITIALIZE		(DR_MBDD_FIRST + 2 * 4)
+#define DR_MBDD_WRITE_NEXT_BLOCK		(DR_MBDD_FIRST + 2 * 5)
+#define DR_MBDD_WRITE_COMPLETE			(DR_MBDD_FIRST + 2 * 6)
+#define DR_MBDD_DELETE_BODY			(DR_MBDD_FIRST + 2 * 7)
+#define DR_MBDD_GET_BODY			(DR_MBDD_FIRST + 2 * 8)
+#define DR_MBDD_STEAL_BODY			(DR_MBDD_FIRST + 2 * 9)
+#define DR_MBDD_DONE_WITH_BODY			(DR_MBDD_FIRST + 2 * 10)
+#define DR_MBDD_BODY_SIZE			(DR_MBDD_FIRST + 2 * 11)
+#define DR_MBDD_WRITE_CANCEL			(DR_MBDD_FIRST + 2 * 12)
+#define DR_MBDD_DONE_WITH_BODY_AND_DELETE	(DR_MBDD_FIRST + 2 * 13)
+#define DR_MBDD_CHECK_INTEGRITY			(DR_MBDD_FIRST + 2 * 15)
+
+/*
+ * DR_MBDD_STORE_BODY (DR_farPtr = MBDDBodyRefs): the driver stores the
+ * body of appRef and makes the reference in the chunk MBDDBR_mboxRef (the
+ * chunk of the message's block, MBDDBR_mboxRefLen bytes: it may resize it
+ * with LMemReAlloc); error: carry, DR_ax = MailboxError.
+ * DR_MBDD_GET_BODY / DR_MBDD_STEAL_BODY: MBDDBR_mboxPtr is the reference,
+ * the driver fills appRef (appRefLen bytes at most; set to the real size).
+ * DR_MBDD_DELETE_BODY, DR_MBDD_CHECK_INTEGRITY: DR_farPtr = the reference,
+ * DR_cx = its size.  DR_MBDD_DONE_WITH_BODY: DR_farPtr = the app-ref.
+ */
+typedef struct {
+    void		*MBDDBR_appRef;
+    word		MBDDBR_appRefLen;
+    optr		MBDDBR_mboxRef;
+    void		*MBDDBR_mboxPtr;
+    word		MBDDBR_mboxRefLen;
+    MailboxMessageFlags	MBDDBR_flags;
+} MBDDBodyRefs;
+
+/* the transport drivers: the info table, the functions it is asked here */
+typedef struct {
+    DriverInfoStruct	MBTDI_common;
+    dword		MBTDI_transport;
+    word		MBTDI_capabilities;
+    word		MBTDI_maxAddressSize;
+} MBTDInfoC;
+
+#define DR_MBTD_FIRST			8
+#define DR_MBTD_CHOOSE_FORMAT		20
+#define DR_MBTD_DELETE			32
+
+/* the numbers of the DBQ routines of the message queues */
+#define MBDBQR_MESSAGE_CLEANUP		1
+#define MESSAGE_ADDR_NO_ELEMENT		0xffff
+
+extern void MessageRegisterDBQRoutines(void);
+extern VMBlockHandle MessageCreateQueue(word addRoutine);
+extern void MessageCleanup(VMFileHandle file, DBGroupAndItem item);
+extern MailboxMessageDesc *MessageLock(MailboxMessage msg, optr *ref);
+#define MessageDesc(ref)	((MailboxMessageDesc *) LMemDeref(ref))
+#define MessageChunk(ref, lptr)	LMemDeref(ConstructOptr(OptrToHandle(ref), lptr))
+extern void MessageDirty(optr ref);
+extern void MessageUnlock(optr ref);
+extern Boolean MessageCheckIfValid(MailboxMessage msg);
+extern Boolean MessageCheckBodyIntegrity(MailboxMessage msg);
+extern MailboxError MessageLoadDataDriver(MailboxStorage storage,
+		GeodeHandle *driver, word *mboxRefSize, word *appRefSize);
+typedef Boolean MessageAddrCallback(MailboxInternalTransAddr *addr,
+				    optr addrArray, optr msg, void *data);
+extern Boolean MessageAddrEnum(MailboxMessage msg, MessageAddrCallback *cb,
+			       void *data);
+extern Boolean MessageStoreAddress(optr msg, const MailboxTransAddr *addr,
+				   word medium);
+extern MailboxError MailboxGetTransOption(MailboxMessage msg,
+					  MailboxTransportOption *option);
+extern void MessageStoreFree(MailboxMessage msg);
+extern void MUCleanupDeleteBody(optr msg);
+
+/* what the layers above (Inbox, Outbox, Main) give; interim for now */
+extern MailboxError InboxStoreAddresses(optr msg, const MailboxTransAddr *a,
+					word num, word option);
+extern MailboxError OutboxStoreAddresses(optr msg, const MailboxTransAddr *a,
+					 word num, word option);
+extern void OutboxCleanupAddresses(optr addrArray);
+extern void UtilForceQueueMailboxApp(word message, MailboxMessage msg);
 
 /* the EC errors and warnings of the library's parts */
 enum {
@@ -390,7 +535,16 @@ enum {
     NOT_A_DBQ,
     COMPARISON_OFFSET_BEYOND_BOUNDS_OF_ITEM,
     ITEM_TOO_SMALL_FOR_COMPLETE_COMPARISON,
-    DBQ_ROUTINE_NOT_REGISTERED
+    DBQ_ROUTINE_NOT_REGISTERED,
+    UNABLE_TO_LOAD_DATA_DRIVER,
+    INVALID_START_TIME,
+    INVALID_END_TIME,
+    INVALID_MESSAGE_FLAGS,
+    INVALID_MESSAGE_PRIORITY,
+    INVALID_DELIVERY_VERB,
+    MESSAGE_SUBJECT_TOO_LONG,
+    MAILBOX_MESSAGE_BLOCK_NOT_VM,
+    MAILBOX_NULL_BODY_REF
 };
 
 #endif

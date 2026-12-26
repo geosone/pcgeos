@@ -95,7 +95,7 @@ int main(int argc, char **argv)
     /* a file for 10 blocks: Messages 0; the next one shares it */
     f1 = MailboxGetVMFile(10, &st);
     CHECK(f1 != 0);
-    MailboxGetVMFileName(f1, name);
+    MailboxGetVMFileName(f1, (FileLongName *) name);
     CHECK(!strcmp(name, "Messages 0"));
     CHECK(Exists("PRIVDATA/MAILBOX/Messages 0"));
     f2 = MailboxGetVMFile(0, &st);		/* 0: the default, 64 */
@@ -109,7 +109,7 @@ int main(int argc, char **argv)
     /* a file for 600 blocks does not fit in the first: Messages 1 */
     f3 = MailboxGetVMFile(600, &st);
     CHECK(f3 != 0 && f3 != f1);
-    MailboxGetVMFileName(f3, name);
+    MailboxGetVMFileName(f3, (FileLongName *) name);
     CHECK(!strcmp(name, "Messages 1"));
 
     /* nothing in the second: its last user deletes it, the number is free */
@@ -117,30 +117,30 @@ int main(int argc, char **argv)
     CHECK(!Exists("PRIVDATA/MAILBOX/Messages 1"));
     f4 = MailboxGetVMFile(600, &st);
     CHECK(f4 != 0);
-    MailboxGetVMFileName(f4, name);
+    MailboxGetVMFileName(f4, (FileLongName *) name);
     CHECK(!strcmp(name, "Messages 1"));		/* the number again */
     MailboxDoneWithVMFile(f4);
 
     /* the first is used by two: the first done keeps it open */
     MailboxDoneWithVMFile(f2);
-    MailboxGetVMFileName(f1, name);
+    MailboxGetVMFileName(f1, (FileLongName *) name);
     CHECK(!strcmp(name, "Messages 0"));
     MailboxDoneWithVMFile(f1);			/* the last: closed, has data */
     CHECK(Exists("PRIVDATA/MAILBOX/Messages 0"));
 
     /* opened again by its name */
-    f1 = MailboxOpenVMFile("Messages 0", &st);
+    f1 = MailboxOpenVMFile((FileLongName *) "Messages 0", &st);
     CHECK(f1 != 0);
-    f2 = MailboxOpenVMFile("Messages 0", &st);	/* shared, counted */
+    f2 = MailboxOpenVMFile((FileLongName *) "Messages 0", &st);	/* shared, counted */
     CHECK(f2 == f1);
-    CHECK(MailboxOpenVMFile("Messages 9", &st) == 0 && st == VM_FILE_NOT_FOUND);
+    CHECK(MailboxOpenVMFile((FileLongName *) "Messages 9", &st) == 0 && st == VM_FILE_NOT_FOUND);
     MailboxDoneWithVMFile(f2);
     MailboxDoneWithVMFile(f1);
 
     /* the next session: the store knows the file, nothing is open */
     AdminExit();
     CHECK(!AdminInit());
-    f1 = MailboxOpenVMFile("Messages 0", &st);
+    f1 = MailboxOpenVMFile((FileLongName *) "Messages 0", &st);
     CHECK(f1 != 0);
 
     /* the exit with the file in use closes it */

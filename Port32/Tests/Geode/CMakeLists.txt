@@ -610,3 +610,7 @@ endif()
 geos_geode(dmdrv1 dmdrv1.c GP dmdrv1.gp PROTOCOL 7.2)
 geos_geode(dmdrv2 dmdrv2.c GP dmdrv2.gp PROTOCOL 7.2)
 geos_geode(dmdrv3 dmdrv3.c GP dmdrv3.gp PROTOCOL 7.2)
+geos_geode(dmbody dmbody.c GP dmbody.gp PROTOCOL 3.0
+           INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
+geos_geode(dmtrans dmtrans.c GP dmtrans.gp PROTOCOL 4.0
+           INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
