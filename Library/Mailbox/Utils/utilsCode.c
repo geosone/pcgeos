@@ -16,9 +16,8 @@
 
 /*
  * UtilUpdateAdminFile: the admin file onto the disk.  A block that was
- * locked cannot be updated (VM_UPDATE_BLOCK_WAS_LOCKED); the asm then had
- * the application object try again urgently; that retry is the Main
- * layer's (Port32: no Main yet), the next update does it.
+ * locked cannot be updated (VM_UPDATE_BLOCK_WAS_LOCKED); the application
+ * object then tries again urgently.
  */
 void UtilUpdateAdminFile(void)
 {
@@ -26,6 +25,8 @@ void UtilUpdateAdminFile(void)
 
     EC_WARNING_IF(r && r != VM_UPDATE_BLOCK_WAS_LOCKED,
 		  ADMIN_FILE_CANT_BE_UPDATED);
+    if (r == VM_UPDATE_BLOCK_WAS_LOCKED)
+	MailboxAppMessage(MAM_UPDATE_ADMIN_FILE_URGENT, 0, 0, 0, MAPP_FORCE_QUEUE);
 }
 
 /*

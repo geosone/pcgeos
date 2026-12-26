@@ -102,6 +102,7 @@ void AdminExit(void)
 {
     VMFileHandle f = adminFile;
 
+    MailboxAppMessage(MAM_STOP_ADMIN_FILE_UPDATE_TIMER, 0, 0, 0, 0);
     adminFile = 0;
     if (f)
 	VMClose(f, FALSE);

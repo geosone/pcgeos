@@ -973,7 +973,15 @@ enum {
 				 * reference), bp = talID << 16 | MBS_* */
     MAM_NEW_TRANSPORT,			/* the lists of the transports are out of date */
     MAM_MESSAGE_RETRIEVAL_POSSIBLE,	/* the inbox panel can fetch now */
-    MAM_NEW_POOF_MESSAGE_POSSIBLE	/* the outbox panel can send quick messages */
+    MAM_NEW_POOF_MESSAGE_POSSIBLE,	/* the outbox panel can send quick messages */
+    MAM_RECALC_NEXT_EVENT_TIMER,
+    MAM_START_ADMIN_FILE_UPDATE_TIMER,	/* cx = ticks between updates */
+    MAM_STOP_ADMIN_FILE_UPDATE_TIMER,
+    MAM_UPDATE_ADMIN_FILE_URGENT,	/* the retry of a failed update */
+    MAM_INBOX_NOTIFY_TRANS_WIN_CLOSE,	/* cx:dx = message (a reference of it) */
+    MAM_OUTBOX_NOTIFY_TRANS_WIN_OPEN,	/* cx:dx = message, bp = talID */
+    MAM_OUTBOX_NOTIFY_TRANS_WIN_CLOSE,
+    MAM_DISMISS_CONFIRM_BOXES		/* cx:dx = message */
 };
 #define MDPT_BY_MEDIUM		0
 #define MDPT_BY_TRANSPORT	1
@@ -1191,4 +1199,27 @@ extern void OutboxProgressSend(optr box, OutboxProgressMsg what,
 extern Boolean OutboxQueryCancelMessage(MailboxMessage msg, word talID);
 extern Boolean OutboxQueryLostConnection(MailboxMessage msg, word address);
 
+
+/* the transmission windows (Inbox/inboxTransWin.c, Outbox/outboxTransWin.c):
+ * DBQEnum callbacks the application object's next-event timer runs for
+ * every message of the boxes; enumData is a MailboxEventData */
+#ifndef MAILBOX_EVENT_DATA
+#define MAILBOX_EVENT_DATA
+typedef struct {
+    dword	MED_currentTime;	/* FileDateAndTime: the time in the high word */
+    dword	MED_nextEventTime;	/* the earliest event not yet due */
+} MailboxEventData;
 #endif
+extern Boolean InboxDoEvent(VMFileHandle file, DBGroupAndItem item, void *data);
+extern Boolean OutboxDoEvent(VMFileHandle file, DBGroupAndItem item, void *data);
+/* the interim behaviour of a message to the application object that has
+ * no object to go to (tests below the UI layer; UI/uiInterim.c) */
+extern dword MailboxAppMessageNoApp(word message, dword cx, dword dx, dword bp,
+				    word flags);
+
+/* UI/uiApplication.goc: the process opens and closes the application object */
+extern void MailboxAppStart(void);
+extern void MailboxAppAdminReady(void);
+extern void MailboxAppStop(void);
+
+#endif /* MAILBOXINT_H */

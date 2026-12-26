@@ -89,7 +89,7 @@ void InboxMessageAdded(VMFileHandle file, VMBlockHandle queue,
     app.GT_manufID = d->MMD_destAppManuf;
     MessageUnlock(ref);
     if (winClose != 0xffffffff)
-	MailboxAppMessage(MAM_START_NEXT_EVENT_TIMER, 0, 0, 0, 0);
+	MailboxAppMessage(MAM_START_NEXT_EVENT_TIMER, winClose, 0, 0, 0);
     refs = IATAddReference(&app, &appFlags, &element, &newOne);
     /* an alias that is known: the message is for the real application */
     if (!newOne && (appFlags & IAF_IS_ALIAS)) {

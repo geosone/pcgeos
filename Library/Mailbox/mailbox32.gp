@@ -8,13 +8,14 @@
 ##############################################################################
 name mailbox.lib
 
-type	library, process, single
+type	appl, library, process, single
 
 longname	"Mailbox Library"
 tokenchars	"MBOX"
 tokenid		0
 
 class	MailboxProcessClass
+appobj	MailboxApp
 entry	MailboxLibraryEntry
 
 library	geos

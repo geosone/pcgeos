@@ -22,8 +22,8 @@ geos_geode(mailbox TREE SYSTEM GP mailbox32.gp
            Utils/utilsC.c Utils/utilsCode.c Utils/utilsGlobal.c
            VMStore/vmstoreCode.c
            Inbox/inboxAppToken.c Inbox/inboxFetch.c Inbox/inboxInit.c
-           Inbox/inboxRegister.c
-           GOC ${mb}/Main/mainProcess.goc ${mb}/UI/uiStrings.goc
+           Inbox/inboxRegister.c Inbox/inboxTransWin.c Outbox/outboxTransWin.c
+           GOC ${mb}/Main/mainProcess.goc ${mb}/UI/uiStrings.goc ${mb}/UI/uiApplication.goc
            GOC_DEPENDS ${mb}/mailboxInt.goh ${mb}/mailboxInt.h
                        ${mb}/mailboxTypes.h
                        ${PROJECT_SOURCE_DIR}/CInclude/mailbox.goh

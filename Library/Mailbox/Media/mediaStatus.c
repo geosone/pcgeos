@@ -244,7 +244,7 @@ void MediaNotifyMediumAvailable(MediumType medium, dword unitNum,
     if (MSRecord(medium, unitNum, unitType, MESN_MEDIUM_AVAILABLE, &desc)) {
 	UtilUpdateAdminFile();
 	OutboxNotifyMediumAvailable(desc);
-	UtilSendToMailboxApp(0);
+	MailboxAppMessage(MAM_RECALC_NEXT_EVENT_TIMER, 0, 0, 0, 0);
 	MBFree(desc);
     }
 }
@@ -256,7 +256,7 @@ void MediaNotifyMediumNotAvailable(MediumType medium, dword unitNum,
 
     if (MSRecord(medium, unitNum, unitType, MESN_MEDIUM_NOT_AVAILABLE, &desc)) {
 	UtilUpdateAdminFile();
-	UtilSendToMailboxApp(0);
+	MailboxAppMessage(MAM_RECALC_NEXT_EVENT_TIMER, 0, 0, 0, 0);
 	MBFree(desc);
     }
 }
@@ -268,7 +268,7 @@ void MediaNotifyMediumConnected(MediumType medium, dword unitNum,
 
     if (MSRecord(medium, unitNum, unitType, MESN_MEDIUM_CONNECTED, &desc)) {
 	OutboxNotifyMediumConnected(desc);
-	UtilSendToMailboxApp(0);
+	MailboxAppMessage(MAM_RECALC_NEXT_EVENT_TIMER, 0, 0, 0, 0);
 	MBFree(desc);
     }
 }
@@ -280,7 +280,7 @@ void MediaNotifyMediumNotConnected(MediumType medium, dword unitNum,
 
     if (MSRecord(medium, unitNum, unitType, MESN_MEDIUM_NOT_CONNECTED, &desc)) {
 	OutboxNotifyMediumNotConnected(desc);
-	UtilSendToMailboxApp(0);
+	MailboxAppMessage(MAM_RECALC_NEXT_EVENT_TIMER, 0, 0, 0, 0);
 	MBFree(desc);
     }
 }

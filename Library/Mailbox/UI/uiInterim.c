@@ -5,7 +5,8 @@
  */
 #include "mailboxInt.h"
 
-dword MailboxAppMessage(word message, dword cx, dword dx, dword bp, word flags)
+dword MailboxAppMessageNoApp(word message, dword cx, dword dx, dword bp,
+			     word flags)
 {
     (void) bp; (void) flags;
     switch (message) {
@@ -24,6 +25,14 @@ dword MailboxAppMessage(word message, dword cx, dword dx, dword bp, word flags)
 	break;
     }
     return 0;
+}
+
+/* tests below the UI layer have no application object: the library geode
+ * has the strong one (UI/uiApplication.goc) */
+__attribute__((weak))
+dword MailboxAppMessage(word message, dword cx, dword dx, dword bp, word flags)
+{
+    return MailboxAppMessageNoApp(message, cx, dx, bp, flags);
 }
 
 /* the progress box of a thread (MailboxProgressBoxClass) */

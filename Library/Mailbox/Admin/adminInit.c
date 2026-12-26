@@ -195,6 +195,19 @@ Boolean AdminInit(void)
     DMapInit(AdminGetTransportDriverMap());
     adminFile = file;
     AdminReady();
+    {
+	word minutes;
+
+	/* the timer that has the admin file brought up to date */
+	if (InitFileReadInteger("mailbox", "adminFileUpdatePeriod", &minutes))
+	    minutes = ADMIN_FILE_UPDATE_DEFAULT_PERIOD;
+	if (minutes > 0xffff / 3600)
+	    minutes = 0xffff / 3600;
+	if (minutes < ADMIN_FILE_UPDATE_MIN_PERIOD)
+	    minutes = ADMIN_FILE_UPDATE_MIN_PERIOD;
+	MailboxAppMessage(MAM_START_ADMIN_FILE_UPDATE_TIMER,
+			  (word) (minutes * 3600), 0, 0, 0);
+    }
     AdminInitAutoDeliveryTimeout();
     FilePopDir();
     return FALSE;

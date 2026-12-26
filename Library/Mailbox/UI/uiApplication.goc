@@ -1,0 +1,355 @@
+/*
+ * uiApplication.goc -- after the core of uiApplication.asm:
+ * MailboxApplicationClass, the application object of the mailbox library.
+ * The library is an application of its own (MailboxApp, the process opens
+ * the admin file), without a window to begin with; the object keeps the
+ * timers of the library (the check of the inbox for first class messages,
+ * the update of the admin file, the next event of the transmission
+ * windows) and gets the messages of the other layers (MailboxAppMessage:
+ * the MAM_* of mailboxInt.h become the MSG_MA_* here).  What needs a
+ * window (the panels, the progress boxes, the confirmation dialogs) is the
+ * next layers' and is passed on to MailboxAppMessageNoApp (the interim of
+ * what the layers below do without an application object) until it is
+ * there.  Port32/ABI.md 13go.
+ */
+@include "mailboxInt.goh"
+@include <iacp.goh>
+#include <string.h>
+
+#define ADMIN_FILE_UPDATE_URGENT_RETRY_DELAY	180
+
+@class MailboxApplicationClass, GenApplicationClass;
+
+    /* the timers: the ticks between two, the handle and ID of the one that
+     * runs (the handle is 0 if none) */
+    @instance dword	MAI_lastCheckTime = 0;
+    @instance word	MAI_inboxCheckPeriod = 0;
+    @instance TimerHandle MAI_inboxTimerHandle = 0;
+    @instance word	MAI_inboxTimerID = 0;
+    @instance word	MAI_adminFileUpdatePeriod = 0;
+    @instance TimerHandle MAI_adminFileUpdateTimerHandle = 0;
+    @instance word	MAI_adminFileUpdateTimerID = 0;
+    @instance TimerHandle MAI_adminFileUpdateUrgentTimerHandle = 0;
+    @instance word	MAI_adminFileUpdateUrgentTimerID = 0;
+    @instance dword	MAI_nextEventDateTime = 0;
+    @instance TimerHandle MAI_nextEventTimerHandle = 0;
+    @instance word	MAI_nextEventTimerID = 0;
+
+    /* cx = the ticks between two checks (0: the last ones); the timer
+     * sends MSG_MA_CHECK_INBOX */
+    @message void MSG_MA_START_INBOX_CHECK_TIMER(word ticks = cx);
+    @message void MSG_MA_CHECK_INBOX();
+    @message void MSG_MA_STOP_INBOX_CHECK_TIMER();
+    @message void MSG_MA_START_ADMIN_FILE_UPDATE_TIMER(word ticks = cx);
+    @message void MSG_MA_UPDATE_ADMIN_FILE();
+    @message void MSG_MA_STOP_ADMIN_FILE_UPDATE_TIMER();
+    /* a try again of an update that found a block locked (id: the timer
+     * that sends it; 0: asked for) */
+    @message void MSG_MA_UPDATE_ADMIN_FILE_URGENT(word id = bp);
+    /* an event at the time (a FileDateAndTime: the date in cx, the time in
+     * dx) unless an earlier one is waiting */
+    @message void MSG_MA_START_NEXT_EVENT_TIMER(word date = cx, word time = dx);
+    @message void MSG_MA_RECALC_NEXT_EVENT_TIMER();
+    @message void MSG_MA_DO_NEXT_EVENT();
+    /* a message of the inbox was told to its application: let go of it,
+     * and of the connection (bp) it was told over */
+    @message void MSG_MA_MESSAGE_NOTIFICATION_DONE(word msgHigh = cx,
+						   word msgLow = dx,
+						   word connection = bp);
+    @message void MSG_MA_MESSAGE_NOTIFICATION_NOT_HANDLED();
+@endc
+@classdecl MailboxApplicationClass, neverSaved;
+
+/* the application object: set while it is attached (a library that is not
+ * started as an application has none) */
+static optr mailboxAppObj = NullOptr;
+
+/* ticks of the timer that is the period: given, or the one of before */
+static word PeriodTicks(word given, word *period)
+{
+    if (given)
+	*period = given;
+    return *period;
+}
+
+/* the time of the next event as the real-time timer wants it: the date,
+ * the hour in the high byte and the minute */
+static word EventInterval(word fileTime)
+{
+    return (word) ((fileTime >> 11) << 8) | ((fileTime >> 5) & 0x3f);
+}
+
+@method MailboxApplicationClass, MSG_MA_START_INBOX_CHECK_TIMER
+{
+    TimerFileDateTime now = TimerGetFileDateTime();
+    word t;
+
+    pself->MAI_lastCheckTime = ((dword) now.TFDT_fileTime << 16) | now.TFDT_fileDate;
+    t = PeriodTicks(ticks, &pself->MAI_inboxCheckPeriod);
+    pself->MAI_inboxTimerHandle = TimerStart(TIMER_EVENT_ONE_SHOT, oself, t,
+					     MSG_MA_CHECK_INBOX, 0,
+					     &pself->MAI_inboxTimerID);
+}
+
+@method MailboxApplicationClass, MSG_MA_STOP_INBOX_CHECK_TIMER
+{
+    TimerHandle h = pself->MAI_inboxTimerHandle;
+
+    pself->MAI_inboxTimerHandle = 0;
+    if (h)
+	TimerStop(h, pself->MAI_inboxTimerID);
+}
+
+/* the first class message that arrived since the last check, and had no
+ * panel yet, gets its application's panel: the inbox is looked at from the
+ * newest message on, until the ones counted are found or one is older
+ * than the last check */
+@method MailboxApplicationClass, MSG_MA_CHECK_INBOX
+{
+    dword lastCheck = pself->MAI_lastCheckTime;
+    Boolean restart = pself->MAI_inboxTimerHandle != 0;
+    word first = inboxNumFirstClassMessages;
+    VMFileHandle file = MailboxGetAdminFile();
+    word queue;
+    dword count;
+
+    inboxNumFirstClassMessages = 0;
+    if (first) {
+	queue = AdminGetInbox();
+	count = DBQGetCount(file, queue);
+	while (count) {
+	    DBGroupAndItem msg;
+	    optr ref;
+	    MailboxMessageDesc *d;
+	    Boolean tooOld = FALSE;
+
+	    msg = DBQGetItem(file, queue, --count);
+	    d = MessageLock(msg, &ref);
+	    if (d) {
+		if (OutboxFileDateTimeAfter(lastCheck, d->MMD_registered)) {
+		    tooOld = TRUE;
+		} else if ((d->MMD_flags & MMF_PRIORITY) ==
+			   (MMP_FIRST_CLASS << MMF_PRIORITY_OFFSET)) {
+		    first--;
+		    if (!(d->MMD_flags & MIMF_NOTIFIED)) {
+			dword chars;
+
+			memcpy(&chars, d->MMD_destAppChars, 4);
+			MailboxAppMessage(MAM_DISPLAY_INBOX_PANEL, chars,
+					  d->MMD_destAppManuf, 0, 0);
+		    }
+		}
+		MessageUnlock(ref);
+	    }
+	    DBQDelRef(file, msg);
+	    if (tooOld || !first)
+		break;
+	}
+    }
+    if (restart)
+	@call oself::MSG_MA_START_INBOX_CHECK_TIMER(0);
+}
+
+@method MailboxApplicationClass, MSG_MA_START_ADMIN_FILE_UPDATE_TIMER
+{
+    word t = PeriodTicks(ticks, &pself->MAI_adminFileUpdatePeriod);
+
+    pself->MAI_adminFileUpdateTimerHandle =
+	TimerStart(TIMER_EVENT_ONE_SHOT, oself, t, MSG_MA_UPDATE_ADMIN_FILE, 0,
+		   &pself->MAI_adminFileUpdateTimerID);
+}
+
+@method MailboxApplicationClass, MSG_MA_UPDATE_ADMIN_FILE
+{
+    Boolean again = pself->MAI_adminFileUpdateTimerHandle != 0;
+
+    UtilUpdateAdminFile();
+    if (again)
+	@call oself::MSG_MA_START_ADMIN_FILE_UPDATE_TIMER(0);
+}
+
+@method MailboxApplicationClass, MSG_MA_STOP_ADMIN_FILE_UPDATE_TIMER
+{
+    TimerHandle h = pself->MAI_adminFileUpdateTimerHandle;
+
+    pself->MAI_adminFileUpdateTimerHandle = 0;
+    if (h)
+	TimerStop(h, pself->MAI_adminFileUpdateTimerID);
+}
+
+@method MailboxApplicationClass, MSG_MA_UPDATE_ADMIN_FILE_URGENT
+{
+    word cur = pself->MAI_adminFileUpdateUrgentTimerID;
+    word r;
+
+    if (id && cur != id)
+	return;			/* an old retry */
+    if (cur) {
+	TimerHandle h = pself->MAI_adminFileUpdateUrgentTimerHandle;
+
+	pself->MAI_adminFileUpdateUrgentTimerHandle = 0;
+	pself->MAI_adminFileUpdateUrgentTimerID = 0;
+	TimerStop(h, cur);
+    }
+    r = VMUpdate(MailboxGetAdminFile());
+    if (r == VM_UPDATE_BLOCK_WAS_LOCKED)
+	pself->MAI_adminFileUpdateUrgentTimerHandle =
+	    TimerStart(TIMER_EVENT_ONE_SHOT, oself,
+		       ADMIN_FILE_UPDATE_URGENT_RETRY_DELAY,
+		       MSG_MA_UPDATE_ADMIN_FILE_URGENT, 0,
+		       &pself->MAI_adminFileUpdateUrgentTimerID);
+}
+
+/* the real-time timer of the event: handle -1 means "being calculated" */
+static void StartNextEventTimer(optr oself, MailboxApplicationInstance *pself,
+				dword when)
+{
+    pself->MAI_nextEventDateTime = when;
+    pself->MAI_nextEventTimerHandle =
+	TimerStart(TIMER_EVENT_REAL_TIME, oself, (word) when,
+		   MSG_MA_DO_NEXT_EVENT, EventInterval((word) (when >> 16)),
+		   &pself->MAI_nextEventTimerID);
+}
+
+@method MailboxApplicationClass, MSG_MA_START_NEXT_EVENT_TIMER
+{
+    dword when = ((dword) time << 16) | date;
+    TimerHandle h = pself->MAI_nextEventTimerHandle;
+
+    if (h && h != (TimerHandle) -1) {
+	if (!OutboxFileDateTimeAfter(pself->MAI_nextEventDateTime, when))
+	    return;		/* an earlier event is waiting */
+	TimerStop(h, pself->MAI_nextEventTimerID);
+    }
+    StartNextEventTimer(oself, pself, when);
+}
+
+@method MailboxApplicationClass, MSG_MA_RECALC_NEXT_EVENT_TIMER
+{
+    TimerHandle h = pself->MAI_nextEventTimerHandle;
+
+    pself->MAI_nextEventTimerHandle = (TimerHandle) -1;
+    if (h && h != (TimerHandle) -1 &&
+	TimerStop(h, pself->MAI_nextEventTimerID) == FALSE)
+	return;			/* stopped in time: it is calculated by the one that went off? no: ours */
+    @call oself::MSG_MA_DO_NEXT_EVENT();
+}
+
+@method MailboxApplicationClass, MSG_MA_DO_NEXT_EVENT
+{
+    MailboxEventData e;
+    TimerFileDateTime t;
+    VMFileHandle file;
+
+    if (!pself->MAI_nextEventTimerHandle)
+	return;
+    pself->MAI_nextEventTimerHandle = 0;
+    t = TimerGetFileDateTime();
+    e.MED_currentTime = ((dword) t.TFDT_fileTime << 16) | t.TFDT_fileDate;
+    e.MED_nextEventTime = (dword) MAILBOX_ETERNITY;
+    file = MailboxGetAdminFile();
+    DBQEnum(file, AdminGetOutbox(), OutboxDoEvent, &e);
+    DBQEnum(file, AdminGetInbox(), InboxDoEvent, &e);
+    if (e.MED_nextEventTime != (dword) MAILBOX_ETERNITY)
+	@call oself::MSG_MA_START_NEXT_EVENT_TIMER(
+		(word) e.MED_nextEventTime, (word) (e.MED_nextEventTime >> 16));
+}
+
+@method MailboxApplicationClass, MSG_MA_MESSAGE_NOTIFICATION_DONE
+{
+    DBQDelRef(MailboxGetAdminFile(), ((dword) msgHigh << 16) | msgLow);
+    if (connection)
+	IACPShutdown(connection, NullOptr);
+}
+
+/* (with the control panels it is the panel's: nothing to do here) */
+@method MailboxApplicationClass, MSG_MA_MESSAGE_NOTIFICATION_NOT_HANDLED
+{
+}
+
+/* the application object, as the other layers see it */
+dword MailboxAppMessage(word message, dword cx, dword dx, dword bp, word flags)
+{
+    optr app = mailboxAppObj;
+    Boolean queue = (flags & MAPP_FORCE_QUEUE) != 0;
+
+    if (!OptrToHandle(app))
+	return MailboxAppMessageNoApp(message, cx, dx, bp, flags);
+    switch (message) {
+    case MAM_START_INBOX_CHECK_TIMER:
+	if (queue)
+	    @send, forceQueue app::MSG_MA_START_INBOX_CHECK_TIMER((word) cx);
+	else
+	    @send app::MSG_MA_START_INBOX_CHECK_TIMER((word) cx);
+	break;
+    case MAM_STOP_INBOX_CHECK_TIMER:
+	@send app::MSG_MA_STOP_INBOX_CHECK_TIMER();
+	break;
+    case MAM_START_ADMIN_FILE_UPDATE_TIMER:
+	@send app::MSG_MA_START_ADMIN_FILE_UPDATE_TIMER((word) cx);
+	break;
+    case MAM_STOP_ADMIN_FILE_UPDATE_TIMER:
+	@send app::MSG_MA_STOP_ADMIN_FILE_UPDATE_TIMER();
+	break;
+    case MAM_UPDATE_ADMIN_FILE_URGENT:
+	@send, forceQueue app::MSG_MA_UPDATE_ADMIN_FILE_URGENT(0);
+	break;
+    case MAM_START_NEXT_EVENT_TIMER:
+	@send app::MSG_MA_START_NEXT_EVENT_TIMER((word) cx, (word) (cx >> 16));
+	break;
+    case MAM_RECALC_NEXT_EVENT_TIMER:
+	@send app::MSG_MA_RECALC_NEXT_EVENT_TIMER();
+	break;
+    case MAM_MESSAGE_NOTIFICATION_DONE:
+	@send, forceQueue app::MSG_MA_MESSAGE_NOTIFICATION_DONE(
+		(word) cx, (word) dx, (word) bp);
+	break;
+    case MAM_MESSAGE_NOTIFICATION_NOT_HANDLED:
+	@send, forceQueue app::MSG_MA_MESSAGE_NOTIFICATION_NOT_HANDLED();
+	break;
+    default:
+	/* the panels and dialogs: not there yet */
+	return MailboxAppMessageNoApp(message, cx, dx, bp, flags);
+    }
+    return 0;
+}
+
+/* ---- the object, and the process's use of it ---- */
+
+@start AppResource, notDetachable;
+
+@visMoniker MailboxAppMoniker = "Inbox / Outbox";
+    @localize "Name of the mailbox application, which has no window of its own";
+
+@object MailboxApplicationClass MailboxApp = {
+    GI_visMoniker = MailboxAppMoniker;
+    GI_attrs = @default & ~GA_TARGETABLE;
+    GAI_states = ((@default & ~(AS_FOCUSABLE | AS_MODELABLE)) |
+		 AS_AVOID_TRANSPARENT_DETACH);
+}
+
+@end AppResource;
+
+/* MailboxAppStart: the process opens the application: the object takes the
+ * messages of the other layers, is asked before a shutdown, and has the
+ * next event looked at */
+void MailboxAppStart(void)
+{
+    mailboxAppObj = @MailboxApp;
+    GCNListAdd(@MailboxApp, MANUFACTURER_ID_GEOWORKS, GCNSLT_SHUTDOWN_CONTROL);
+}
+
+/* the timers are started with the admin file (AdminInit) and the first
+ * event is looked for when it is there */
+void MailboxAppAdminReady(void)
+{
+    @send, forceQueue MailboxApp::MSG_MA_RECALC_NEXT_EVENT_TIMER();
+}
+
+/* MailboxAppStop: the process closes the application */
+void MailboxAppStop(void)
+{
+    GCNListRemove(@MailboxApp, MANUFACTURER_ID_GEOWORKS,
+		  GCNSLT_SHUTDOWN_CONTROL);
+    mailboxAppObj = NullOptr;
+}

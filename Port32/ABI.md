@@ -18528,3 +18528,54 @@ text from the resource. The plain English table stays as
 every text the UI layer shows is a chunk of a resource of the geode (the
 objects' monikers and the strings of the `@object` declarations as in the
 other libraries, the rest as `@chunk` with `@localize`).
+
+## 13go. Mailbox library, the application object (core) and the transmission windows
+
+`UI/uiApplication.goc` has `MailboxApplicationClass` (a `GenApplicationClass`,
+the library is an `appl` with `appobj MailboxApp`, as the Spool library) and
+the object `MailboxApp` (an `@object` of `AppResource`; the moniker is a
+`@visMoniker` with `@localize`). The class holds the timers of the library:
+
+- the check of the inbox (`MSG_MA_START_INBOX_CHECK_TIMER`,
+  `MSG_MA_CHECK_INBOX`, `MSG_MA_STOP_INBOX_CHECK_TIMER`): the first class
+  messages that came since the last check and had no panel give their
+  application's panel; the period is the ini file's `mailbox/inboxCheckPeriod`;
+- the update of the admin file (`..._ADMIN_FILE_UPDATE_TIMER`,
+  `MSG_MA_UPDATE_ADMIN_FILE`, `MSG_MA_UPDATE_ADMIN_FILE_URGENT`, the retry after
+  `VM_UPDATE_BLOCK_WAS_LOCKED` that `UtilUpdateAdminFile` asks for), started by
+  `AdminInit` (`mailbox/adminFileUpdatePeriod`, default 3 minutes) and stopped
+  by `AdminExit`;
+- the next event of the transmission windows (`MSG_MA_START_NEXT_EVENT_TIMER`,
+  a real-time event timer; `MSG_MA_RECALC_NEXT_EVENT_TIMER`;
+  `MSG_MA_DO_NEXT_EVENT`, which runs `OutboxDoEvent` and `InboxDoEvent` over the
+  boxes and starts the timer for the earliest window not yet due);
+- `MSG_MA_MESSAGE_NOTIFICATION_DONE` (the reference of the message and the IACP
+  connection go).
+
+`MailboxAppMessage` (the one way of the layers to the object) is in this file now:
+the `MAM_*` that are timers become those messages; the others (panels, boxes,
+confirmations) go on to `MailboxAppMessageNoApp` (`UI/uiInterim.c`) until the
+next sub-layers. `uiInterim.c` keeps a *weak* `MailboxAppMessage` for the tests
+below the UI layer (they define their own). The process hands the object over
+(`MailboxAppStart` before `AdminInit`, `MailboxAppAdminReady` after it,
+`MailboxAppStop` at close; in the shutdown list, like the Spool library); a
+library that is loaded without the process opening the application has no
+object and the interim answers.
+
+`Inbox/inboxTransWin.c` and `Outbox/outboxTransWin.c` are the callbacks
+(`MailboxEventData`: the time now and the earliest time of a window not yet due).
+A window that has closed (inbox: `MIMF_NOTIFIED_TRANS_WIN_CLOSE`; outbox: both
+window flags) or one that has opened with a medium that is there for an address
+(`OMCheckConnectable`) marks the message and tells the object per address that
+is not behind a confirmation (a TalID list: `MAM_OUTBOX_NOTIFY_TRANS_WIN_OPEN`/
+`_CLOSE`, `MAM_INBOX_NOTIFY_TRANS_WIN_CLOSE`, `MAM_DISMISS_CONFIRM_BOXES`; the
+reference that goes with it is the object's). Call sites that were wrong: the
+inbox's next-event message now has the window's time, the media status asks for a
+recalculation. The automatic retry after a temporary failure is off in the asm
+(`_AUTO_RETRY_AFTER_TEMP_FAILURE`) and not ported.
+
+Test `library.mailbox.transwin` (`Tests/Library/test_mbtranswin.c`): the admin and
+inbox timers at `AdminInit`, the next event of both boxes, the one notification
+per window with its references and flags, the marks that hold a second one
+back. Not tested yet: the class itself (the object is not attached in a test
+without the UI): a display test comes with the panels.

@@ -1282,3 +1282,44 @@ if(TARGET geode_vmtree AND TARGET geode_mbtlib)
                     EMBED mbtlib vmtree ansic math ui)
   geos_add_test(library.mailbox.vmtree test_mbvmtree)
 endif()
+
+# the transmission windows (Inbox/inboxTransWin.c, Outbox/outboxTransWin.c, ABI 13go)
+geos_test_program(test_mbtranswin
+                  SOURCES ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiStringsInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/DMap/dmap.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsGlobal.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsCode.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Utils/utilsC.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminCode.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInit.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminFix.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Admin/adminInterim.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/VMStore/vmstoreCode.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqCode.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/DBQ/dbqEC.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageUtils.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageInfo.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Message/messageRegister.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxInit.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxMedia.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxNotify.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxReason.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxRegister.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxThread.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxTransmit.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxTransmitQ.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/UI/uiProgressInterim.c
+                            ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxUtils.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaInit.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaStatus.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Media/mediaTransport.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Main/mainThread.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxAppToken.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxFetch.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxInit.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxRegister.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Inbox/inboxTransWin.c
+                          ${PROJECT_SOURCE_DIR}/Library/Mailbox/Outbox/outboxTransWin.c
+                  INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox
+                  EMBED dmbody dmtrans)
+geos_add_test(library.mailbox.transwin test_mbtranswin)
