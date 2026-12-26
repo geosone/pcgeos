@@ -500,6 +500,103 @@ extern MailboxError OutboxStoreAddresses(optr msg, const MailboxTransAddr *a,
 extern void OutboxCleanupAddresses(optr addrArray);
 extern void UtilForceQueueMailboxApp(word message, MailboxMessage msg);
 
+/* ---------------------------------------------------------------------
+ * Media (Media/): which media (cable, modem, network ...) exist and are
+ * connected, and which transports work with them
+ * ------------------------------------------------------------------- */
+
+/* a medium unit as a block: the medium, the unit, its type */
+typedef struct {
+    MediumType		MMD_medium;
+    word		MMD_unitSize;
+    MediumUnitType	MMD_unitType;
+    byte		MMD_unit[1];	/* MMD_unitSize bytes */
+} MailboxMediumDesc;
+
+/* who a medium is connected to: the transport, the option, the address */
+typedef struct {
+    MailboxTransport	MDBTD_transport;
+    word		MDBTD_transOption;
+    MediumType		MDBTD_medium;
+    word		MDBTD_addrSize;
+    byte		MDBTD_addr[1];
+} MailboxDisplayByTransportData;
+
+typedef struct {
+    MailboxTransport	MDBMD_transport;
+    word		MDBMD_transOption;
+    MailboxMediumDesc	MDBMD_medium;
+} MailboxDisplayByMediumData;
+
+/* the status of a medium unit in the status map (an array of these) */
+#define MSF_AVAILABLE		0x80
+#define MSF_CONNECTED		0x40
+#define MSF_CONNECT_COUNT	0x07
+
+typedef struct GEOS_PACKED {
+    word	MSE_mediumId;
+    word	MSE_mediumManuf;
+    word	MSE_addrs;		/* chunk of the first MediaConnectedData */
+    byte	MSE_flags;
+    word	MSE_reason;		/* chunk of the reason text */
+    byte	MSE_unitType;
+    /* the unit data follow */
+} MediaStatusElement;
+#define MSE_UNIT_DATA(e)	((byte *) (e) + sizeof(MediaStatusElement))
+
+typedef struct GEOS_PACKED {
+    word	MCD_next;
+    byte	MCD_data[1];		/* a MailboxDisplayByTransportData */
+} MediaConnectedData;
+
+/* the transport map: the media each transport works with (kept for the UI) */
+typedef struct GEOS_PACKED {
+    LMemBlockHeader	MTH_meta;
+    byte		MTH_sendUpdate;
+    word		MTH_allCaps;
+} MediaTransportHeader;
+typedef struct GEOS_PACKED {
+    RefElementHeader	MTE_meta;
+    word		MTE_transportId;
+    word		MTE_transportManuf;
+    word		MTE_transOption;
+    word		MTE_formats;
+} MediaTransportElement;
+
+extern word MediaInit(word *mediaTrans, word media);
+extern void MediaNotifyMediumAvailable(MediumType medium, word unitNum,
+				       MediumUnitType unitType);
+extern void MediaNotifyMediumNotAvailable(MediumType medium, word unitNum,
+					  MediumUnitType unitType);
+extern void MediaNotifyMediumConnected(MediumType medium, word unitNum,
+				       MediumUnitType unitType);
+extern void MediaNotifyMediumNotConnected(MediumType medium, word unitNum,
+					  MediumUnitType unitType);
+extern Boolean MediaCheckMediumAvailableByPtr(const MailboxMediumDesc *m);
+extern void MediaRecordConnectionAddress(
+		const MailboxDisplayByMediumData *medium,
+		const MailboxDisplayByTransportData *transport);
+extern Boolean MediaCheckConnectable(const MailboxMediumDesc *medium,
+				     MailboxTransport transport,
+				     word transOption, const void *addr,
+				     word addrSize);
+extern ChunkHandle MediaGetReason(const MailboxMediumDesc *medium,
+				  MemHandle lmemBlock);
+extern Boolean MailboxCheckMediumAvailable(MediumType mediumType, word unitNum,
+					   MediumUnitType unitType);
+extern Boolean MailboxCheckMediumConnected(MediumType mediumType, word unitNum,
+					   MediumUnitType unitType);
+extern word MailboxGetFirstMediumUnit(MediumType mediumType,
+				      MediumUnitType *unitType);
+
+/* what the layers above give (Outbox, Main, the transport map): interim */
+extern void MediaTransportNewMedium(MediumType medium);
+extern void OutboxNotifyMediumAvailable(MediumType medium);
+extern void OutboxNotifyMediumNotAvailable(MediumType medium);
+extern void OutboxNotifyMediumConnected(MediumType medium);
+extern void OutboxNotifyMediumNotConnected(MediumType medium);
+extern void UtilSendToMailboxApp(word message);
+
 /* the EC errors and warnings of the library's parts */
 enum {
     MAILBOX_ERROR_BASE = 0x7200,
@@ -544,7 +641,20 @@ enum {
     INVALID_DELIVERY_VERB,
     MESSAGE_SUBJECT_TOO_LONG,
     MAILBOX_MESSAGE_BLOCK_NOT_VM,
-    MAILBOX_NULL_BODY_REF
+    MAILBOX_NULL_BODY_REF,
+    MEDIA_STATUS_MAP_NOT_FIRST_CHUNK,
+    MEDIA_STATUS_MAP_INVALID,
+    MEDIA_TRANSPORT_MEDIA_MAP_NOT_FIRST_CHUNK,
+    MEDIA_TRANSPORT_MAP_NOT_SECOND_CHUNK,
+    MUT_ANY_NOT_ALLOWED_WHEN_NOTIFYING_ABOUT_MEDIA_STATUS,
+    UNKNOWN_MEDIUM_UNIT_TYPE,
+    INCONSISTENT_UNIT_TYPES_FOR_MEDIUM,
+    CONNECT_COUNT_OVERFLOW,
+    UNABLE_TO_ALLOCATE_UNIT_DATA_BLOCK,
+    ATTEMPTING_TO_RECORD_ADDRESS_FOR_NON_EXISTENT_UNIT,
+    RECORDING_ADDRESS_FOR_NON_CONNECTED_UNIT,
+    MESN_MEDIUM_CONNECTED_RECEIVED_WHEN_MEDIUM_NOT_AVAILABLE,
+    MESN_MEDIUM_NOT_CONNECTED_RECEIVED_WHEN_MEDIUM_NOT_YET_CONNECTED_OR_AVAILABLE
 };
 
 #endif

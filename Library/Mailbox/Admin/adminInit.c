@@ -60,7 +60,7 @@ static void AdminInitFile(VMFileHandle file)
     MemHandle mh;
     AdminMapBlock *m;
     GeodeToken tok;
-    word mediaTrans, appTokens, outboxMedia, outboxReasons;
+    word appTokens, outboxMedia, outboxReasons;
 
     proto.PN_major = ADMIN_PROTO_MAJOR;
     proto.PN_minor = ADMIN_PROTO_MINOR;
@@ -76,9 +76,6 @@ static void AdminInitFile(VMFileHandle file)
     m->AMB_outbox = OutboxCreate(&outboxMedia, &outboxReasons);
     m->AMB_outboxMedia = outboxMedia;
     m->AMB_outboxReasons = outboxReasons;
-    m->AMB_media = MediaInit(&mediaTrans, 0);
-    m->AMB_mediaTrans = mediaTrans;
-    m->AMB_vmStore = VMStoreInit(0);
     m->AMB_nextTALID = 1;
     (void) tok;
     VMDirty(mh);
@@ -185,6 +182,8 @@ Boolean AdminInit(void)
     }
     adminMap = VMGetMapBlock(file);
     m = VMLock(file, adminMap, &mh);
+    m->AMB_media = MediaInit(&m->AMB_mediaTrans, m->AMB_media);
+    m->AMB_vmStore = VMStoreInit(m->AMB_vmStore);
     AdminInitDriverMaps(m);
     InboxInit();
     OutboxInit();

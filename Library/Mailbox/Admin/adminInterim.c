@@ -5,12 +5,6 @@
  */
 #include "mailboxInt.h"
 
-word MediaInit(word *mediaTrans, word media)
-{
-    (void) media;
-    *mediaTrans = 0;
-    return 0;
-}
 
 
 word InboxCreate(word *appTokens)

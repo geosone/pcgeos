@@ -18027,3 +18027,48 @@ delete (the body deleted by the driver, the transport told).
 Not covered: the delayed notifications for drivers that cannot be loaded,
 `MailboxReplyToMessage` for a message without addresses, the disk-error
 paths of the registration.
+
+## 13ge. Mailbox library, Media status (`Library/Mailbox/Media`)
+
+`mediaInit.c`, `mediaStatus.c` after `mediaInit.asm`, `mediaStatus.asm`
+(`mediaC.asm` is only the stubs of the three public functions, which are
+the C functions now). `AdminInit` now calls `MediaInit` and `VMStoreInit`
+for every session, new file or old, as the asm did (the first port made them
+only for a new file: the VM store's handles and counts of an old file were
+not cleared). The status map is made new in every session (an old one is
+freed); the transport map (two chunks: the media array, the element array of
+transports) is made if there is none, else repaired.
+
+A unit of a medium is nothing (`MUT_NONE`), a word (`MUT_INT`) or a block of
+bytes (`MUT_MEM_BLOCK`; `MUT_REASON_ENCLOSED`: a `MediumUnitAndReason` block
+with the unit and the reason text); the block is the library's once passed
+(it is freed after use). Public: `MailboxCheckMediumAvailable`,
+`MailboxCheckMediumConnected`, `MailboxGetFirstMediumUnit`
+(`MediumType` by value, as in `mailbox.goh`); internal:
+`MediaNotifyMediumAvailable/NotAvailable/Connected/NotConnected` (the
+connected state is counted: every "connected" needs a "not connected"; a
+connection to a unit that is not available is ignored with a warning),
+`MediaCheckMediumAvailableByPtr`, `MediaRecordConnectionAddress` (the
+transports and addresses a unit is connected to), `MediaCheckConnectable`
+(an available unit not connected to anything, or connected to this address
+through this transport and option; MUT_ANY tries every unit; the shorter of
+the two addresses is compared), `MediaGetReason`. All units of one medium
+must be of one type (an error in EC).
+
+Differences: the notification asm took registers; the C functions take the
+`MediumType`, the unit number or block handle and the unit type. The
+Outbox's reaction to a change and the message to the application object
+(`MSG_MA_RECALC_NEXT_EVENT_TIMER`) are interim (`Media/mediaInterim.c`).
+Not yet ported: `mediaTransport.asm` (the media a transport works with, its
+monikers, verbs, abbreviations, formats: UI resources; it comes with the UI
+layer): `MediaTransportNewMedium`, `MediaNewTransport` (still the interim
+`AdminNewTransport`), `MediaGetTransports`, `MediaGetAllTransports`,
+`MediaGetAllTransportCapabilities`, `MediaGetTransport{Moniker,String,Verb,
+Abbrev,SigAddrBytes}`, `MediaEnsureTransportInfo`, `MediaCheckSupportedFormat`.
+
+Test `library.mailbox.media` (`Tests/Library/test_mbmedia.c`): int, block
+and no-unit units; connect counting; a connection to a unit that is not
+there ignored; the first unit; the connection address, option and transport
+checks, the shorter-address rule, MUT_ANY; a reason stored and dropped when
+the unit comes back; a new session with an empty status map and the
+same transport map.
