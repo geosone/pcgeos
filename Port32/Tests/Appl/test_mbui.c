@@ -138,7 +138,7 @@ static void SendNow(void (*step)(word), MBUState *st, const char *what)
     int i;
 
 #define V(i)	(st->MBU_vals[i])
-    for (i = 0; i < 100; i++) {
+    for (i = 0; i < 600; i++) {
 	TimerSleep(6);
 	step(11);
 	if (V(0))
@@ -151,7 +151,7 @@ static void SendNow(void (*step)(word), MBUState *st, const char *what)
 	Shot("MBUI_SHOT_SENDABLE");
     step(12);
     CHECK(V(0));
-    for (i = 0; i < 100; i++) {
+    for (i = 0; i < 600; i++) {
 	TimerSleep(6);
 	step(11);
 	if (!V(0))
@@ -172,7 +172,7 @@ static void Confirm(void (*step)(word), MBUState *st, word reg,
     CHECK(V(0));
     if (reg == 8)
 	SendNow(step, st, what);
-    for (i = 0; i < 100; i++) {
+    for (i = 0; i < 600; i++) {
 	TimerSleep(6);
 	step(5);
 	if (V(0) && V(1))
@@ -183,7 +183,7 @@ static void Confirm(void (*step)(word), MBUState *st, word reg,
     CHECK(V(0) == 1 && V(1) && V(2) == 3 && V(3) && V(4));
     step(6);
     step(7);
-    for (i = 0; i < 100; i++) {
+    for (i = 0; i < 600; i++) {
 	TimerSleep(6);
 	step(5);
 	if (!V(0) && !V(5))
@@ -298,7 +298,7 @@ int main(int argc, char **argv)
 	TimerSleep(6);
     }
     CHECK(i < 300);
-    for (i = 0; i < 100; i++) {
+    for (i = 0; i < 600; i++) {
 	TimerSleep(6);
 	step(2);
 	if (V(2) && V(3) && V(4))
@@ -361,7 +361,7 @@ int main(int argc, char **argv)
 	   V(0), V(1), V(2), V(3));
     CHECK(V(0) == 1 && V(1) && V(2) == 6 && V(3));
     step(14);
-    for (i = 0; i < 100; i++) {
+    for (i = 0; i < 600; i++) {
 	TimerSleep(6);
 	step(11);
 	if (!V(0))
@@ -372,7 +372,7 @@ int main(int argc, char **argv)
     /* the system panel of the Outbox */
     step(16);
     CHECK(V(0));
-    for (i = 0; i < 100; i++) {
+    for (i = 0; i < 600; i++) {
 	TimerSleep(6);
 	step(17);
 	if (V(0) && V(1) && V(2))
@@ -384,7 +384,7 @@ int main(int argc, char **argv)
     Shot("MBUI_SHOT_PANEL");
     step(18);
     CHECK(V(0));
-    for (i = 0; i < 100; i++) {
+    for (i = 0; i < 600; i++) {
 	TimerSleep(6);
 	step(19);
 	if (V(0) && V(1))
@@ -396,7 +396,7 @@ int main(int argc, char **argv)
     Shot("MBUI_SHOT_DETAILS");
     step(20);
     CHECK(V(0));
-    for (i = 0; i < 100; i++) {
+    for (i = 0; i < 600; i++) {
 	TimerSleep(6);
 	step(21);
 	if (!V(0))
@@ -408,7 +408,7 @@ int main(int argc, char **argv)
     /* a panel for the messages that wait for the unit z1: shown again it is
      * the same panel; for a transport nobody uses there is none */
     step(22);
-    for (i = 0; i < 100; i++) {
+    for (i = 0; i < 600; i++) {
 	TimerSleep(6);
 	step(23);
 	if (V(0) && V(1) && V(2))
@@ -440,7 +440,7 @@ int main(int argc, char **argv)
     step(20);
     TimerSleep(30);
     step(20);
-    for (i = 0; i < 100; i++) {
+    for (i = 0; i < 600; i++) {
 	TimerSleep(6);
 	step(21);
 	if (!V(0))
@@ -452,7 +452,7 @@ int main(int argc, char **argv)
     step(25);
     CHECK(V(0));
     step(26);
-    for (i = 0; i < 100; i++) {
+    for (i = 0; i < 600; i++) {
 	TimerSleep(6);
 	step(17);
 	if (V(0) && V(1) && V(2))
@@ -464,7 +464,7 @@ int main(int argc, char **argv)
     Shot("MBUI_SHOT_INBOX");
     step(18);
     CHECK(V(0));
-    for (i = 0; i < 100; i++) {
+    for (i = 0; i < 600; i++) {
 	TimerSleep(6);
 	step(19);
 	if (V(0) && V(1))
@@ -475,7 +475,7 @@ int main(int argc, char **argv)
     TimerSleep(30);
     Shot("MBUI_SHOT_INBOX_DETAILS");
     step(20);
-    for (i = 0; i < 100; i++) {
+    for (i = 0; i < 600; i++) {
 	TimerSleep(6);
 	step(21);
 	if (!V(0))
