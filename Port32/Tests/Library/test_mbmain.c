@@ -76,6 +76,17 @@ void MainProgressBoxRemove(optr progress)
     progressGone = progress;
 }
 
+dword MailboxAppMessage(word message, dword cx, dword dx, dword bp, word flags)
+{
+    (void) message; (void) cx; (void) dx; (void) bp; (void) flags;
+    return 0;
+}
+
+void MainProgressBoxSetup(optr box, ThreadHandle thread, word gen)
+{
+    (void) box; (void) thread; (void) gen;
+}
+
 void MainTellApp(Boolean haveClients)
 {
     appTold[haveClients ? 1 : 0]++;

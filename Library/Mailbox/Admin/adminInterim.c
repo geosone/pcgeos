@@ -7,21 +7,11 @@
 
 
 
-word InboxCreate(word *appTokens)
-{
-    *appTokens = 0;
-    return MessageCreateQueue(DBQ_NO_ADD_ROUTINE);
-}
-
 word OutboxCreate(word *outboxMedia, word *outboxReasons)
 {
     *outboxMedia = 0;
     *outboxReasons = 0;
     return MessageCreateQueue(DBQ_NO_ADD_ROUTINE);
-}
-
-void InboxInit(void)
-{
 }
 
 void OutboxInit(void)

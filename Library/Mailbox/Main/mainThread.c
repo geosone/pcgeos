@@ -92,15 +92,16 @@ MainThreadData *MainThreadCreate(ThreadHandle thread, MainThreadType type,
  * MainThreadEnum: call the callback with the data of each thread until it
  * returns TRUE.  The table stays locked.
  */
-void MainThreadEnum(Boolean (*callback)(MainThreadData *d, void *data),
-		    void *data)
+Boolean MainThreadEnum(Boolean (*callback)(MainThreadData *d, void *data),
+		       void *data)
 {
     word i;
 
     MainThreadLock();
     for (i = 0; i < mtCount; i++)
 	if (callback(threads[i], data))
-	    break;
+	    return TRUE;
+    return FALSE;
 }
 
 /*

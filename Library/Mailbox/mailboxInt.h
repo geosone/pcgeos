@@ -467,6 +467,8 @@ typedef struct {
 #define DR_MBTD_FIRST			8
 #define DR_MBTD_CHOOSE_FORMAT		20
 #define DR_MBTD_DELETE			32
+#define DR_MBTD_RETRIEVE_MESSAGES	34
+#define MBTC_MESSAGE_RETRIEVE		0x4000
 
 /* the numbers of the DBQ routines of the message queues */
 #define MBDBQR_MESSAGE_CLEANUP		1
@@ -677,7 +679,9 @@ enum {
     MAILBOX_CLIENT_THREADS_UNDERFLOW,
     UNKNOWN_MAILBOX_NOTIFICATION,
     UNKNOWN_MEDIUM_NOTIFICATION,
-    MAILBOX_ADMIN_FILE_NOT_OPENED
+    MAILBOX_ADMIN_FILE_NOT_OPENED,
+    INBOX_APP_TOKEN_MAP_NOT_FIRST_CHUNK,
+    INBOX_APP_NAME_ARRAY_NOT_SECOND_CHUNK
 };
 
 /* ---------------------------------------------------------------------
@@ -724,7 +728,7 @@ extern MainThreadData *MainThreadFindByHandle(ThreadHandle thread);
 extern MainThreadData *MainThreadFindCurrentThread(void);
 /* frees the data and unlocks; the acknowledge to send comes back */
 extern void MainThreadDestroy(MainThreadData *d, word *ackID, optr *ackOD);
-extern void MainThreadEnum(Boolean (*callback)(MainThreadData *d, void *data),
+extern Boolean MainThreadEnum(Boolean (*callback)(MainThreadData *d, void *data),
 			   void *data);
 extern void MainThreadCancel(MainThreadData *d, word value, word ackID,
 			     optr ackOD);
@@ -785,5 +789,90 @@ extern void InboxNotifyRemoveIACPBinding(dword ax, dword bx, dword cx,
 extern void OutboxThreadCancel(MainThreadData *d);
 /* the progress box of a thread (UI layer; Port32: no UI yet) */
 extern void MainProgressBoxRemove(optr progress);
+
+/* ---------------------------------------------------------------------
+ * Inbox (Inbox/inbox*.c): the messages that arrive, the applications they
+ * are for (the token array of the admin file), the threads that fetch
+ * messages from a transport.
+ * ------------------------------------------------------------------- */
+
+/* the messages the Inbox sends to the application object (their numbers
+ * are the UI layer's: MailboxAppMessage maps them to MSG_MA_*) */
+typedef enum {
+    MAM_NONE = 0,
+    MAM_START_INBOX_CHECK_TIMER,	/* cx = seconds between checks */
+    MAM_STOP_INBOX_CHECK_TIMER,
+    MAM_START_NEXT_EVENT_TIMER,
+    MAM_BOX_CHANGED,			/* cx:dx = message, bp = type/address */
+    MAM_DISPLAY_INBOX_PANEL,		/* cx = MDPT_*, dx = block */
+    MAM_MESSAGE_NOTIFICATION_DONE,	/* cx:dx = message */
+    MAM_MESSAGE_NOTIFICATION_NOT_HANDLED,
+    MAM_REBUILD_INBOX_APP_LIST
+} MailboxAppMsg;
+#define MABC_ALL_ADDRESS	0
+#define MACT_EXISTS		1
+#define MACT_REMOVED		2
+
+/* (iacp.goh, a goh) */
+#ifndef IACPSM_USER_INTERACTIBLE
+#define IACPSM_USER_INTERACTIBLE	2
+#define IACPSF_MAILBOX_DONT_NOTIFY_USER	0x40
+#endif
+#define IAF_DONT_QUERY_IF_FOREGROUND		0x80
+#define IAF_IS_ALIAS				0x40
+#define IAF_DONT_TRY_TO_LOCATE_SERVER_AGAIN	0x20
+#define IAD_UNKNOWN				0xffff
+#define INBOX_CHECK_DEFAULT_PERIOD		10
+#define INBOX_CHECK_MIN_PERIOD			1
+#define INBOX_RETRIEVE_STACK_SIZE		1024
+
+/* an element of the token array (first chunk of the token block; the
+ * second is the name array of the applications) */
+typedef struct GEOS_PACKED {
+    RefElementHeader	IAD_meta;
+    byte		IAD_flags;
+    GeodeToken		IAD_token;
+    word		IAD_nameRef;	/* the name, or the real token if an alias */
+} InboxAppData;
+
+/* a thread that receives (the Main data and what it fetches for) */
+typedef struct {
+    MainThreadData	ITD_meta;
+    MediumType		ITD_medium;
+} InboxThreadData;
+
+extern word InboxCreate(word *appTokens);
+extern void InboxInit(void);
+extern void InboxExit(void);
+extern void InboxFix(void);
+extern void InboxMessageAdded(VMFileHandle file, VMBlockHandle queue,
+			      DBGroupAndItem item);
+extern void InboxRetargetMessage(MailboxMessage msg, const GeodeToken *app);
+extern void IRMessageRemoved(MailboxMessage msg);
+extern void IRNotifyDestApp(MailboxMessage msg);
+extern GeodeToken inboxFocusApp;
+extern word inboxNumFirstClassMessages;
+
+extern Boolean IATFindTokenInArray(const GeodeToken *token, word *element);
+extern word IATEnsureTokenExists(const GeodeToken *token);
+extern Boolean IATGetAppName(const GeodeToken *token, char *name, word size);
+extern Boolean IATUpdateTokenInArray(word element);
+extern void IATRebuildDirTree(StandardPath sp);	/* Port32: no tree yet */
+extern void IRSendRebuild(void);		/* the list of the UI layer */
+extern word IATAddReference(const GeodeToken *token, byte *flags, word *element,
+			     Boolean *newOne);
+extern Boolean IATResolveAlias(word element, GeodeToken *real);
+extern Boolean IATReleaseReference(word element);
+/* mainProcess.goc: MSG_MP_SEND_MESSAGE_AVAILABLE_NOTIFICATION, queued */
+extern void MainQueueSendAvailable(const SendMsgAvailableNotifParams *p);
+#define MBDBQR_INBOX_ADD	2
+
+extern void MailboxRetrieveMessages(MailboxTransport transport,
+				    MediumType medium, word transOption);
+extern void MailboxUnregisterReceiptThread(void);
+/* mainProcess.goc: the geode that owns the threads */
+extern GeodeHandle MainOwner(void);
+extern MemHandle InboxLocateServer(const GeodeToken *token);
+extern void MainProgressBoxSetup(optr box, ThreadHandle thread, word gen);
 
 #endif

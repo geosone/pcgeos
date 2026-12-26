@@ -18170,3 +18170,77 @@ and every message to the application object goes through one function,
 (`UI/uiApplication`, `MailboxApplicationClass`, with the timers and GCN
 lists) replaces that one function, then every caller works. Nothing else
 changed; the eight `library.mailbox.*` tests pass on amd64.
+
+## 13gh. Mailbox library, Inbox (`Library/Mailbox/Inbox`)
+
+`inboxInit.c`, `inboxAppToken.c`, `inboxRegister.c`, `inboxFetch.c` after
+`inboxInit.asm`, `inboxAppToken.asm`, `inboxRegister.asm`, `inboxFetch.asm`;
+the method of `inboxRegister.asm` is in `Main/mainProcess.goc` (goc has one
+file for a class). `inboxUtils.asm` (delivery verb, delete from the
+details dialog: UI strings) and the five UI classes (`inboxApplicationList`,
+`inboxControlPanel`, `inboxDetails`, `inboxMessageList`, `inboxTransWin`)
+come with the UI layer. `AdminInit` now uses the real `InboxCreate` and
+`InboxInit`; the old empty ones are `Inbox/inboxInterim.c` (tests of the
+layers below the Inbox), `UI/uiInterim.c` has the stub of `MailboxAppMessage`
+and the progress box (`MainProgressBoxRemove`, `MainProgressBoxSetup`).
+
+- **The token block** (`InboxCreate`): an lmem block of the admin file
+  (user ID `MBVMID_APP_TOKENS`) with an element array of `InboxAppData` (the
+  token, flags `IAF_*`, the name's element or for an alias the real
+  application's element) and the name array. One reference for each message
+  and one that the entry has itself (a new element has two with the first
+  message: the list of the UI is built then, and again when the last message
+  goes). Alias tokens have the manufacturer `MANUFACTURER_ID_GENERIC`.
+- **InboxMessageAdded** (DBQ add routine, number `MBDBQR_INBOX_ADD`, registered
+  by `InboxCreate`/`InboxInit`): the timer of the next event if the message
+  has a window (`MAM_START_NEXT_EVENT_TIMER`), the application's element, the
+  UI told (`MAM_BOX_CHANGED`), then by priority: emergency, or foreground and
+  not asked (`IAF_DONT_QUERY_IF_FOREGROUND`): the process is told to notify
+  the application (`MainQueueSendAvailable`, one more reference to the
+  message); first class: counted (`inboxNumFirstClassMessages`), told too only
+  in the foreground; urgent: the panel (`MAM_DISPLAY_INBOX_PANEL`); third
+  class waits. A message for an alias that is known goes to the real token.
+- **The system's notifications** (`InboxNotify*`, called by Main's dispatch;
+  the words are `ax, bx, cx, dx`): app loaded (interactible only: the "do
+  not notify" flag sets `IAF_DONT_QUERY_IF_FOREGROUND`; the panel of an
+  application with messages), new foreground application, a new or removed
+  IACP binding (an alias token).
+- **Names** (`IATGetAppName`, `IATUpdateTokenInArray`): `InboxLocateServer`
+  (IACP's `IACPLocateServer`; a goc function, the C parts do not call IACP
+  so that the tests can answer) gives the file; the name is its file
+  name; for an alias the real token comes from the file's token attribute and
+  the messages for the alias are retargeted. No server: remembered in
+  `IAF_DONT_TRY_TO_LOCATE_SERVER_AGAIN`.
+- **Acknowledge / retarget**: `MailboxAcknowledgeMessageReceipt` removes the
+  message from the inbox, marks it delivered, releases the application's
+  reference; `InboxRetargetMessage` moves a message to another application.
+- **Fetch** (`MailboxRetrieveMessages`): one receiving thread for each
+  transport, medium and option (the thread table of Main); it loads the
+  transport driver and calls `DR_MBTD_RETRIEVE_MESSAGES` if the driver can
+  (`MBTC_MESSAGE_RETRIEVE`). `MailboxRegisterReceiptThread(cancelFlag,
+  progressBox)` (the C form; the 16-bit one took registers and the stack of
+  `MPBSetupArgs`) and `MailboxUnregisterReceiptThread` are for a driver's own
+  thread.
+- **The application object**: every message to it goes through
+  `MailboxAppMessage` with a `MAM_*` number (13gg); the UI layer maps them to
+  `MSG_MA_*`.
+
+Not ported yet: the tree of the application directories (`IATRebuildDirTree`
+is an empty function, and `InboxNotifyFileChange`, which clears the "do not
+try again" flags when a new application appears: the file change callback of
+`UtilRegisterFileChangeCallback`); `_NO_UNKNOWN_APPS_ALLOWED` and
+`_ALWAYS_DELIVER_WHEN_FOREGROUND` are FALSE and not ported. Differences:
+the process method reports "not handled" (`MSG_MA_MESSAGE_NOTIFICATION_NOT_
+HANDLED`) through a recorded `MSG_PROCESS_CALL_ROUTINE` in the asm; here the
+notification is recorded and sent to the server's process directly and that
+report is not made. The method, `InboxLocateServer` and `MainOwner` build in
+the geode but no test runs them (no application object, no IACP server).
+
+Test `library.mailbox.inbox` (`Tests/Library/test_mbinbox.c`, mock transport
+driver `dmtrans` now can retrieve): the check timer at start (ten minutes),
+messages by priority, the list built for the first message of an application
+and not for the second, counted first class messages, the foreground
+application, the loaded-application notification, names (not found and not
+asked again, found), retargeting, acknowledging, the alias binding, a
+thread that retrieves through the driver and is gone afterwards, the stop of
+the timer.

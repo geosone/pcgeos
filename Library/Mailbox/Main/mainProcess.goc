@@ -13,6 +13,7 @@
  * Port32/ABI.md 13gf.
  */
 @include "mailboxInt.goh"
+#include <string.h>
 
 @classdecl MailboxProcessClass, neverSaved;
 
@@ -104,7 +105,82 @@ Boolean _pascal MailboxLibraryEntry(LibraryCallType ty, GeodeHandle client)
     MainMailboxNotifyDispatch(p);
 }
 
+/* MainOwner: the geode that owns the library's threads */
+GeodeHandle MainOwner(void)
+{
+    return GeodeGetCodeProcessHandle();
+}
+
 @method MailboxProcessClass, MSG_MP_MEDIUM_NOTIFY
 {
     MainMediumNotifyDispatch(p);
+}
+
+/* ---- the methods of the Inbox (inboxRegister.asm): the process class's
+ * methods are in this file, where goc has the class (one @classdecl) ---- */
+@include <iacp.goh>
+void MainQueueSendAvailable(const SendMsgAvailableNotifParams *p)
+{
+    (void) CObjMessageP(MF_FORCE_QUEUE,
+			ConstructOptr(MainOwner(), 0),
+			MSG_MP_SEND_MESSAGE_AVAILABLE_NOTIFICATION, p,
+			sizeof(*p), NULL, 0);
+}
+
+static void NotificationDone(MailboxMessage msg)
+{
+    MailboxAppMessage(MAM_MESSAGE_NOTIFICATION_DONE, msg >> 16, msg & 0xffff,
+		      0, MAPP_FORCE_QUEUE);
+}
+
+@method MailboxProcessClass, MSG_MP_SEND_MESSAGE_AVAILABLE_NOTIFICATION
+{
+    optr ref;
+    MailboxMessageDesc *d = MessageLock(p->SMANP_message, &ref);
+    word flags = d->MMD_flags;
+    IACPConnection conn;
+    word servers;
+
+    d->MMD_flags |= MIMF_APPLICATION_NOTIFIED;
+    MessageDirty(ref);
+    MessageUnlock(ref);
+    if (flags & MIMF_APPLICATION_NOTIFIED) {
+	NotificationDone(p->SMANP_message);
+	return;
+    }
+    if (!memcmp(p->SMANP_destApp.GT_chars, "MBOX", 4) &&
+	p->SMANP_destApp.GT_manufID == MANUFACTURER_ID_GEOWORKS) {
+	@send, forceQueue oself::MSG_META_MAILBOX_NOTIFY_MESSAGE_AVAILABLE(
+		p->SMANP_message);
+	NotificationDone(p->SMANP_message);
+	return;
+    }
+    {
+	MemHandle alb = 0;
+
+	if (!p->SMANP_ifLoaded)
+	    alb = IACPCreateDefaultLaunchBlock(MSG_GEN_PROCESS_OPEN_APPLICATION);
+	conn = IACPConnect(&p->SMANP_destApp,
+			   IACPCF_OBEY_LAUNCH_MODEL | IACPCF_FIRST_ONLY |
+			   IACPSM_USER_INTERACTIBLE, alb, 0, &servers);
+    }
+    if (conn == IACP_NO_CONNECTION) {
+	NotificationDone(p->SMANP_message);
+	return;
+    }
+    {
+	EventHandle ev = @record oself::MSG_META_MAILBOX_NOTIFY_MESSAGE_AVAILABLE(
+		p->SMANP_message);
+
+	IACPSendMessage(conn, ev, TO_PROCESS, 0, IACPS_CLIENT);
+    }
+    NotificationDone(p->SMANP_message);
+}
+
+/* InboxLocateServer: the AppInstanceReference block of the application of
+ * the token (0: none); the goc side of the Inbox, so that the C parts do
+ * not need IACP */
+MemHandle InboxLocateServer(const GeodeToken *token)
+{
+    return IACPLocateServer(token);
 }

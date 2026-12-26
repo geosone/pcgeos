@@ -16,13 +16,6 @@ static MailboxError StorePlain(optr msg, const MailboxTransAddr *a, word num)
     return ME_SUCCESS;
 }
 
-MailboxError InboxStoreAddresses(optr msg, const MailboxTransAddr *a, word num,
-				 word option)
-{
-    (void) option;
-    return StorePlain(msg, a, num);
-}
-
 MailboxError OutboxStoreAddresses(optr msg, const MailboxTransAddr *a,
 				  word num, word option)
 {
@@ -35,8 +28,3 @@ void OutboxCleanupAddresses(optr addrArray)
     (void) addrArray;
 }
 
-/* the message leaves the inbox (Inbox: also tells the application object) */
-void MailboxAcknowledgeMessageReceipt(MailboxMessage msg)
-{
-    DBQRemove(MailboxGetAdminFile(), AdminGetInbox(), msg);
-}

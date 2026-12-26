@@ -20,7 +20,7 @@ struct {
     word		maxAddressSize;
 } DriverTable = {
     { DRIVER_STRATEGY(TransStrategy), 0, DRIVER_TYPE_MAILBOX_TRANSPORT },
-    0x00040005, 0, 0
+    0x00040005, MBTC_MESSAGE_RETRIEVE, 0
 };
 
 static Boolean TransStrategy(word function, DriverRegs *r)
@@ -29,6 +29,12 @@ static Boolean TransStrategy(word function, DriverRegs *r)
     case DR_MBTD_CHOOSE_FORMAT:
 	r->DR_ax = ((MailboxDataFormat *) r->DR_farPtr)[0].MDF_id == 2
 		   ? 0 : (dword) -1;
+	return FALSE;
+    case DR_MBTD_RETRIEVE_MESSAGES:
+	FileSetStandardPath(SP_PRIVATE_DATA);
+	FileClose(FileCreate("dmtrans.retrieved",
+			     FILE_CREATE_TRUNCATE | FCF_NATIVE |
+			     FILE_ACCESS_RW | FILE_DENY_NONE, 0), FALSE);
 	return FALSE;
     case DR_MBTD_DELETE:
 	FileSetStandardPath(SP_PRIVATE_DATA);
