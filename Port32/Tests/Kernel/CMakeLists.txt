@@ -137,3 +137,25 @@ if(GEOS_HOST STREQUAL "dos32")
 else()
   geos_add_test(kernel.diskcopy test_kernel_diskcopy)
 endif()
+# DosExec: the test runs itself (--child) through ghal_exec; its own
+# directory is on the PATH.  The command interpreter only where the
+# host runs its own programs (not under qemu-user).  dos32: built only
+# (no DOS run of the EXEC call yet).
+geos_test_program(test_kernel_dosexec)
+if(NOT GEOS_HOST STREQUAL "dos32")
+  if(CMAKE_CROSSCOMPILING)
+    geos_add_test(kernel.dosexec test_kernel_dosexec)
+  else()
+    geos_add_test(kernel.dosexec test_kernel_dosexec shell)
+  endif()
+  set(_dxenv "GEOS_AUDIO=null;GEOS_HANG_DUMP=60;PATH=${GEOS_TESTS_DIR}:$ENV{PATH}")
+  # qemu-user runs the programs a program starts as well, with the
+  # sysroot of its -L given again by the environment
+  list(FIND CMAKE_CROSSCOMPILING_EMULATOR -L _dxi)
+  if(NOT _dxi EQUAL -1)
+    math(EXPR _dxi "${_dxi} + 1")
+    list(GET CMAKE_CROSSCOMPILING_EMULATOR ${_dxi} _dxroot)
+    list(APPEND _dxenv "QEMU_LD_PREFIX=${_dxroot}")
+  endif()
+  set_tests_properties(kernel.dosexec PROPERTIES ENVIRONMENT "${_dxenv}")
+endif()

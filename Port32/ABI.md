@@ -3122,9 +3122,8 @@ functions (`CInclude/Internal/fsDriver.h`). Each function returns 0 or a
   - Not done: fixed disks and partitions, the BIOS-only paths for DOS
     before 3.2, floppies on Linux and GonWare, a test of GeoManager's
     Format Disk and Copy Disk boxes on dos32.
-- **`DosExec`** still fails with `ERROR_UNSUPPORTED_FUNCTION` (the asm
-  shut GEOS down and let the loader restart it; Loader32 has no such
-  restart), and so do the DOS launchers of GeoManager.
+- **`DosExec`** ran nothing here (`ERROR_UNSUPPORTED_FUNCTION`); it runs
+  host programs through `ghal_exec` since 13hk.
 
 Not yet:
 
@@ -18943,3 +18942,11 @@ Not covered: the accounts and the mail transfer through the application (needs a
 - Test `app.email` (standard application test with mailhub, mailpop3, mailsmtp, parentc, impex, idialc, spell, config).
 
 Not covered: accounts and mail transfer through the application, composer and reader with messages, the style translator's output (compile-tested), printing, the import, the address book (`addrDh`), the user level dialog beyond loading.
+
+## 13hk: DosExec (`ghal_exec`), the DOS program launcher (`Appl/Launcher`)
+
+- **`DosExec`** (`Library/Kernel/Dosappl/dosapplMain.c`) runs a program of the host. The asm made the DOS paths and handed the job to the task driver (NonTS: shut GEOS down, run, restart); Port32 has no task driver (`Driver/Task` is obsolete) and the 32-bit hosts do not restart, so GEOS waits while `ghal_exec` runs the program, which is what the shutdown amounted to (no GEOS thread runs meanwhile, the caller holds the baton).
+- Program: with a disk handle or a drive in the path, the path on that disk (a HostFS disk: `HostFSHostPath` gives the host path; another file system driver: `ERROR_FILE_NOT_FOUND`); a bare name is looked for on the host's `PATH` (`ghal_exec_search`; dos32 also tries `.COM`, `.EXE`, `.BAT`), then in the working directory; the empty string runs the host's command interpreter with the arguments as its command line (`sh -c`, `COMMAND.COM /C`). Working directory: a path on a disk (`ERROR_PATH_NOT_FOUND` if it is no directory), or both 0 for the directory GEOS was started in. Arguments: a DOS command tail of at most 126 characters (`ERROR_ARGS_TOO_LONG`), split into words by blanks, `"..."` keeping blanks together. Result: 0 when the program ran, whatever its exit status (DOS lost it with the restart too); `ERROR_FILE_NOT_FOUND` if it cannot be found or started (no execute permission, a format the host cannot run), `ERROR_DOS_EXEC_IN_PROGRESS`, `ERROR_ARGS_TOO_LONG`. `DEF_INTERACTIVE` gives the program the console of GEOS (else /dev/null, NUL); `DEF_PROMPT` and `DEF_FORCED_SHUTDOWN` have nothing to do (GEOS keeps its state).
+- **`ghal_exec`, `ghal_exec_search`** (`CInclude/ghal.h`): Linux (`Ghal/Posix/ghal_exec_posix.c`): `fork` and `execv`, the exec failure told by a close-on-exec pipe (so "cannot start" differs from "ended with status 127"), SIGINT and SIGQUIT ignored in GEOS while the child runs, `waitpid`. A DOS program needs an emulator that the `PATH` finds; what runs is a program of the host's format. dos32 (`Ghal/Dos32/ghal_exec_dos.c`): INT 21h function 4Bh (EXEC) in real mode through `ghal_dos_int`, name, tail and parameter block in conventional memory, the status by 4Dh, the drive and directory set and restored, `.BAT` through `$COMSPEC /C`. **The dos32 side is compiled only (Watcom and DJGPP), not run**; it does not switch the video mode for `GHAL_EXEC_INTERACTIVE` (the video driver would have to leave and enter graphics mode around the program).
+- `HostFSHostPath` (`Driver/IFS/HostFS/hostfsDriver.c`, `CInclude/Internal/fsDriver.h`): the host path of a path on a HostFS disk.
+- Test `kernel.dosexec` (`Port32/Tests/Kernel/test_kernel_dosexec.c`): the test is its own program (`--child`): run by its name on the `PATH` in a working directory given as a path on the top disk (quoted words stay one, the file is made there), with no working directory, as a copy by a path on a disk and by its bare name from the working directory, the errors (no program, directory, no such path, a file that is no program, a missing working directory, a tail of 127 characters) and the command interpreter where the host runs its own programs. Under qemu-user the program a program starts runs only with `QEMU_LD_PREFIX` (the `-L` of the emulator is not passed on): the CMake test sets it from `CMAKE_CROSSCOMPILING_EMULATOR`.

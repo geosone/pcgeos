@@ -440,6 +440,40 @@ const char *ghal_host_name(void);     /* "dos32", "linux", ... */
 uint32_t    ghal_caps(void);
 
 /* ---------------------------------------------------------------------
+ * ghal_exec -- running a program of the host (DosExec).
+ *
+ * DOS16 GEOS shut itself down, had the loader run the DOS program and
+ * started again after it.  The program runs while GEOS waits: ghal_exec
+ * does not return until it has ended, and no GEOS thread runs meanwhile
+ * (the caller holds the baton).  Paths are host paths.
+ * ------------------------------------------------------------------- */
+
+enum {
+    /* the program uses the console: it gets GEOS's standard input and
+     * output (else it has none: /dev/null, NUL) */
+    GHAL_EXEC_INTERACTIVE = 1u << 0,
+    /* `args' is a command line for the host's command interpreter
+     * (`sh -c', COMMAND.COM /C), `program' is ignored; without args
+     * the interpreter itself runs, for the user */
+    GHAL_EXEC_COMMAND     = 1u << 1
+};
+
+/* The first executable file named `name' (no directory) along the
+ * host's PATH, as a host path.  dos32 tries the extensions .COM, .EXE
+ * and .BAT as DOS does.  GHAL_ERR_NOTFOUND if there is none. */
+ghal_status ghal_exec_search(const char *name, char *out, size_t size);
+
+/* Run `program' (a host path) with the arguments `args' (the DOS
+ * command tail: words separated by blanks, "..." keeps blanks together;
+ * NULL for none) in the host directory `cwd' (NULL: the directory GEOS
+ * was started in).  *status gets the exit status of the program (may be
+ * NULL).  GHAL_ERR_NOTFOUND if the program cannot be started (no such
+ * file, no execute permission, no emulator for its format),
+ * GHAL_ERR_UNSUPPORTED where the host runs no programs. */
+ghal_status ghal_exec(const char *program, const char *args, const char *cwd,
+                      unsigned flags, int *status);
+
+/* ---------------------------------------------------------------------
  * ghal_display -- the screen as a surface (GHAL-Concept.md section 4,
  * host services).  The generic video driver draws into the surface and
  * flushes the rectangles it changed.

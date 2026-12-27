@@ -164,6 +164,10 @@ FileDateAndTime FileNow(void);
 extern const FSDriver hostFSDriver;
 void *HostFSDriveData(const char *hostRoot);
 void HostFSFreeDriveData(void *data);
+/* the host path of a path on a HostFS disk (a program to run: DosExec); an
+ * error (ERROR_PATH_TOO_LONG ...) if it cannot be made */
+word HostFSHostPath(FSDDisk *disk, const char *diskPath, char *out,
+		    size_t size);
 /* the host directory a HostFS drive serves (a DOS floppy drive on dos32:
  * "A:") */
 const char *HostFSDriveRoot(const FSDDrive *drive);

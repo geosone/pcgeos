@@ -457,6 +457,12 @@ static word HostOf(FSDDisk *disk, const char *path, char *out)
     return Walk(disk, path, strlen(path), out, HPATH, NULL);
 }
 
+word HostFSHostPath(FSDDisk *disk, const char *diskPath, char *out,
+		    size_t size)
+{
+    return Walk(disk, diskPath, strlen(diskPath), out, size, NULL);
+}
+
 /* AT_LINK, with lk, if the path ends at a link */
 static word HostOfL(FSDDisk *disk, const char *path, char *out, HLink *lk)
 {
