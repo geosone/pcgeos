@@ -33,12 +33,27 @@
 extern const unsigned char socket_geode[], netutils_geode[], tcpip_geode[],
     resolver_geode[], accpnt_geode[], ansic_geode[], math_geode[],
     ui_geode[], config_geode[], color_geode[], lnkdrv_geode[],
+#ifdef BBXMLIB
+    bbxmlib_geode[], bbxmtest_geode[];
+#else
     mailhub_geode[], mailpop3_geode[], mailsmtp_geode[], mailtest_geode[];
+#endif
 extern const unsigned long socket_geode_size, netutils_geode_size,
     tcpip_geode_size, resolver_geode_size, accpnt_geode_size,
     ansic_geode_size, math_geode_size, ui_geode_size, config_geode_size,
+#ifdef BBXMLIB
+    color_geode_size, lnkdrv_geode_size, bbxmlib_geode_size,
+    bbxmtest_geode_size;
+#else
     color_geode_size, lnkdrv_geode_size, mailhub_geode_size,
     mailpop3_geode_size, mailsmtp_geode_size, mailtest_geode_size;
+#endif
+
+#ifdef BBXMLIB
+#define TESTGEO "bbxmtest.geo"
+#else
+#define TESTGEO "mailtest.geo"
+#endif
 
 static int fails;
 #define CHECK(c) \
@@ -621,11 +636,19 @@ int main(int argc, char **argv)
     Put("SYSTEM/ui.geo", ui_geode, ui_geode_size);
     Put("SYSTEM/config.geo", config_geode, config_geode_size);
     Put("SYSTEM/color.geo", color_geode, color_geode_size);
+#ifdef BBXMLIB
+    Put("SYSTEM/bbxmlib.geo", bbxmlib_geode, bbxmlib_geode_size);
+#else
     Put("SYSTEM/mailhub.geo", mailhub_geode, mailhub_geode_size);
     Put("SYSTEM/mailpop3.geo", mailpop3_geode, mailpop3_geode_size);
     Put("SYSTEM/mailsmtp.geo", mailsmtp_geode, mailsmtp_geode_size);
+#endif
     Put("SYSTEM/SOCKET/lnkdrv.geo", lnkdrv_geode, lnkdrv_geode_size);
+#ifdef BBXMLIB
+    Put("SYSTEM/bbxmtest.geo", bbxmtest_geode, bbxmtest_geode_size);
+#else
     Put("SYSTEM/mailtest.geo", mailtest_geode, mailtest_geode_size);
+#endif
     {
 	char ini[300];
 
@@ -659,10 +682,10 @@ int main(int argc, char **argv)
 		       GeodeGetProcessHandle()) != 0);
 
     TimerSleep(60);
-    app = GeodeLoad("mailtest.geo", GA_PROCESS, 0, 0, 0, &e);
+    app = GeodeLoad(TESTGEO, GA_PROCESS, 0, 0, 0, &e);
     CHECK(app != 0);
     if (!app) {
-	printf("mailtest.geo: GeodeLoadError %d\n", (int) e);
+	printf(TESTGEO ": GeodeLoadError %d\n", (int) e);
 	return 1;
     }
     st = ProcGetLibraryEntry(app, 0);
@@ -707,7 +730,12 @@ int main(int argc, char **argv)
 
     /* SMTP: the dialogue and what the server got */
     CHECK(smtpDone);
+#ifdef BBXMLIB
+    /* bbxmlib opens with EHLO (ESMTP) */
+    CHECK(!strcmp(smtpVerbs, "EHLO MAIL RCPT DATA QUIT "));
+#else
     CHECK(!strcmp(smtpVerbs, "HELO MAIL RCPT DATA QUIT "));
+#endif
     CHECK(st->MLS_smtpOpen == 0 && st->MLS_loadErr == 0 &&
 	  st->MLS_sendErr == 0);
     CHECK(!strcmp(smtpFrom, "<sender@test.org>"));

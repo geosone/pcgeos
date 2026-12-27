@@ -74,7 +74,7 @@ includes geodes that are obsolete for Port32 by design (marked *obsolete*).
 | wmg3http, wmg3ftp, wmg3ext | Library/Breadbox/UrlDrv/* | 22 / 7118 C | both |
 | html4par | Library/Breadbox/Html4Par | 284 / 30622 C | both (WebMagick, the dos32 browser); built on Port32 (HTMLParseData, ABI 13do), test app.h4ptest |
 | ibms | Library/Breadbox/Ibms | 0 / 1211 C | both |
-| bbxmlib | Library/dil/bbxmail | 0 / 8261 C | both |
+| bbxmlib | Library/dil/bbxmail | 8357 C (13hh) | both (amd64 tested) |
 
 ### Games and sound
 

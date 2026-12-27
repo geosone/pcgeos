@@ -690,6 +690,14 @@ if(TARGET geode_mailpop3 AND TARGET geode_mailsmtp AND TARGET geode_tcpip
   geos_add_test(library.mailnet test_mailnet)
 endif()
 
+# the Breadbox mail library (Library/dil/bbxmail) against the same servers
+if(TARGET geode_bbxmlib AND TARGET geode_tcpip AND TARGET geode_bbxmtest)
+  geos_test_program(test_bbxmlib
+                    EMBED socket netutils tcpip resolver accpnt ansic math ui
+                          config color bbxmlib bbxmtest lnkdrv)
+  geos_add_test(library.bbxmlib test_bbxmlib)
+endif()
+
 # Crossword's engine (Appl/Games/CWord): a puzzle read from a source
 # document the test builds, called through the entries of cword.geo
 # (Port32/ABI.md 13dj)
