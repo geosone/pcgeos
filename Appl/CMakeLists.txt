@@ -32,6 +32,8 @@ add_subdirectory(Games/BJack)
 add_subdirectory(Games/Hearts)
 add_subdirectory(Games/Mine)
 add_subdirectory(Launcher)
+# the startup applications of the products
+add_subdirectory(Startup/BStartup)
 add_subdirectory(Reader)
 add_subdirectory(SysTray)
 add_subdirectory(GeoPoint)

@@ -1,0 +1,190 @@
+/*
+ * bstest.goc -- the driver of the app.bstartup test
+ * (Port32/Tests/Appl/test_bstartup.c): a process of its own that reads
+ * the screens of the Graphical Setup of the Bullet (Appl/Startup/
+ * BStartup, bstartup.app, loaded by the UI for "[system] continueSetup")
+ * and the state of its calibration screen while the test touches the
+ * screen through the input manager, as the pen of the Bullet would.
+ * Its objects are found by their resource and chunk (bstartup32_res.h
+ * and bstartup32_objs.h of its build directory).  The checks made here
+ * count in bstState, the test prints them.
+ */
+@include <stdapp.goh>
+@include "bstartupInt.goh"
+#include "bstartup32_res.h"
+#include "bstartup32_objs.h"
+#include <win.h>
+#include <Internal/im.h>
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	BSTS_process;
+    word	BSTS_attached;
+    word	BSTS_checks, BSTS_fails, BSTS_failLine;
+    word	BSTS_failLines[32];
+    word	BSTS_vals[16];		/* of the last step, to print */
+} BSTState;
+
+BSTState bstState;
+
+#define CHECK(c) \
+    do { bstState.BSTS_checks++; if (!(c)) { \
+	if (bstState.BSTS_fails < 32) \
+	    bstState.BSTS_failLines[bstState.BSTS_fails] = __LINE__; \
+	bstState.BSTS_fails++; \
+	if (!bstState.BSTS_failLine) bstState.BSTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(bstState.BSTS_vals[i] = (word) (v))
+
+@class BSTProcessClass, GenProcessClass;
+    @message void MSG_BST_STEP(word step);
+@endc
+@classdecl BSTProcessClass, neverSaved;
+
+/* the startup's geode (0 when it is gone) */
+static GeodeHandle bs;
+
+/* an object of the startup's by its name in bstartup.ui */
+#define BS(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(bs, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method BSTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    bstState.BSTS_process = GeodeGetProcessHandle();
+    bstState.BSTS_attached++;
+}
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* a modal box of the application's (the "Thank you" notification) up:
+ * a child of the application object that is a notification
+ * interaction, not the primary, and on the screen */
+static Boolean NotificationUp(void)
+{
+    optr c, next;
+    GenInstance *gi;
+    Boolean up = FALSE;
+
+    ObjLockObjBlock(OptrToHandle(BS(BSApp)));
+    c = ((GenInstance *) ObjDerefGen(BS(BSApp)))->GI_comp.CP_firstChild;
+    MemUnlock(OptrToHandle(BS(BSApp)));
+    while (c && !(OptrToChunk(c) & LP_IS_PARENT)) {
+	Boolean candidate = FALSE;
+
+	ObjLockObjBlock(OptrToHandle(c));
+	gi = ObjDerefGen(c);
+	next = gi->GI_link.LP_next;
+	if (OptrToHandle(c) != OptrToHandle(BS(MyBSPrimary)) &&
+	    ObjIsObjectInClass(c, &GenInteractionClass) &&
+	    ((GenInteractionInstance *) gi)->GII_type == GIT_NOTIFICATION)
+	    candidate = TRUE;
+	MemUnlock(OptrToHandle(c));
+	if (candidate && Realized(c))
+	    up = TRUE;
+	c = next;
+    }
+    return up;
+}
+
+@method BSTProcessClass, MSG_BST_STEP
+{
+    optr o;
+    VisScreenInstance *vs;
+    WindowHandle win;
+    Rectangle r;
+    word i;
+
+    memset(bstState.BSTS_vals, 0, sizeof(bstState.BSTS_vals));
+    bs = GeodeFind("bstartup", GEODE_NAME_SIZE, 0, 0);
+    switch (step) {
+    case 1:
+	/* the screens up (a bit each: the welcome, the calibration, the
+	 * date and time) and the notification at the end */
+	if (!bs)
+	    break;
+	VAL(0, Realized(BS(WelcomeDialog)) |
+	       (Realized(BS(CalibrationDialog)) << 1) |
+	       (Realized(BS(TimeDateDialog)) << 2));
+	VAL(1, NotificationUp());
+	break;
+    case 2:
+	/* the calibration screen: the current point, its state bits, the
+	 * count at one position, the emulation, the flashing square's
+	 * size, and the four points (x, y each) */
+	if (!bs)
+	    break;
+	o = BS(ScreenVisScreen);
+	ObjLockObjBlock(OptrToHandle(o));
+	vs = (VisScreenInstance *) ObjDerefVis(o);
+	VAL(0, vs->VSI_pointCurrent);
+	VAL(1, vs->VSI_state);
+	VAL(2, vs->VSI_calCount);
+	VAL(3, vs->VSI_pointState);
+	for (i = 0; i < 4; i++) {
+	    VAL(4 + 2 * i, vs->VSI_pointBufferDoc[i].P_x);
+	    VAL(5 + 2 * i, vs->VSI_pointBufferDoc[i].P_y);
+	}
+	MemUnlock(OptrToHandle(o));
+	break;
+    case 3:
+	/* the screen position of the calibration screen's window: the
+	 * quit button is at (290 to 330, 200 to 220) of it */
+	if (!bs)
+	    break;
+	win = @call BS(ScreenVisScreen)::MSG_VIS_QUERY_WINDOW();
+	if (win) {
+	    WinGetWinScreenBounds(win, &r);
+	    VAL(0, r.R_left);
+	    VAL(1, r.R_top);
+	    VAL(2, r.R_right);
+	    VAL(3, r.R_bottom);
+	}
+	break;
+    case 4:
+	/* "OK" of the date and time (its trigger's action) */
+	if (!bs)
+	    break;
+	@send BS(TimeDateOKTrigger)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	break;
+    }
+    CHECK(1);
+}
+
+/* the test's entry: run a step on the driver's thread */
+void BSTStep(word step)
+{
+    @call ConstructOptr(bstState.BSTS_process, 0)::MSG_BST_STEP(step);
+}
+
+/* the test's other entry: a key to the input manager, pressed and
+ * released, as the keyboard driver gives it (sutest.goc) */
+void BSTKey(word ch)
+{
+    IMParams p;
+
+    p.IMP_cx = ch;
+    p.IMP_dx = CF_FIRST_PRESS;
+    p.IMP_bp = 0;
+    p.IMP_si = 0;
+    CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(ImInfoInputProcess(), 0),
+		 MSG_META_KBD_CHAR, &p, sizeof(p), NULL, 0);
+    p.IMP_dx = CF_RELEASE;
+    CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(ImInfoInputProcess(), 0),
+		 MSG_META_KBD_CHAR, &p, sizeof(p), NULL, 0);
+}

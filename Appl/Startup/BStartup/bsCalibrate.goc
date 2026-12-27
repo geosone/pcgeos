@@ -1,0 +1,639 @@
+/***********************************************************************
+ * bsCalibrate.goc -- after bsCalibrate.asm: the calibration of the pen
+ * digitizer of the Graphical Setup of the Bullet (bstartup.goc).  A
+ * screen with four crosshairs, one of them flashing: the user touches
+ * it until it stops flashing (the point must stay put for
+ * CALIBRATION_POINT_COUNT timer ticks, or the pen is lifted), then the
+ * next one comes; the four raw points of the digitizer go to the
+ * mouse driver (DR_MOUSE_SET_CALIBRATION_POINTS), then a "thank you"
+ * with a quit button; touching anywhere else restarts the calibration,
+ * and so does holding the pen down for five seconds.
+ *
+ * Port32: a mouse driver that cannot calibrate (the host's pointer, a
+ * mouse) refuses the driver functions; the asm's PC emulation of the
+ * Bullet ("emulateZoomer", the mouse position minus one as the raw
+ * point) is what the screen then does.  The strategy routine of the
+ * driver is the driver's info (VSI_driver) here.  Port32/ABI.md 13hl.
+ ***********************************************************************/
+@include "bstartupInt.goh"
+@include "bstartupObjs.goh"
+#include <string.h>
+#include <ec.h>
+
+/* the object's instance data (it is re-read after anything that may
+ * have changed it) */
+#define VS()	((VisScreenInstance *) ObjDerefVis(oself))
+
+/* the strings of the calibration, in the order of the points */
+static optr CalibrateString(word point)
+{
+    switch (point) {
+    case 0:
+	return @calibrate1String;
+    case 1:
+	return @calibrate2String;
+    case 2:
+	return @calibrate3String;
+    default:
+	return @calibrate4String;
+    }
+}
+
+/***********************************************************************
+ *		DrawCenteredString
+ ***********************************************************************
+ * SYNOPSIS:	Draw a string of the Strings resource, centered on the
+ *		screen, 12 points high.
+ * PARAMETERS:	gstate	to draw through
+ *		top	the top of the string
+ *		string	the chunk of the string
+ *		draw	TRUE to draw it (else only its size is made)
+ ***********************************************************************/
+void DrawCenteredString(GStateHandle gstate, word top, optr string,
+			Boolean draw)
+{
+    char *s;
+    word width, left;
+
+    MemLock(OptrToHandle(string));
+    s = (char *) LMemDeref(string);
+    GrSetFont(gstate, FID_BERKELEY, MakeWWFixed(SCREEN_FONT_SIZE));
+    width = GrTextWidth(gstate, s, 0);
+    left = (SCREEN_WIDTH - width) >> 1;
+    if (draw == TRUE) {
+	GrDrawText(gstate, left, top, s, 0);
+    }
+    MemUnlock(OptrToHandle(string));
+}
+
+/***********************************************************************
+ *		the calibration points on the screen
+ ***********************************************************************/
+
+/* a crosshair at the point (the vertical line inverts) */
+static void CalibrationDrawPoint(GStateHandle gstate, sword x, sword y)
+{
+    GrDrawLine(gstate, x - CROSSHAIR_LENGTH, y, x + CROSSHAIR_LENGTH + 1, y);
+    GrSetMixMode(gstate, MM_INVERT);
+    GrDrawLine(gstate, x, y - CROSSHAIR_LENGTH, x, y + CROSSHAIR_LENGTH + 1);
+    GrSetMixMode(gstate, MM_COPY);
+}
+
+/* the flash square of the point, size (the half side) as given */
+static void CalibrationDrawFlash(GStateHandle gstate, sword x, sword y,
+				 word size)
+{
+    GrDrawRect(gstate, x - size, y - size, x + size, y + size);
+}
+
+/* the flash square away: drawn in white */
+static void CalibrationClearFlash(GStateHandle gstate, sword x, sword y,
+				  word size)
+{
+    GrSetLineColor(gstate, CF_INDEX, C_WHITE, 0, 0);
+    CalibrationDrawFlash(gstate, x, y, size);
+    GrSetLineColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+}
+
+/* all the points */
+static void CalibrationDraw(optr oself, GStateHandle gstate)
+{
+    word i;
+
+    for (i = 0; i < NUM_CALIBRATION_POINTS; i++) {
+	CalibrationDrawPoint(gstate, VS()->VSI_pointBufferDoc[i].P_x,
+			     VS()->VSI_pointBufferDoc[i].P_y);
+    }
+}
+
+/***********************************************************************
+ *		the driver's side of the calibration
+ ***********************************************************************/
+
+/* the driver's calibration points to the points of the screen: the
+ * driver gives them in the screen's coordinates, which are untransformed
+ * through the gstate (the window's); no points of the driver (it
+ * does not calibrate): the corners of the screen, as the Zoomer's PC
+ * emulation */
+static void CalibrationGetPoints(optr oself)
+{
+    DriverRegs r;
+    Boolean haveDriver = FALSE;
+    word i;
+    Point doc[NUM_CALIBRATION_POINTS];
+
+    if (VS()->VSI_driver) {
+	memset(&r, 0, sizeof(r));
+	r.DR_farPtr = doc;
+	/* (a refusal: no calibration, the count stays 0) */
+	haveDriver = !DriverCall(VS()->VSI_driver,
+				 DR_MOUSE_GET_CALIBRATION_POINTS, &r) &&
+		     (word) r.DR_cx != 0;
+    }
+    if (!haveDriver) {
+	VS()->VSI_state |= VSS_EMULATE;
+	doc[0].P_x = 64;	doc[0].P_y = 40;
+	doc[1].P_x = 576;	doc[1].P_y = 40;
+	doc[2].P_x = 64;	doc[2].P_y = 360;
+	doc[3].P_x = 576;	doc[3].P_y = 360;
+    }
+    /* now un-translate all of the points */
+    for (i = 0; i < NUM_CALIBRATION_POINTS; i++) {
+	XYValueAsDWord v = GrUntransform(VS()->VSI_gstate, doc[i].P_x,
+					 doc[i].P_y);
+
+	VS()->VSI_pointBufferDoc[i].P_x = DWORD_X(v);
+	VS()->VSI_pointBufferDoc[i].P_y = DWORD_Y(v);
+    }
+    VS()->VSI_calCount = (word) -1;
+}
+
+/* the raw points to the driver */
+static void CalibrationSetPoints(optr oself)
+{
+    DriverRegs r;
+    Point raw[NUM_CALIBRATION_POINTS];
+
+    if (!VS()->VSI_driver) {
+	return;
+    }
+    memcpy(raw, VS()->VSI_pointBufferRaw, sizeof(raw));
+    memset(&r, 0, sizeof(r));
+    r.DR_cx = NUM_CALIBRATION_POINTS;
+    r.DR_farPtr = raw;
+    (void) DriverCall(VS()->VSI_driver, DR_MOUSE_SET_CALIBRATION_POINTS, &r);
+}
+
+/* the fake calibration: write some points to the driver to prevent the
+ * calibration from being REALLY screwed up, which can cause the
+ * penpresses to be over in the hard-icon bar, so no pointer events come
+ * at all; then the points of the screen */
+static void SetFakeCalibrationPoints(optr oself)
+{
+    VS()->VSI_pointBufferRaw[0].P_x = 64 * 4096 / 640;
+    VS()->VSI_pointBufferRaw[0].P_y = 40 * 4096 / 400;
+    VS()->VSI_pointBufferRaw[1].P_x = 576 * 4096 / 640;
+    VS()->VSI_pointBufferRaw[1].P_y = 40 * 4096 / 400;
+    VS()->VSI_pointBufferRaw[2].P_x = 64 * 4096 / 640;
+    VS()->VSI_pointBufferRaw[2].P_y = 360 * 4096 / 400;
+    VS()->VSI_pointBufferRaw[3].P_x = 576 * 4096 / 640;
+    VS()->VSI_pointBufferRaw[3].P_y = 360 * 4096 / 400;
+    CalibrationSetPoints(oself);
+    /* now clear the point buffer... */
+    memset(VS()->VSI_pointBufferRaw, 0, sizeof(VS()->VSI_pointBufferRaw));
+    /* ...and get the points we need into VSI_pointBufferDoc */
+    CalibrationGetPoints(oself);
+}
+
+/* the pen's position, raw (rawX, rawY) and adjusted (x, y, the driver's
+ * display point).  Without calibrating driver (it refuses): the Zoomer
+ * emulation, the mouse position (x, y) and, one less, as the raw point. */
+static void CalibrationGetPoint(optr oself, sword *x, sword *y,
+				sword *rawX, sword *rawY)
+{
+    DriverRegs r;
+
+    if (VS()->VSI_driver) {
+	memset(&r, 0, sizeof(r));
+	if (!DriverCall(VS()->VSI_driver, DR_MOUSE_GET_RAW_COORDINATE, &r)) {
+	    *rawX = (sword) r.DR_ax;
+	    *rawY = (sword) r.DR_bx;
+	    *x = (sword) r.DR_cx;
+	    *y = (sword) r.DR_dx;
+	    return;
+	}
+    }
+    *rawX = *x - 1;
+    *rawY = *y - 1;
+}
+
+/***********************************************************************
+ *		CalibrationCheckPoint
+ ***********************************************************************
+ * SYNOPSIS:	Check the pen's position against the current point.
+ *		The user must hold the pen in the same location for
+ *		CALIBRATION_POINT_COUNT checks, unless the pen was
+ *		released (override: then the user knows what they
+ *		want).  The point is then stored, and VSS_ADVANCE set.
+ * PARAMETERS:	x, y		the mouse position
+ *		override	TRUE: accept the point (pen release)
+ ***********************************************************************/
+static void CalibrationCheckPoint(optr oself, sword x, sword y,
+				  Boolean override)
+{
+    sword rawX, rawY;
+    word cur;
+
+    CalibrationGetPoint(oself, &x, &y, &rawX, &rawY);
+    if (override != TRUE) {
+	if (VS()->VSI_calCount == (word) -1 ||
+	    x != VS()->VSI_calPoint.P_x || y != VS()->VSI_calPoint.P_y) {
+	    /* (re)start the point count, at this position */
+	    VS()->VSI_calCount = (word) -1;
+	    VS()->VSI_calPoint.P_x = x;
+	    VS()->VSI_calPoint.P_y = y;
+	    VS()->VSI_calCount = 0;
+	    return;
+	}
+	VS()->VSI_calCount++;
+	if (VS()->VSI_calCount != CALIBRATION_POINT_COUNT) {
+	    return;			/* not done, continue */
+	}
+    }
+    /* store the raw point away */
+    cur = VS()->VSI_pointCurrent;
+    if (cur >= NUM_CALIBRATION_POINTS) {
+	return;
+    }
+    VS()->VSI_pointBufferRaw[cur].P_x = rawX;
+    VS()->VSI_pointBufferRaw[cur].P_y = rawY;
+    VS()->VSI_state |= VSS_ADVANCE;
+    /* clear the current flash mark, for user feedback */
+    CalibrationClearFlash(VS()->VSI_gstate,
+			  VS()->VSI_pointBufferDoc[cur].P_x,
+			  VS()->VSI_pointBufferDoc[cur].P_y,
+			  VS()->VSI_pointState);
+}
+
+/***********************************************************************
+ *		StringDraw
+ ***********************************************************************
+ * SYNOPSIS:	The strings of the screen: what to touch and how to
+ *		restart, or (all points done) the thank-you with its quit
+ *		button.
+ ***********************************************************************/
+static void StringDraw(optr oself, GStateHandle gstate)
+{
+    word cur = VS()->VSI_pointCurrent;
+
+    if (cur == NUM_CALIBRATION_POINTS) {
+	GStateHandle g;
+
+	/* the quit button */
+	VS()->VSI_state |= VSS_QUIT;
+	g = VS()->VSI_gstate;
+	GrSetAreaColor(g, CF_INDEX, C_BLACK, 0, 0);
+	GrDrawRect(g, QUIT_BUTTON_LEFT, QUIT_BUTTON_TOP, QUIT_BUTTON_RIGHT,
+		   QUIT_BUTTON_BOTTOM);
+	/* the thanks strings */
+	DrawCenteredString(gstate, SCREEN_STRING1_TOP,
+			   @calibrateThanks1String, TRUE);
+	DrawCenteredString(gstate, SCREEN_STRING2_TOP,
+			   @calibrateThanks2String, TRUE);
+	return;
+    }
+    /* the two calibration strings, then how to restart */
+    DrawCenteredString(gstate, SCREEN_STRING1_TOP, CalibrateString(cur),
+		       TRUE);
+    DrawCenteredString(gstate, SCREEN_STRING2_TOP, @flashingString, TRUE);
+    DrawCenteredString(gstate, SCREEN_STRING3_TOP, @restart1String, TRUE);
+    DrawCenteredString(gstate, SCREEN_STRING4_TOP, @restart2String, TRUE);
+}
+
+/* the whole window of the gstate to draw again */
+static void InvalWindow(GStateHandle gstate)
+{
+    Rectangle bounds;
+
+    GrGetWinBounds(gstate, &bounds);
+    GrInvalRect(gstate, bounds.R_left, bounds.R_top, bounds.R_right,
+		bounds.R_bottom);
+}
+
+/***********************************************************************
+ *		RestartCalibrationCommon
+ ***********************************************************************
+ * SYNOPSIS:	Out of the calibrating mode: the current flash point
+ *		cleared, back to the first point, the fake calibration
+ *		points again, the screen drawn again.
+ ***********************************************************************/
+static void RestartCalibrationCommon(optr oself)
+{
+    word cur, size;
+    GStateHandle gstate;
+
+    VS()->VSI_state &= ~(VSS_SELECT | VSS_QUIT | VSS_ADVANCE | VSS_CALIBRATE);
+    /* clear the current flash point (with all points done there is
+     * none: the asm cleared a point of size 0 in the raw buffer) */
+    gstate = VS()->VSI_gstate;
+    cur = VS()->VSI_pointCurrent;
+    VS()->VSI_pointCurrent = 0;
+    size = VS()->VSI_pointState;
+    VS()->VSI_pointState = 0;
+    if (cur < NUM_CALIBRATION_POINTS && gstate) {
+	CalibrationClearFlash(gstate, VS()->VSI_pointBufferDoc[cur].P_x,
+			      VS()->VSI_pointBufferDoc[cur].P_y, size);
+    }
+    VS()->VSI_calCount = (word) -1;
+    /* reset the initial default calibration points */
+    SetFakeCalibrationPoints(oself);
+    if (gstate) {
+	InvalWindow(gstate);
+    }
+}
+
+/***********************************************************************
+ *		MSG_VIS_SCREEN_CONTENT_DISMISS_DIALOG
+ ***********************************************************************
+ * SYNOPSIS:	Bring down the whole calibration dialog (it is in the
+ *		block of our view) and tell the primary to go on to the
+ *		date and time.
+ ***********************************************************************/
+@extern method VisScreenContentClass, MSG_VIS_SCREEN_CONTENT_DISMISS_DIALOG
+{
+    @send, forceQueue CalibrationDialog::MSG_GEN_GUP_INTERACTION_COMMAND(
+	IC_DISMISS);
+    @send, forceQueue MyBSPrimary::MSG_BS_PRIMARY_DO_THE_TIME_DATE_THING();
+}
+
+/***********************************************************************
+ *		MSG_META_KBD_CHAR
+ ***********************************************************************
+ * SYNOPSIS:	Any key (not its release) restarts the calibration
+ *		sequence.
+ ***********************************************************************/
+@extern method VisScreenContentClass, MSG_META_KBD_CHAR
+{
+    if (flags & CF_RELEASE) {
+	@callsuper();
+	return;
+    }
+    @call ScreenVisScreen::MSG_VIS_SCREEN_RESTART_CALIBRATION();
+}
+
+/***********************************************************************
+ *		MSG_VIS_SCREEN_FLASH_CALIBRATION_POINT
+ ***********************************************************************
+ * SYNOPSIS:	Draw the next flash square of the current point (sent by
+ *		a timer); while the pen is down, check its point too.
+ ***********************************************************************/
+@extern method VisScreenClass, MSG_VIS_SCREEN_FLASH_CALIBRATION_POINT
+{
+    word cur, size;
+    sword x, y;
+    GStateHandle gstate;
+
+    if (pself->VSI_state & VSS_ADVANCE) {
+	return;
+    }
+    cur = pself->VSI_pointCurrent;
+    if (cur >= NUM_CALIBRATION_POINTS) {
+	return;
+    }
+    x = pself->VSI_pointBufferDoc[cur].P_x;
+    y = pself->VSI_pointBufferDoc[cur].P_y;
+    gstate = pself->VSI_gstate;
+    if (!gstate) {
+	return;
+    }
+    /* see if we need to erase the old image */
+    size = pself->VSI_pointState;
+    if (size) {
+	CalibrationClearFlash(gstate, x, y, size);
+	size++;
+	if (size > CALIBRATION_FLASH_END) {
+	    size = CALIBRATION_FLASH_START;
+	}
+    } else {
+	size = CALIBRATION_FLASH_START;
+    }
+    CalibrationDrawFlash(gstate, x, y, size);
+    VS()->VSI_pointState = size;
+    /* now check the calibration point (the pointer events come while
+     * the pen is down on the Bullet, even if it is not moving) */
+    if ((VS()->VSI_state & VSS_SELECT) &&
+	VS()->VSI_calCount != (word) -1) {
+	CalibrationCheckPoint(oself, VS()->VSI_calPoint.P_x,
+			      VS()->VSI_calPoint.P_y, FALSE);
+    }
+}
+
+/***********************************************************************
+ *		MSG_VIS_OPEN
+ ***********************************************************************
+ * SYNOPSIS:	The gstate to draw through, the driver of the mouse or
+ *		pen (it is loaded: we only find it), the fake calibration
+ *		points, and the timer for the flashing.
+ ***********************************************************************/
+@extern method VisScreenClass, MSG_VIS_OPEN
+{
+    GStateHandle gstate;
+    GeodeHandle drv;
+    word id;
+
+    @callsuper();
+    gstate = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    if (!gstate) {
+	return;			/* no gstate available */
+    }
+    VS()->VSI_gstate = gstate;
+    /* make sure only the correct state bits are set */
+    VS()->VSI_state = 0;
+    drv = GeodeGetDefaultDriver(GDDT_MOUSE);
+    VS()->VSI_driver = drv ? GeodeInfoDriver(drv) : NULL;
+    SetFakeCalibrationPoints(oself);
+    /* the timer for the flashing of the points */
+    VS()->VSI_timer = TimerStart(TIMER_EVENT_CONTINUAL, oself, FLASH_INTERVAL,
+				 MSG_VIS_SCREEN_FLASH_CALIBRATION_POINT,
+				 FLASH_INTERVAL, &id);
+    VS()->VSI_timerFlashID = id;
+}
+
+/***********************************************************************
+ *		MSG_VIS_CLOSE
+ ***********************************************************************
+ * SYNOPSIS:	The gstate and the flash timer away.
+ ***********************************************************************/
+@extern method VisScreenClass, MSG_VIS_CLOSE
+{
+    GStateHandle gstate;
+    TimerHandle th;
+
+    gstate = pself->VSI_gstate;
+    pself->VSI_gstate = 0;
+    if (gstate) {
+	GrDestroyState(gstate);
+    }
+    th = VS()->VSI_timer;
+    VS()->VSI_timer = 0;
+    if (th) {
+	(void) TimerStop(th, VS()->VSI_timerFlashID);
+    }
+    VS()->VSI_pointCurrent = 0;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_VIS_DRAW
+ ***********************************************************************
+ * SYNOPSIS:	The strings, and the crosshairs of the points.
+ ***********************************************************************/
+@extern method VisScreenClass, MSG_VIS_DRAW
+{
+    (void) drawFlags;
+    StringDraw(oself, gstate);
+    CalibrationDraw(oself, gstate);
+}
+
+/***********************************************************************
+ *		MSG_VIS_SCREEN_RESTART_CALIBRATION
+ ***********************************************************************
+ * SYNOPSIS:	Restart the calibration if calibrating (the pen held
+ *		down for 5 seconds, or any key): the next select end is
+ *		ignored.
+ ***********************************************************************/
+@extern method VisScreenClass, MSG_VIS_SCREEN_RESTART_CALIBRATION
+{
+    pself->VSI_state |= VSS_IGNORE_NEXT_END_SELECT;
+    RestartCalibrationCommon(oself);
+}
+
+/***********************************************************************
+ *		MSG_META_START_SELECT
+ ***********************************************************************
+ * SYNOPSIS:	The pen is down: a timer for restarting the calibration
+ *		if the pen stays down, the mouse grabbed, the point
+ *		checked.
+ ***********************************************************************/
+@extern method VisScreenClass, MSG_META_START_SELECT
+{
+    word id;
+
+    (void) inputState;
+
+    pself->VSI_state |= VSS_SELECT;
+    /* a timer for restarting calibration */
+    VS()->VSI_timerHandle = TimerStart(TIMER_EVENT_ONE_SHOT, oself,
+				       RESTART_CALIBRATION_TIMEOUT,
+				       MSG_VIS_SCREEN_RESTART_CALIBRATION, 0,
+				       &id);
+    VS()->VSI_timerID = id;
+    /* grab the mouse */
+    @call @visParent::MSG_VIS_TAKE_GADGET_EXCL(oself);
+    VisGrabMouse(oself);
+    CalibrationCheckPoint(oself, xPosition, yPosition, FALSE);
+    if (retVal)
+        retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		MSG_META_PTR
+ ***********************************************************************
+ * SYNOPSIS:	The pen moves while it is down: check the point.
+ ***********************************************************************/
+@extern method VisScreenClass, MSG_META_PTR
+{
+    if (GET_UI_FUNCTIONS_ACTIVE(inputState) & UIFA_SELECT) {
+	CalibrationCheckPoint(oself, xPosition, yPosition, FALSE);
+    }
+    if (retVal)
+        retVal->flags = MRF_PROCESSED;
+}
+
+/***********************************************************************
+ *		CheckIfTheyQuit
+ ***********************************************************************
+ * SYNOPSIS:	Is the position in the quit button?
+ ***********************************************************************/
+static Boolean CheckIfTheyQuit(word x, word y)
+{
+    return x >= QUIT_BUTTON_LEFT && x <= QUIT_BUTTON_RIGHT &&
+	   y >= QUIT_BUTTON_TOP && y <= QUIT_BUTTON_BOTTOM;
+}
+
+/***********************************************************************
+ *		BringDownTheDialog
+ ***********************************************************************
+ * SYNOPSIS:	The restart timer away, the pen marked as calibrated
+ *		in the .ini file, the content told to bring the dialog
+ *		down.
+ ***********************************************************************/
+static void BringDownTheDialog(optr oself)
+{
+    TimerHandle th = VS()->VSI_timerHandle;
+
+    VS()->VSI_timerHandle = 0;
+    if (th) {
+	(void) TimerStop(th, VS()->VSI_timerID);
+    }
+    BSSetCalibration(TRUE);
+    @call @visParent::MSG_VIS_SCREEN_CONTENT_DISMISS_DIALOG();
+}
+
+/***********************************************************************
+ *		MSG_META_END_SELECT
+ ***********************************************************************
+ * SYNOPSIS:	The pen is up: the point is accepted (the pen release
+ *		overrides the point count), the next point comes or the
+ *		calibration is done.  On the final screen the pen up
+ *		in the quit button ends the calibration, anywhere else
+ *		it restarts.
+ ***********************************************************************/
+@extern method VisScreenClass, MSG_META_END_SELECT
+{
+    TimerHandle th;
+    Boolean ignore;
+    word state;
+
+    (void) inputState;
+
+    if (retVal)
+        retVal->flags = MRF_PROCESSED;
+    if (!(pself->VSI_state & VSS_SELECT)) {
+	return;
+    }
+    VS()->VSI_state &= ~VSS_SELECT;
+    /* kill the restart-calibration timer, if any */
+    th = VS()->VSI_timerHandle;
+    VS()->VSI_timerHandle = 0;
+    if (th) {
+	(void) TimerStop(th, VS()->VSI_timerID);
+    }
+    /* if we are supposed to be ignoring this end-select, do so, but
+     * only once */
+    ignore = (VS()->VSI_state & VSS_IGNORE_NEXT_END_SELECT) != 0;
+    VS()->VSI_state &= ~VSS_IGNORE_NEXT_END_SELECT;
+    if (ignore) {
+	VisReleaseMouse(oself);
+	return;
+    }
+    /* on the final screen (all points): quit or restart calibration */
+    if (VS()->VSI_state & VSS_QUIT) {
+	if (CheckIfTheyQuit(xPosition, yPosition)) {
+	    BringDownTheDialog(oself);
+	} else {
+	    VS()->VSI_state &= VSS_QUIT;
+	    RestartCalibrationCommon(oself);
+	}
+	VisReleaseMouse(oself);
+	return;
+    }
+    /* check this point; with VSS_ADVANCE set go to the next point */
+    CalibrationCheckPoint(oself, xPosition, yPosition, TRUE);
+    state = VS()->VSI_state;
+    if (!(state & VSS_ADVANCE)) {
+	/* if VSS_CALIBRATE is not set now, the calibration is done and
+	 * the dialog probably coming down */
+	if (!(state & VSS_CALIBRATE)) {
+	    VisReleaseMouse(oself);
+	    return;
+	}
+	CalibrationSetPoints(oself);
+	VS()->VSI_state &= ~VSS_CALIBRATE;
+    } else {
+	/* advance to the next point */
+	VS()->VSI_state &= ~VSS_ADVANCE;
+	VS()->VSI_pointState = 0;
+	VS()->VSI_calCount = (word) -1;
+	VS()->VSI_pointCurrent++;
+	if (VS()->VSI_pointCurrent == NUM_CALIBRATION_POINTS) {
+	    /* we have all the points: calibrate */
+	    CalibrationSetPoints(oself);
+	    VS()->VSI_state &= ~VSS_CALIBRATE;
+	}
+    }
+    /* the entire screen drawn again (not just the strings) to get rid
+     * of spurious garbage such as leftover messages */
+    InvalWindow(VS()->VSI_gstate);
+    VisReleaseMouse(oself);
+}

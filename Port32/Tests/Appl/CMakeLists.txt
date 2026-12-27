@@ -325,6 +325,20 @@ if(TARGET geode_sutest)
                           compress berkeley hostmse epson9)
   geos_add_test(app.setup test_setup DISPLAY)
 endif()
+# The Graphical Setup of the Bullet (Appl/Startup/BStartup) started as
+# the system starts it ("[system] continueSetup"; the file is the UI's
+# setup.geo), its pen calibration and date and time walked through the
+# input manager by Geode/bstest.goc to the end: the UI goes on,
+# continueSetup false, penCalibrated true; and with the pen calibrated
+# before, the welcome touch ends it at once
+if(TARGET geode_bstest)
+  geos_test_program(test_bstartup
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic spell config bstartup bstest
+                          compress berkeley hostmse)
+  geos_add_test(app.bstartup test_bstartup DISPLAY)
+  geos_add_test(app.bstartup.calibrated test_bstartup DISPLAY calibrated)
+endif()
 # GeoLadder (Appl/Games/GeoLadder) the same way, driven by ladtest: up
 # with the menu, the difficulty and the instructions, a game played
 # (Lad runs, pause, stop), the ranking list saved and loaded, quit

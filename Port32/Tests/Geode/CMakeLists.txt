@@ -390,6 +390,14 @@ if(TARGET geode_setup)
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/Preferences/Setup/goc/setup32)
   geos_geode_depends(sutest geode_setup)
 endif()
+# the driver of app.bstartup: reads the Graphical Setup of the Bullet's
+# screens (bstartup) while the test touches the screen
+if(TARGET geode_bstartup)
+  geos_geode(bstest GP bstest.gp GOC bstest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Startup/BStartup
+                      ${CMAKE_BINARY_DIR}/Appl/Startup/BStartup/goc/bstartup32)
+  geos_geode_depends(bstest geode_bstartup)
+endif()
 # the driver of app.ladder, as clktest the Clock's
 if(TARGET geode_ladder)
   geos_geode(ladtest GP ladtest.gp GOC ladtest.goc

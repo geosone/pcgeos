@@ -1,0 +1,188 @@
+/***********************************************************************
+ * bsProcess.goc -- after bsProcess.asm: the process and application
+ * classes of the Graphical Setup of the Bullet (bstartup.goc): the mouse
+ * driver loaded if the system has none yet, the pen's hard icons off
+ * while calibrating, no state file, the system going on when the
+ * startup is closed, and the "[system] penCalibrated" flag.  The
+ * UI is in bstartup.ui (bstartupObjs.goh, uic -g).  Port32/ABI.md 13hl.
+ ***********************************************************************/
+@include "bstartupInt.goh"
+@include "bstartupObjs.goh"
+#include <mouseDr.h>
+#include <string.h>
+#include <ec.h>
+
+/***********************************************************************
+ *		BSSetHardIconsOnOff
+ ***********************************************************************
+ * SYNOPSIS:	Disable or enable the use of the hard icons: tell the
+ *		mouse (pen) driver the calibration starts or stops.  Not
+ *		with "[system] bstartupPCEmulation" (the PC emulation of
+ *		the Bullet: its genmouse driver has no such function).
+ * PARAMETERS:	function	DR_MOUSE_START_CALIBRATION (ignore the
+ *				hard icons) or DR_MOUSE_STOP_CALIBRATION
+ *				(stop ignoring them)
+ * Port32: a mouse driver that cannot calibrate (the host's) refuses
+ * the function; that is not an error of the startup.
+ ***********************************************************************/
+static void BSSetHardIconsOnOff(word function)
+{
+    Boolean pcEmulation = FALSE;
+    GeodeHandle drv;
+    DriverRegs r;
+
+    if (!InitFileReadBoolean("system", "bstartupPCEmulation",
+			     &pcEmulation) && pcEmulation) {
+	return;
+    }
+    /* tell the pen driver we are (not) calibrating */
+    drv = GeodeGetDefaultDriver(GDDT_MOUSE);
+    if (!drv) {
+	return;
+    }
+    memset(&r, 0, sizeof(r));
+    (void) DriverCall(GeodeInfoDriver(drv), function, &r);
+}
+
+/***********************************************************************
+ *		MSG_GEN_PROCESS_OPEN_APPLICATION
+ ***********************************************************************
+ * SYNOPSIS:	Load the mouse driver, if it is not loaded yet (the
+ *		system waits for the startup before it loads it), and
+ *		have the video driver show the pointer.  The hard icons
+ *		go off.  The superclass is called last, so that the
+ *		calibration is not on the screen before the mouse driver
+ *		is loaded.
+ ***********************************************************************/
+@extern method BSProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    GeodeHandle drv, vid;
+    GeodeLoadError e;
+    DriverRegs r;
+
+    if (!GeodeGetDefaultDriver(GDDT_MOUSE)) {
+	drv = UserLoadExtendedDriver(MOUSE_CATEGORY, SP_MOUSE_DRIVERS,
+				     MOUSE_PROTO_MAJOR, MOUSE_PROTO_MINOR, 0,
+				     &e);
+	/* (an EC build: the asm's ERROR_C -1) */
+	EC_ERROR_IF(!drv, -1);
+	if (drv) {
+	    GeodeSetDefaultDriver(GDDT_MOUSE, drv);
+	    vid = GeodeGetDefaultDriver(GDDT_VIDEO);
+	    if (vid) {
+		memset(&r, 0, sizeof(r));
+		(void) DriverCall(GeodeInfoDriver(vid), DR_VID_SHOWPTR, &r);
+	    }
+	}
+    }
+    /* the mouse driver is to ignore the hard icons for now */
+    BSSetHardIconsOnOff(DR_MOUSE_START_CALIBRATION);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_GEN_PROCESS_CREATE_NEW_STATE_FILE
+ ***********************************************************************
+ * SYNOPSIS:	No state file.
+ ***********************************************************************/
+@extern method BSProcessClass, MSG_GEN_PROCESS_CREATE_NEW_STATE_FILE
+{
+    (void) appInstanceReference;
+    return 0;
+}
+
+/***********************************************************************
+ *		MSG_GEN_PROCESS_CLOSE_APPLICATION
+ ***********************************************************************
+ * SYNOPSIS:	The hard icons back on; the UI continues the startup (the
+ *		mouse, the system fields, the applications to start).
+ *		No state block is returned.
+ ***********************************************************************/
+@extern method BSProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    GeodeHandle ui;
+
+    BSSetHardIconsOnOff(DR_MOUSE_STOP_CALIBRATION);
+    /* (the asm's "handle ui": the UI library, its process) */
+    ui = GeodeFind("ui      ", GEODE_NAME_SIZE, 0, 0);
+    if (ui) {
+	@send ConstructOptr(ui, 0)::MSG_USER_CONTINUE_STARTUP();
+    }
+    return 0;
+}
+
+/***********************************************************************
+ *		BSAppStartEndSelect
+ ***********************************************************************
+ * SYNOPSIS:	Catch the selects and forward them to the object of
+ *		the screen shown (the welcome screen's content or the
+ *		calibration's screen), so that every point of the
+ *		screen is recognized, whatever object has the mouse.  On
+ *		the date and time screen the system handles them.
+ ***********************************************************************/
+static void ForwardSelect(Message msg, MouseReturnParams *retVal,
+			  sword xPosition, sword yPosition, word inputState,
+			  optr oself)
+{
+    optr dest = doingSomething == DS_WELCOME ? @BSWelcomeContent :
+						@ScreenVisScreen;
+
+    MouseReturnParams mine, *rv = retVal ? retVal : &mine;	/* (a queued message has none) */
+
+    (void) oself;
+    if (msg == MSG_META_START_SELECT) {
+	@call dest::MSG_META_START_SELECT(rv, xPosition, yPosition,
+					  inputState);
+    } else {
+	@call dest::MSG_META_END_SELECT(rv, xPosition, yPosition,
+					inputState);
+    }
+}
+
+@extern method BSApplicationClass, MSG_META_START_SELECT
+{
+    if (doingSomething == DS_DATE_TIME) {
+	@callsuper();
+    } else {
+	ForwardSelect(MSG_META_START_SELECT, retVal, xPosition, yPosition,
+		      inputState, oself);
+    }
+}
+
+@extern method BSApplicationClass, MSG_META_END_SELECT
+{
+    if (doingSomething == DS_DATE_TIME) {
+	@callsuper();
+    } else {
+	ForwardSelect(MSG_META_END_SELECT, retVal, xPosition, yPosition,
+		      inputState, oself);
+    }
+}
+
+/***********************************************************************
+ *		BSCheckCalibration
+ ***********************************************************************
+ * SYNOPSIS:	Check to see if the pen is calibrated
+ * RETURN:	TRUE (the asm's carry set) if it is not, FALSE if it is
+ ***********************************************************************/
+static const char calibrateCategory[] = "system";
+static const char calibrateKey[] = "penCalibrated";
+
+Boolean BSCheckCalibration(void)
+{
+    Boolean calibrated = FALSE;
+
+    (void) InitFileReadBoolean(calibrateCategory, calibrateKey, &calibrated);
+    return !calibrated;
+}
+
+/***********************************************************************
+ *		BSSetCalibration
+ ***********************************************************************
+ * SYNOPSIS:	Set the calibration flag to be TRUE or FALSE
+ ***********************************************************************/
+void BSSetCalibration(Boolean calibrated)
+{
+    InitFileWriteBoolean(calibrateCategory, calibrateKey, calibrated);
+    InitFileCommit();
+}

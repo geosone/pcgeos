@@ -149,6 +149,7 @@ includes geodes that are obsolete for Port32 by design (marked *obsolete*).
 | msweep | Appl/Games/Mine | 2442 (done, 13cs) | game |
 | geoladde | Appl/Games/GeoLadder | 0 / 9596 C | sound |
 | launcher | Appl/Launcher | 2332 (C port, 13hk; app.launcher) | the DOS program launcher (the master launcher runs the command interpreter through DosExec); GeoManager still makes no DOS launchers: the copy of the geode with its strings changed needs GeodeFindResource for Port32 geodes |
+| bstartup | Appl/Startup/BStartup | 2529 (C port, 13hl; app.bstartup) | the Bullet's startup: welcome, pen calibration (Zoomer emulation on the host), date and time; IStartup, JStartup, RStartup are blocked on missing libraries |
 | sclock, trayapps | Appl/SysTray/* | 972 / 1852 C (C ports: trayapps 13fc, app.trayapps; sclock 13fd, app.sclock) | |
 | reader | Appl/Reader | 440 (C port, 13fb; app.reader) | conview |
 | swarm, worms (+ options) | Appl/Saver/* | 3111 | saver |
@@ -186,7 +187,7 @@ NView, palmview, radio}`, `dil/bbxmail`,
 `GrafCalc`, `GServer`, `Installers/{ftpinst, gzipinst}`,
 `Install/{Instc, Instf}`, `Launcher`, `NinFnt`, `NTaker`, `PDFViewer`,
 `Safari2`, `SafBuild`, `Saver/Album`, `Saver/Letter/LetterPrefVM`,
-`Startup/{BStartup, IStartup, JStartup, RStartup, Welcome,
+`Startup/{IStartup, JStartup, RStartup, Welcome,
 WinDemo}`, `Test/{KernelErrorTest, WebServ}`,
 `Tools/ProtoBiffer`. (`WClock` is ported: ABI.md 13fg; `Slides`: ABI.md 13fh; `GeoFile`: ABI.md 13fj; `FreeCell`: ABI.md 13fs; `NTaker`: ABI.md 13fu, tested on amd64 only for now.) Most of them are rated in the sources
 section below (A to E); the ones that are new to it: 
@@ -340,7 +341,7 @@ Ratings for them:
   - (`Appl/GClient` 13fn and `Library/Navigate` 13fm are ported); `Appl/GServer` and `Library/Gopher` (7k C, ported 13fl) needed the
     socket stack;
   - `Appl/Startup/{IStartup,JStartup,
-    RStartup}`: need the ISDesk/Startup design decision;
+    RStartup}`: blocked (13hl): the libraries they call (`iclas`, `jlib`+`jwtime`+`hp.def`, `rwtime` with its data files) have only headers in the repository, no sources; BStartup is ported (13hl);
   - `Library/CDRom` (1.9k asm): needs MSCDEX through `ghal_dos_int` on
     dos32 and has no meaning on linux;
   - `Driver/Stream/{IrCOMM,IRPort,Netstr}`, `Driver/Socket/EtherLink`
