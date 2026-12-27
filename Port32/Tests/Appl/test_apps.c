@@ -333,6 +333,22 @@ int main(int argc, char **argv)
 
     CHECK(KernelBoot(top, "", &e) == 0 && e == GLE_OK);
     CHECK(SysGetInfo(SGIT_UI_PROCESS) != 0);
+#ifdef APP_QUICKQUIT
+    /* an application that does its work at start and ends so soon that
+     * the poll may never see it (the DOS launcher: DosExec and quit): the
+     * UI, whose last application it is, ends with it */
+    {
+	int w;
+
+	for (w = 0; w < 6 && Find("ui      "); w++) {
+	    WAIT_FOR(!Find("ui      "));
+	}
+    }
+    printf("ended by itself: %u\n", !Find("ui      "));
+    CHECK(!Find("ui      "));
+    printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+    return fails != 0;
+#endif
     /* the geode's name as the kernel has it: the target name padded
      * (APP_GEODE_NAME is the .gp's, up to 8 characters) */
     snprintf(name, sizeof(name), "%-8.8s", APP_GEODE_NAME);

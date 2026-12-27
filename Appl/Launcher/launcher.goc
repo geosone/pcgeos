@@ -1,0 +1,614 @@
+/***********************************************************************
+ * launcher.goc -- after launcher.asm: the DOS launcher.
+ *
+ * The launcher allows the user to click on the image of a DOS program
+ * and have the program run (DosExec).  A DOS launcher is a copy of
+ * this geode with its LauncherStrings resource (flags, program name,
+ * command string, working directory, the disk of the program) and its
+ * monikers changed; the master is the "Default DOS Launcher" that runs
+ * the command interpreter.  The UI is launcher.ui (uic -g).
+ *
+ * Port32: the program ran after GEOS had shut down and was restarted
+ * from its state file (the launcher found it was restarting and
+ * quit).  DosExec returns when the program has ended, so the launcher
+ * quits then.  The codewords of the command string ($file, $drive ...)
+ * were never expanded in the asm (the code is "if 0"); the strings
+ * resource LauncherCodewords is there for the resource numbers.
+ * Port32/ABI.md 13hk.
+ ***********************************************************************/
+@include "launcherClass.goh"
+#include <file.h>
+#include <disk.h>
+#include <system.h>
+@include <gcnlist.goh>
+@include <iacp.goh>
+@include <alb.goh>
+#include <uDialog.h>
+#include <ec.h>
+#include <string.h>
+
+@include "launcherObjs.goh"
+
+@classdecl LauncherClass, neverSaved;
+
+
+/* the warnings and the fatal error of launcher.asm (enum Warnings,
+ * enum FatalErrors) */
+enum {
+    LAUNCHER_DOC_FILE_NOT_PRESENT = 1,
+    LAUNCHER_DOC_FILE_NOT_A_FILE = 2
+};
+#define FILE_ARG_PATH_ERROR	0x1c01
+
+/* the asm's `restarting': set when the process is restored from a state
+ * file, which the launcher never is (a hack of the asm: quit at once) */
+static Boolean restarting;
+
+/* the string of a LauncherStrings chunk (the resource is locked) */
+#define LSTR(o)		((char *) LMemDeref(o))
+
+static MemHandle LockStrings(void)
+{
+    MemLock(OptrToHandle(@launcherFlags));
+    return OptrToHandle(@launcherFlags);
+}
+
+static void UnlockStrings(void)
+{
+    MemUnlock(OptrToHandle(@launcherFlags));
+}
+
+static byte LauncherFlags(void)
+{
+    byte flags;
+
+    LockStrings();
+    flags = *(byte *) LMemDeref(@launcherFlags);
+    UnlockStrings();
+    return flags;
+}
+
+/***********************************************************************
+ *		LauncherErrorHandler
+ ***********************************************************************
+ * SYNOPSIS:	An error box for the error of DosExec or of the checks:
+ *		the file not found, the command string too long (the
+ *		asm's parse error), no memory, or any other.
+ ***********************************************************************/
+static void
+LauncherErrorHandler(word error)
+{
+    optr str;
+
+    MemLock(OptrToHandle(@NotFoundError));
+    switch (error) {
+    case ERROR_FILE_NOT_FOUND:
+	str = @NotFoundError;
+	break;
+    case ERROR_ARGS_TOO_LONG:
+	str = @ParseError;
+	break;
+    case ERROR_INSUFFICIENT_MEMORY:
+	str = @OutOfMemoryError;
+	break;
+    default:
+	str = @DosExecError;
+	break;
+    }
+    (void) UserStandardDialogOptr(NULL, NULL, NullOptr, NullOptr, str,
+	CDBF_SYSTEM_MODAL |
+	(CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+	(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(OptrToHandle(@NotFoundError));
+}
+
+/***********************************************************************
+ *		MSG_GEN_PROCESS_OPEN_APPLICATION
+ ***********************************************************************
+ * SYNOPSIS:	The launcher has just been opened: the command string
+ *		goes into the UI, and the first box is brought up (or
+ *		the run goes on at once).  Sets up the shutdown
+ *		notification.  A restart from state quits (the asm's
+ *		hack).
+ ***********************************************************************/
+static void LauncherResumeRun(byte flags);
+
+@method LauncherClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    byte flags;
+    char *cmd;
+
+    @callsuper();
+    GCNListAdd(ConstructOptr(GeodeGetProcessHandle(), 0),
+	       MANUFACTURER_ID_GEOWORKS, GCNSLT_SHUTDOWN_CONTROL);
+    if (restarting) {
+	@call LauncherApp::MSG_META_QUIT();
+	return;
+    }
+    LockStrings();
+    flags = *(byte *) LMemDeref(@launcherFlags);
+    cmd = LSTR(@launcherCommandString);
+    if (flags & LDF_NO_ARGS) {
+	cmd[0] = 0;		/* make sure the args are null */
+    }
+    @call CommandStringText::MSG_VIS_TEXT_REPLACE_ALL_PTR(cmd, 0);
+    if (flags & LDF_PROMPT_DOC) {
+	FileAttrs attrs;
+
+	/* the documentation file must be there and be a file; if not,
+	 * go on with the run, which is an acceptable condition */
+	attrs = FileGetAttributes(LSTR(@launcherDocFile));
+	EC_WARNING_IF(attrs == 0 && ThreadGetError(),
+		      LAUNCHER_DOC_FILE_NOT_PRESENT);
+	if (!(attrs == 0 && ThreadGetError()) &&
+	    !(attrs & (FA_SUBDIR | FA_VOLUME))) {
+	    char *custom = LSTR(@launcherAppOrDocCustomText);
+
+	    /* the box says what the master says unless the launcher
+	     * has a text of its own */
+	    if (custom[0]) {
+		@call AppOrDocText::MSG_VIS_TEXT_REPLACE_ALL_PTR(custom, 0);
+	    }
+	    UnlockStrings();
+	    @send, forceQueue AppOrDocPrompt::MSG_GEN_INTERACTION_INITIATE();
+	    return;
+	}
+	EC_WARNING_IF(!(attrs == 0 && ThreadGetError()),
+		      LAUNCHER_DOC_FILE_NOT_A_FILE);
+    }
+    UnlockStrings();
+    LauncherResumeRun(flags);
+}
+
+/* the asm's LauncherOpenApplication__RunAppResume */
+static void
+LauncherResumeRun(byte flags)
+{
+    if (flags & LDF_PROMPT_ARGS) {
+	@send, forceQueue CommandStringPrompt::MSG_GEN_INTERACTION_INITIATE();
+    } else {
+	@send, forceQueue process::MSG_LAUNCHER_COMMAND_STRING_SET();
+    }
+}
+
+/***********************************************************************
+ *		MSG_GEN_PROCESS_CLOSE_APPLICATION
+ ***********************************************************************/
+@method LauncherClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    GCNListRemove(ConstructOptr(GeodeGetProcessHandle(), 0),
+		  MANUFACTURER_ID_GEOWORKS, GCNSLT_SHUTDOWN_CONTROL);
+    return 0;			/* no extra state block */
+}
+
+/***********************************************************************
+ *		MSG_META_CONFIRM_SHUTDOWN
+ ***********************************************************************
+ * SYNOPSIS:	GCNSCT_UNSUSPEND quits the launcher; anything else lets
+ *		the shutdown go on.
+ ***********************************************************************/
+@method LauncherClass, MSG_META_CONFIRM_SHUTDOWN
+{
+    if (type == GCNSCT_UNSUSPEND) {
+	@call LauncherApp::MSG_META_QUIT();
+    } else {
+	SysShutdown(SST_CONFIRM_END, (word) -1);	/* allow shutdown */
+    }
+}
+
+/***********************************************************************
+ *		ExpandCommandString
+ ***********************************************************************
+ * SYNOPSIS:	The command string of the UI text into the chunk
+ *		launcherCommandString (the codewords are not expanded,
+ *		as in the asm).
+ ***********************************************************************/
+static void
+ExpandCommandString(MemHandle text)
+{
+    char *src = MemLock(text);
+    word len = strlen(src) + 1;
+    optr chunk = @launcherCommandString;
+    char *dst;
+
+    LockStrings();
+    LMemReAlloc(chunk, len);
+    dst = LMemDeref(chunk);
+    memcpy(dst, src, len);
+    UnlockStrings();
+    MemUnlock(text);
+}
+
+/***********************************************************************
+ *		MSG_LAUNCHER_COMMAND_STRING_SET
+ ***********************************************************************
+ * SYNOPSIS:	Takes down the Command String box if it was up, expands
+ *		the command string and brings up the file to append
+ *		box if the launcher has it.
+ ***********************************************************************/
+@method LauncherClass, MSG_LAUNCHER_COMMAND_STRING_SET
+{
+    byte flags = LauncherFlags();
+    MemHandle text;
+    char *wd;
+
+    if (flags & LDF_PROMPT_ARGS) {
+	@call CommandStringPrompt::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    }
+    text = @call CommandStringText::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+    ExpandCommandString(text);
+    MemFree(text);
+    if (!(flags & LDF_PROMPT_FILE)) {
+	@send, forceQueue process::MSG_LAUNCHER_FILE_CHOSEN();
+	return;
+    }
+    /* the file selector goes to the working directory */
+    LockStrings();
+    wd = LSTR(@launcherWorkingDirectory);
+    if (wd[0]) {
+	@call AppendFileFileSelector::MSG_GEN_PATH_SET(wd, 0);
+    }
+    UnlockStrings();
+    @send, forceQueue AppendFileDialog::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/***********************************************************************
+ *		MSG_LAUNCHER_NO_FILE_CHOSEN
+ ***********************************************************************
+ * SYNOPSIS:	The user chose no file to append: the box goes, the
+ *		flag too, and the run goes on as if one had been.
+ ***********************************************************************/
+@method LauncherClass, MSG_LAUNCHER_NO_FILE_CHOSEN
+{
+    @call AppendFileDialog::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    LockStrings();
+    *(byte *) LMemDeref(@launcherFlags) &= ~LDF_PROMPT_FILE;
+    UnlockStrings();
+    @send, forceQueue process::MSG_LAUNCHER_FILE_CHOSEN();
+}
+
+/***********************************************************************
+ *		AppendSelectedFile
+ ***********************************************************************
+ * SYNOPSIS:	The selection of the file selector, as a path of DOS
+ *		names (every component by FEA_DOS_NAME), appended to the
+ *		command string.
+ ***********************************************************************/
+static void
+AppendSelectedFile(void)
+{
+    char full[PATH_BUFFER_SIZE + FILE_LONGNAME_BUFFER_SIZE];
+    char tail[PATH_BUFFER_SIZE + FILE_LONGNAME_BUFFER_SIZE];
+    char dos[DOS_DOT_FILE_NAME_LENGTH_ZT];
+    char *out, *buf, *p, *q;
+    dword sel;
+    DiskHandle disk;
+    word oldSize;
+    optr chunk = @launcherCommandString;
+
+    @call AppendFileDialog::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    sel = @call AppendFileFileSelector::
+		MSG_GEN_FILE_SELECTOR_GET_FULL_SELECTION_PATH(tail);
+    disk = GFS_GET_FULL_SELECTION_PATH_DISK_HANDLE(sel);
+    buf = full;
+    FileConstructFullPath(&buf, sizeof(full), disk, tail, TRUE);
+    /* the drive and its colon and slash stay, then the DOS name of
+     * every component */
+    p = strchr(full, '\\');
+    LockStrings();
+    oldSize = LMemGetChunkSizeHandles(OptrToHandle(chunk),
+				      OptrToChunk(chunk));
+    LMemReAlloc(chunk, oldSize + PATH_BUFFER_SIZE +
+			FILE_LONGNAME_BUFFER_SIZE);
+    out = LMemDeref(chunk) + oldSize - 1;	/* over the null */
+    if (!p) {
+	p = full + strlen(full);
+    } else {
+	p++;
+    }
+    memcpy(out, full, p - full);
+    out += p - full;
+    while (*p) {
+	char save;
+
+	q = p;
+	while (*q && *q != '\\') {
+	    q++;
+	}
+	save = *q;
+	*q = 0;
+	/* the path up to this component */
+	if (FileGetPathExtAttributes(full, FEA_DOS_NAME, dos, sizeof(dos))) {
+	    EC_ERROR(FILE_ARG_PATH_ERROR);
+	    strncpy(dos, p, sizeof(dos) - 1);
+	    dos[sizeof(dos) - 1] = 0;
+	}
+	*q = save;
+	strcpy(out, dos);
+	out += strlen(dos);
+	if (save) {
+	    *out++ = '\\';
+	    p = q + 1;
+	} else {
+	    p = q;
+	}
+    }
+    *out = 0;
+    LMemReAlloc(chunk, (out - (char *) LMemDeref(chunk)) + 1);
+    UnlockStrings();
+}
+
+/***********************************************************************
+ *		MSG_LAUNCHER_FILE_CHOSEN
+ ***********************************************************************
+ * SYNOPSIS:	Appends the file of the file selector to the command
+ *		string (if the launcher asks for one), puts the command
+ *		string into the Confirm Args box and brings it up, or
+ *		goes on to the run.
+ ***********************************************************************/
+@method LauncherClass, MSG_LAUNCHER_FILE_CHOSEN
+{
+    byte flags = LauncherFlags();
+    char *args;
+
+    if (flags & LDF_PROMPT_FILE) {
+	AppendSelectedFile();
+    }
+    /* what is shown: the command string, or nothing if there are no
+     * arguments */
+    LockStrings();
+    args = LSTR(@launcherCommandString);
+    if (!(flags & LDF_PROMPT_FILE) && (flags & LDF_NO_ARGS)) {
+	args = "";
+    }
+    @call ConfirmArgsText::MSG_VIS_TEXT_REPLACE_ALL_PTR(args, 0);
+    UnlockStrings();
+    if (flags & LDF_CONFIRM) {
+	@send, forceQueue ConfirmArgs::MSG_GEN_INTERACTION_INITIATE();
+    } else {
+	@send, forceQueue process::MSG_LAUNCHER_ARGS_CONFIRMED();
+    }
+}
+
+/***********************************************************************
+ *		LauncherCallBack
+ ***********************************************************************
+ * SYNOPSIS:	DiskRestore could not find the disk of the program:
+ *		the user is asked to insert it (system modal).
+ ***********************************************************************/
+static DiskRestoreError
+LauncherCallBack(const char *driveName, const char *diskName,
+		 void **bufferPtr, DiskRestoreError error)
+{
+    StandardDialog2ResponseTriggerTable triggers;
+    word response;
+
+    (void) bufferPtr;
+    MemLock(OptrToHandle(@DiskNotFoundSysModal));
+    triggers.SD2RTT_numTriggers = 2;
+    triggers.SD2RTT_trigger1.SDRTE_moniker = @SDRT_DiskNotFoundSysModal_OK;
+    triggers.SD2RTT_trigger1.SDRTE_responseValue = IC_OK;
+    triggers.SD2RTT_trigger2.SDRTE_moniker =
+	@SDRT_DiskNotFoundSysModal_Cancel;
+    triggers.SD2RTT_trigger2.SDRTE_responseValue = IC_DISMISS;
+    response = UserStandardDialogOptr(NULL, &triggers, NullOptr, NullOptr,
+	@DiskNotFoundSysModal,
+	CDBF_SYSTEM_MODAL |
+	(CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+	(GIT_MULTIPLE_RESPONSE << CDBF_INTERACTION_TYPE_OFFSET));
+    MemUnlock(OptrToHandle(@DiskNotFoundSysModal));
+    (void) driveName; (void) diskName;
+    /* the asm's callback returned the carry: clear to try again */
+    return response == IC_OK ? (DiskRestoreError) 0 : DRE_USER_CANCELED_RESTORE;
+}
+
+/***********************************************************************
+ *		GetLauncherFilename
+ ***********************************************************************
+ * SYNOPSIS:	The disk of the program to run (restored from the
+ *		saved disk, asking for it if it is not there), the name
+ *		in launcherFileName.  A launcher without a saved disk
+ *		is the default launcher: no name (the command
+ *		interpreter), the working directory the top.
+ * RETURN:	the error (ERROR_FILE_NOT_FOUND for a disk that cannot
+ *		be restored), else 0, and *disk
+ ***********************************************************************/
+static word
+GetLauncherFilename(DiskHandle *disk)
+{
+    word saved = LMemGetChunkSizeHandles(OptrToHandle(@launcherDiskSave),
+					 OptrToChunk(@launcherDiskSave));
+
+    if (saved) {
+	*disk = DiskRestore(LMemDeref(@launcherDiskSave), LauncherCallBack);
+	return *disk ? 0 : ERROR_FILE_NOT_FOUND;
+    } else {
+	char *buf;
+	optr chunk = @launcherWorkingDirectory;
+
+	*LSTR(@launcherFileName) = 0;
+	LMemReAlloc(chunk, PATH_BUFFER_SIZE + FILE_LONGNAME_BUFFER_SIZE);
+	buf = LMemDeref(chunk);
+	FileConstructFullPath(&buf, PATH_BUFFER_SIZE +
+				    FILE_LONGNAME_BUFFER_SIZE, SP_TOP, "", TRUE);
+	LMemReAlloc(chunk, strlen(LMemDeref(chunk)) + 1);
+	*disk = 0;
+	return 0;
+    }
+}
+
+/***********************************************************************
+ *		MSG_LAUNCHER_ARGS_CONFIRMED
+ ***********************************************************************
+ * SYNOPSIS:	The arguments are confirmed: the final command string
+ *		is taken from the UI, the files that must be there are
+ *		checked, and DosExec runs the program.  The launcher
+ *		quits after it (Port32: DosExec returns when the program
+ *		has ended; the asm's GEOS was restarted and the launcher
+ *		found `restarting').
+ ***********************************************************************/
+@method LauncherClass, MSG_LAUNCHER_ARGS_CONFIRMED
+{
+    MemHandle text;
+    word error = 0;
+    byte flags;
+    DosExecFlags def = DEF_FORCED_SHUTDOWN;
+    DiskHandle disk = 0;
+
+    @call ConfirmArgs::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    text = @call ConfirmArgsText::MSG_VIS_TEXT_GET_ALL_BLOCK(0);
+    ExpandCommandString(text);	/* with no codewords, just copies */
+    MemFree(text);
+
+    LockStrings();
+    flags = *(byte *) LMemDeref(@launcherFlags);
+    if (*LSTR(@launcherCheckFile) &&
+	FileGetAttributes(LSTR(@launcherCheckFile)) == 0 &&
+	ThreadGetError()) {
+	error = ERROR_FILE_NOT_FOUND;
+    } else if (*LSTR(@launcherCheckFile2) &&
+	       FileGetAttributes(LSTR(@launcherCheckFile2)) == 0 &&
+	       ThreadGetError()) {
+	error = ERROR_FILE_NOT_FOUND;
+    }
+    if (!error) {
+	if (flags & LDF_PROMPT_USER) {
+	    def |= DEF_PROMPT;
+	}
+	error = GetLauncherFilename(&disk);
+    }
+    if (!error) {
+	error = DosExec(LSTR(@launcherFileName), disk,
+			LSTR(@launcherCommandString),
+			LSTR(@launcherWorkingDirectory), 0, def);
+    }
+    UnlockStrings();
+    if (error && error != ERROR_DOS_EXEC_IN_PROGRESS) {
+	LauncherErrorHandler(error);
+    }
+    @send LauncherApp::MSG_META_QUIT();
+}
+
+/***********************************************************************
+ *		MSG_LAUNCHER_FILE_CHECK
+ ***********************************************************************
+ * SYNOPSIS:	The selection of the file selector: the OK button is
+ *		usable for a file only; a double click on one presses
+ *		it.
+ ***********************************************************************/
+@method LauncherClass, MSG_LAUNCHER_FILE_CHECK
+{
+    Boolean file = FALSE;
+
+    if (!(entryFlags & GFSEF_NO_ENTRIES) &&
+	(entryFlags & GFSEF_TYPE) == (GFSET_FILE << 14)) {
+	file = TRUE;
+    }
+    if (file) {
+	@send AppendFileOK::MSG_GEN_SET_ENABLED(VUM_NOW);
+	if (entryFlags & GFSEF_OPEN) {
+	    @call AppendFileOK::MSG_GEN_ACTIVATE();
+	}
+    } else {
+	@send AppendFileOK::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+}
+
+/***********************************************************************
+ *		MSG_GEN_PROCESS_CREATE_NEW_STATE_FILE
+ ***********************************************************************
+ * SYNOPSIS:	The launcher has no state file.
+ ***********************************************************************/
+@method LauncherClass, MSG_GEN_PROCESS_CREATE_NEW_STATE_FILE
+{
+    return 0;
+}
+
+/***********************************************************************
+ *		MSG_GEN_PROCESS_RESTORE_FROM_STATE
+ ***********************************************************************
+ * SYNOPSIS:	A launcher started from a state is quit at once (the
+ *		hack of the asm).
+ ***********************************************************************/
+@method LauncherClass, MSG_GEN_PROCESS_RESTORE_FROM_STATE
+{
+    restarting = TRUE;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		MSG_LAUNCHER_RUN_APP
+ ***********************************************************************
+ * SYNOPSIS:	"Run Application" of the documentation box: the box
+ *		goes and the run goes on.
+ ***********************************************************************/
+@method LauncherClass, MSG_LAUNCHER_RUN_APP
+{
+    @call AppOrDocPrompt::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+    LauncherResumeRun(LauncherFlags());
+}
+
+/***********************************************************************
+ *		MSG_LAUNCHER_READ_DOC
+ ***********************************************************************
+ * SYNOPSIS:	"Read User Guide": the document reader (the token of
+ *		launcherDocReaderToken) opens the documentation file
+ *		through IACP.  The box stays and the launcher runs, so
+ *		the user can run the application after reading.
+ ***********************************************************************/
+@method LauncherClass, MSG_LAUNCHER_READ_DOC
+{
+    MemHandle block;
+    AppLaunchBlock *alb;
+    char *file, *tail;
+    word pathLen;
+    IACPConnection conn;
+    word servers;
+
+    LockStrings();
+    file = LSTR(@launcherDocFile);
+    block = IACPCreateDefaultLaunchBlock(MSG_GEN_PROCESS_OPEN_APPLICATION);
+    if (block) {
+	alb = MemLock(block);
+	tail = strrchr(file, '\\');
+	if (tail) {
+	    const char *path = file;
+
+	    pathLen = tail - file;
+	    tail++;
+	    if (pathLen >= 2 && path[1] == ':' &&
+		((path[0] >= 'A' && path[0] <= 'Z') ||
+		 (path[0] >= 'a' && path[0] <= 'z'))) {
+		DiskHandle d = DiskRegisterDiskSilently(
+			(path[0] >= 'a' ? path[0] - 'a' : path[0] - 'A'));
+
+		if (d) {
+		    alb->ALB_diskHandle = d;
+		    path += 2;
+		    pathLen -= 2;
+		    if (!pathLen) {
+			pathLen = 1;	/* the slash of the root */
+		    }
+		}
+	    }
+	    if (pathLen >= sizeof(alb->ALB_path)) {
+		pathLen = sizeof(alb->ALB_path) - 1;
+	    }
+	    memcpy(alb->ALB_path, path, pathLen);
+	    alb->ALB_path[pathLen] = 0;
+	} else {
+	    tail = file;
+	}
+	strncpy(alb->ALB_dataFile, tail, sizeof(alb->ALB_dataFile) - 1);
+	alb->ALB_dataFile[sizeof(alb->ALB_dataFile) - 1] = 0;
+	MemUnlock(block);
+	conn = IACPConnect((GeodeToken *) LMemDeref(@launcherDocReaderToken),
+			   IACPCF_FIRST_ONLY |
+			   (IACPSM_USER_INTERACTIBLE << IACPCF_SERVER_MODE_OFFSET),
+			   block, 0, &servers);
+	if (conn != IACP_NO_CONNECTION) {
+	    IACPShutdown(conn, 0);
+	}
+    }
+    UnlockStrings();
+}

@@ -525,6 +525,14 @@ if(TARGET geode_apptest)
   list(APPEND _apps geopoint:geopoint: grafcalc:grafcalc:math+cell+parse)
   # Appl/Tools
   list(APPEND _apps sngen:sngen: wlgen:wlgen:wmlib prntscrn:prntscrn:ansic+spool resedit:resedit:bitmap htmltest:htmltest:htmlimpx+html4par+extgraph+impex+ansic)
+  # the DOS launcher: the default launcher runs the command interpreter
+  # ($SHELL: dxshell, a program that leaves a mark) through DosExec and
+  # quits; the test checks the mark afterwards (app.launcher.ran).  Not on
+  # dos32: the command interpreter would wait for the keyboard there (no DOS
+  # run of DosExec yet)
+  if(NOT GEOS_HOST STREQUAL "dos32")
+    list(APPEND _apps launcher:launcher::quickquit)
+  endif()
   foreach(_a IN LISTS _apps _apps_inst _apps_bb)
     string(REPLACE ":" ";" _p "${_a}")
     list(GET _p 0 _t)
@@ -575,6 +583,29 @@ if(TARGET geode_apptest)
       geos_add_test(app.${_t} ${_prog} DISPLAY)
     endif()
   endforeach()
+  if(TARGET test_app_launcher AND NOT GEOS_HOST STREQUAL "dos32")
+    add_executable(dxshell dxshell.c)
+    set_target_properties(dxshell PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY ${GEOS_TESTS_DIR})
+    set(_dxmark ${GEOS_TESTS_DIR}/dxshell.mark)
+    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/dxshell.expected "dxshell ran\n")
+    set(_dxenv "GEOS_AUDIO=null;GEOS_HANG_DUMP=60;SHELL=$<TARGET_FILE:dxshell>;DXSHELL_MARK=${_dxmark}")
+    list(FIND CMAKE_CROSSCOMPILING_EMULATOR -L _dxi)
+    if(NOT _dxi EQUAL -1)
+      math(EXPR _dxi "${_dxi} + 1")
+      list(GET CMAKE_CROSSCOMPILING_EMULATOR ${_dxi} _dxroot)
+      list(APPEND _dxenv "QEMU_LD_PREFIX=${_dxroot}")
+    endif()
+    add_test(NAME app.launcher.prepare
+             COMMAND ${CMAKE_COMMAND} -E remove -f ${_dxmark})
+    set_tests_properties(app.launcher.prepare PROPERTIES FIXTURES_SETUP dxmark)
+    set_tests_properties(app.launcher PROPERTIES FIXTURES_REQUIRED dxmark
+      FIXTURES_SETUP dxran ENVIRONMENT "${_dxenv}")
+    add_test(NAME app.launcher.ran
+             COMMAND ${CMAKE_COMMAND} -E compare_files ${_dxmark}
+                     ${CMAKE_CURRENT_BINARY_DIR}/dxshell.expected)
+    set_tests_properties(app.launcher.ran PROPERTIES FIXTURES_REQUIRED dxran)
+  endif()
 endif()
 # The games of Appl/Breadbox (and the like), one program for all of them
 # (test_bbgames.c, driven by bbgtest): the game started as the UI starts
