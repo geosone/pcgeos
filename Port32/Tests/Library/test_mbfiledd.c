@@ -526,6 +526,7 @@ int main(int argc, char **argv)
     CancelTests();
 
     GeodeFreeDriver(drv);
+    TimerSleep(60);	/* (the library's process attaches meanwhile: idle without a UI) */
     printf("%s\n", fails ? "FAILED" : "OK");
     return fails != 0;
 }

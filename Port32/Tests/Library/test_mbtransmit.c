@@ -222,8 +222,8 @@ static void Mode(const char *prepare, const char *connect, const char *transmit)
     char buf[128];
 
     sprintf(buf, "%s\n%s\n%s\n", prepare, connect, transmit);
-    Remove("PRIVDATA/dmtrans.log");
-    Put("PRIVDATA/dmtrans.mode", buf, strlen(buf));
+    MBGDelete("PRIVDATA/dmtrans.log");
+    MBGWrite("PRIVDATA/dmtrans.mode", buf, strlen(buf));
 }
 
 /* the transmit threads are gone */

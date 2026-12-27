@@ -156,8 +156,8 @@ int main(int argc, char **argv)
     AdminExit();
 
     /* a message file next to it goes with a file that is bad */
-    PutFile("PRIVDATA/MAILBOX/Mbox Admin File", "this is no VM file", 18);
-    PutFile("PRIVDATA/MAILBOX/body0001", "body", 4);
+    MBGWrite("PRIVDATA/MAILBOX/Mbox Admin File", "this is no VM file", 18);
+    MBGWrite("PRIVDATA/MAILBOX/body0001", "body", 4);
     CHECK(!AdminInit());
     CHECK(!Exists("PRIVDATA/MAILBOX/body0001"));
     CHECK(Exists("PRIVDATA/MAILBOX/Mbox Admin File"));

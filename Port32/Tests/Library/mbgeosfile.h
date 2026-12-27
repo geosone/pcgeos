@@ -82,4 +82,22 @@ static int MBGWrite(const char *rel, const char *data, unsigned size)
     return 1;
 }
 
+/* the file is deleted (not there: nothing) */
+static void MBGDelete(const char *rel)
+{
+    char name[200], *p;
+
+    if (strncmp(rel, "PRIVDATA/", 9))
+	return;
+    strncpy(name, rel + 9, sizeof(name) - 1);
+    name[sizeof(name) - 1] = 0;
+    for (p = name; *p; p++)
+	if (*p == '/')
+	    *p = '\\';
+    FilePushDir();
+    FileSetStandardPath(SP_PRIVATE_DATA);
+    FileDelete(name);
+    FilePopDir();
+}
+
 #endif
