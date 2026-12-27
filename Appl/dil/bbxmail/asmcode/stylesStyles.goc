@@ -1,0 +1,624 @@
+/***********************************************************************
+ *
+ *	Copyright (c) Designs in Light 2002 -- All Rights Reserved
+ *
+ * PROJECT:	Mail
+ * FILE:	stylesStyles.goc
+ *
+ * DESCRIPTION:
+ *	The HTML and rich text tags of mail text as styles of the text
+ *	object: the C of asmcode/stylesStyles.asm of the 16-bit build
+ *	(ProcessHTMLTag, ProcessRichTag, ProcessHTMLChar, ProcessURLStart,
+ *	ProcessURLEnd).  Every handler gets the text object, the tag (without
+ *	the < and >) and tells whether it is an end tag; it returns the
+ *	FilterState to go on with.
+ *
+ *	Port32 differences to the asm: the text searches (FindEqual,
+ *	FindSpace) stop at the end of the (NUL terminated) tag, the asm ran
+ *	on to a '>' that is not there; a tag of length 0 after the slash
+ *	matches nothing.
+ *
+ ***********************************************************************/
+@include "mail.goh"
+@include "class.goh"
+@include "global.goh"
+#include "styles.h"
+#include <Ansi/string.h>
+#include <localize.h>
+#include <chunkarr.h>
+
+/* the selection as the range of the text messages: VIS_TEXT_RANGE_SELECTION
+ * in the high word of the start */
+#define RANGE_SELECTION		0xffff0000UL
+
+#define TAG_ON	0
+#define TAG_OFF	0xff
+
+/* the saved position of a tag: the start of the range and a word (the name
+ * token of a link, the alignment) */
+typedef struct {
+    dword	SP_start;
+    word	SP_extra;
+} StylePos;
+
+/***********************************************************************
+ *	text object helpers
+ ***********************************************************************/
+
+/* put the start of the selection on the style stack (size 4 or 6) */
+static void
+PushPosCommon(optr textObj, StyleStackTag tag, byte size, word extra)
+{
+    VisTextRange vtr;
+    StylePos pos;
+
+    @call textObj::MSG_VIS_TEXT_GET_SELECTION_RANGE(&vtr);
+    pos.SP_start = vtr.VTR_start;
+    pos.SP_extra = extra;
+    StyleStackPush(tag, size, (const byte *) &pos);
+}
+
+/* the end of the range that goes from the saved start to the character
+ * before the selection start */
+static dword
+RangeEnd(optr textObj)
+{
+    dword end = @call textObj::MSG_VIS_TEXT_GET_SELECTION_START();
+
+    return end - 1;
+}
+
+static void
+AppendTextCommon(optr textObj, const char *text, word len)
+{
+    @call textObj::MSG_VIS_TEXT_APPEND_PTR(text, len);
+}
+
+static const char psCRStr[] = "\r";
+static const char psSpaceStr[] = " ";
+
+static void
+AppendCR(optr textObj)
+{
+    AppendTextCommon(textObj, psCRStr, 1);
+}
+
+/***********************************************************************
+ *	FindEqual, FindSpace, LookupString
+ ***********************************************************************/
+
+/* skip past the character c: the new position, NULL if the tag ends */
+static TCHAR *
+FindCommon(TCHAR *p, TCHAR c)
+{
+    while (*p) {
+	TCHAR ch = *p++;
+
+	if (ch == c) {
+	    return p;
+	}
+	if (ch == '>') {
+	    return NULL;
+	}
+    }
+    return NULL;
+}
+
+static TCHAR *FindEqual(TCHAR *p) { return FindCommon(p, '='); }
+static TCHAR *FindSpace(TCHAR *p) { return FindCommon(p, ' '); }
+
+/* the index of the string of the table the text starts with (ignoring the
+ * case), -1 if there is none */
+static sword
+LookupString(const TCHAR *text, const TCHAR * const *table, word count)
+{
+    word i;
+
+    for (i = 0; i < count; i++) {
+	if (LocalCmpStringsNoCase(table[i], text, strlen(table[i])) == 0) {
+	    return i;
+	}
+    }
+    return -1;
+}
+
+/***********************************************************************
+ *	colors
+ ***********************************************************************/
+
+static void
+SetColorCommon(optr textObj, ColorQuad color)
+{
+    @call textObj::MSG_VIS_TEXT_SET_COLOR(color, 0, RANGE_SELECTION);
+}
+
+static void
+SetBlack(optr textObj)
+{
+    ColorQuad black;
+
+    black.CQ_redOrIndex = C_BLACK;
+    black.CQ_info = CF_INDEX;
+    black.CQ_green = 0;
+    black.CQ_blue = 0;
+    SetColorCommon(textObj, black);
+}
+
+static byte
+ConvertNibble(byte c)
+{
+    if (c > '9') {
+	return LocalUpcaseChar(c) - ('A' - 10);
+    }
+    return c - '0';
+}
+
+static byte
+ConvertByte(TCHAR **p)
+{
+    byte n1, n2;
+
+    n1 = ConvertNibble((byte) *(*p)++);
+    n2 = ConvertNibble((byte) *(*p)++);
+    return (n1 << 4) | n2;
+}
+
+/* tag at the = of COLOR=: ="#rrggbb */
+static void
+SetHTMLColor(optr textObj, TCHAR *p)
+{
+    ColorQuad color;
+
+    p = FindEqual(p);
+    if (!p) {
+	return;
+    }
+    if (*p == '"') {
+	p++;
+    }
+    if (*p++ != '#') {
+	return;
+    }
+    color.CQ_redOrIndex = ConvertByte(&p);
+    color.CQ_green = ConvertByte(&p);
+    color.CQ_blue = ConvertByte(&p);
+    color.CQ_info = CF_RGB;
+    SetColorCommon(textObj, color);
+}
+
+/***********************************************************************
+ *	the tag handlers: (text object, tag after the slash, on or off)
+ ***********************************************************************/
+
+static word
+PSParam(optr textObj, TCHAR *tag, byte off)
+{
+    /* the colors between <PARAM> and </PARAM> get removed: still in a tag */
+    return off ? FS_IN_BODY : FS_IN_TAG;
+}
+
+static word
+PSCR(optr textObj, TCHAR *tag, byte off)
+{
+    if (!off) {
+	AppendCR(textObj);
+    }
+    return FS_IN_BODY;
+}
+
+static word
+SetStyleCommon(optr textObj, TextStyle bits, byte off)
+{
+    TextStyle set = bits, clear = 0;
+
+    if (off) {
+	set = 0;
+	clear = bits;
+    }
+    @call textObj::MSG_VIS_TEXT_SET_TEXT_STYLE(0, 0, clear, set, 0,
+					       RANGE_SELECTION);
+    return FS_IN_BODY;
+}
+
+static word
+PSBold(optr textObj, TCHAR *tag, byte off)
+{
+    return SetStyleCommon(textObj, TS_BOLD, off);
+}
+
+static word
+PSItalic(optr textObj, TCHAR *tag, byte off)
+{
+    return SetStyleCommon(textObj, TS_ITALIC, off);
+}
+
+static word
+PSUnderline(optr textObj, TCHAR *tag, byte off)
+{
+    return SetStyleCommon(textObj, TS_UNDERLINE, off);
+}
+
+/* ---- links ---- */
+
+static const TCHAR psHREFStr[] = "HREF";
+static const TCHAR * const hrefTable[] = { psHREFStr };
+
+/* tag at the url: blue and underlined, a name for the url, the start of the
+ * range saved (adjust: 1 for the closing quote that is part of the tag) */
+static void
+SetURL(optr textObj, TCHAR *url, word adjust)
+{
+    ColorQuad blue;
+    VisTextNameData data;
+    word len;
+    word token;
+
+    blue.CQ_redOrIndex = C_BLUE;
+    blue.CQ_info = CF_INDEX;
+    blue.CQ_green = 0;
+    blue.CQ_blue = 0;
+    SetColorCommon(textObj, blue);
+    PSUnderline(textObj, NULL, TAG_ON);
+    /* create a name from the url */
+    len = strlen(url) - adjust;
+    if (len > NAME_ARRAY_MAX_NAME_LENGTH) {
+	return;
+    }
+    data.VTND_type = VTNT_CONTEXT;
+    data.VTND_contextType = VTCT_TEXT;
+    data.VTND_file = VIS_TEXT_CURRENT_FILE_TOKEN;
+    data.VTND_helpText = 0;
+    token = (word) @call textObj::MSG_VIS_TEXT_ADD_NAME(data, 0, len, url);
+    PushPosCommon(textObj, SST_START_HREF, sizeof(StylePos), token);
+}
+
+static void
+SetHRef(optr textObj, TCHAR *p)
+{
+    /* skip the 'A' */
+    p = FindSpace(p);
+    if (!p) {
+	return;
+    }
+    /* look for HREF= */
+    if (LookupString(p, hrefTable, 1) < 0) {
+	return;
+    }
+    p = FindEqual(p);
+    if (!p || *p++ != '"') {
+	return;
+    }
+    SetURL(textObj, p, 1);
+}
+
+static void
+ClearHRef(optr textObj)
+{
+    StylePos pos;
+
+    /* the color back to black, the underline cleared */
+    PSUnderline(textObj, NULL, TAG_OFF);
+    SetBlack(textObj);
+    /* the saved start and the end of the range */
+    if (!StyleStackPop(SST_START_HREF, (byte *) &pos)) {
+	return;
+    }
+    /* put a space in to keep things both hunky and dory */
+    AppendTextCommon(textObj, psSpaceStr, 1);
+    /* set a link on the range */
+    @call textObj::MSG_VIS_TEXT_SET_HYPERLINK(VTCF_TOKEN,
+					      VIS_TEXT_CURRENT_FILE_TOKEN,
+					      pos.SP_extra, RangeEnd(textObj),
+					      pos.SP_start);
+}
+
+static word
+PSHRef(optr textObj, TCHAR *tag, byte off)
+{
+    if (off) {
+	ClearHRef(textObj);
+    } else {
+	SetHRef(textObj, tag);
+    }
+    return FS_IN_BODY;
+}
+
+/* ---- block quotes ---- */
+
+static word
+PSBlockquote(optr textObj, TCHAR *tag, byte off)
+{
+    StylePos pos;
+    dword end;
+
+    if (!off) {
+	/* save the start of the range */
+	PushPosCommon(textObj, SST_START_BLOCKQUOTE, sizeof(dword), 0);
+	return FS_IN_BODY;
+    }
+    if (!StyleStackPop(SST_START_BLOCKQUOTE, (byte *) &pos)) {
+	return FS_IN_BODY;
+    }
+    /* a border on the left of the range, thicker to be more visible */
+    end = RangeEnd(textObj);
+    @call textObj::MSG_VIS_TEXT_SET_BORDER_BITS(0, VTPBF_LEFT, end,
+						pos.SP_start);
+    end = RangeEnd(textObj);
+    @call textObj::MSG_VIS_TEXT_SET_BORDER_WIDTH(2*8, end, pos.SP_start);
+    /* a CR for good measure */
+    AppendCR(textObj);
+    return FS_IN_BODY;
+}
+
+/* ---- fonts ---- */
+
+static const TCHAR psfColorStr[] = "COLOR";
+static const TCHAR * const fontTable[] = { psfColorStr };
+
+static word
+PSFont(optr textObj, TCHAR *tag, byte off)
+{
+    if (off) {
+	SetBlack(textObj);
+	return FS_IN_BODY;
+    }
+    /* skip font, look for COLOR= */
+    tag = FindSpace(tag);
+    if (tag && LookupString(tag, fontTable, 1) >= 0) {
+	SetHTMLColor(textObj, tag);
+    }
+    return FS_IN_BODY;
+}
+
+/* ---- alignment ---- */
+
+static const TCHAR psaLeftStr[] = "LEFT";
+static const TCHAR psaRightStr[] = "RIGHT";
+static const TCHAR psaCenterStr[] = "CENTER";
+static const TCHAR * const alignTable[] = {
+    psaLeftStr, psaRightStr, psaCenterStr
+};
+
+static word
+SetAlignmentCommon(optr textObj, word alignment, byte off)
+{
+    StylePos pos;
+    VisTextDefaultParaAttr attr;
+    dword end;
+
+    if (!off) {
+	/* save the start position */
+	PushPosCommon(textObj, SST_START_ALIGN, sizeof(StylePos), alignment);
+	return FS_ADDED_CR;
+    }
+    /* paragraph attributes apply to paragraphs: emit a CR, too */
+    AppendCR(textObj);
+    if (!StyleStackPop(SST_START_ALIGN, (byte *) &pos)) {
+	return FS_ADDED_CR;
+    }
+    /* set the alignment on the range, left justified after it */
+    attr = pos.SP_extra | (VTDDT_INCH << VTDPA_DEFAULT_TABS_OFFSET);
+    end = RangeEnd(textObj);
+    @call textObj::MSG_VIS_TEXT_SET_PARA_ATTR_BY_DEFAULT(attr, end,
+							 pos.SP_start);
+    @call textObj::MSG_VIS_TEXT_SET_PARA_ATTR_BY_DEFAULT(0, 0,
+							 RANGE_SELECTION);
+    return FS_ADDED_CR;
+}
+
+static word
+PSAlign(optr textObj, TCHAR *tag, byte off)
+{
+    word just = J_LEFT;
+    TCHAR *p = FindEqual(tag);
+
+    if (p) {
+	sword i = LookupString(p, alignTable, 3);
+
+	if (i > 0) {
+	    just = i;		/* the table is in the order of J_LEFT.. */
+	}
+    }
+    return SetAlignmentCommon(textObj, just << VTDPA_JUSTIFICATION_OFFSET,
+			      off);
+}
+
+static word
+PSRight(optr textObj, TCHAR *tag, byte off)
+{
+    return SetAlignmentCommon(textObj, J_RIGHT << VTDPA_JUSTIFICATION_OFFSET,
+			      off);
+}
+
+static word
+PSCenter(optr textObj, TCHAR *tag, byte off)
+{
+    return SetAlignmentCommon(textObj, J_CENTER << VTDPA_JUSTIFICATION_OFFSET,
+			      off);
+}
+
+/* ---- lists ---- */
+
+static const char pslBullet[] = { C_CR, ' ', C_BULLET, ' ' };
+
+static word
+PSList(optr textObj, TCHAR *tag, byte off)
+{
+    if (!off) {
+	/* add "* " for list items */
+	AppendTextCommon(textObj, pslBullet, sizeof(pslBullet));
+    }
+    return FS_IN_BODY;
+}
+
+/* for the end of a list, emit a CR: the opposite of <BR>, which works on the
+ * start tag */
+static word
+PSEndList(optr textObj, TCHAR *tag, byte off)
+{
+    return PSCR(textObj, tag, !off);
+}
+
+static word
+PSHTML(optr textObj, TCHAR *tag, byte off)
+{
+    return FS_FOUND_HTML;
+}
+
+static word
+PSStyle(optr textObj, TCHAR *tag, byte off)
+{
+    return off ? FS_IN_BODY : FS_IN_STYLE_SHEET;
+}
+
+/***********************************************************************
+ *	the tables of tags
+ ***********************************************************************/
+
+typedef word (*PSFunction)(optr textObj, TCHAR *tag, byte off);
+
+/* CmpCX: the tag as long as it is is the name; CmpSpace: the name up to the
+ * end of the tag or a space after it */
+typedef enum { CMP_CX, CMP_SPACE } PSCmp;
+
+typedef struct {
+    const TCHAR	*PSE_name;
+    PSFunction	PSE_function;
+    PSCmp	PSE_cmp;
+} ProcessStyleEntry;
+
+static const ProcessStyleEntry htmlStyleTable[] = {
+    { "B", PSBold, CMP_CX },
+    { "I", PSItalic, CMP_CX },
+    { "U", PSUnderline, CMP_CX },
+    { "center", PSCenter, CMP_CX },
+    { "DIV", PSAlign, CMP_SPACE },
+    { "FONT", PSFont, CMP_SPACE },
+    { "BR", PSCR, CMP_CX },
+    { "P", PSCR, CMP_CX },
+    { "BLOCKQUOTE", PSBlockquote, CMP_SPACE },
+    { "A", PSHRef, CMP_SPACE },
+    { "LI", PSList, CMP_CX },
+    { "OL", PSEndList, CMP_CX },
+    { "HTML", PSHTML, CMP_CX },
+    { "STRONG", PSBold, CMP_CX },
+    { "EM", PSItalic, CMP_CX },
+    { "STYLE", PSStyle, CMP_CX },
+};
+
+static const ProcessStyleEntry richStyleTable[] = {
+    { "bold", PSBold, CMP_CX },
+    { "italic", PSItalic, CMP_CX },
+    { "underline", PSUnderline, CMP_CX },
+    { "center", PSCenter, CMP_CX },
+    { "flushright", PSRight, CMP_CX },
+    { "param", PSParam, CMP_CX },
+    { "excerpt", PSBlockquote, CMP_SPACE },
+};
+
+/* the first len characters of the tag are the name (CmpCX) */
+static Boolean
+CmpCX(const TCHAR *tag, const TCHAR *name, word len)
+{
+    return LocalCmpStringsNoCase(name, tag, len) == 0;
+}
+
+/* the tag is the name up to a space (the name need not end there) */
+static Boolean
+CmpSpace(const TCHAR *tag, const TCHAR *name, word len)
+{
+    while (len--) {
+	TCHAR c = *tag++;
+
+	if (c == ' ') {
+	    return TRUE;
+	}
+	if (LocalCmpCharsNoCase((byte) *name++, (byte) c) != 0) {
+	    return FALSE;
+	}
+    }
+    return TRUE;
+}
+
+static word
+ProcessTagCommon(optr textObj, TCHAR *tag, word len,
+		 const ProcessStyleEntry *table, word count)
+{
+    byte off = TAG_ON;
+    word i;
+
+    if (len & 0xff00) {
+	/* tag too long */
+	return FS_IN_BODY;
+    }
+    /* does the tag start with a slash? */
+    if (*tag == '/') {
+	off = TAG_OFF;
+	tag++;
+	len--;
+    }
+    if (len == 0 && off) {
+	return FS_IN_BODY;
+    }
+    for (i = 0; i < count; i++) {
+	if (table[i].PSE_cmp == CMP_CX ?
+		CmpCX(tag, table[i].PSE_name, len) :
+		CmpSpace(tag, table[i].PSE_name, len)) {
+	    return table[i].PSE_function(textObj, tag, off);
+	}
+    }
+    return FS_IN_BODY;
+}
+
+word _pascal
+ProcessHTMLTag(optr textObj, TCHAR *buf, word len)
+{
+    return ProcessTagCommon(textObj, buf, len, htmlStyleTable,
+			    sizeof(htmlStyleTable) / sizeof(htmlStyleTable[0]));
+}
+
+word _pascal
+ProcessRichTag(optr textObj, TCHAR *buf, word len)
+{
+    return ProcessTagCommon(textObj, buf, len, richStyleTable,
+			    sizeof(richStyleTable) / sizeof(richStyleTable[0]));
+}
+
+/***********************************************************************
+ *	characters (&nbsp; &lt; &gt; &quot;) and urls
+ ***********************************************************************/
+
+static const TCHAR nbspChar[] = "nbsp";
+static const TCHAR ltChar[] = "lt";
+static const TCHAR gtChar[] = "gt";
+static const TCHAR quotChar[] = "quot";
+
+static const TCHAR * const htmlChars[] = { nbspChar, ltChar, gtChar, quotChar };
+
+static const char mapHTMLChars[] = { C_NONBRKSPACE, C_LESS_THAN,
+				     C_GREATER_THAN, C_QUOTE };
+
+word _pascal
+ProcessHTMLChar(optr textObj, TCHAR *buf, word len)
+{
+    sword i = LookupString(buf, htmlChars, 4);
+
+    if (i >= 0) {
+	AppendTextCommon(textObj, &mapHTMLChars[i], 1);
+    }
+    return FS_IN_BODY;
+}
+
+word _pascal
+ProcessURLStart(optr textObj, TCHAR *buf, word len)
+{
+    SetURL(textObj, buf, 0);
+    return FS_IN_BODY;
+}
+
+word _pascal
+ProcessURLEnd(optr textObj, TCHAR *buf, word len)
+{
+    ClearHRef(textObj);
+    return FS_IN_BODY;
+}
