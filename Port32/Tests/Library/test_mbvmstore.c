@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "mailboxInt.h"
+#include "mbgeosfile.h"
 
 static int fails;
 
@@ -41,14 +42,7 @@ static void Path(char *dst, const char *rel)
 
 static int Exists(const char *rel)
 {
-    char path[300];
-    ghal_file *f;
-
-    Path(path, rel);
-    if (ghal_fs_open(path, GHAL_FS_READ, &f) != GHAL_OK)
-	return 0;
-    ghal_fs_close(f);
-    return 1;
+    return MBGExists(rel);
 }
 
 int main(int argc, char **argv)

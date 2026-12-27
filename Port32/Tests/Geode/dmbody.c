@@ -56,7 +56,7 @@ static Boolean BodyStrategy(word function, DriverRegs *r)
     case DR_MBDD_DELETE_BODY:
 	FileSetStandardPath(SP_PRIVATE_DATA);
 	FileClose(FileCreate("dmbody.deleted",
-			     FILE_CREATE_TRUNCATE | FCF_NATIVE |
+			     FILE_CREATE_TRUNCATE |
 			     FILE_ACCESS_RW | FILE_DENY_NONE, 0), FALSE);
 	return FALSE;
     case DR_MBDD_DONE_WITH_BODY:

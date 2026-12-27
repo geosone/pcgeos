@@ -17,6 +17,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "mailboxInt.h"
+#include "mbgeosfile.h"
 
 extern const unsigned char dmbody_geode[], dmtrans_geode[];
 extern const unsigned long dmbody_geode_size, dmtrans_geode_size;
@@ -53,14 +54,7 @@ static void Put(const char *rel, const void *data, unsigned long size)
 
 static int Exists(const char *rel)
 {
-    char path[300];
-    ghal_file *f;
-
-    Path(path, rel);
-    if (ghal_fs_open(path, GHAL_FS_READ, &f) != GHAL_OK)
-	return 0;
-    ghal_fs_close(f);
-    return 1;
+    return MBGExists(rel);
 }
 
 static void Remove(const char *rel)
@@ -205,17 +199,8 @@ static char logText[512];
 
 static void ReadLog(void)
 {
-    char path[300];
-    ghal_file *f;
-    size_t got = 0;
-
     logText[0] = 0;
-    Path(path, "PRIVDATA/dmtrans.log");
-    if (ghal_fs_open(path, GHAL_FS_READ, &f) != GHAL_OK)
-	return;
-    ghal_fs_read(f, logText, sizeof(logText) - 1, &got);
-    logText[got] = 0;
-    ghal_fs_close(f);
+    MBGRead("PRIVDATA/dmtrans.log", logText, sizeof(logText));
 }
 
 static int LogCount(char kind)

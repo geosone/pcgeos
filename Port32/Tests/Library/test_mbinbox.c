@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "mailboxInt.h"
+#include "mbgeosfile.h"
 
 extern const unsigned char dmbody_geode[], dmtrans_geode[];
 extern const unsigned long dmbody_geode_size, dmtrans_geode_size;
@@ -54,14 +55,7 @@ static void Put(const char *rel, const void *data, unsigned long size)
 
 static int Exists(const char *rel)
 {
-    char path[300];
-    ghal_file *f;
-
-    Path(path, rel);
-    if (ghal_fs_open(path, GHAL_FS_READ, &f) != GHAL_OK)
-	return 0;
-    ghal_fs_close(f);
-    return 1;
+    return MBGExists(rel);
 }
 
 static void Remove(const char *rel)
@@ -354,7 +348,6 @@ int main(int argc, char **argv)
 	med.MET_id = GMID_LOOPBACK;
 	med.MET_manuf = MANUFACTURER_ID_GEOWORKS;
 	MailboxRetrieveMessages(tr, med, 0);
-	Path(path, "PRIVDATA/dmtrans.retrieved");
 	for (i = 0; i < 300; i++) {
 	    if (ghal_fs_open(path, GHAL_FS_READ, &f) == GHAL_OK) {
 		ghal_fs_close(f);

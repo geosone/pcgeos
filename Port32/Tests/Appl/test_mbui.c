@@ -288,7 +288,7 @@ int main(int argc, char **argv)
     SendNow(step, st, "first message");
 
     /* the driver reports and waits: the box comes up */
-    snprintf(path, sizeof(path), "%s%cPRIVDATA%cdmprog.started", top, sep, sep);
+    snprintf(path, sizeof(path), "%s%cPRIVDATA%cdmprog.sta", top, sep, sep);
     for (i = 0; i < 300; i++) {
 	ghal_file *f;
 
@@ -336,7 +336,7 @@ int main(int argc, char **argv)
     {
 	ghal_file *f;
 
-	snprintf(path, sizeof(path), "%s%cPRIVDATA%cdmprog.unsend", top, sep,
+	snprintf(path, sizeof(path), "%s%cPRIVDATA%cdmprog.uns", top, sep,
 		 sep);
 	CHECK(ghal_fs_open(path, GHAL_FS_WRITE | GHAL_FS_CREATE, &f) == GHAL_OK);
 	ghal_fs_close(f);
@@ -468,7 +468,7 @@ int main(int argc, char **argv)
     step(36);
     printf("get new menu: triggers %u\n", V(0));
     CHECK(V(0) == 1);
-    snprintf(path, sizeof(path), "%s%cPRIVDATA%cdmprog.retrieved", top, sep, sep);
+    snprintf(path, sizeof(path), "%s%cPRIVDATA%cdmprog.ret", top, sep, sep);
     step(37);
     {
 	ghal_file *f = NULL;

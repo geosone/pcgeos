@@ -42,7 +42,7 @@ static void Log(const char *line)
     FileSetStandardPath(SP_PRIVATE_DATA);
     fh = FileOpen("dmtrans.log", FILE_ACCESS_RW | FILE_DENY_NONE);
     if (!fh)
-	fh = FileCreate("dmtrans.log", FILE_CREATE_TRUNCATE | FCF_NATIVE |
+	fh = FileCreate("dmtrans.log", FILE_CREATE_TRUNCATE |
 				       FILE_ACCESS_RW | FILE_DENY_NONE, 0);
     FilePos(fh, 0, FILE_POS_END);
     {
@@ -121,7 +121,7 @@ static Boolean TransStrategy(word function, DriverRegs *r)
     case DR_MBTD_RETRIEVE_MESSAGES:
 	FileSetStandardPath(SP_PRIVATE_DATA);
 	FileClose(FileCreate("dmtrans.retrieved",
-			     FILE_CREATE_TRUNCATE | FCF_NATIVE |
+			     FILE_CREATE_TRUNCATE |
 			     FILE_ACCESS_RW | FILE_DENY_NONE, 0), FALSE);
 	return FALSE;
     case DR_MBTD_GET_ADDRESS_MEDIUM: {
@@ -215,7 +215,7 @@ static Boolean TransStrategy(word function, DriverRegs *r)
     case DR_MBTD_DELETE:
 	FileSetStandardPath(SP_PRIVATE_DATA);
 	FileClose(FileCreate("dmtrans.deleted",
-			     FILE_CREATE_TRUNCATE | FCF_NATIVE |
+			     FILE_CREATE_TRUNCATE |
 			     FILE_ACCESS_RW | FILE_DENY_NONE, 0), FALSE);
 	return FALSE;
     }

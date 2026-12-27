@@ -6,7 +6,7 @@
  * and reports progress while it "transmits": 30 percent, page 1 of 3, 512
  * bytes, a string; then it waits until the file PRIVDATA/dmprog.go is there
  * (the test looks at the box meanwhile), and ends the transmission with
- * what PRIVDATA/dmprog.mode says: o ok, l lost connection.
+ * what PRIVDATA/dmprog.mod says: o ok, l lost connection.
  */
 #include <geos.h>
 #include <geode.h>
@@ -50,7 +50,7 @@ static char ModeChar(void)
     char c = 'o';
 
     FileSetStandardPath(SP_PRIVATE_DATA);
-    fh = FileOpen("dmprog.mode", FILE_ACCESS_R | FILE_DENY_NONE);
+    fh = FileOpen("dmprog.mod", FILE_ACCESS_R | FILE_DENY_NONE);
     if (!fh)
 	return c;
     if (FileRead(fh, &c, 1, TRUE) != 1)
@@ -90,7 +90,7 @@ static Boolean TransStrategy(word function, DriverRegs *r)
 	r->DR_ax = 8;
 	return FALSE;
     case DR_MBTD_PREPARE_FOR_TRANSPORT:
-	if (FileThere("dmprog.unsend")) {
+	if (FileThere("dmprog.uns")) {
 	    r->DR_ax = MBTDPE_UNSENDABLE;
 	    return TRUE;
 	}
@@ -99,7 +99,7 @@ static Boolean TransStrategy(word function, DriverRegs *r)
 	r->DR_si = 77;
 	return FALSE;
     case DR_MBTD_TRANSMIT_MESSAGE:
-	Mark("dmprog.started");
+	Mark("dmprog.sta");
 	MailboxReportProgress(2 /* MPT_PERCENTAGE */, 30, 0);
 	MailboxReportProgress(4 /* MPT_PAGES */, (3ULL << 16) | 1, 0);
 	/* (waits for the test, a tenth of a second at a time, 30 s at most) */
@@ -128,10 +128,10 @@ static Boolean TransStrategy(word function, DriverRegs *r)
 	return FALSE;
     }
     case DR_MBTD_RETRIEVE_MESSAGES:
-	Mark("dmprog.retrieved");
+	Mark("dmprog.ret");
 	return FALSE;
     case DR_MBTD_DELETE:
-	Mark("dmprog.deleted");
+	Mark("dmprog.del");
 	return FALSE;
     }
     return FALSE;
