@@ -398,6 +398,63 @@ LocalInclude(const char *path, const char *name)
     return NULL;
 }
 
+/* the @define lines with a name as the value: "@define X Name" (the
+ * resource of an @start @X, as in usrLevel.goh) */
+static GpList macroName = {NULL, 0, 0};
+static GpList macroValue = {NULL, 0, 0};
+
+/*
+ * A header of CInclude (above the goc file) that starts resources with
+ * macro names: "@start @NAME;" is a resource of the program that
+ * includes it, named by its @define.  Its path, or NULL.
+ */
+static char *
+CIncludeWithStarts(const char *path, const char *name)
+{
+    char    *dir = FullDir(path);
+    int	    level;
+
+    for (level = 0; level < 8; level++) {
+	char	*p = (char *) GpAlloc(strlen(dir) + strlen(name) + 12);
+	size_t	n = strlen(dir);
+
+	sprintf(p, "%s%sCInclude/%s", dir, n > 0 && IsSep(dir[n - 1]) ? "" : "/",
+		name);
+	if (FileExists(p)) {
+	    char *t = GpMustRead(p);
+	    char *s = strstr(t, "@start");
+	    int   ok = 0;
+
+	    while (s != NULL && !ok) {
+		char *z = s + 6;
+
+		while (*z == ' ' || *z == '\t') {
+		    z++;
+		}
+		ok = (*z == '@');
+		s = strstr(s + 6, "@start");
+	    }
+	    free(t);
+	    free(dir);
+	    if (ok) {
+		return p;
+	    }
+	    free(p);
+	    return NULL;
+	}
+	free(p);
+	while (n > 0 && !IsSep(dir[n - 1])) {
+	    n--;
+	}
+	if (n > 1) {
+	    n--;
+	}
+	dir[n] = '\0';
+    }
+    free(dir);
+    return NULL;
+}
+
 static void
 AddStart(GpStarts *starts, const char *name, size_t len, int isData)
 {
@@ -561,6 +618,26 @@ GocStarts(const char *path, GpStarts *starts, GpList *seen)
 	    if (q > nm && GpListFind(&gocDefs, nm) < 0) {
 		GpListAdd(&gocDefs, nm);
 	    }
+	    /* the value, if it is one name (an @start @NAME is it) */
+	    if (q > nm) {
+		char *v = q + 1, *ve;
+
+		while (*v == ' ' || *v == '\t') {
+		    v++;
+		}
+		ve = v;
+		while (IsWord((unsigned char) *ve)) {
+		    ve++;
+		}
+		if (ve > v && (c == ' ' || c == '\t') && (*ve == '\0' || isspace((unsigned char) *ve))
+		    && GpListFind(&macroName, nm) < 0) {
+		    char *vc = GpStrNDup(v, ve - v);
+
+		    GpListAdd(&macroName, nm);
+		    GpListAdd(&macroValue, vc);
+		    free(vc);
+		}
+	    }
 	    *q = c;
 	} else	if (strncmp(q, "@include", 8) == 0 &&
 	    isspace((unsigned char) q[8])) {
@@ -577,6 +654,10 @@ GocStarts(const char *path, GpStarts *starts, GpList *seen)
 		    char *name = GpStrNDup(q + 1, e - q - 1);
 		    char *inc = LocalInclude(path, name);
 
+		    if (inc == NULL) {
+			inc = CIncludeWithStarts(path, name);
+		    }
+
 		    if (inc != NULL) {
 			GocStarts(inc, starts, seen);
 			free(inc);
@@ -588,18 +669,36 @@ GocStarts(const char *path, GpStarts *starts, GpList *seen)
 	} else if (strncmp(q, "@start", 6) == 0 &&
 		   isspace((unsigned char) q[6])) {
 	    char *name, *e;
+	    size_t nameLen;
 	    int isData = 0;
 
 	    q += 6;
 	    while (isspace((unsigned char) *q)) {
 		q++;
 	    }
-	    name = q;
-	    while (IsWord((unsigned char) *q)) {
+	    if (*q == '@') {
+		/* "@start @NAME": the resource is what NAME is defined as */
+		char *mn, *mc;
+		int   mi;
+
 		q++;
+		mn = q;
+		while (IsWord((unsigned char) *q)) {
+		    q++;
+		}
+		mc = GpStrNDup(mn, q - mn);
+		mi = GpListFind(&macroName, mc);
+		free(mc);
+		name = mi >= 0 ? macroValue.item[mi] : NULL;
+		nameLen = name != NULL ? strlen(name) : 0;
+	    } else {
+		name = q;
+		while (IsWord((unsigned char) *q)) {
+		    q++;
+		}
+		nameLen = q - name;
 	    }
-	    if (q > name) {
-		/* "data" in what follows, up to the ";" */
+	    if (nameLen > 0) {
 		for (e = q; *e != '\0' && *e != ';' && *e != '\n'; e++) {
 		    if (tolower((unsigned char) e[0]) == 'd' &&
 			tolower((unsigned char) e[1]) == 'a' &&
@@ -608,7 +707,7 @@ GocStarts(const char *path, GpStarts *starts, GpList *seen)
 			isData = 1;
 		    }
 		}
-		AddStart(starts, name, q - name, isData);
+		AddStart(starts, name, nameLen, isData);
 	    }
 	}
 	/* the next line */
