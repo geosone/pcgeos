@@ -512,7 +512,8 @@ if(TARGET geode_apptest)
   # the third-party applications of Breadbox (Appl/Breadbox/BreadboxApps.cmake)
   set(_apps_bb
     gpcbase:gpcbase: bbgrmt:bbg10: frotz:frotz:
-    bbxmail:bbxmail:socket+netutils+bbxmlib+parentc+spell+config)
+    bbxmail:bbxmail:socket+netutils+bbxmlib+parentc+spell+config
+    email:email:socket+netutils+mailhub+mailpop3+mailsmtp+parentc+impex+idialc+spell+config)
   set(_apps
     tictac:tictac: cword:cword:ansic+compress+wav+sound+stream calc:calc: firstrun:firstrun::selfquit laserl:laserl::enter ffinder:FFinder: ctedit:ctedit:spell
     wavplay:wavplay:wav+sound+stream flash:flash: hangman:hangman:wmlib
