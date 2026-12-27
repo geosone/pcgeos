@@ -647,6 +647,7 @@ if(TARGET geode_mailbox)
 endif()
 if(TARGET geode_mailbox)
   geos_geode(mbuitest GP mbuitest.gp GOC mbuitest.goc
-             INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox)
+             INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox
+                       ${PROJECT_SOURCE_DIR}/CInclude/Internal)
   geos_geode_depends(mbuitest geode_mailbox)
 endif()

@@ -950,3 +950,22 @@ if(TARGET geode_mailbox AND TARGET geode_mbuitest AND TARGET geode_dmprog AND TA
   endforeach()
   geos_add_test(app.mbui test_mbui DISPLAY)
 endif()
+
+# the display test of the Print Spool Transport Driver of the Mailbox library
+# (test_mbspool.c: a message to the print transport, printed into a file
+# through the spooler and the PostScript driver; no real printer)
+if(TARGET geode_mailbox AND TARGET geode_mbuitest AND TARGET geode_spooltd AND
+   TARGET geode_filedd AND TARGET geode_pscript AND TARGET geode_filestr AND TARGET geode_eps)
+  foreach(_e ui motif hostvid vidmem styles text ruler color spool math ansic
+             compress mailbox mbuitest filedd spooltd filestr pscript eps berkeley)
+    geos_test_embed(${_e})
+  endforeach()
+  add_executable(test_mbspool test_mbspool.c)
+  set_target_properties(test_mbspool PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${GEOS_TESTS_DIR})
+  target_link_libraries(test_mbspool PRIVATE geos_kernel)
+  foreach(_e ui motif hostvid vidmem styles text ruler color spool math ansic
+             compress mailbox mbuitest filedd spooltd filestr pscript eps berkeley)
+    target_link_libraries(test_mbspool PRIVATE embed_${_e})
+  endforeach()
+  geos_add_test(app.mbspool test_mbspool DISPLAY)
+endif()
