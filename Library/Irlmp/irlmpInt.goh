@@ -99,7 +99,11 @@ typedef struct GEOS_PACKED {
 
 /* irlmpConstant.def (Warnings, FatalErrors: the codes of the library) */
 typedef enum {
-    IRDB_INVALID_ATTRIBUTE_TYPE = 0x7b00
+    IRDB_INVALID_ATTRIBUTE_TYPE = 0x7b00,
+    IRLMP_ILLEGAL_STATE,
+    IRLMP_ILLEGAL_CLIENT_HANDLE,
+    IRLMP_ENDPOINT_TABLE_IS_CORRUPTED,
+    IRLMP_NOT_ENOUGH_HEADER_SPACE
 } IrlmpFatalErrors;
 
 /* --- the Irdb routines (irdbApi.goc) --- */
@@ -163,3 +167,123 @@ extern void IIObjArrayFileBlockAndChunkHandles(VMBlockHandle *block,
 extern VMBlockHandle IICreateVMChunkArray(word elementSize,
 					  ChunkHandle *chunk);
 extern const char irdbDatabaseFileName[];
+
+/* ======================================================================
+ * Utils (utilsEndpoint, utilsSet, utilsPDU, utilsUtils)
+ * ====================================================================== */
+#include "../NetUtils/netutils32.h"
+#include <Internal/irlapDr.h>
+
+/* CInclude/irlmp.h (not included: it declares the 16-bit Irdb API) */
+typedef struct {
+    word	IDA_dataSize;
+    word	IDA_dataOffset;
+    optr	IDA_data;
+} IrlmpDataArgs;
+
+#define IRLMP_ANY_LSAP_SEL		0xff
+#define IRLMP_PENDING_CONNECT		0x81
+#define IRLMP_MAX_LEGAL_LSAP_SEL	0x80
+#define IRLMP_IAS_LSAP_SEL		0x00
+
+/* irlmp.h: IrlmpError (the values are the asm's, 0 = success) */
+#define IE_SUCCESS			0x0
+#define IE_NO_FREE_LSAP_SEL		0x4
+
+/* irlmpConstant.def: IrlmpEndpointFlags */
+#define IEF_TINY_TP			0x01
+
+/* the endpoint of a client: in a chunk of the endpoint block (the lptr of
+ * the chunk is the client handle).  Packed: a pointer or an optr in it
+ * is read with memcpy. */
+typedef struct GEOS_PACKED {
+    word	IE_next;	/* other endpoints with the same local LSAP */
+    byte	IE_flags;
+    byte	IE_lsapSel;	/* local LSAP-Sel */
+    dword	IE_destLsapID_irlapAddr;	/* remote LSAP-ID, filled in */
+    byte	IE_destLsapID_lsapSel;	/* when connected */
+    byte	IE_destLsapID_unused;
+    byte	IE_callback[sizeof(void *)];	/* client callback */
+    byte	IE_lsapFsm[sizeof(optr)];	/* LSAP Connection Control FSM */
+    word	IE_extraWord;	/* passed to the callback */
+    word	IE_availCredit;	/* credit available to advance to the peer */
+    word	IE_remoteCredit; /* credit held by the peer TTP entity */
+    word	IE_sendCredit;	/* credit held by the local TTP entity */
+    word	IE_txQueue;	/* transmit queue */
+    byte	IE_callbackC[sizeof(void *)];	/* the C callback (cstub) */
+} IrlmpEndpoint;
+
+typedef struct {
+    LMemBlockHeader IEBH_standardHeader;
+    word	IEBH_endpointTable[IRLMP_MAX_LEGAL_LSAP_SEL + 3];
+} IrlmpEndpointBlockHeader;
+
+extern MemHandle utilsEndpointBlock;
+extern HugeLMemHandle utilsHugeLMemBlock;
+extern QualityOfService utilsQOS, utilsRequestedQOS;
+
+/* UtilsInit/UtilsExit: the endpoint block, the HugeLMem for the PDUs */
+extern Boolean UEInitTable(void);
+extern void UtilsFreeEndpointTable(void);
+extern Boolean UtilsInit(void);
+extern void UtilsExit(void);
+
+/* the endpoint: IE_SUCCESS (or IE_NO_FREE_LSAP_SEL) and the chunk of the
+ * new endpoint in *ep; the endpoint block is left locked (shared) if it
+ * succeeded: UtilsUnlockEndpoint (the asm leaves it locked on the error
+ * too, so that a later exclusive lock waits for ever).  lsapSel IRLMP_ANY_LSAP_SEL picks an unused one. */
+extern word UtilsAllocEndpointLocked(byte lsapSel, ChunkHandle *ep,
+				     IrlmpEndpoint **e);
+extern IrlmpEndpoint *UtilsGetEndpointLocked(ChunkHandle ep);
+extern IrlmpEndpoint *UtilsGetEndpointLockedExcl(ChunkHandle ep);
+extern void UtilsUnlockEndpoint(void);
+extern void UtilsFreeEndpoint(ChunkHandle ep);
+extern Boolean UtilsTestEndpointBlock(void);
+/* TRUE if there is none: the first endpoint with this local LSAP-Sel; with
+ * the destination LSAP-Sel too (UtilsGetEndpointByLsaps) */
+extern Boolean UtilsGetEndpointByLocalLsap(byte lsapSel, ChunkHandle *ep);
+extern Boolean UtilsGetEndpointByLsaps(byte localLsap, byte destLsap,
+				       ChunkHandle *ep);
+/* bl: source LSAP-Sel, bh: destination LSAP-Sel */
+extern word UtilsEndpointGetLsaps(ChunkHandle ep);
+extern void UtilsEndpointGetDestLsapID(ChunkHandle ep, dword *irlapAddr,
+				       byte *lsapSel);
+
+/* the sets of endpoints: chunk arrays of lptrs in the endpoint block */
+extern ChunkHandle UtilsCreateSet(void);
+extern void UtilsDestroySet(ChunkHandle set);
+extern void UtilsClearSet(ChunkHandle set);
+extern void UtilsAddToSet(ChunkHandle set, word elt);
+extern Boolean UtilsRemoveFromSet(ChunkHandle set, word elt);
+extern Boolean UtilsEnumSet(ChunkHandle set,
+			    Boolean (*callback)(void *elt, void *data),
+			    void *data);
+extern word UtilsCountSet(ChunkHandle set);
+extern Boolean UtilsMemberpSet(ChunkHandle set, word elt);
+
+/* the PDUs: in a HugeLMem chunk, the data from offset on */
+#define IPDU_SIZE		4	/* the header, op code, parameter */
+#define IOC_CONNECT		0x01
+#define IOC_DISCONNECT		0x02
+#define IOC_CONNECT_CONFIRM	0x81
+#define IOC_DATA		0xff
+extern Boolean UtilsAllocPDUData(optr *buf, word *offset, word *size);
+extern void UtilsMakeConnectPDU(word lsaps, optr data, word offset,
+				word size, word *newOffset, word *newSize);
+extern void UtilsMakeDisconnectPDU(word lsaps, byte reason, optr data,
+				   word offset, word size, word *newOffset,
+				   word *newSize);
+extern void UtilsMakeConnectConfirmPDU(word lsaps, optr data, word offset,
+				       word size, word *newOffset,
+				       word *newSize);
+extern void UtilsMakeDataPDU(word lsaps, optr data, word offset, word size,
+			     word *newOffset, word *newSize);
+extern word UtilsGetLsapsFromPDU(optr data, word offset);
+extern byte UtilsGetOpCodeFromPDU(const IrlmpDataArgs *args);
+extern byte UtilsGetParameterFromPDU(const IrlmpDataArgs *args);
+
+extern void UtilsSetRequestedQOS(const QualityOfService *q);
+extern const QualityOfService *UtilsGetRequestedQOS(void);
+extern const QualityOfService *UtilsGetQOS(void);
+extern void UtilsSetQOSParams(const IrlapConnectionParams *p);
+extern optr UtilsAllocHugeLMemDataLocked(word size);

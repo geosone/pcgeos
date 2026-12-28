@@ -17,14 +17,17 @@
 #include <vm.h>
 #include <chunkarr.h>
 #include <initfile.h>
+#include <Internal/irlapDr.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-extern const unsigned char irlmp_geode[], ansic_geode[], math_geode[],
+extern const unsigned char irlmp_geode[], netutils_geode[], ansic_geode[],
+    math_geode[],
     ui_geode[];
-extern const unsigned long irlmp_geode_size, ansic_geode_size,
+extern const unsigned long irlmp_geode_size, netutils_geode_size,
+    ansic_geode_size,
     math_geode_size, ui_geode_size;
 
 static int fails;
@@ -299,10 +302,8 @@ static void Entries(void)
     char name[300];
     int type, dsize, cs, i;
     const word cl = 0x4321;
-    const unsigned long v = 0x0a0b0c0dUL;
     unsigned int ival = 0x0a0b0c0d;
 
-    (void) v;
     /* the IDs: the last plus one */
     CHECK(Create("Alpha", 0, cl, 0, &id) == IET_OK && id == 2);
     CHECK(Create("BetaClass", 4, 7, ICEF_PERMANENT, &id2) == IET_OK &&
@@ -370,11 +371,264 @@ static void Entries(void)
     CHECK(Count() == 22);
 }
 
+
+/* ----- Utils: endpoints, sets, PDUs, QOS ----- */
+
+enum { U_INIT = 5, U_EXIT, U_ALLOC, U_GETLOCKED, U_GETEXCL, U_UNLOCK,
+       U_FREE, U_TEST, U_BYLOCAL, U_BYLSAPS, U_GETLSAPS, U_GETDEST,
+       U_CSET, U_DSET, U_CLEAR, U_ADD, U_REMOVE, U_ENUM, U_COUNT, U_MEMBER,
+       U_ALLOCPDU, U_MKCONN, U_MKDISC, U_MKCONF, U_MKDATA, U_PDULSAPS,
+       U_PDUOP, U_PDUPARAM, U_SETREQ, U_GETREQ, U_GETQOS, U_SETPARAMS,
+       U_ALLOCHUGE, U_LAST };
+static void *ufn[U_LAST];
+static void *hlock, *hunlock;
+
+/* the endpoint (irlmpInt.goh, packed): the bytes of the fields we use */
+#define EP_NEXT(e)	((e)[0] | ((e)[1] << 8))
+#define EP_LSAP(e)	((e)[3])
+#define EP_DESTSEL(e)	((e)[8])
+
+static unsigned UAlloc(unsigned char sel, unsigned short *ep,
+		       unsigned char **e)
+{
+    return ((unsigned (*)(unsigned char, unsigned short *,
+			  unsigned char **)) ufn[U_ALLOC])(sel, ep, e);
+}
+static void UUnlock(void)
+{
+    ((void (*)(void)) ufn[U_UNLOCK])();
+}
+static unsigned char *UGet(unsigned short ep)
+{
+    return ((unsigned char *(*)(unsigned short)) ufn[U_GETLOCKED])(ep);
+}
+static int ByLocal(unsigned char sel, unsigned short *ep)
+{
+    return ((unsigned char (*)(unsigned char, unsigned short *))
+	    ufn[U_BYLOCAL])(sel, ep);
+}
+static int ByLsaps(unsigned char l, unsigned char d, unsigned short *ep)
+{
+    return ((unsigned char (*)(unsigned char, unsigned char,
+			       unsigned short *)) ufn[U_BYLSAPS])(l, d, ep);
+}
+
+static void Endpoints(void)
+{
+    unsigned short ep[200], x, y;
+    unsigned char *e;
+    int i, n;
+
+    CHECK(((unsigned char (*)(void)) ufn[U_INIT])() == 0);
+    CHECK(((unsigned char (*)(void)) ufn[U_TEST])() != 0);
+    /* a given LSAP-Sel */
+    CHECK(UAlloc(0x10, &ep[0], &e) == 0 && EP_LSAP(e) == 0x10);
+    UUnlock();
+    CHECK(ByLocal(0x10, &x) == 0 && x == ep[0]);
+    CHECK(ByLocal(0x11, &x) != 0);
+    /* any: the first unused from 1 on */
+    CHECK(UAlloc(0xff, &ep[1], &e) == 0 && EP_LSAP(e) == 1);
+    UUnlock();
+    CHECK(UAlloc(0xff, &ep[2], &e) == 0 && EP_LSAP(e) == 2);
+    UUnlock();
+    /* the same LSAP-Sel again: the newest first, the other linked */
+    CHECK(UAlloc(1, &ep[3], &e) == 0 && EP_NEXT(e) == ep[1]);
+    UUnlock();
+    CHECK(ByLocal(1, &x) == 0 && x == ep[3]);
+    /* the destination LSAP-Sel tells them apart */
+    e = UGet(ep[3]);
+    e[8] = 0x31;
+    UUnlock();
+    e = UGet(ep[1]);
+    e[8] = 0x32;
+    UUnlock();
+    CHECK(ByLsaps(1, 0x31, &x) == 0 && x == ep[3]);
+    CHECK(ByLsaps(1, 0x32, &x) == 0 && x == ep[1]);
+    CHECK(ByLsaps(1, 0x33, &x) != 0);
+    CHECK(ByLsaps(5, 0x31, &x) != 0);
+    /* the LSAP-Sels: source low, destination high; the remote ID */
+    CHECK(((unsigned short (*)(unsigned short)) ufn[U_GETLSAPS])(ep[3]) ==
+	  (0x3100 | 1));
+    e = UGet(ep[3]);
+    e[4] = 0x78; e[5] = 0x56; e[6] = 0x34; e[7] = 0x12;
+    UUnlock();
+    {
+	dword addr = 0;
+	unsigned char sel = 0;
+
+	((void (*)(unsigned short, dword *, unsigned char *))
+	 ufn[U_GETDEST])(ep[3], &addr, &sel);
+	CHECK(addr == 0x12345678 && sel == 0x31);
+    }
+    /* freeing the first of the chain, then the one behind it */
+    ((void (*)(unsigned short)) ufn[U_FREE])(ep[3]);
+    CHECK(ByLocal(1, &x) == 0 && x == ep[1]);
+    ((void (*)(unsigned short)) ufn[U_FREE])(ep[1]);
+    CHECK(ByLocal(1, &x) != 0);
+    /* all LSAP-Sels (1..0x80) in use: 1 is free again, 2 and 0x10 are not;
+     * the others are allocated, then no more */
+    n = 0;
+    for (i = 0; i < 200; i++) {
+	unsigned r = UAlloc(0xff, &y, &e);
+
+	if (r != 0) {
+	    CHECK(r == 4);
+	    break;
+	}
+	UUnlock();
+	ep[n++] = y;
+    }
+    CHECK(n == 0x80 - 2);		/* 1..0x80 without 2 and 0x10 */
+    /* the one freed is used again */
+    ((void (*)(unsigned short)) ufn[U_FREE])(ep[5]);
+    CHECK(UAlloc(0xff, &y, &e) == 0 && EP_LSAP(e) == 7);
+    UUnlock();
+}
+
+static int EnumSum;
+static unsigned char EnumCb(void *elt, void *data)
+{
+    EnumSum += *(unsigned short *) elt;
+    return *(unsigned short *) elt == *(unsigned short *) data;
+}
+
+static void Sets(void)
+{
+    unsigned short s = ((unsigned short (*)(void)) ufn[U_CSET])();
+    unsigned short stop = 30;
+
+    CHECK(s != 0);
+    CHECK(((unsigned short (*)(unsigned short)) ufn[U_COUNT])(s) == 0);
+    ((void (*)(unsigned short, unsigned short)) ufn[U_ADD])(s, 10);
+    ((void (*)(unsigned short, unsigned short)) ufn[U_ADD])(s, 20);
+    ((void (*)(unsigned short, unsigned short)) ufn[U_ADD])(s, 30);
+    ((void (*)(unsigned short, unsigned short)) ufn[U_ADD])(s, 40);
+    CHECK(((unsigned short (*)(unsigned short)) ufn[U_COUNT])(s) == 4);
+    CHECK(((unsigned char (*)(unsigned short, unsigned short))
+	   ufn[U_MEMBER])(s, 20));
+    CHECK(!((unsigned char (*)(unsigned short, unsigned short))
+	    ufn[U_MEMBER])(s, 25));
+    CHECK(((unsigned char (*)(unsigned short, unsigned short))
+	   ufn[U_REMOVE])(s, 20));
+    CHECK(!((unsigned char (*)(unsigned short, unsigned short))
+	    ufn[U_REMOVE])(s, 20));
+    CHECK(((unsigned short (*)(unsigned short)) ufn[U_COUNT])(s) == 3);
+    /* the enumeration stops where the callback says so: 10 + 30 */
+    EnumSum = 0;
+    CHECK(((unsigned char (*)(unsigned short, void *, void *))
+	   ufn[U_ENUM])(s, (void *) EnumCb, &stop));
+    CHECK(EnumSum == 40);
+    stop = 99;
+    EnumSum = 0;
+    CHECK(!((unsigned char (*)(unsigned short, void *, void *))
+	    ufn[U_ENUM])(s, (void *) EnumCb, &stop));
+    CHECK(EnumSum == 80);
+    ((void (*)(unsigned short)) ufn[U_CLEAR])(s);
+    CHECK(((unsigned short (*)(unsigned short)) ufn[U_COUNT])(s) == 0);
+    ((void (*)(unsigned short)) ufn[U_DSET])(s);
+}
+
+typedef struct {
+    unsigned short size, offset;
+    optr data;
+} Args;				/* IrlmpDataArgs */
+
+static unsigned char *PduBytes(optr buf, unsigned short offset)
+{
+    unsigned char *base =
+	((unsigned char *(*)(unsigned short)) hlock)(OptrToHandle(buf));
+    unsigned char *p = (unsigned char *) LMemDeref(buf) + offset;
+
+    (void) base;
+    return p;
+}
+
+static void Pdus(void)
+{
+    optr buf;
+    unsigned short off, size, no, ns;
+    unsigned char *p;
+    Args a;
+
+    CHECK(!((unsigned char (*)(optr *, unsigned short *,
+			       unsigned short *)) ufn[U_ALLOCPDU])(&buf, &off,
+								  &size));
+    CHECK(off == 4 && size == 0);
+    /* lsaps: source 0x10, destination 0x22 (0x2210) */
+    ((void (*)(unsigned short, optr, unsigned short,
+	       unsigned short, unsigned short *, unsigned short *))
+     ufn[U_MKCONN])(0x2210, buf, off, size, &no, &ns);
+    CHECK(no == 0 && ns == 4);
+    p = PduBytes(buf, no);
+    CHECK(p[0] == 0xa2 && p[1] == 0x10 && p[2] == 1 && p[3] == 0);
+    ((void (*)(unsigned short)) hunlock)(OptrToHandle(buf));
+    a.size = ns; a.offset = no; a.data = buf;
+    CHECK(((unsigned char (*)(Args *)) ufn[U_PDUOP])(&a) == 1);
+    CHECK(((unsigned short (*)(optr, unsigned short))
+	   ufn[U_PDULSAPS])(buf, no) == 0x2210);
+    ((void (*)(unsigned short, unsigned char, optr, unsigned short,
+	       unsigned short, unsigned short *, unsigned short *))
+     ufn[U_MKDISC])(0x2210, 5, buf, 4, 0, &no, &ns);
+    CHECK(no == 0 && ns == 4);
+    CHECK(((unsigned char (*)(Args *)) ufn[U_PDUOP])(&a) == 2);
+    CHECK(((unsigned char (*)(Args *)) ufn[U_PDUPARAM])(&a) == 5);
+    ((void (*)(unsigned short, optr, unsigned short,
+	       unsigned short, unsigned short *, unsigned short *))
+     ufn[U_MKCONF])(0x2210, buf, 4, 0, &no, &ns);
+    CHECK(((unsigned char (*)(Args *)) ufn[U_PDUOP])(&a) == 0x81);
+    CHECK(((unsigned char (*)(Args *)) ufn[U_PDUPARAM])(&a) == 0);
+    /* a source LSAP-Sel with the top bit: cleared in a control PDU */
+    ((void (*)(unsigned short, optr, unsigned short,
+	       unsigned short, unsigned short *, unsigned short *))
+     ufn[U_MKCONN])(0x22f0, buf, 4, 0, &no, &ns);
+    p = PduBytes(buf, no);
+    CHECK(p[0] == 0xa2 && p[1] == 0x70);
+    ((void (*)(unsigned short)) hunlock)(OptrToHandle(buf));
+    /* a data PDU: two bytes before the data, no control bit */
+    {
+	optr d =
+	    ((optr (*)(unsigned short)) ufn[U_ALLOCHUGE])(10);
+	unsigned char *q = (unsigned char *) LMemDeref(d);
+
+	memset(q, 0xee, 10);
+	((void (*)(unsigned short)) hunlock)(OptrToHandle(d));
+	/* the buffer has space for the header: offset 6 of 10 bytes */
+	((void (*)(unsigned short, optr, unsigned short,
+		   unsigned short, unsigned short *, unsigned short *))
+	 ufn[U_MKDATA])(0x2210, d, 6, 4, &no, &ns);
+	CHECK(no == 4 && ns == 6);
+	q = PduBytes(d, no);
+	CHECK(q[0] == 0x22 && q[1] == 0x10 && q[2] == 0xee);
+	((void (*)(unsigned short)) hunlock)(OptrToHandle(d));
+	a.size = ns; a.offset = no; a.data = d;
+	CHECK(((unsigned char (*)(Args *)) ufn[U_PDUOP])(&a) == 0xff);
+	CHECK(((unsigned short (*)(optr, unsigned short))
+	       ufn[U_PDULSAPS])(d, no) == 0x2210);
+    }
+}
+
+static void Qos(void)
+{
+    QualityOfService q;
+    const QualityOfService *r;
+    IrlapConnectionParams cp;
+
+    memset(&q, 0x5a, sizeof(q));
+    ((void (*)(const QualityOfService *)) ufn[U_SETREQ])(&q);
+    r = ((const QualityOfService *(*)(void)) ufn[U_GETREQ])();
+    CHECK(!memcmp(r, &q, sizeof(q)));
+    r = ((const QualityOfService *(*)(void)) ufn[U_GETQOS])();
+    CHECK(r->QOS_devAddr == 0);
+    memset(&cp, 0x33, sizeof(cp));
+    ((void (*)(const IrlapConnectionParams *)) ufn[U_SETPARAMS])(&cp);
+    r = ((const QualityOfService *(*)(void)) ufn[U_GETQOS])();
+    CHECK(!memcmp(&r->QOS_param, &cp, sizeof(cp)) && r->QOS_devAddr == 0);
+}
 int main(int argc, char **argv)
 {
     char *slash;
     GeodeLoadError e;
-    GeodeHandle lib, ansic;
+    GeodeHandle lib, ansic, nu;
     int i;
 
     (void) argc;
@@ -394,6 +648,7 @@ int main(int argc, char **argv)
     Put("SYSTEM", NULL, 0);
     Put("USERDATA", NULL, 0);
     Put("SYSTEM/irlmp.geo", irlmp_geode, irlmp_geode_size);
+    Put("SYSTEM/netutils.geo", netutils_geode, netutils_geode_size);
     Put("SYSTEM/ansic.geo", ansic_geode, ansic_geode_size);
     Put("SYSTEM/math.geo", math_geode, math_geode_size);
     Put("SYSTEM/ui.geo", ui_geode, ui_geode_size);
@@ -418,6 +673,21 @@ int main(int argc, char **argv)
     IniCheck();
     Entries();
     VMClose(file, FALSE);
+    for (i = U_INIT; i < U_LAST; i++) {
+	ufn[i] = ProcGetLibraryEntry(lib, i);
+	CHECK(ufn[i] != 0);
+    }
+    FileSetStandardPath(SP_SYSTEM);
+    nu = GeodeUseLibrary("netutils.geo", 0, 0, &e);
+    CHECK(nu != 0);
+    hlock = ProcGetLibraryEntry(nu, 6);
+    hunlock = ProcGetLibraryEntry(nu, 7);
+    FileSetStandardPath(SP_TOP);
+    Endpoints();
+    Sets();
+    Pdus();
+    Qos();
+    ((void (*)(void)) ufn[U_EXIT])();
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }

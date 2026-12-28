@@ -12,6 +12,7 @@ tokenid 0
 library geos
 library ui
 library ansic
+library netutils
 
 entry IrlmpLibraryEntry
 
@@ -22,3 +23,38 @@ export IrdbCloseDatabase
 export IrdbCreateEntry
 export IrdbDeleteEntry
 export IrdbAddAttribute
+# the routines of Utils that the other files of the library share, in the
+# order the test calls them (not exported by the 16-bit library)
+export UtilsInit
+export UtilsExit
+export UtilsAllocEndpointLocked
+export UtilsGetEndpointLocked
+export UtilsGetEndpointLockedExcl
+export UtilsUnlockEndpoint
+export UtilsFreeEndpoint
+export UtilsTestEndpointBlock
+export UtilsGetEndpointByLocalLsap
+export UtilsGetEndpointByLsaps
+export UtilsEndpointGetLsaps
+export UtilsEndpointGetDestLsapID
+export UtilsCreateSet
+export UtilsDestroySet
+export UtilsClearSet
+export UtilsAddToSet
+export UtilsRemoveFromSet
+export UtilsEnumSet
+export UtilsCountSet
+export UtilsMemberpSet
+export UtilsAllocPDUData
+export UtilsMakeConnectPDU
+export UtilsMakeDisconnectPDU
+export UtilsMakeConnectConfirmPDU
+export UtilsMakeDataPDU
+export UtilsGetLsapsFromPDU
+export UtilsGetOpCodeFromPDU
+export UtilsGetParameterFromPDU
+export UtilsSetRequestedQOS
+export UtilsGetRequestedQOS
+export UtilsGetQOS
+export UtilsSetQOSParams
+export UtilsAllocHugeLMemDataLocked

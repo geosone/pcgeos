@@ -1334,6 +1334,6 @@ geos_add_test(library.mailbox.transwin test_mbtranswin)
 # the IrLMP library (Library/Irlmp): the IR object database so far
 # (Port32/ABI.md 13hz)
 if(TARGET geode_irlmp)
-  geos_test_program(test_irlmp EMBED irlmp ansic math ui)
+  geos_test_program(test_irlmp EMBED irlmp netutils ansic math ui)
   geos_add_test(library.irlmp test_irlmp)
 endif()

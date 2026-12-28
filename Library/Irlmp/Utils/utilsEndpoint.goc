@@ -1,0 +1,227 @@
+/***********************************************************************
+ * utilsEndpoint.goc -- after utilsEndpoint.asm: the endpoints of the
+ * clients.  Each is a chunk (IrlmpEndpoint) of the endpoint block, a
+ * sharable LMem block; its chunk handle is the client handle.  The block
+ * starts with a table, by local LSAP-Sel, of the first endpoint with that
+ * LSAP-Sel; the others with it are linked with IE_next.  The block is
+ * locked shared while an endpoint is read (UtilsGetEndpointLocked: the
+ * caller unlocks it with UtilsUnlockEndpoint) and exclusive when the
+ * table changes.  Port32/ABI.md 13hz.
+ *
+ * Differences from the asm: the registers become the parameters; a new
+ * endpoint is cleared (the asm left its bytes as they were).
+ ***********************************************************************/
+@include "irlmpInt.goh"
+
+MemHandle utilsEndpointBlock = 0;
+
+/* UEInitTable: the endpoint block with an empty table */
+Boolean
+UEInitTable(void)
+{
+    MemHandle mh = MemAllocLMem(LMEM_TYPE_GENERAL,
+				sizeof(IrlmpEndpointBlockHeader));
+    IrlmpEndpointBlockHeader *h;
+
+    if (mh == 0)
+	return TRUE;
+    MemModifyFlags(mh, HF_SHARABLE, 0);
+    utilsEndpointBlock = mh;
+    h = MemLockExcl(mh);
+    memset(h->IEBH_endpointTable, 0, sizeof(h->IEBH_endpointTable));
+    MemUnlockExcl(mh);
+    return FALSE;
+}
+
+/* UtilsFreeEndpointTable */
+void
+UtilsFreeEndpointTable(void)
+{
+    MemHandle mh = utilsEndpointBlock;
+
+    utilsEndpointBlock = 0;
+    if (mh)
+	MemFree(mh);
+}
+
+/* UEAddToTable: the endpoint becomes the first of its LSAP-Sel; the block
+ * is locked */
+static void
+UEAddToTable(IrlmpEndpointBlockHeader *h, byte lsapSel, ChunkHandle ep)
+{
+    word old = h->IEBH_endpointTable[lsapSel];
+    IrlmpEndpoint *e;
+
+    h->IEBH_endpointTable[lsapSel] = ep;
+    e = LMemDeref(ConstructOptr(utilsEndpointBlock, ep));
+    e->IE_next = old;
+}
+
+/* UERemoveFromTable: take the endpoint out of the chain of its LSAP-Sel */
+static void
+UERemoveFromTable(IrlmpEndpointBlockHeader *h, byte lsapSel, ChunkHandle ep)
+{
+    IrlmpEndpoint *prev = NULL, *e;
+    word cur = h->IEBH_endpointTable[lsapSel];
+
+    while (cur != ep) {
+	prev = LMemDeref(ConstructOptr(utilsEndpointBlock, cur));
+	EC_ERROR_IF(prev->IE_next == 0, IRLMP_ENDPOINT_TABLE_IS_CORRUPTED);
+	cur = prev->IE_next;
+    }
+    e = LMemDeref(ConstructOptr(utilsEndpointBlock, ep));
+    if (prev == NULL)
+	h->IEBH_endpointTable[lsapSel] = e->IE_next;
+    else
+	prev->IE_next = e->IE_next;
+}
+
+/* UEFindUnusedLsapSel: the first LSAP-Sel from 1 on without an endpoint;
+ * FALSE if all are used */
+static Boolean
+UEFindUnusedLsapSel(const IrlmpEndpointBlockHeader *h, byte *sel)
+{
+    word i;
+
+    for (i = 1; i <= IRLMP_MAX_LEGAL_LSAP_SEL; i++) {
+	if (h->IEBH_endpointTable[i] == 0) {
+	    *sel = (byte) i;
+	    return TRUE;
+	}
+    }
+    return FALSE;
+}
+
+Boolean
+UtilsTestEndpointBlock(void)
+{
+    return utilsEndpointBlock != 0;
+}
+
+/* UtilsAllocEndpointLocked: see irlmpInt.goh */
+word
+UtilsAllocEndpointLocked(byte lsapSel, ChunkHandle *ep, IrlmpEndpoint **e)
+{
+    IrlmpEndpointBlockHeader *h = MemLockExcl(utilsEndpointBlock);
+    ChunkHandle ch;
+    word err = IE_SUCCESS;
+
+    if (lsapSel == IRLMP_ANY_LSAP_SEL && !UEFindUnusedLsapSel(h, &lsapSel)) {
+	err = IE_NO_FREE_LSAP_SEL;
+    } else {
+	ch = LMemAlloc(utilsEndpointBlock, sizeof(IrlmpEndpoint));
+	h = MemDeref(utilsEndpointBlock);
+	*e = LMemDeref(ConstructOptr(utilsEndpointBlock, ch));
+	memset(*e, 0, sizeof(IrlmpEndpoint));
+	(*e)->IE_lsapSel = lsapSel;
+	UEAddToTable(h, lsapSel, ch);
+	*ep = ch;
+    }
+    if (err == IE_SUCCESS)
+	MemDowngradeExclLock(utilsEndpointBlock);
+    else
+	MemUnlockExcl(utilsEndpointBlock);	/* (the asm leaves it locked) */
+    return err;
+}
+
+/* UtilsGetEndpointLocked: the endpoint, the block locked shared */
+IrlmpEndpoint *
+UtilsGetEndpointLocked(ChunkHandle ep)
+{
+    MemLockShared(utilsEndpointBlock);
+    return LMemDeref(ConstructOptr(utilsEndpointBlock, ep));
+}
+
+IrlmpEndpoint *
+UtilsGetEndpointLockedExcl(ChunkHandle ep)
+{
+    MemLockExcl(utilsEndpointBlock);
+    return LMemDeref(ConstructOptr(utilsEndpointBlock, ep));
+}
+
+void
+UtilsUnlockEndpoint(void)
+{
+    MemUnlockShared(utilsEndpointBlock);
+}
+
+/* UtilsFreeEndpoint: out of the table, the chunk freed (nothing if the
+ * block is gone already) */
+void
+UtilsFreeEndpoint(ChunkHandle ep)
+{
+    IrlmpEndpointBlockHeader *h;
+    IrlmpEndpoint *e;
+    byte sel;
+
+    if (utilsEndpointBlock == 0)
+	return;
+    h = MemLockExcl(utilsEndpointBlock);
+    e = LMemDeref(ConstructOptr(utilsEndpointBlock, ep));
+    sel = e->IE_lsapSel;
+    UERemoveFromTable(h, sel, ep);
+    LMemFree(ConstructOptr(utilsEndpointBlock, ep));
+    MemUnlockExcl(utilsEndpointBlock);
+}
+
+/* UtilsGetEndpointByLocalLsap: the first endpoint of the LSAP-Sel; TRUE
+ * if there is none */
+Boolean
+UtilsGetEndpointByLocalLsap(byte lsapSel, ChunkHandle *ep)
+{
+    IrlmpEndpointBlockHeader *h = MemLockShared(utilsEndpointBlock);
+    word first = h->IEBH_endpointTable[lsapSel];
+
+    MemUnlockShared(utilsEndpointBlock);
+    if (first == 0)
+	return TRUE;
+    *ep = first;
+    return FALSE;
+}
+
+/* UtilsGetEndpointByLsaps: the endpoint with the local and the
+ * destination LSAP-Sel; TRUE if there is none */
+Boolean
+UtilsGetEndpointByLsaps(byte localLsap, byte destLsap, ChunkHandle *ep)
+{
+    ChunkHandle c;
+    Boolean notFound = TRUE;
+
+    if (UtilsGetEndpointByLocalLsap(localLsap, &c))
+	return TRUE;
+    MemLockShared(utilsEndpointBlock);
+    while (c != 0) {
+	IrlmpEndpoint *e = LMemDeref(ConstructOptr(utilsEndpointBlock, c));
+
+	if (e->IE_destLsapID_lsapSel == destLsap) {
+	    *ep = c;
+	    notFound = FALSE;
+	    break;
+	}
+	c = e->IE_next;
+    }
+    MemUnlockShared(utilsEndpointBlock);
+    return notFound;
+}
+
+/* UtilsEndpointGetLsaps: the source LSAP-Sel in the low byte, the
+ * destination in the high byte */
+word
+UtilsEndpointGetLsaps(ChunkHandle ep)
+{
+    IrlmpEndpoint *e = UtilsGetEndpointLocked(ep);
+    word r = e->IE_lsapSel | ((word) e->IE_destLsapID_lsapSel << 8);
+
+    UtilsUnlockEndpoint();
+    return r;
+}
+
+void
+UtilsEndpointGetDestLsapID(ChunkHandle ep, dword *irlapAddr, byte *lsapSel)
+{
+    IrlmpEndpoint *e = UtilsGetEndpointLocked(ep);
+
+    *irlapAddr = e->IE_destLsapID_irlapAddr;
+    *lsapSel = e->IE_destLsapID_lsapSel;
+    UtilsUnlockEndpoint();
+}

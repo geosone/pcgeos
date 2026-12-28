@@ -1,0 +1,171 @@
+/***********************************************************************
+ * utilsPDU.goc -- after utilsPDU.asm: the PDUs of the LMP layer.  A PDU
+ * is in a HugeLMem chunk (the data buffer of an IrlmpDataArgs) from its
+ * offset on: the frame header word (two bytes: the destination LSAP-Sel
+ * and, for a control PDU, bit 7; the source LSAP-Sel), for a control PDU
+ * the op code and one parameter byte (IRLMP_HEADER_SIZE, 4 bytes).  The
+ * routines make the header in the space before the data (offset >= the
+ * size of the header: the caller leaves it).  Port32/ABI.md 13hz.
+ ***********************************************************************/
+@include "irlmpInt.goh"
+
+HugeLMemHandle utilsHugeLMemBlock = 0;
+
+/* UPInit: the HugeLMem for the data buffers (the asm: at most the default
+ * number of blocks, 20 to 2000 bytes for a good block) */
+static Boolean
+UPInit(void)
+{
+    HugeLMemHandle h = HugeLMemCreate(0, 20, 2000);
+
+    if (h == 0)
+	return TRUE;
+    utilsHugeLMemBlock = h;
+    return FALSE;
+}
+
+Boolean
+UPInitForUtils(void)
+{
+    return UPInit();
+}
+
+/* UtilsAllocPDUData: a buffer for a PDU without data (unlocked), the
+ * offset of the data in it and the data size (0).  TRUE: no memory. */
+Boolean
+UtilsAllocPDUData(optr *buf, word *offset, word *size)
+{
+    optr b;
+
+    if (HugeLMemAllocLock(utilsHugeLMemBlock, IPDU_SIZE, FOREVER_WAIT, &b))
+	return TRUE;
+    HugeLMemUnlock(OptrToHandle(b));
+    *buf = b;
+    *offset = IPDU_SIZE;
+    *size = 0;
+    return FALSE;
+}
+
+/* UtilsAllocHugeLMemDataLocked: a buffer of this size; its block stays
+ * locked (HugeLMemUnlock) */
+optr
+UtilsAllocHugeLMemDataLocked(word size)
+{
+    optr b = 0;
+
+    HugeLMemAllocLock(utilsHugeLMemBlock, size, FOREVER_WAIT, &b);
+    return b;
+}
+
+/* UPMakePDU: the control PDU in the four bytes before the data */
+static void
+UPMakePDU(word lsaps, byte param, byte opCode, optr data, word offset,
+	  word size, word *newOffset, word *newSize)
+{
+    byte *p;
+    MemHandle blk = OptrToHandle(data);
+
+    EC_ERROR_IF(offset < IPDU_SIZE, IRLMP_NOT_ENOUGH_HEADER_SPACE);
+    HugeLMemLock(blk);
+    offset -= IPDU_SIZE;
+    p = (byte *) LMemDeref(data) + offset;
+    /* bl: source, bh: destination -> the word's low byte is the
+     * destination LSAP-Sel, the control bit is bit 7 of it, the high
+     * byte the source with its top (reserved) bit clear */
+    p[0] = (byte) ((lsaps >> 8) | 0x80);
+    p[1] = (byte) (lsaps & 0x7f);
+    p[2] = opCode;
+    p[3] = param;
+    HugeLMemUnlock(blk);
+    *newOffset = offset;
+    *newSize = size + IPDU_SIZE;
+}
+
+void
+UtilsMakeConnectPDU(word lsaps, optr data, word offset, word size,
+		    word *newOffset, word *newSize)
+{
+    UPMakePDU(lsaps, 0, IOC_CONNECT, data, offset, size, newOffset,
+	      newSize);
+}
+
+void
+UtilsMakeDisconnectPDU(word lsaps, byte reason, optr data, word offset,
+		       word size, word *newOffset, word *newSize)
+{
+    UPMakePDU(lsaps, reason, IOC_DISCONNECT, data, offset, size, newOffset,
+	      newSize);
+}
+
+void
+UtilsMakeConnectConfirmPDU(word lsaps, optr data, word offset, word size,
+			   word *newOffset, word *newSize)
+{
+    UPMakePDU(lsaps, 0, IOC_CONNECT_CONFIRM, data, offset, size, newOffset,
+	      newSize);
+}
+
+/* UtilsMakeDataPDU: a data PDU is the two bytes of the frame header only
+ * (no control bit, no mask: as the asm wrote it) */
+void
+UtilsMakeDataPDU(word lsaps, optr data, word offset, word size,
+		 word *newOffset, word *newSize)
+{
+    byte *p;
+    MemHandle blk = OptrToHandle(data);
+
+    EC_ERROR_IF(offset < 2, IRLMP_NOT_ENOUGH_HEADER_SPACE);
+    HugeLMemLock(blk);
+    offset -= 2;
+    p = (byte *) LMemDeref(data) + offset;
+    p[0] = (byte) (lsaps >> 8);
+    p[1] = (byte) lsaps;
+    HugeLMemUnlock(blk);
+    *newOffset = offset;
+    *newSize = size + 2;
+}
+
+/* UtilsGetLsapsFromPDU: the source LSAP-Sel of the PDU in the low byte,
+ * its destination in the high byte (the frame header masked) */
+word
+UtilsGetLsapsFromPDU(optr data, word offset)
+{
+    byte *p;
+    MemHandle blk = OptrToHandle(data);
+    word r;
+
+    HugeLMemLock(blk);
+    p = (byte *) LMemDeref(data) + offset;
+    r = (word) ((p[1] & 0x7f) | ((p[0] & 0x7f) << 8));
+    HugeLMemUnlock(blk);
+    return r;
+}
+
+/* UtilsGetOpCodeFromPDU: IOC_DATA if the control bit is clear */
+byte
+UtilsGetOpCodeFromPDU(const IrlmpDataArgs *args)
+{
+    byte *p;
+    MemHandle blk = OptrToHandle(args->IDA_data);
+    byte op;
+
+    HugeLMemLock(blk);
+    p = (byte *) LMemDeref(args->IDA_data) + args->IDA_dataOffset;
+    op = (p[0] & 0x80) ? p[2] : IOC_DATA;
+    HugeLMemUnlock(blk);
+    return op;
+}
+
+byte
+UtilsGetParameterFromPDU(const IrlmpDataArgs *args)
+{
+    byte *p;
+    MemHandle blk = OptrToHandle(args->IDA_data);
+    byte param;
+
+    HugeLMemLock(blk);
+    p = (byte *) LMemDeref(args->IDA_data) + args->IDA_dataOffset;
+    param = p[3];
+    HugeLMemUnlock(blk);
+    return param;
+}
