@@ -2,7 +2,8 @@
 # A module joins once it has its own CMakeLists.txt; its pictures stay
 # in the Art loop of Library/CMakeLists.txt.
 foreach(_mod ConfigUI HPrefCN Prefbg Prefcomp Preffont Prefintl Prefkbd Preflo
-             Prefmous Prefos PrefPntC Prefsnd Prefsndn Prefbrow Prefint Prefpag Preftd Prefts Prefvid)
+             Prefmous Prefos PrefPntC Prefsnd Prefsndn Prefbrow Prefint Prefpag Preftd Prefts Prefvid
+             Preflvl Prefuic)
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/${_mod}/CMakeLists.txt)
     add_subdirectory(${_mod})
   endif()

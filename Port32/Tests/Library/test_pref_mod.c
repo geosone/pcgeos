@@ -31,7 +31,7 @@
 #define PM_FILES(X) \
     X(stream) X(serial) X(parallel) X(prefcomp) X(prefvid) X(prefmous) \
     X(prefbg) X(preflo) X(saver) X(svtest) X(sand) X(sandpref) X(hostmse) \
-    X(msser) X(prefsndn) X(sound) X(prefbrow) X(prefint) X(prefpag) X(hprefcn)
+    X(msser) X(prefsndn) X(sound) X(prefbrow) X(prefint) X(prefpag) X(hprefcn) X(preflvl) X(prefuic)
 #define PM_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 PM_EMBEDDED(PM_DECL)
@@ -312,6 +312,27 @@ int main(int argc, char **argv)
 	step(62);
 	printf("applied: ini name \"%s\", baudRate %u, drives written %u\n",
 	       st->PMS_text, V(0), V(1));
+    }
+    if (!strcmp(m, "preflvl")) {
+	step(71);
+	printf("load: replace box ticked %u\n", V(0));
+	step(72);
+	printf("applied without the tick: features of lvltestA stay %u\n",
+	       V(0));
+	step(73);
+	printf("ticked, applied: lvltestA features gone %u, lvltestB gone "
+	       "%u, lvltestC stays %u\n", V(0), V(1), V(2));
+    }
+    if (!strcmp(m, "prefuic")) {
+	step(81);
+	printf("load: area %u, no color in the ini file %u\n", V(0), V(1));
+	step(82);
+	printf("Cyan, applied: title bars %u, dark %u, light %u, file "
+	       "folders not written %u\n", V(0), V(1), V(2), V(3));
+	step(83);
+	printf("NewUI + NewDesk, applied: specific %u, launcher %u, no "
+	       "environment app %u, state files once %u, modified %u, selection %u\n",
+	       V(0), V(1), V(2), V(3), V(5), V(6));
     }
     if (!strcmp(m, "preflo")) {
 	step(51);

@@ -72,6 +72,6 @@ foreach(_art AccPnt ConView IDialC ParentC Pref
              Pref/HPrefCN Pref/Prefbg Pref/Prefint Pref/Prefintl
              Pref/Prefkbd Pref/Preflang Pref/Preflf Pref/Preflink Pref/Preflo
              Pref/Preflvl Pref/Prefmous Pref/Prefos Pref/PrefPntC Pref/Prefsnd
-             Pref/Preftd Pref/Prefts Pref/Prefvid Pref/TweakUI)
+             Pref/Preftd Pref/Prefts Pref/Prefuic Pref/Prefvid Pref/TweakUI)
   add_subdirectory(${_art}/Art)
 endforeach()
