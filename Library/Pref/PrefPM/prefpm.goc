@@ -1,0 +1,290 @@
+/***********************************************************************
+ * prefpm.goc -- after prefpm.asm: the Power Module of Preferences.  The
+ * power management driver (SYSTEM\POWER, token PWRD) to use, the
+ * battery level and the power source from the loaded driver, updated
+ * every ten seconds while the dialog is open, and the box "Driver Info"
+ * with what the driver is (name, protocol, release, the APM BIOS's
+ * version) and what it can tell (warnings, status, charge).  Applying a
+ * choice loads the driver once to see that it can be: an error box if
+ * not.  Port32/ABI.md 13hs.
+ ***********************************************************************/
+@include "prefpmInt.goh"
+@include "prefpmObjs.goh"
+
+@classdecl PrefPowerDialogClass;
+@classdecl DriverStatusDialogClass;
+
+@extern method PrefPowerDialogClass, MSG_VIS_OPEN;
+@extern method PrefPowerDialogClass, MSG_VIS_CLOSE;
+@extern method PrefPowerDialogClass, MSG_PREF_POWER_DIALOG_UPDATE_STATUS;
+@extern method PrefPowerDialogClass, MSG_GEN_PRE_APPLY;
+@extern method DriverStatusDialogClass, MSG_VIS_OPEN;
+
+/* PrefPowerGetPrefUITree: the root of the module's UI (PMET_FETCH_UI) */
+optr _pascal PrefPowerGetPrefUITree(void)
+{
+    return @PrefPowerRoot;
+}
+
+/* PrefPowerGetModuleInfo: PMF_HARDWARE | PMF_SYSTEM, all levels, its
+ * monikers, "PFPW" */
+void _pascal PrefPowerGetModuleInfo(PrefModuleInfo *info)
+{
+    info->PMI_requiredFeatures = PMF_HARDWARE | PMF_SYSTEM;
+    info->PMI_prohibitedFeatures = 0;
+    info->PMI_minLevel = 0;
+    info->PMI_maxLevel = UIIL_MAX_LEVEL;
+    info->PMI_monikerList = @PrefPowerMonikerList;
+    info->PMI_monikerToken.GT_chars[0] = 'P';
+    info->PMI_monikerToken.GT_chars[1] = 'F';
+    info->PMI_monikerToken.GT_chars[2] = 'P';
+    info->PMI_monikerToken.GT_chars[3] = 'W';
+    info->PMI_monikerToken.GT_manufID = MANUFACTURER_ID_APP_LOCAL;
+}
+
+/* ---------------------------------------------------------------------
+ * The power driver
+ * ------------------------------------------------------------------- */
+
+/* the default power management driver, 0 if there is none */
+static GeodeHandle GetPowerDriver(void)
+{
+    return GeodeGetDefaultDriver(GDDT_POWER_MANAGEMENT);
+}
+
+/*
+ * CallPowerDriver: the driver's function; TRUE (the carry) if there is
+ * no driver or it does not know the function.
+ */
+static Boolean CallPowerDriver(word function, DriverRegs *r)
+{
+    GeodeHandle gh = GetPowerDriver();
+
+    if (!gh)
+	return TRUE;
+    return DriverCall(GeodeInfoDriver(gh), function, r);
+}
+
+/* PGST_*: what the driver says; TRUE if it cannot */
+static Boolean CallPowerDriverStatus(PowerGetStatusType what, DriverRegs *r)
+{
+    memset(r, 0, sizeof(*r));
+    r->DR_ax = what;
+    return CallPowerDriver(DR_POWER_GET_STATUS, r);
+}
+
+/* ---------------------------------------------------------------------
+ * The dialog: the status while it is open
+ * ------------------------------------------------------------------- */
+
+/* PrefPowerDialogOpen: a timer updates the status */
+@method PrefPowerDialogClass, MSG_VIS_OPEN
+{
+    word id = 0;
+
+    pself->PPDI_timerHandle = TimerStart(TIMER_EVENT_CONTINUAL, oself, 0,
+					 MSG_PREF_POWER_DIALOG_UPDATE_STATUS,
+					 STATUS_TIMER_INTERVAL, &id);
+    pself->PPDI_timerID = id;
+    @callsuper();
+}
+
+/* PrefPowerDialogClose: the timer stopped */
+@method PrefPowerDialogClass, MSG_VIS_CLOSE
+{
+    if (pself->PPDI_timerHandle) {
+	TimerHandle th = pself->PPDI_timerHandle;
+	word id = pself->PPDI_timerID;
+
+	pself->PPDI_timerHandle = 0;
+	pself->PPDI_timerID = 0;
+	TimerStop(th, id);
+    }
+    @callsuper();
+}
+
+/* the power source's text: the string of the Strings resource */
+static void UpdateStatusText(optr oself, optr string)
+{
+    @call MOBJ(@PowerSource)::MSG_VIS_TEXT_REPLACE_ALL_OPTR(string, 0);
+}
+
+/*
+ * PrefPowerDialogUpdateStatus: the battery level (a percentage) in the
+ * meter, enabled unless the driver cannot say; the power source (AC
+ * adapter or battery) in the text, "error: ..." for what is not
+ * supported; without a driver the meter and the Driver Info box are not
+ * enabled.
+ */
+@method PrefPowerDialogClass, MSG_PREF_POWER_DIALOG_UPDATE_STATUS
+{
+    optr meter = MOBJ(@BatteryMeter);
+    DriverRegs r;
+    optr src;
+
+    (void) pself;
+    if (!GetPowerDriver()) {
+	@call meter::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+	@call MOBJ(@DriverStatusDB)::MSG_GEN_SET_NOT_ENABLED(
+						    VUM_DELAYED_VIA_UI_QUEUE);
+	UpdateStatusText(oself, @PowerNoAPMString);
+	return;
+    }
+    if (CallPowerDriverStatus(PGST_BATTERY_CHARGE_PERCENT, &r)) {
+	UpdateStatusText(oself, @PowerNoPercentString);
+	@call meter::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    } else {
+	dword permille = ((dword) (word) r.DR_dx << 16) | (word) r.DR_ax;
+
+	@call meter::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+	@call meter::MSG_GEN_VALUE_SET_INTEGER_VALUE((word) (permille / 10),
+						     FALSE);
+    }
+    src = @PowerNoACString;
+    if (!CallPowerDriverStatus(PGST_STATUS, &r) &&
+	((word) r.DR_bx & PS_AC_ADAPTER_CONNECTED))
+	src = ((word) r.DR_ax & PS_AC_ADAPTER_CONNECTED) ?
+	    @PowerACString : @PowerBatteryString;
+    UpdateStatusText(oself, src);
+}
+
+/* ---------------------------------------------------------------------
+ * Driver Info
+ * ------------------------------------------------------------------- */
+
+/* a text in a read-only text object */
+static void SetText(optr text, const char *s)
+{
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(s, 0);
+}
+
+/*
+ * UpdateListStatus: the booleans of a group the driver has set selected,
+ * and enabled those it supports ("greyed out items: not supported").
+ */
+static void UpdateListStatus(optr group, word selected, word supported)
+{
+    word bit;
+
+    @call group::MSG_GEN_BOOLEAN_GROUP_SET_GROUP_STATE(selected, 0);
+    for (bit = 1; bit; bit <<= 1) {
+	optr b = @call group::MSG_GEN_BOOLEAN_GROUP_GET_BOOLEAN_OPTR(bit);
+
+	if (!OptrToChunk(b))
+	    continue;
+	if (supported & bit)
+	    @call b::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+	else
+	    @call b::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    }
+}
+
+/* UpdateValue: a value the driver gave (carry set: not enabled, 0) */
+static void UpdateValue(optr value, Boolean error, word v)
+{
+    if (error) {
+	v = 0;
+	@call value::MSG_GEN_SET_NOT_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    } else
+	@call value::MSG_GEN_SET_ENABLED(VUM_DELAYED_VIA_UI_QUEUE);
+    @call value::MSG_GEN_VALUE_SET_INTEGER_VALUE(v, FALSE);
+}
+
+/*
+ * DriverStatusDialogOpen: the driver's name, protocol, release and the
+ * APM version, the warnings, the status and the charge from it, then
+ * the box opens.  Without a driver it only opens.
+ */
+@method DriverStatusDialogClass, MSG_VIS_OPEN
+{
+    GeodeHandle gh = GetPowerDriver();
+    char buffer[50];
+    ProtocolNumber proto;
+    ReleaseNumber rel;
+    DriverRegs r;
+    Boolean err;
+
+    if (gh) {
+	memset(buffer, 0, sizeof(buffer));
+	(void) GeodeGetInfo(gh, GGIT_PERM_NAME_ONLY, buffer);
+	buffer[GEODE_NAME_SIZE] = 0;
+	SetText(MOBJ(@DSName), buffer);
+
+	(void) GeodeGetInfo(gh, GGIT_GEODE_PROTOCOL, &proto);
+	sprintf(buffer, "%u.%u", (unsigned) proto.PN_major,
+		(unsigned) proto.PN_minor);
+	SetText(MOBJ(@DSProto), buffer);
+
+	(void) GeodeGetInfo(gh, GGIT_GEODE_RELEASE, &rel);
+	sprintf(buffer, "%u.%u %u-%u", (unsigned) rel.RN_major,
+		(unsigned) rel.RN_minor, (unsigned) rel.RN_change,
+		(unsigned) rel.RN_engineering);
+	SetText(MOBJ(@DSRelease), buffer);
+
+	/* the APM version of the BIOS (ah.al), if the driver tells */
+	buffer[0] = 0;
+	memset(&r, 0, sizeof(r));
+	r.DR_si = POWER_ESC_GET_VERSION;
+	if (!CallPowerDriver(DR_POWER_ESC_COMMAND, &r))
+	    sprintf(buffer, "v%u.%u", (unsigned) ((word) r.DR_ax >> 8),
+		    (unsigned) ((word) r.DR_ax & 0xff));
+	SetText(MOBJ(@DSAPMProto), buffer);
+
+	err = CallPowerDriverStatus(PGST_POWER_ON_WARNINGS, &r);
+	UpdateListStatus(MOBJ(@DSPowerOnWarnings), err ? 0 : (word) r.DR_ax,
+			 err ? 0 : (word) r.DR_bx);
+	err = CallPowerDriverStatus(PGST_POLL_WARNINGS, &r);
+	UpdateListStatus(MOBJ(@DSPollWarnings), err ? 0 : (word) r.DR_ax,
+			 err ? 0 : (word) r.DR_bx);
+	err = CallPowerDriverStatus(PGST_STATUS, &r);
+	UpdateListStatus(MOBJ(@DSStatus), err ? 0 : (word) r.DR_ax,
+			 err ? 0 : (word) r.DR_bx);
+	err = CallPowerDriverStatus(PGST_BATTERY_CHARGE_MINUTES, &r);
+	UpdateValue(MOBJ(@DSChargeMinutes), err, (word) r.DR_ax);
+	err = CallPowerDriverStatus(PGST_BATTERY_CHARGE_PERCENT, &r);
+	UpdateValue(MOBJ(@DSChargePercent), err,
+		    (word) ((((dword) (word) r.DR_dx << 16) |
+			     (word) r.DR_ax) / 10));
+    }
+    @callsuper();
+}
+
+/* ---------------------------------------------------------------------
+ * Applying
+ * ------------------------------------------------------------------- */
+
+/*
+ * PrefPowerDialogPreApply: a driver chosen (not the first entry, "none")
+ * is loaded to see that it can be, and freed again; if it cannot, the
+ * box "Error: No compatible APM BIOS was found." and TRUE (the carry):
+ * the dialog does not apply.
+ */
+@method PrefPowerDialogClass, MSG_GEN_PRE_APPLY
+{
+    char driverName[NAME_ARRAY_MAX_NAME_SIZE];
+    optr list = MOBJ(@PMDriverList);
+    word sel;
+    GeodeHandle gh;
+    GeodeLoadError err = 0;
+
+    (void) pself;
+    sel = @call list::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    if (sel == GIGS_NONE || sel == 0)
+	return FALSE;
+    driverName[0] = 0;
+    (void) @call list::MSG_PREF_ITEM_GROUP_GET_SELECTED_ITEM_TEXT(
+					driverName, sizeof(driverName));
+    FilePushDir();
+    FileSetStandardPath(SP_POWER_DRIVERS);
+    gh = GeodeUseDriver(driverName, 0, 0, &err);
+    FilePopDir();
+    if (!gh) {
+	(void) UserStandardDialogOptr(NULL, NULL, NullOptr, NullOptr,
+				      @APMNotFoundErr,
+		(CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+	return TRUE;
+    }
+    GeodeFreeDriver(gh);
+    return FALSE;
+}

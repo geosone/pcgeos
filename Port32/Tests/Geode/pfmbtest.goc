@@ -19,6 +19,10 @@
 #include <initfile.h>
 #include <drive.h>
 #include <serialDr.h>
+#include <driver.h>
+#include <geosdriver.h>
+#include <Internal/powerDr.h>
+#include <stdio.h>
 #include <library.h>
 #include <resource.h>
 #include <Internal/im.h>
@@ -898,6 +902,119 @@ static void SockStep(word step)
 	break;
     }
 }
+
+/* ---------------------------------------------------------------------
+ * Power (prefpm.geo)
+ * ------------------------------------------------------------------- */
+
+/* the text of a text object */
+static void TextOf(optr t, char *buf, word size)
+{
+    buf[0] = 0;
+    (void) size;
+    (void) @call t::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+}
+
+static void PmStep(word step)
+{
+    optr list = Obj("Power Management Driver");
+    GeodeHandle gh = GeodeGetDefaultDriver(GDDT_POWER_MANAGEMENT);
+    DriverRegs r;
+    char t[64], e[64];
+    Boolean err;
+
+    switch (step) {
+    case 101:
+	/* loaded: the driver of the ini file (hostpwr) the default one,
+	 * the entries "none" and the two drivers of SYSTEM\POWER in the
+	 * list */
+	VAL(0, gh != 0);
+	VAL(1, @call list::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS());
+	CHECK(pfmState.PMS_vals[0] && pfmState.PMS_vals[1] == 3);
+	break;
+    case 102:
+	/* the status the timer has put in: the power source and the
+	 * battery level are what the driver says */
+	TextOf(Obj("Power Source:"), t, sizeof(t));
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = PGST_STATUS;
+	err = DriverCall(GeodeInfoDriver(gh), DR_POWER_GET_STATUS, &r);
+	strcpy(e, "error: source not supported");
+	if (!err && ((word) r.DR_bx & PS_AC_ADAPTER_CONNECTED))
+	    strcpy(e, ((word) r.DR_ax & PS_AC_ADAPTER_CONNECTED) ?
+		   "AC adapter" : "Battery");
+	VAL(0, t[0] != 0);
+	VAL(1, !strcmp(t, e));
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = PGST_BATTERY_CHARGE_PERCENT;
+	err = DriverCall(GeodeInfoDriver(gh), DR_POWER_GET_STATUS, &r);
+	if (!err)
+	    VAL(2, @call Obj("Battery Level:")::
+		   MSG_GEN_VALUE_GET_INTEGER_VALUE() ==
+		   (word) ((((dword) (word) r.DR_dx << 16) |
+			    (word) r.DR_ax) / 10));
+	else
+	    VAL(2, !(StatesOf(Obj("Battery Level:")) & GS_ENABLED));
+	VAL(3, !err);
+	CHECK(pfmState.PMS_vals[0] && pfmState.PMS_vals[1]);
+	CHECK(pfmState.PMS_vals[2]);
+	break;
+    case 103:
+	/* Driver Info opened */
+	@call Obj("Driver Info")::MSG_GEN_INTERACTION_INITIATE();
+	Sync();
+	break;
+    case 104: {
+	/* the box: the driver's name, protocol and release, the status
+	 * of the booleans as the driver says */
+	ProtocolNumber pn;
+	ReleaseNumber rn;
+
+	VAL(0, Realized(Obj("Driver Info")));
+	TextOf(Obj("Driver:"), t, sizeof(t));
+	GeodeGetInfo(gh, GGIT_PERM_NAME_ONLY, e);
+	e[GEODE_NAME_SIZE] = 0;
+	VAL(1, !strcmp(t, e));
+	TextOf(Obj("Protocol:"), t, sizeof(t));
+	GeodeGetInfo(gh, GGIT_GEODE_PROTOCOL, &pn);
+	sprintf(e, "%u.%u", (unsigned) pn.PN_major, (unsigned) pn.PN_minor);
+	VAL(2, !strcmp(t, e));
+	TextOf(Obj("Release:"), t, sizeof(t));
+	GeodeGetInfo(gh, GGIT_GEODE_RELEASE, &rn);
+	sprintf(e, "%u.%u %u-%u", (unsigned) rn.RN_major,
+		(unsigned) rn.RN_minor, (unsigned) rn.RN_change,
+		(unsigned) rn.RN_engineering);
+	VAL(3, !strcmp(t, e));
+	memset(&r, 0, sizeof(r));
+	r.DR_ax = PGST_STATUS;
+	err = DriverCall(GeodeInfoDriver(gh), DR_POWER_GET_STATUS, &r);
+	VAL(4, !err && (word) @call Obj("Status:")::
+	       MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS() ==
+	       ((word) r.DR_ax & PS_AC_ADAPTER_CONNECTED & (word) r.DR_bx |
+		(word) r.DR_ax & PS_CHARGING & (word) r.DR_bx));
+	VAL(5, !err && (!!(StatesOf(Obj("AC Adapter Connected")) &
+			   GS_ENABLED) ==
+			!!((word) r.DR_bx & PS_AC_ADAPTER_CONNECTED)));
+	CHECK(pfmState.PMS_vals[0] && pfmState.PMS_vals[1]);
+	CHECK(pfmState.PMS_vals[2] && pfmState.PMS_vals[3]);
+	CHECK(pfmState.PMS_vals[4] && pfmState.PMS_vals[5]);
+	break;
+    }
+    case 105:
+	/* the chosen drivers load: "none" and each driver; applied
+	 * (the pre-apply) without an error; the driver not chosen before
+	 * not loaded after it */
+	VAL(0, !@call root::MSG_GEN_PRE_APPLY());
+	UserSelect(list, 1);
+	VAL(1, !@call root::MSG_GEN_PRE_APPLY());
+	UserSelect(list, 2);
+	VAL(2, !@call root::MSG_GEN_PRE_APPLY());
+	VAL(3, GeodeFind("nopower ", GEODE_NAME_SIZE, 0, 0) == 0);
+	CHECK(pfmState.PMS_vals[0] && pfmState.PMS_vals[1]);
+	CHECK(pfmState.PMS_vals[2] && pfmState.PMS_vals[3]);
+	break;
+    }
+}
 /* ---------------------------------------------------------------------
  * The steps
  * ------------------------------------------------------------------- */
@@ -952,6 +1069,8 @@ static void SockStep(word step)
 	LoStep(step);
     else if (!strcmp(pfmState.PMS_module, "preflvl.geo"))
 	LvlStep(step);
+    else if (!strcmp(pfmState.PMS_module, "prefpm.geo"))
+	PmStep(step);
     else if (!strcmp(pfmState.PMS_module, "prefsock.geo"))
 	SockStep(step);
     else if (!strcmp(pfmState.PMS_module, "prefuic.geo"))

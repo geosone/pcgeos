@@ -201,7 +201,7 @@ X10DRVR}`, `CoProcessor/{Int8087, Intx87}`, `dil/bbxmail`,
 `GDI/GenPC`, `HostIf`, `Inkfix`,
 `Irlmp`, `Mailbox`, `MapHeap`,
 `Math/Compiler/{BorlandC, WatcomC}`, `ModemC`, `PCCom`,
-`Pref/{PrefAppl, Preffax, Preffax2, PrefPM, Prefspui, Prefui (the old
+`Pref/{PrefAppl, Preffax, Preffax2, Prefspui, Prefui (the old
 predecessor of Preflvl, stays), TweakUI}`, `Safari`, `SpecUI/BBoxUI`, `Swap`,
 `Trans/Graphics/Bitmap/Pcx/Redwood`. (Wmf and Lotus123 are ported, ABI.md 13ez and 13ey.) The next ones that
 need only what is built already: (CSV, DBase3 and DBase4 are ported, ABI.md 13ex)

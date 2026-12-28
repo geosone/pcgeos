@@ -32,7 +32,8 @@
     X(stream) X(serial) X(parallel) X(prefcomp) X(prefvid) X(prefmous) \
     X(prefbg) X(preflo) X(saver) X(svtest) X(sand) X(sandpref) X(hostmse) \
     X(msser) X(prefsndn) X(sound) X(prefbrow) X(prefint) X(prefpag) X(hprefcn) X(preflvl) X(prefuic) \
-    X(prefsock) X(netutils) X(loopback) X(tcpip) X(socket) X(accpnt) X(resolver)
+    X(prefsock) X(netutils) X(loopback) X(tcpip) X(socket) X(accpnt) X(resolver) \
+    X(prefpm) X(hostpwr) X(nopower)
 #define PM_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 PM_EMBEDDED(PM_DECL)
@@ -201,8 +202,10 @@ int main(int argc, char **argv)
     }
     snprintf(mod, sizeof(mod), "%.8s.geo", m);
     /* the ini file: the parallel port LPT1 a file of the tree */
-    snprintf(ini, sizeof(ini), "%s[parallel]\r\ndevice1 = %s%clpt1.prn\r\n",
-	     ini0, top, sep);
+    snprintf(ini, sizeof(ini), "%s[parallel]\r\ndevice1 = %s%clpt1.prn\r\n%s",
+	     ini0, top, sep,
+	     /* the power module: the host power driver loaded at boot */
+	     !strcmp(m, "prefpm") ? "[system]\r\npower = Host Power Management Driver\r\n" : "");
     Put("SYSTEM", NULL, 0);
     Put("SYSTEM/PREF", NULL, 0);
     ClearDir("SYSTEM/PREF");
@@ -211,10 +214,13 @@ int main(int argc, char **argv)
     Put("SYSTEM/VIDEO/hostvid.geo", hostvid_geode, hostvid_geode_size);
     Put("SYSTEM/MOUSE", NULL, 0);
     Put("SYSTEM/SOCKET", NULL, 0);
+    Put("SYSTEM/POWER", NULL, 0);
     Put("SYSTEM/SAVERS", NULL, 0);
 #define PM_PUT(n) Put(!strncmp(#n, "pref", 4) || !strcmp(#n, "hprefcn") ? \
 		      "SYSTEM/PREF/" #n ".geo" : \
 		      !strcmp(#n, "loopback") || !strcmp(#n, "tcpip") ? "SYSTEM/SOCKET/" #n ".geo" : \
+		      !strcmp(#n, "hostpwr") || !strcmp(#n, "nopower") ? \
+		      "SYSTEM/POWER/" #n ".geo" : \
 		      !strcmp(#n, "hostmse") || !strcmp(#n, "msser") ? \
 		      "SYSTEM/MOUSE/" #n ".geo" : \
 		      !strcmp(#n, "svtest") || !strncmp(#n, "sand", 4) ? \
@@ -377,6 +383,22 @@ int main(int argc, char **argv)
 	       V(3), V(4), V(5));
 	step(96);
 	printf("dialog dismissed: driver unloaded %u\n", V(0));
+    }
+    if (!strcmp(m, "prefpm")) {
+	step(101);
+	printf("load: default power driver %u, %u entries in the list\n",
+	       V(0), V(1));
+	POLL(102, V(0));
+	printf("status: source text set %u, the driver's %u, battery level the "
+	       "driver's %u (percentage known %u)\n", V(0), V(1), V(2), V(3));
+	step(103);
+	step(104);
+	printf("Driver Info: up %u, driver name %u, protocol %u, release %u, "
+	       "status booleans %u, enabled by what it supports %u\n", V(0),
+	       V(1), V(2), V(3), V(4), V(5));
+	step(105);
+	printf("pre-apply: none %u, driver 1 %u, driver 2 %u, not left "
+	       "loaded %u\n", V(0), V(1), V(2), V(3));
     }
     /* 3. closed */
     step(3);
