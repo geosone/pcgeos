@@ -65,9 +65,10 @@ CreateGStateCommon(GStateHandle gstate)
 /***********************************************************************
  *		IsTextTool
  ***********************************************************************
- * TRUE if StudioHead's current tool is a text tool; *grobjText TRUE if it
- * is the grobj's (MultTextGuardianClass), FALSE if Studio's
- * (EditTextGuardianClass).  (The asm: carry and zero flag.)
+ * TRUE if StudioHead's current tool is Studio's text tool
+ * (EditTextGuardianClass); *grobjText is always FALSE (the asm's check for
+ * the grobj's MultTextGuardianClass is "if 0": GeoWrite has it).  (The asm:
+ * carry and zero flag.)
  */
 static Boolean
 IsTextTool(optr doc, Boolean *grobjText)
@@ -78,10 +79,6 @@ IsTextTool(optr doc, Boolean *grobjText)
     (void) doc;
     @call StudioHead::MSG_GH_GET_CURRENT_TOOL(&ctv);
     *grobjText = FALSE;
-    if (ctv.CTV_toolClass == &MultTextGuardianClass) {
-	*grobjText = TRUE;
-	return TRUE;
-    }
     return ctv.CTV_toolClass == &EditTextGuardianClass;
 }
 
@@ -171,7 +168,8 @@ LargeStartSelectCommon(optr oself, Message msg, MouseReturnParams *retVal,
  * window.
  */
 
-/* (isSamePage) 0: another page, 1: the current page, 2: out of bounds */
+/* (isSamePage) 0: another page, 1: the current page (or out of bounds: GeoWrite
+ * tells them apart) */
 static word
 IsSamePage(optr doc, MapBlockHeader *map, word x, dword y)
 {
@@ -179,7 +177,7 @@ IsSamePage(optr doc, MapBlockHeader *map, word x, dword y)
     StudioDocumentInstance *wdi;
 
     if (FindPageAndSection(map, x, y, &section, &page))
-	return 2;
+	return 1;
     wdi = DocGen(doc);
     return (section == wdi->SDI_currentSection &&
 	    page == wdi->SDI_currentPage) ? 1 : 0;
@@ -285,31 +283,53 @@ SetPositionCommon(optr doc, MapBlockHeader *map, word section, word page)
     SetPositionCommon(oself, map, section, page);
 }
 
+/* (checkclassAXBP) is cls of class of or below it? */
+#define IsClass(cls, of)	ObjIsClassADescendant((cls), (of))
+
+/***********************************************************************
+ *		StudioDocumentFindObjectOfClass
+ ***********************************************************************
+ * The object of the class (an ancestor of it too) searched for above a
+ * vis object: HotSpotManagerClass is the body, HotSpotTextClass the first
+ * article; the rest the superclass.
+ */
+@extern method StudioDocumentClass, MSG_VIS_VUP_FIND_OBJECT_OF_CLASS
+{
+    ClassStruct *cls = class;
+
+    (void) pself;
+    if (IsClass(cls, (ClassStruct *) &HotSpotManagerClass)) {
+	if (!@call oself::MSG_VIS_COUNT_CHILDREN())
+	    return NullOptr;
+	return DocLastChild(oself);
+    }
+    if (IsClass(cls, (ClassStruct *) &HotSpotTextClass))
+	return GetFirstArticle(oself);
+    return @callsuper();
+}
+
 /***********************************************************************
  *		StudioDocumentSendClassedEvent
  ***********************************************************************
- * A classed event goes to the right place: a paste is handled first
- * (below), then by the event's class (it or a subclass of it):
+ * A classed event goes to the right place, by the event's class (it or a
+ * subclass of it):
  * GrObjHeadClass to StudioHead, VisRulerClass to the main horizontal
  * ruler, GrObjAttributeManagerClass to the attribute manager, GrObjClass
  * and GrObjBodyClass to the body (the last child), StudioArticleClass to
- * the first article; no class and the rest to the superclass.
- *
- * A paste goes to the target (the superclass) if graphics are pasted to
- * the current layer, if there is no graphics layer, if the body is the
- * target or if the clipboard has no text; else the user is asked: text
- * (the target), graphics (the body, with the drawing tools shown and
- * the pointer tool) or cancel (the event freed).
- */
 
-/* (checkclassAXBP) is cls of class of or below it? */
-#define IsClass(cls, of)	ObjIsClassADescendant((cls), (of))
+ * the first article; no class and the rest to the superclass.  (GeoWrite
+ * asks the user where to paste text and graphics; Studio does not.)
+ */
 
 static void
 ClassedEventToBody(optr doc, EventHandle event, TravelOption whereTo)
 {
-    optr body = DocLastChild(doc);
+    optr body;
 
+    /* (StudioGetBody: no children, no body: the event is lost) */
+    if (!@call doc::MSG_VIS_COUNT_CHILDREN())
+	return;
+    body = DocLastChild(doc);
     @send body::MSG_META_SEND_CLASSED_EVENT(event, whereTo);
 }
 
@@ -329,54 +349,11 @@ GrObjBlockObj(optr doc, optr tempObj)
 {
     optr dest;
     ClassStruct *cls;
-    Message msg;
     MapBlockHeader *map;
-    GetTargetParams gtp;
-    ClipboardQueryArgs qa;
-    Boolean hasText;
-    word ic;
 
     (void) pself;
-    msg = ObjGetMessageInfo(event, &dest);
+    (void) ObjGetMessageInfo(event, &dest);
     cls = (ClassStruct *) (uintptr_t) dest;
-
-    if (msg == MSG_META_CLIPBOARD_PASTE) {
-	if (miscSettings & SMS_PASTE_GRAPHICS_TO_CURRENT_LAYER)
-	    goto toSuper;
-	/* no graphics layer: paste into the text (the target) */
-	if (!(GetAppFeatures() & (SF_SIMPLE_GRAPHICS_LAYER |
-				  SF_GRAPHICS_LAYER)))
-	    goto toSuper;
-	/* the body the target: it gets it */
-	@call oself::MSG_META_GET_TARGET_AT_TARGET_LEVEL(&gtp, TL_TARGET);
-	if (gtp.GTP_class == &StudioGrObjBodyClass)
-	    goto toSuper;
-	/* text on the clipboard: always to the target */
-	ClipboardQueryItem(0, &qa);
-	hasText = ClipboardTestItemFormat(qa.CQA_header,
-		FormatIDFromManufacturerAndType(MANUFACTURER_ID_GEOWORKS,
-						CIF_TEXT));
-	ClipboardDoneWithItem(qa.CQA_header);
-	if (!hasText)
-	    goto toSuper;
-	/* ask the user */
-	ic = ComplexQuery(@PasteToWhereString, &PasteToWhereTable,
-			  (CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
-			  (GIT_MULTIPLE_RESPONSE <<
-			   CDBF_INTERACTION_TYPE_OFFSET));
-	if (ic == IC_NULL || ic == IC_DISMISS) {	/* cancel */
-	    ObjFreeMessage(event);
-	    return;
-	}
-	if (ic != IC_YES)				/* text */
-	    goto toSuper;
-	/* graphics: the drawing tools shown, the pointer tool, the body */
-	@send StudioHead::MSG_GH_SET_CURRENT_TOOL(&PointerClass, 0);
-	@call GeodeGetAppObject(0)::
-			MSG_STUDIO_APPLICATION_FORCE_DRAWING_TOOLS_VISIBLE();
-	ClassedEventToBody(oself, event, whereTo);
-	return;
-    }
 
     if (!cls)
 	goto toSuper;
@@ -537,16 +514,26 @@ SendDocumentNotifyIfModel(optr doc)
 /***********************************************************************
  *		StudioDocumentGainedModelExcl
  ***********************************************************************
- * Not while closing (then not even the superclass); all notifications.
+ * Not while closing (then not even the superclass); all notifications,
+ * the hyperlink status, the content file name and the article's page.
  */
 @extern method StudioDocumentClass, MSG_META_GAINED_MODEL_EXCL
 {
+    word page;
+
     if (pself->GDI_attrs & GDA_CLOSING)
 	return;
     pself->SDI_state |= SDS_MODEL;
+    page = pself->SDI_currentPage;
     @callsuper();
     LockAndSendNotification(oself, NF_PAGE | NF_SECTION | NF_TOTAL_PAGES |
 				   NF_DOCUMENT);
+    SendHyperlinkStatusChangeNotification(oself);
+    /* the content file name, if the book name is shown */
+    if (@call ContentFileNameText::MSG_VIS_GET_ATTRS() & VA_REALIZED)
+	@call oself::MSG_STUDIO_DOCUMENT_SET_CONTENT_FILE_NAME();
+    /* the article told the page it was on */
+    @send GetFirstArticle(oself)::MSG_STUDIO_ARTICLE_PAGE_CHANGED(page);
 }
 
 /***********************************************************************
