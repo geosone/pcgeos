@@ -413,7 +413,9 @@ int main(int argc, char **argv)
     WAIT_FOR(!(WaitScreens(0, 0) & S_WELCOME));
     CHECK(!(V(0) & S_WELCOME));
     CHECK(IniBool("penCalibrated") != 1);
-    step(2);
+    /* (the window is realized before MSG_VIS_OPEN has set the points and
+     * the emulation flag: wait for them) */
+    WAIT_FOR((step(2), V(1) & VSS_EMULATE));
     printf("calibration: point %u, state 0x%x, flash %u; points "
 	   "(%u,%u) (%u,%u) (%u,%u) (%u,%u)\n", V(0), V(1), V(3), V(4), V(5),
 	   V(6), V(7), V(8), V(9), V(10), V(11));
