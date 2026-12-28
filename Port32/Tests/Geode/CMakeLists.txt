@@ -616,6 +616,13 @@ if(TARGET geode_geofile)
                       ${CMAKE_BINARY_DIR}/Appl/GeoFile/goc/geofile32)
   geos_geode_depends(gftest geode_geofile)
 endif()
+# the driver of app.pdfvu.docs: the PDF Viewer's objects by the resource
+# and chunk constants of its build directory
+if(TARGET geode_pdfvu)
+  geos_geode(pdftest GP pdftest.gp GOC pdftest.goc
+             INCLUDES ${CMAKE_BINARY_DIR}/Appl/PDFViewer/goc/pdfvu32)
+  geos_geode_depends(pdftest geode_pdfvu)
+endif()
 # the driver of app.ntaker, as dextest GeoDex's
 if(TARGET geode_ntaker)
   geos_geode(ntktest GP ntktest.gp GOC ntktest.goc

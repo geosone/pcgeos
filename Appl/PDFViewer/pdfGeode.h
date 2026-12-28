@@ -88,7 +88,13 @@ typedef enum ObjType
  * Longer commands are on the heap (Obj.u.cmd), cmdBuf[OBJ_CMD_HEAP] is 1.
  * 8 bytes: the union has this size already (Ref, GooString).
  */
+#if defined(GEOS_PORT32) && defined(__LP64__)
+/* Port32 on a 64-bit host: the heap pointer takes 8 bytes of the union and
+ * Ref (two long) has 16: the marker byte is the 16th (Port32/ABI.md 13hn) */
+#define OBJ_CMD_HEAP 15
+#else
 #define OBJ_CMD_HEAP 7
+#endif
 
 typedef struct Obj
 {

@@ -985,6 +985,27 @@ if(TARGET geode_geofile)
                     INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
   geos_add_test(app.geofile test_geofile DISPLAY)
 endif()
+
+# PDF Viewer (Appl/PDFViewer) driven by pdftest: the PDF test documents
+# of Appl/PDFViewer/testdocs opened one after the other from the DOCUMENT
+# directory (the names of 8.3), the page count of Document Info, the page
+# drawn, the document closed, quit
+if(TARGET geode_pdfvu AND TARGET geode_pdftest)
+  set(_pdf_embeds)
+  foreach(_d 01_text 02_cid_fonts 03_graphics 04_color 05_images 06_filters
+             07_pages_links 08_file_structure 09_rc4_no_password)
+    string(SUBSTRING ${_d} 0 2 _n)
+    geos_test_embed(pdfdoc${_n}
+                    ${PROJECT_SOURCE_DIR}/Appl/PDFViewer/testdocs/${_d}.pdf
+                    pdfdoc${_n})
+    list(APPEND _pdf_embeds pdfdoc${_n})
+  endforeach()
+  geos_test_program(test_pdfvu
+                    EMBED ui motif hostvid vidmem styles text ruler color spool math
+                          ansic compress convert zlib ijgjpeg pdfvu pdftest
+                          berkeley ${_pdf_embeds})
+  geos_add_test(app.pdfvu.docs test_pdfvu DISPLAY)
+endif()
 # Note Taker (Appl/NTaker) the same way, driven by ntktest: up with its
 # document, a note made with New, text typed, saved, closed, opened again,
 # the note checked through the Pen library, quit

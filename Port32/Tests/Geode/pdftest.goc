@@ -1,0 +1,170 @@
+/*
+ * pdftest.goc -- the driver of the app.pdfvu.docs test
+ * (Port32/Tests/Appl/test_pdfvu.c): a process of its own that sends the
+ * PDF Viewer's objects (Appl/PDFViewer, the application of "[ui]
+ * execOnStartup") what the user would: a document opened from the
+ * DOCUMENT directory (the test copies the PDF test documents there), its
+ * Document Info (File > Document Info: the page count the engine found),
+ * the document closed, and the application quit.  The viewer's objects
+ * are found by the resource and chunk constants of its build directory
+ * (pdfvu32_res.h and pdfvu32_objs.h).  The checks made here count in
+ * pdtState, the test prints them.
+ */
+@include <stdapp.goh>
+#include "pdfvu32_res.h"
+#include "pdfvu32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	PDTS_process;
+    word	PDTS_attached;
+    word	PDTS_checks, PDTS_fails, PDTS_failLine;
+    word	PDTS_failLines[32];
+    word	PDTS_vals[16];		/* of the last step, to print */
+    char	PDTS_text[64];		/* of the last step, to print */
+    char	PDTS_name[16];		/* the document to open (8.3) */
+} PDTState;
+
+PDTState pdtState;
+
+#define CHECK(c) \
+    do { pdtState.PDTS_checks++; if (!(c)) { \
+	if (pdtState.PDTS_fails < 32) \
+	    pdtState.PDTS_failLines[pdtState.PDTS_fails] = __LINE__; \
+	pdtState.PDTS_fails++; \
+	if (!pdtState.PDTS_failLine) pdtState.PDTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(pdtState.PDTS_vals[i] = (word) (v))
+
+@class PDTProcessClass, GenProcessClass;
+    @message void MSG_PDT_STEP(word step);
+@endc
+@classdecl PDTProcessClass, neverSaved;
+
+/* the viewer's geode */
+static GeodeHandle pv;
+
+/* an object of the viewer's by its name in its UI */
+#define PV(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(pv, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method PDTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    pdtState.PDTS_process = GeodeGetProcessHandle();
+    pdtState.PDTS_attached++;
+}
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+/* the open document (0: none) */
+static optr Doc(void)
+{
+    if (!@call PV(PDFDocumentGroup)::MSG_GEN_COUNT_CHILDREN())
+	return 0;
+    return @call PV(PDFDocumentGroup)::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+}
+
+/* the viewer's queues worked off: its UI thread (the application
+ * object) and its process thread (the document group) */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call PV(PDFApp)::MSG_GEN_APPLICATION_GET_STATE();
+	(void) @call PV(PDFDocumentGroup)::MSG_GEN_COUNT_CHILDREN();
+	TimerSleep(2);
+    }
+}
+
+@method PDTProcessClass, MSG_PDT_STEP
+{
+    optr doc;
+
+    pv = GeodeFind("pdfvu   ", GEODE_NAME_SIZE, 0, 0);
+    memset(pdtState.PDTS_vals, 0, sizeof(pdtState.PDTS_vals));
+    if (!pv)
+	return;
+    switch (step) {
+    case 1:
+	/* up: the primary on the screen */
+	VAL(0, @call PV(PDFApp)::MSG_GEN_APPLICATION_GET_STATE());
+	VAL(1, @call PV(PDFDocumentGroup)::MSG_GEN_COUNT_CHILDREN());
+	VAL(2, Realized(PV(PDFPrimary)));
+	break;
+    case 2: {
+	/* the document pdtState.PDTS_name of the DOCUMENT directory */
+	DocumentCommonParams p;
+
+	memset(&p, 0, sizeof(p));
+	p.DCP_diskHandle = SP_DOCUMENT;
+	strcpy(p.DCP_name, pdtState.PDTS_name);
+	doc = @call PV(PDFDocumentGroup)::MSG_GEN_DOCUMENT_GROUP_OPEN_DOC(&p);
+	VAL(0, doc != 0);
+	Sync();
+	break;
+    }
+    case 3:
+	/* (polled) the document open */
+	doc = Doc();
+	VAL(0, @call PV(PDFDocumentGroup)::MSG_GEN_COUNT_CHILDREN());
+	VAL(1, doc != 0);
+	if (doc)
+	    VAL(2, @call doc::MSG_GEN_DOCUMENT_GET_ATTRS());
+	break;
+    case 4: {
+	/* File > Document Info: the title and the number of pages */
+	word len;
+
+	@send PV(PDFDocumentInfo)::MSG_GEN_TRIGGER_SEND_ACTION(FALSE);
+	Sync();
+	TimerSleep(10);
+	Sync();
+	pdtState.PDTS_text[0] = 0;
+	len = @call PV(PDFInfoPages)::MSG_VIS_TEXT_GET_ALL_PTR(
+				pdtState.PDTS_text);
+	VAL(0, len);
+	{ word n = 0; const char *s = pdtState.PDTS_text; while (*s >= '0' && *s <= '9') n = n * 10 + (*s++ - '0'); VAL(1, n); }
+	break;
+    }
+    case 5:
+	/* the info box away, the document closed */
+	@send PV(PDFInfoDB)::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	Sync();
+	doc = Doc();
+	if (doc) {
+	    (void) @call doc::MSG_GEN_DOCUMENT_CLOSE(0);
+	    Sync();
+	}
+	VAL(0, @call PV(PDFDocumentGroup)::MSG_GEN_COUNT_CHILDREN());
+	break;
+    case 6:
+	/* quit */
+	@send PV(PDFApp)::MSG_META_QUIT();
+	break;
+    }
+    (void) Sync;
+}
+
+/* the test calls this from its own thread: the step runs on the
+ * process thread */
+void PDTStep(word step)
+{
+    @call ConstructOptr(pdtState.PDTS_process, 0)::MSG_PDT_STEP(step);
+}
