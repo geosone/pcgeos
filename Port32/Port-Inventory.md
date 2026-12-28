@@ -156,7 +156,7 @@ includes geodes that are obsolete for Port32 by design (marked *obsolete*).
 | maze | Appl/Breadbox/FunPak/Maze | 0 / 6904 C | game, sound |
 | idialup | Appl/IDialup | 605 / 6094 C | socket, accpnt |
 | geofile | Appl/GeoFile | 554 / 21948 C | ported: ABI.md 13fj |
-| pdfvu | Appl/PDFViewer | 91 / 33956 C | zlib, ijgjpeg |
+| pdfvu | Appl/PDFViewer | 91 / 33956 C (C port as it is, 13hn; app.pdfvu, app.pdfvu.docs) | zlib, ijgjpeg |
 | grafcalc | Appl/GrafCalc | 7811 C (built as it is, 13ff; app.grafcalc, a smoke test) | |
 | geopoint | Appl/GeoPoint | 6433 C (built as it is, 13fe; app.geopoint, a smoke test) | |
 | wordmat | Appl/WordMat | 4536 C (ported) | wmlib; `app.wordmat` (13eb) |
