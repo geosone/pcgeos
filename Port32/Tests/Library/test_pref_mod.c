@@ -33,7 +33,7 @@
     X(prefbg) X(preflo) X(saver) X(svtest) X(sand) X(sandpref) X(hostmse) \
     X(msser) X(prefsndn) X(sound) X(prefbrow) X(prefint) X(prefpag) X(hprefcn) X(preflvl) X(prefuic) \
     X(prefsock) X(netutils) X(loopback) X(tcpip) X(socket) X(accpnt) X(resolver) \
-    X(prefpm) X(hostpwr) X(nopower) X(prefappl) X(preflang)
+    X(prefpm) X(hostpwr) X(nopower) X(prefappl) X(preflang) X(preflink)
 #define PM_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 PM_EMBEDDED(PM_DECL)
@@ -427,6 +427,14 @@ int main(int argc, char **argv)
 	step(122);
 	printf("apply: modified %u, [system] systemLanguage = \"Deutsch\" %u\n", V(0),
 	       V(1));
+    }
+    if (!strcmp(m, "preflink")) {
+	step(141);
+	printf("load: %u drive items of %u drives, baud %u, port %u, "
+	       "connected %u\n", V(0), V(1), V(2), V(3), V(4));
+	step(142);
+	printf("applied: ini name \"%s\", baudRate %u, port %u, drives "
+	       "written %u\n", st->PMS_text, V(0), V(1), V(2));
     }
     /* 3. closed */
     step(3);

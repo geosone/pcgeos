@@ -1,0 +1,206 @@
+/***********************************************************************
+ * preflink.goc -- after preflink.asm, preflinkDialog.asm,
+ * preflinkConnect.asm and prefDriveList.asm: the Link Module of
+ * Preferences.  The drives a computer offers over its serial line
+ * (the remote file system driver, RFSD): connect on start, the name,
+ * the drives, the port and the baud rate, and "Currently connected".
+ * Port32/ABI.md 13hv.
+ *
+ * The RFSD is not part of the port yet: without it loaded the dialog
+ * shows "Currently connected: No", and an Apply that turns the link on
+ * tries to load it (rfsd.geo from the file system drivers) and goes on
+ * if it is not there, as the asm did.
+ ***********************************************************************/
+@include "preflinkInt.goh"
+@include "preflinkObjs.goh"
+
+@classdecl PrefLinkDialogClass;
+@classdecl PrefDriveListClass;
+@classdecl DriveLetterClass;
+@classdecl PrefLinkConnectItemGroupClass;
+
+@extern method PrefLinkDialogClass, MSG_GEN_APPLY;
+@extern method PrefDriveListClass, MSG_SPEC_BUILD;
+@extern method DriveLetterClass, MSG_DRIVE_LETTER_SET_DRIVE;
+@extern method DriveLetterClass, MSG_DRIVE_LETTER_GET_DRIVE;
+@extern method PrefLinkConnectItemGroupClass, MSG_META_LOAD_OPTIONS;
+
+optr _pascal PrefLinkGetPrefUITree(void);
+void _pascal PrefLinkGetModuleInfo(PrefModuleInfo *info);
+
+/***********************************************************************
+ *		PrefLinkGetPrefUITree, PrefLinkGetModuleInfo
+ ***********************************************************************/
+optr _export _pascal PrefLinkGetPrefUITree(void)
+{
+    return @PrefLinkRoot;
+}
+
+void _export _pascal PrefLinkGetModuleInfo(PrefModuleInfo *info)
+{
+    info->PMI_requiredFeatures = PMF_SYSTEM;
+    info->PMI_prohibitedFeatures = 0;
+    info->PMI_minLevel = 0;
+    info->PMI_maxLevel = UIIL_MAX_LEVEL - 1;
+    info->PMI_monikerList = @LinkMonikerList;
+    info->PMI_monikerToken.GT_chars[0] = 'P';
+    info->PMI_monikerToken.GT_chars[1] = 'F';
+    info->PMI_monikerToken.GT_chars[2] = 'L';
+    info->PMI_monikerToken.GT_chars[3] = 'K';
+    info->PMI_monikerToken.GT_manufID = MANUFACTURER_ID_APP_LOCAL;
+}
+
+/***********************************************************************
+ * The RFSD
+ ***********************************************************************/
+static const char rfsdFileName[] = "rfsd.geo";
+/* the permanent name, 8 characters */
+static const char rfsdPermName[] = "rfsd    ";
+
+/* the RFSD's handle, 0 if it is not in memory */
+static GeodeHandle GetRFSDHandle(void)
+{
+    return GeodeFind(rfsdPermName, GEODE_NAME_SIZE, 0, 0);
+}
+
+/* the RFSD's status, RFS_DISCONNECTED if it is not there */
+static word RFSDStatus(void)
+{
+    GeodeHandle h = GetRFSDHandle();
+    DriverRegs r;
+
+    if (!h)
+	return RFS_DISCONNECTED;
+    memset(&r, 0, sizeof(r));
+    DriverCall(GeodeInfoDriver(h), DR_RFS_GET_STATUS, &r);
+    return (word) r.DR_ax;
+}
+
+static void CloseConnection(void)
+{
+    GeodeHandle h = GetRFSDHandle();
+    DriverRegs r;
+
+    if (!h)
+	return;
+    memset(&r, 0, sizeof(r));
+    DriverCall(GeodeInfoDriver(h), DR_RFS_CLOSE_CONNECTION, &r);
+}
+
+/* the connection opened; the driver loaded first if it is not (its
+ * start opens the connection itself) */
+static void OpenConnection(void)
+{
+    GeodeHandle h = GetRFSDHandle();
+    DriverRegs r;
+    GeodeLoadError err;
+
+    if (!h) {
+	FilePushDir();
+	FileSetStandardPath(SP_FILE_SYSTEM_DRIVERS);
+	(void) GeodeUseDriver(rfsdFileName, 0, 0, &err);
+	FilePopDir();
+	return;
+    }
+    memset(&r, 0, sizeof(r));
+    DriverCall(GeodeInfoDriver(h), DR_RFS_OPEN_CONNECTION, &r);
+}
+
+/***********************************************************************
+ *		PrefLinkDialogApply
+ ***********************************************************************
+ * The superclass, then, if anything changed: connected before and
+ * turned off: close; on and on with other settings: close and open
+ * again; not connected before and turned on: open.  (The asm closed
+ * once more after the reopening, a fall-through into the "turn off"
+ * code: the link stayed closed after a change of its settings; here
+ * it stays open.)
+ */
+@extern method PrefLinkDialogClass, MSG_GEN_APPLY
+{
+    optr connect = ConstructOptr(OptrToHandle(oself),
+				 OptrToChunk(@LinkConnectItemGroup));
+    optr settings = ConstructOptr(OptrToHandle(oself),
+				  OptrToChunk(@LinkSettingsGroup));
+    word status;
+    Boolean on;
+
+    @callsuper();
+    if (!@call oself::MSG_PREF_HAS_STATE_CHANGED())
+	return;
+    status = RFSDStatus();
+    on = @call connect::MSG_GEN_ITEM_GROUP_IS_ITEM_SELECTED(TRUE);
+    if (status != RFS_DISCONNECTED && status != RFS_DISCONNECTING) {
+	if (!on)
+	    CloseConnection();
+	else if (@call settings::MSG_PREF_HAS_STATE_CHANGED()) {
+	    CloseConnection();
+	    OpenConnection();
+	}
+    } else if (on) {
+	OpenConnection();
+    }
+}
+
+/***********************************************************************
+ *		PrefLinkConnectItemGroupLoadOptions
+ ***********************************************************************
+ * "Currently connected": the RFSD's state (not loaded or
+ * disconnected: No) as the original selection.
+ */
+@extern method PrefLinkConnectItemGroupClass, MSG_META_LOAD_OPTIONS
+{
+    word status = RFSDStatus();
+
+    (void) pself;
+    @call oself::MSG_PREF_ITEM_GROUP_SET_ORIGINAL_SELECTION(
+	status != RFS_DISCONNECTED && status != RFS_DISCONNECTING);
+}
+
+/***********************************************************************
+ * PrefDriveListClass, DriveLetterClass (as HPrefCN's)
+ ***********************************************************************/
+
+/* a DriveLetter item for the drive, added last and made usable */
+static void DoDriveLetterCommon(optr list, word drive)
+{
+    optr item;
+
+    item = ObjInstantiate(OptrToHandle(list),
+			  (ClassStruct *) &DriveLetterClass);
+    @call list::MSG_GEN_ADD_CHILD(item, CCO_LAST);
+    @call item::MSG_GEN_SET_USABLE(VUM_DELAYED_VIA_UI_QUEUE);
+    @call item::MSG_DRIVE_LETTER_SET_DRIVE(drive);
+}
+
+/* the drives the system has, as items (the ini file's choice is loaded
+ * with the options of the dialog) */
+@extern method PrefDriveListClass, MSG_SPEC_BUILD
+{
+    word d;
+
+    (void) pself;
+    @callsuper();
+    for (d = 0; d < DRIVE_MAX_DRIVES; d++)
+	if (DriveGetStatus(d))
+	    DoDriveLetterCommon(oself, d);
+}
+
+/* the item set to a drive: its identifier is the drive and the drive's
+ * default media, its moniker the drive's name and a colon */
+@extern method DriveLetterClass, MSG_DRIVE_LETTER_SET_DRIVE
+{
+    char name[DRIVE_NAME_MAX_LENGTH + 2];
+
+    pself->GII_identifier = drive | (DriveGetDefaultMedia(drive) << 8);
+    if (!DriveGetName(drive, name, DRIVE_NAME_MAX_LENGTH))
+	name[0] = 0;
+    strcat(name, ":");
+    @call oself::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(name,
+						  VUM_DELAYED_VIA_UI_QUEUE);
+}
+
+@extern method DriveLetterClass, MSG_DRIVE_LETTER_GET_DRIVE
+{
+    return pself->GII_identifier & 0xff;
+}
