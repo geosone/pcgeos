@@ -33,6 +33,7 @@ add_subdirectory(Games/BJack)
 add_subdirectory(Games/Hearts)
 add_subdirectory(Games/Mine)
 add_subdirectory(Launcher)
+add_subdirectory(PDFViewer)
 # the startup applications of the products
 add_subdirectory(Startup/BStartup)
 add_subdirectory(Reader)

@@ -142,6 +142,17 @@ typedef void(*PdfProgressCallback)(dword kind, dword current, dword total,
 typedef dword (_cdecl *PdfProgressCaller)(PdfProgressCallback callback,
     dword kind, dword current, dword total, void *userData);
 
+/* The call of a progress callback.  Port32 has no fixed/movable code: the
+ * callback is a plain function (Port32/ABI.md 13hn). */
+#ifdef GEOS_PORT32
+#define PDF_CALL_PROGRESS(cb, kind, cur, tot, ud) \
+    ((cb)((kind), (cur), (tot), (ud)))
+#else
+#define PDF_CALL_PROGRESS(cb, kind, cur, tot, ud) \
+    (((PdfProgressCaller)ProcCallFixedOrMovable_cdecl)((cb), (kind), (cur), \
+                                                       (tot), (ud)))
+#endif
+
 /* Set progress callback. */
 void PdfSetProgressCallback(PdfDocHandle doc, PdfProgressCallback callback,
     void *userData);

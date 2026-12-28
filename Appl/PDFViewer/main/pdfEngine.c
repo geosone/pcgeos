@@ -1365,8 +1365,7 @@ PdfError PdfDecodePage(PdfDocHandle doc, word pageNum)
         /* Open progress only for work that is absent from the cache. */
         if (pdoc->progressCallback)
         {
-            ((PdfProgressCaller)ProcCallFixedOrMovable_cdecl)(
-                pdoc->progressCallback, PDF_PROGRESS_PAGE_BEGIN, 0, 0,
+            PDF_CALL_PROGRESS(pdoc->progressCallback, PDF_PROGRESS_PAGE_BEGIN, 0, 0,
                 pdoc->progressUserData);
         }
 
@@ -1385,8 +1384,7 @@ PdfError PdfDecodePage(PdfDocHandle doc, word pageNum)
         /* Close progress on success, error or cancellation, after any retry. */
         if (pdoc->progressCallback)
         {
-            ((PdfProgressCaller)ProcCallFixedOrMovable_cdecl)(
-                pdoc->progressCallback, PDF_PROGRESS_PAGE_END, 0, 0,
+            PDF_CALL_PROGRESS(pdoc->progressCallback, PDF_PROGRESS_PAGE_END, 0, 0,
                 pdoc->progressUserData);
         }
 

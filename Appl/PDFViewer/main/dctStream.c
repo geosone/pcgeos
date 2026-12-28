@@ -78,7 +78,15 @@
 #define DCT_MAX_PROGRESSIVE_COEF (4L * 1024L * 1024L)  /* coefficient bytes */
 
 /* in JpegErr/jpegerrManager.asm (fixed resource) */
+#ifdef GEOS_PORT32
+/* Port32: jpeglib.h, JPEG_SET_ERROR_HANDLER (a setjmp in the frame of the
+ * caller, as the asm saved its registers; JpegErr/jpegerrManager.goc) */
+typedef MemHandle DCTErrorContext;
+#define set_error_handler(p) JPEG_SET_ERROR_HANDLER(p)
+#else
+typedef word DCTErrorContext;
 extern word set_error_handler(word *context);
+#endif
 
 typedef struct DCTDecoder
 {
@@ -590,7 +598,7 @@ word DCTStreamScaleFor(long w, long h)
  *******************************************************************/
 static GBool DCTStreamStart(DCTDecoder *dec)
 {
-    word ctx;
+    DCTErrorContext ctx;
     long rowBytes;
 
     dec->cinfo.err = jpeg_std_error(&dec->jerr);
@@ -682,7 +690,8 @@ static GBool DCTStreamStart(DCTDecoder *dec)
  *******************************************************************/
 static GBool DCTStreamFill(DCTDecoder *dec)
 {
-    word ctx, i, lines;
+    DCTErrorContext ctx;
+    word i, lines;
 
     if (dec->cinfo.output_scanline >= dec->cinfo.output_height)
         return gFalse;
