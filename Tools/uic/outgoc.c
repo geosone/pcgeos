@@ -524,6 +524,16 @@ EspExprTo(Str *out, const char *in, int len)
 	    if (p < end) {
 		p++;
 	    }
+	    if (c == '\'' && p - start >= 8 && p[-1] == '\'' &&
+		memchr(start, '\\', p - start) != NULL &&
+		memchr(start + 1, '"', p - start - 2) == NULL) {
+		/* 'CINI\\METAPHOR': a path, a long text with C escapes: the
+		 * string (goc's char array takes no list of characters) */
+		StrAdd(out, "\"", 1);
+		StrAdd(out, start + 1, p - start - 2);
+		StrAdd(out, "\"", 1);
+		continue;
+	    }
 	    if (c == '\'' && p - start > 3 &&
 		memchr(start, '\\', p - start) == NULL) {
 		/* 'scbk': Esp's characters, one by one in C */
@@ -1714,6 +1724,15 @@ EspData(const char *in, int *count, int bytes)
 				s.text[s.len] = '\0';
 			    }
 			}
+		    } else if (!bytes && isChar && olen > 3 && *op == '\'' &&
+			       op[olen - 1] == '\'' &&
+			       memchr(op + 1, '"', olen - 2) == NULL &&
+			       memchr(op + 1, '\'', olen - 2) == NULL) {
+			/* char 'text': Esp's string as "text" (goc takes no
+			 * braced list for a char[] variable) */
+			StrAdd(&s, "\"", 1);
+			StrAdd(&s, op + 1, olen - 2);
+			StrAdd(&s, "\"", 1);
 		    } else if (isPlain && width == 1 && olen > 3 &&
 			       *op == '\'' && op[olen - 1] == '\'' &&
 			       memchr(op + 1, '\'', olen - 2) == NULL &&

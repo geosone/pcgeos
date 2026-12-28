@@ -1,0 +1,627 @@
+/***********************************************************************
+ * prefspui.goc -- after prefspui.asm, prefspuiDialog.asm,
+ * prefspuiDynamicList.asm and psDescriptiveDL.asm: the Specific UI
+ * Module of Preferences ("Flexible UI").  The lists show the .ini
+ * files of a directory ([demo] label = ...); one list (the standard
+ * demonstrations, INI\ in the top directory, with a description each)
+ * chooses the .ini file that is "paths ini", the four lists of the
+ * advanced dialog (CINI\METAPHOR, INPUT, USRLEVEL, FORMFACT) make the
+ * file CINI\CINI.INI of their files' texts.  Port32/ABI.md 13hx.
+ ***********************************************************************/
+@include "prefspuiInt.goh"
+@include "prefspuiObjs.goh"
+
+@classdecl PrefSpuiDialogClass;
+@classdecl PrefSpuiDynamicListClass;
+@classdecl PSDescriptiveDLClass;
+
+@extern method PrefSpuiDialogClass, MSG_PSD_APPLY_COMPLEX;
+@extern method PrefSpuiDynamicListClass, MSG_PREF_INIT;
+@extern method PrefSpuiDynamicListClass, MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY;
+@extern method PrefSpuiDynamicListClass, MSG_PSDL_INIT_ITEM;
+@extern method PrefSpuiDynamicListClass, MSG_GEN_SAVE_OPTIONS;
+@extern method PrefSpuiDynamicListClass, MSG_GEN_LOAD_OPTIONS;
+@extern method PrefSpuiDynamicListClass, MSG_PREF_ITEM_GROUP_GET_ITEM_MONIKER;
+@extern method PrefSpuiDynamicListClass, MSG_PSDL_GET_SELECTED_INI_FILE_TEXT;
+@extern method PrefSpuiDynamicListClass, MSG_PREF_DYNAMIC_LIST_FIND_ITEM;
+@extern method PSDescriptiveDLClass, MSG_PREF_INIT;
+@extern method PSDescriptiveDLClass, MSG_PSDL_INIT_ITEM;
+@extern method PSDescriptiveDLClass, MSG_PSDL_REMOVE_ITEM;
+@extern method PSDescriptiveDLClass, MSG_PSDDL_ITEM_SELECTED;
+@extern method PSDescriptiveDLClass, MSG_PSDDL_APPLY;
+
+optr _pascal PrefSpuiGetPrefSpuiTree(void);
+void _pascal PrefSpuiGetModuleInfo(PrefModuleInfo *info);
+
+static const char ciniFilename[] = "CINI\\CINI.INI";
+
+optr _export _pascal PrefSpuiGetPrefSpuiTree(void)
+{
+    return @PrefSpuiRoot;
+}
+
+void _export _pascal PrefSpuiGetModuleInfo(PrefModuleInfo *info)
+{
+    info->PMI_requiredFeatures = PMF_USER;
+    info->PMI_prohibitedFeatures = 0;
+    info->PMI_minLevel = 0;
+    info->PMI_maxLevel = UIIL_MAX_LEVEL - 1;
+    info->PMI_monikerList = @PrefSpuiMonikerList;
+    info->PMI_monikerToken.GT_chars[0] = 'P';
+    info->PMI_monikerToken.GT_chars[1] = 'F';
+    info->PMI_monikerToken.GT_chars[2] = 'U';
+    info->PMI_monikerToken.GT_chars[3] = 'C';
+    info->PMI_monikerToken.GT_manufID = MANUFACTURER_ID_APP_LOCAL;
+}
+
+/***********************************************************************
+ * PrefSpuiDialogClass
+ ***********************************************************************/
+
+/* the text of each list's selected file into the file */
+static Boolean AddListsIniText(optr list, FileHandle file)
+{
+    PSDLText t;
+    byte *data;
+    Boolean err;
+
+    memset(&t, 0, sizeof(t));
+    if (@call list::MSG_PSDL_GET_SELECTED_INI_FILE_TEXT(&t))
+	return TRUE;
+    if (!t.PSDLT_size)
+	return FALSE;			/* no list items */
+    data = MemLock(t.PSDLT_block);
+    err = FileWrite(file, data, t.PSDLT_size, 0) != t.PSDLT_size;
+    MemFree(t.PSDLT_block);
+    return err;
+}
+
+/* TRUE if the file could not be written */
+static Boolean BuildCiniFile(optr oself)
+{
+    FileHandle f;
+    Boolean err;
+
+    FilePushDir();
+    FileSetStandardPath(SP_TOP);
+    f = FileCreate(ciniFilename, FCF_NATIVE | FILE_CREATE_TRUNCATE |
+		   FILE_ACCESS_W | FILE_DENY_NONE, 0);
+    if (!f) {
+	FilePopDir();
+	return TRUE;
+    }
+    err = AddListsIniText(MOBJ(@MetaphorList), f) ||
+	  AddListsIniText(MOBJ(@InputList), f) ||
+	  AddListsIniText(MOBJ(@UserLevelList), f) ||
+	  AddListsIniText(MOBJ(@FormFactorList), f);
+    FileClose(f, FALSE);
+    FilePopDir();
+    return err;
+}
+
+/*
+ * PSDSetIni: [paths] ini is the file; the launcher the user interface
+ * used so far ([ui features] defaultLauncher) kept as oldDefaultLauncher
+ * (the asm wrote the buffer whatever the read said: here only if there
+ * was a launcher).
+ */
+static void PSDSetIni(const char *file)
+{
+    char launcher[PATH_BUFFER_SIZE];
+    word n;
+
+    InitFileWriteString("paths", "ini", file);
+    if (!InitFileReadStringBuffer("ui features", "defaultLauncher", launcher,
+				  (InitFileReadFlags) sizeof(launcher), &n))
+	InitFileWriteString("ui features", "oldDefaultLauncher", launcher);
+}
+
+/*
+ * PSDApplyComplex: the first apply of the lists only (the others are the
+ * same news): CINI.INI built, [paths] ini set, the dialog applied (the
+ * restart).
+ */
+@extern method PrefSpuiDialogClass, MSG_PSD_APPLY_COMPLEX
+{
+    if (pself->PSDI_ignoreApply)
+	return;
+    pself->PSDI_ignoreApply = 0xff;
+    if (BuildCiniFile(oself))
+	return;
+    PSDSetIni(ciniFilename);
+    @call oself::MSG_GEN_APPLY();
+}
+
+/***********************************************************************
+ * PrefSpuiDynamicListClass
+ ***********************************************************************/
+
+/*
+ * PSDLPrefInit: the category [demo]; the hints a list of this kind
+ * has; the double press "nothing" (0), then the superclass.
+ */
+@extern method PrefSpuiDynamicListClass, MSG_PREF_INIT
+{
+    word *dp;
+
+    (void) pself;
+    @call oself::MSG_PREF_SET_INIT_FILE_CATEGORY("demo");
+    ObjVarAddData(oself, HINT_PLACE_MONIKER_ABOVE, 0);
+    ObjVarAddData(oself, HINT_ITEM_GROUP_SCROLLABLE, 0);
+    ObjVarAddData(oself, HINT_EXPAND_HEIGHT_TO_FIT_PARENT, 0);
+    dp = ObjVarAddData(oself, ATTR_GEN_ITEM_GROUP_CUSTOM_DOUBLE_PRESS,
+		       sizeof(word));
+    *dp = 0;
+    @callsuper();
+}
+
+/* ---- the text of an .ini file buffer: [category] and key = value ---- */
+
+#define IS_WHITE(c) ((c) == ' ' || (c) == '\t' || (c) == '\r' || (c) == '\n')
+
+/* the position after the line end (CR) of "[category]", or -1 */
+static int FindCategory(const char *buf, int len, const char *category)
+{
+    int n = (int) strlen(category);
+    int i = 0;
+
+    for (;;) {
+	while (i < len && buf[i] != '[')
+	    i++;
+	if (i >= len)
+	    return -1;
+	i++;				/* after the bracket */
+	if (i + n < len && !LocalCmpStringsNoCase(buf + i, category, n) &&
+	    buf[i + n] == ']') {
+	    i += n + 1;
+	    while (i < len && buf[i] != '\r')
+		i++;
+	    return i < len ? i + 1 : -1;
+	}
+    }
+}
+
+/*
+ * FindKey: from pos, the value of key: its start and length in *value,
+ * *vlen (the line's end is the CR, not part of it); FALSE if a new
+ * category or the end comes first.
+ */
+static Boolean FindKey(const char *buf, int len, int pos, const char *key,
+		       int *value, int *vlen)
+{
+    int n = (int) strlen(key);
+    int i = pos, start;
+
+    for (;;) {
+	while (i < len && IS_WHITE(buf[i]))
+	    i++;
+	if (i >= len || buf[i] == '[')
+	    return FALSE;
+	if (i + n <= len && !LocalCmpStringsNoCase(buf + i, key, n)) {
+	    i += n;
+	    while (i < len && buf[i] != '=')
+		i++;
+	    if (i >= len)
+		return FALSE;
+	    i++;
+	    while (i < len && IS_WHITE(buf[i]))
+		i++;
+	    start = i;
+	    while (i < len && buf[i] != '\r')
+		i++;
+	    *value = start;
+	    *vlen = i - start;
+	    return TRUE;
+	}
+	while (i < len && buf[i] != '\r')
+	    i++;
+	if (i >= len)
+	    return FALSE;
+	i++;
+    }
+}
+
+/*
+ * PSDLInitItem: the label of the item: [demo] label.  TRUE (not good) if
+ * the file was not read or has none.  Longer than the room: cut.
+ */
+@extern method PrefSpuiDynamicListClass, MSG_PSDL_INIT_ITEM
+{
+    int pos, v, vl;
+
+    (void) pself;
+    if (!info->PSDLII_read)
+	return TRUE;
+    pos = FindCategory(info->PSDLII_buffer, info->PSDLII_numChars, "demo");
+    if (pos < 0 ||
+	!FindKey(info->PSDLII_buffer, info->PSDLII_numChars, pos, "label",
+		 &v, &vl))
+	return TRUE;
+    if (vl > DESCRIPTION_TEXT_MAX_LENGTH - 1)
+	vl = DESCRIPTION_TEXT_MAX_LENGTH - 1;
+    memcpy(info->PSDLII_nal->NAL_label, info->PSDLII_buffer + v, vl);
+    info->PSDLII_nal->NAL_label[vl] = 0;
+    return FALSE;
+}
+
+/* the directory of the list's path (ATTR_GEN_PATH_DATA) current */
+static Boolean SetListPath(optr oself)
+{
+    GenFilePath *p = ObjVarFindData(oself, ATTR_GEN_PATH_DATA);
+
+    if (!p)
+	return TRUE;
+    return FileSetCurrentPath(p->GFP_disk, p->GFP_path) == NullHandle;
+}
+
+/*
+ * GetItemInfo: every file read (up to 20000 bytes) and the item
+ * initialised from it; an item that cannot be (not read, not good) gets
+ * an empty name.
+ */
+static void GetItemInfo(optr oself, MemHandle names, word count)
+{
+    NameAndLabel *nal = MemLock(names);
+    char *buf = NULL;
+    word i;
+    FileHandle f;
+    PSDLItemInfo info;
+    dword size;
+
+    for (i = 0; i < count; i++) {
+	info.PSDLII_nal = &nal[i];
+	info.PSDLII_read = FALSE;
+	info.PSDLII_buffer = NULL;
+	info.PSDLII_numChars = 0;
+	f = FileOpen(nal[i].NAL_filename, FILE_ACCESS_R | FILE_DENY_NONE);
+	if (f) {
+	    size = FileSize(f);
+	    if (size < MAX_DEMO_INI_FILE_SIZE) {
+		buf = malloc((size_t) size + 1);
+		if (buf) {
+		    if (FileRead(f, buf, (word) size, 0) == (word) size ||
+			ThreadGetError() == ERROR_SHORT_READ_WRITE) {
+			info.PSDLII_read = TRUE;
+			info.PSDLII_buffer = buf;
+			info.PSDLII_numChars = (word) size;
+		    }
+		}
+	    }
+	}
+	/* (sent for every item: a subclass keeps a record per item) */
+	if (@call oself::MSG_PSDL_INIT_ITEM(&info) || !info.PSDLII_read)
+	    nal[i].NAL_filename[0] = 0;
+	if (buf) {
+	    free(buf);
+	    buf = NULL;
+	}
+	if (f)
+	    FileClose(f, FALSE);
+    }
+    MemUnlock(names);
+}
+
+/* the items without a name taken out (MSG_PSDL_REMOVE_ITEM for each);
+ * the new count */
+static word CompressItemList(optr oself, MemHandle names, word count)
+{
+    NameAndLabel *nal = MemLock(names);
+    word i, kept = 0;
+
+    for (i = 0; i < count; i++) {
+	if (!nal[i].NAL_filename[0]) {
+	    /* (the number after the removals before it) */
+	    @call oself::MSG_PSDL_REMOVE_ITEM(kept);
+	    continue;
+	}
+	if (kept != i)
+	    nal[kept] = nal[i];
+	kept++;
+    }
+    MemUnlock(names);
+    return kept;
+}
+
+static const FileExtAttrDesc returnAttrs[] = {
+    { FEA_NAME, offsetof(NameAndLabel, NAL_filename), sizeof(FileLongName) },
+    { FEA_END_OF_LIST, 0, 0 }
+};
+
+/*
+ * PSDLBuildArray: the .ini files of the list's directory, each item
+ * made of its file, the bad ones out; the list told.
+ */
+@extern method PrefSpuiDynamicListClass, MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY
+{
+    FileEnumParams p;
+    MemHandle names;
+    word count, noFit;
+    NameAndLabel *nal;
+    word i;
+
+    FilePushDir();
+    if (SetListPath(oself)) {
+	FilePopDir();
+	return;
+    }
+    memset(&p, 0, sizeof(p));
+    p.FEP_searchFlags = FESF_NON_GEOS | FESF_CALLBACK;
+    p.FEP_returnAttrs = (FileExtAttrDesc *) returnAttrs;
+    p.FEP_returnSize = sizeof(NameAndLabel);
+    p.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
+    p.FEP_callback = (void *) FESC_WILDCARD;
+    p.FEP_cbData1 = (uintptr_t) "*.ini";
+    p.FEP_cbData2 = (uintptr_t) (word) -1;	/* ignore case */
+    names = 0;
+    noFit = 0;
+    count = FileEnum(&p, &names, &noFit);
+    if (!names) {
+	FilePopDir();
+	return;
+    }
+    if (count) {
+	nal = MemLock(names);
+	for (i = 0; i < count; i++)
+	    memset(nal[i].NAL_label, 0, sizeof(nal[i].NAL_label));
+	MemUnlock(names);
+	((PrefSpuiDynamicListInstance *) ObjDerefPref(oself))->PSDLI_nameArray =
+	    names;
+	GetItemInfo(oself, names, count);
+	count = CompressItemList(oself, names, count);
+    }
+    @call oself::MSG_GEN_DYNAMIC_LIST_INITIALIZE(count);
+    FilePopDir();
+}
+
+/* PSDLSaveOptions: the name of the selected item's file */
+@extern method PrefSpuiDynamicListClass, MSG_GEN_SAVE_OPTIONS
+{
+    NameAndLabel *nal;
+    GenItemGroupInstance *gen = ObjDerefGen(oself);
+    word sel;
+
+    if (!gen->GIGI_numSelections || !pself->PSDLI_nameArray)
+	return;
+    sel = gen->GIGI_selection;
+    nal = MemLock(pself->PSDLI_nameArray);
+    InitFileWriteString(params->GOP_category, params->GOP_key,
+			nal[sel].NAL_filename);
+    MemUnlock(((PrefSpuiDynamicListInstance *) ObjDerefPref(oself))->
+	      PSDLI_nameArray);
+}
+
+/* PSDLLoadOptions: the item of the file the ini file names selected */
+@extern method PrefSpuiDynamicListClass, MSG_GEN_LOAD_OPTIONS
+{
+    GenDynamicListInstance *dl = ObjDerefGen(oself);
+    word numItems = dl->GDLI_numItems;
+    MemHandle names = pself->PSDLI_nameArray;
+    char old[FILE_LONGNAME_BUFFER_SIZE];
+    NameAndLabel *nal;
+    word i, n;
+
+    if (!numItems || !names)
+	return;
+    if (InitFileReadStringBuffer(params->GOP_category, params->GOP_key, old,
+				 (InitFileReadFlags) sizeof(old), &n))
+	return;				/* no old .ini to have selected */
+    nal = MemLock(names);
+    for (i = 0; i < numItems; i++)
+	if (!LocalCmpStringsNoCase(nal[i].NAL_filename, old, 0))
+	    break;
+    MemUnlock(names);
+    if (i < numItems)
+	@call oself::MSG_GEN_ITEM_GROUP_SET_SINGLE_SELECTION(i, FALSE);
+}
+
+/* PSDLGetItemMoniker: the item's label (nothing if the buffer is too
+ * small), its length */
+@extern method PrefSpuiDynamicListClass, MSG_PREF_ITEM_GROUP_GET_ITEM_MONIKER
+{
+    NameAndLabel *nal;
+    word n;
+
+    if (bufSize < DESCRIPTION_TEXT_MAX_LENGTH || !pself->PSDLI_nameArray)
+	return 0;
+    nal = MemLock(pself->PSDLI_nameArray);
+    strcpy(buffer, nal[identifier].NAL_label);
+    n = (word) strlen(buffer);
+    MemUnlock(((PrefSpuiDynamicListInstance *) ObjDerefPref(oself))->
+	      PSDLI_nameArray);
+    return n;
+}
+
+/*
+ * PSDLGetSelectedIniFileText: the selected item's (the first if none)
+ * .ini file read into a block; the text as is.
+ */
+@extern method PrefSpuiDynamicListClass, MSG_PSDL_GET_SELECTED_INI_FILE_TEXT
+{
+    GenDynamicListInstance *dl = ObjDerefGen(oself);
+    GenItemGroupInstance *gen = ObjDerefGen(oself);
+    word sel = gen->GIGI_selection;
+    NameAndLabel *nal;
+    FileHandle f;
+    dword size;
+    MemHandle blk;
+    void *data;
+    Boolean err = TRUE;
+
+    text->PSDLT_block = 0;
+    text->PSDLT_size = 0;
+    FilePushDir();
+    if (SetListPath(oself))
+	goto done;
+    if (!dl->GDLI_numItems || !pself->PSDLI_nameArray) {
+	err = FALSE;			/* no items in this list */
+	goto done;
+    }
+    if (sel == GIGS_NONE)
+	sel = 0;			/* the first item */
+    nal = MemLock(pself->PSDLI_nameArray);
+    f = FileOpen(nal[sel].NAL_filename, FILE_ACCESS_R | FILE_DENY_W);
+    MemUnlock(((PrefSpuiDynamicListInstance *) ObjDerefPref(oself))->
+	      PSDLI_nameArray);
+    if (!f)
+	goto done;
+    size = FileSize(f);
+    if (size < 0x10000) {
+	blk = MemAlloc((word) (size ? size : 1), HF_DYNAMIC,
+		       HAF_STANDARD_NO_ERR_LOCK);
+	data = MemDeref(blk);
+	if (FileRead(f, data, (word) size, 0) == (word) size ||
+	    ThreadGetError() == ERROR_SHORT_READ_WRITE) {
+	    MemUnlock(blk);
+	    text->PSDLT_block = blk;
+	    text->PSDLT_size = (word) size;
+	    err = FALSE;
+	} else {
+	    MemFree(blk);
+	}
+    }
+    FileClose(f, FALSE);
+done:
+    FilePopDir();
+    return err;
+}
+
+/* PSDLFindItem: none (the carry clear, item 0), as the asm */
+@extern method PrefSpuiDynamicListClass, MSG_PREF_DYNAMIC_LIST_FIND_ITEM
+{
+    (void) pself;
+    (void) str;
+    (void) ignoreCase;
+    *itemPtr = 0;
+    return FALSE;
+}
+
+/***********************************************************************
+ * PSDescriptiveDLClass: a description for each item
+ ***********************************************************************/
+
+/*
+ * PSDDLPrefInit: the (variable sized) array for the descriptions, in the
+ * strings block; then the superclass (which builds the items).
+ */
+@extern method PSDescriptiveDLClass, MSG_PREF_INIT
+{
+    MemHandle strings = OptrToHandle(@PrefSpuiDefaultDescriptionText);
+    ChunkHandle arr;
+
+    MemLock(strings);
+    arr = ChunkArrayCreate(strings, 0, 0, 0);
+    MemUnlock(strings);
+    pself->PSDDLI_descTextArray = arr;
+    @callsuper();
+}
+
+/* the description array's optr, its block locked */
+static optr LockDescArray(optr oself, ChunkHandle ch)
+{
+    MemHandle strings = OptrToHandle(@PrefSpuiDefaultDescriptionText);
+
+    (void) oself;
+    MemLock(strings);
+    return ConstructOptr(strings, ch);
+}
+
+/*
+ * PSDDLInitItem: the superclass (the label), then the description,
+ * [demo] descriptionText, appended to the array (one element per item:
+ * a null for none).
+ */
+@extern method PSDescriptiveDLClass, MSG_PSDL_INIT_ITEM
+{
+    Boolean err = @callsuper();
+    static const char none[1] = { 0 };
+    const char *d = none;
+    int pos, v, vl = 1;
+    optr arr;
+    char *e;
+
+    if (info->PSDLII_read) {
+	pos = FindCategory(info->PSDLII_buffer, info->PSDLII_numChars, "demo");
+	if (pos >= 0 &&
+	    FindKey(info->PSDLII_buffer, info->PSDLII_numChars, pos,
+		    "descriptionText", &v, &vl)) {
+	    d = info->PSDLII_buffer + v;
+	}
+	else {
+	    vl = 1;
+	}
+    }
+    arr = LockDescArray(oself, ((PSDescriptiveDLInstance *)
+				ObjDerefPref(oself))->PSDDLI_descTextArray);
+    e = ChunkArrayAppend(arr, vl ? vl : 1);
+    if (e) {
+	if (d == none || !vl)
+	    e[0] = 0;
+	else
+	    memcpy(e, d, vl);
+    }
+    MemUnlock(OptrToHandle(arr));
+    return err;
+}
+
+/* PSDDLRemoveItem: the description of the item goes */
+@extern method PSDescriptiveDLClass, MSG_PSDL_REMOVE_ITEM
+{
+    optr arr = LockDescArray(oself, pself->PSDDLI_descTextArray);
+
+    if (item < ChunkArrayGetCount(arr))
+	ChunkArrayDelete(arr, ChunkArrayElementToPtr(arr, item, NULL));
+    MemUnlock(OptrToHandle(arr));
+}
+
+/*
+ * PSDDLItemSelected: the description of the selected item in the text
+ * object (a null one: the default text, "This demo has no description
+ * text.").
+ */
+@extern method PSDescriptiveDLClass, MSG_PSDDL_ITEM_SELECTED
+{
+    optr target = pself->PSDDLI_descTextObj;
+    optr arr;
+    char *e;
+    word size;
+
+    if (selection == GIGS_NONE)
+	return;
+    arr = LockDescArray(oself, pself->PSDDLI_descTextArray);
+    e = ChunkArrayElementToPtr(arr, selection, &size);
+    if (e) {
+	if (!e[0]) {
+	    char *def = LMemDeref(@PrefSpuiDefaultDescriptionText);
+
+	    @call target::MSG_VIS_TEXT_REPLACE_ALL_PTR(def, 0);
+	} else {
+	    @call target::MSG_VIS_TEXT_REPLACE_ALL_PTR(e, size);
+	}
+    }
+    MemUnlock(OptrToHandle(arr));
+}
+
+/*
+ * PSDDLApply: the selected demo's file (the directory of the list, a
+ * backslash, the name) is "paths ini"; no restart question here (the
+ * dialog's apply has it).
+ */
+@extern method PSDescriptiveDLClass, MSG_PSDDL_APPLY
+{
+    GenFilePath *p = ObjVarFindData(oself, ATTR_GEN_PATH_DATA);
+    GenItemGroupInstance *gen = ObjDerefGen(oself);
+    char path[PATH_BUFFER_SIZE];
+    NameAndLabel *nal;
+
+    if (!p || !pself->PSDLI_nameArray ||
+	gen->GIGI_selection == GIGS_NONE)
+	return;
+    strncpy(path, p->GFP_path, sizeof(path) - 2);
+    path[sizeof(path) - 2] = 0;
+    strcat(path, "\\");
+    nal = MemLock(pself->PSDLI_nameArray);
+    strncat(path, nal[gen->GIGI_selection].NAL_filename,
+	    sizeof(path) - strlen(path) - 1);
+    MemUnlock(((PSDescriptiveDLInstance *) ObjDerefPref(oself))->PSDLI_nameArray);
+    PSDSetIni(path);
+}

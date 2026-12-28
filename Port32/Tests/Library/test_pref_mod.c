@@ -33,7 +33,7 @@
     X(prefbg) X(preflo) X(saver) X(svtest) X(sand) X(sandpref) X(hostmse) \
     X(msser) X(prefsndn) X(sound) X(prefbrow) X(prefint) X(prefpag) X(hprefcn) X(preflvl) X(prefuic) \
     X(prefsock) X(netutils) X(loopback) X(tcpip) X(socket) X(accpnt) X(resolver) \
-    X(prefpm) X(hostpwr) X(nopower) X(prefappl) X(preflang) X(preflink) X(preflf)
+    X(prefpm) X(hostpwr) X(nopower) X(prefappl) X(preflang) X(preflink) X(preflf) X(prefspui)
 #define PM_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 PM_EMBEDDED(PM_DECL)
@@ -218,7 +218,37 @@ int main(int argc, char **argv)
     Put("SYSTEM/MOUSE", NULL, 0);
     Put("SYSTEM/SOCKET", NULL, 0);
     Put("SYSTEM/POWER", NULL, 0);
+    if (!strcmp(m, "prefspui")) {
+	/* the demo .ini files of the standard list and of the four lists
+	 * of the advanced dialog (the files of an earlier run gone) */
+	static const char *const dirs[] = { "INI", "CINI", "CINI/METAPHOR",
+	    "CINI/INPUT", "CINI/USRLEVEL", "CINI/FORMFACT" };
+	unsigned d;
+
+	for (d = 0; d < sizeof(dirs) / sizeof(dirs[0]); d++) {
+	    Put(dirs[d], NULL, 0);
+	    ClearDir(dirs[d]);
+	}
+#define PUTS(rel, s) Put(rel, s, (unsigned long) strlen(s))
+	PUTS("INI/demo1.ini", "[demo]\r\nlabel = Alpha Demo\r\n"
+	     "descriptionText = The alpha description\r\n");
+	PUTS("INI/demo2.ini", "[demo]\r\nlabel = Beta Demo\r\n");
+	PUTS("INI/nolabel.ini", "[other]\r\nx = 1\r\n");
+	PUTS("INI/notini.txt", "[demo]\r\nlabel = Not An Ini\r\n");
+	PUTS("CINI/METAPHOR/m1.ini", "[demo]\r\nlabel = Meta One\r\n"
+	     "[metaphor]\r\nMeta One = 1\r\n");
+	PUTS("CINI/METAPHOR/m2.ini", "[demo]\r\nlabel = Meta Two\r\n"
+	     "[metaphor]\r\nMeta Two = 1\r\n");
+	PUTS("CINI/INPUT/i1.ini", "[demo]\r\nlabel = Input A\r\n"
+	     "[input]\r\nInput One = 1\r\n");
+	PUTS("CINI/USRLEVEL/u1.ini", "[demo]\r\nlabel = Level A\r\n"
+	     "[level]\r\nLevel One = 1\r\n");
+	PUTS("CINI/FORMFACT/f1.ini", "[demo]\r\nlabel = Form A\r\n"
+	     "[form]\r\nForm One = 1\r\n");
+#undef PUTS
+    }
     if (!strcmp(m, "prefappl")) {
+	ClearDir("WORLD");
 	Put("SYSTEM/DISTAPPL", NULL, 0);
 	Put("SYSTEM/DISTAPPL/pfmbtest.geo", pfmbtest_geode,
 	    pfmbtest_geode_size);
@@ -448,6 +478,22 @@ int main(int argc, char **argv)
 	step(153);
 	printf("not the same: system stays %u; ticked again: editable %u\n",
 	       V(0), V(1));
+    }
+    if (!strcmp(m, "prefspui")) {
+	step(161);
+	printf("load: %u demos (the one without a label is not), Alpha and "
+	       "Beta labelled %u %u, %u metaphors\n", V(0), V(1), V(2), V(3));
+	step(162);
+	printf("Alpha: description %u, [paths] ini INI\\demo1.ini %u, "
+	       "oldDefaultLauncher %u\n", V(0), V(1), V(2));
+	step(163);
+	printf("Beta: default description %u\n", V(0));
+	step(164);
+	printf("saved [demo] standardDemo %u, reloaded selection %u\n", V(0),
+	       V(1));
+	step(165);
+	printf("advanced: CINI.INI of %u bytes, the four files in order %u, "
+	       "[paths] ini CINI.INI %u\n", V(0), V(1), V(2));
     }
     /* 3. closed */
     step(3);

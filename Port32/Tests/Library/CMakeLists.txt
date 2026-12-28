@@ -412,7 +412,7 @@ geos_test_program(test_pref_mod
                         parallel prefcomp prefvid prefmous prefbg
                         preflo saver svtest sand sandpref hostmse msser prefsndn sound prefbrow prefint prefpag hprefcn preflvl prefuic
                         prefsock netutils loopback tcpip socket accpnt resolver
-                        prefpm hostpwr nopower prefappl preflang preflink preflf)
+                        prefpm hostpwr nopower prefappl preflang preflink preflf prefspui)
 geos_add_test(library.pref.prefcomp test_pref_mod DISPLAY prefcomp)
 geos_add_test(library.pref.prefvid test_pref_mod DISPLAY prefvid)
 geos_add_test(library.pref.prefmous test_pref_mod DISPLAY prefmous)
@@ -427,6 +427,7 @@ geos_add_test(library.pref.preflvl test_pref_mod DISPLAY preflvl)
 geos_add_test(library.pref.prefuic test_pref_mod DISPLAY prefuic)
 geos_add_test(library.pref.prefsock test_pref_mod DISPLAY prefsock)
 geos_add_test(library.pref.prefpm test_pref_mod DISPLAY prefpm)
+geos_add_test(library.pref.prefspui test_pref_mod DISPLAY prefspui)
 geos_add_test(library.pref.preflf test_pref_mod DISPLAY preflf)
 geos_add_test(library.pref.preflink test_pref_mod DISPLAY preflink)
 geos_add_test(library.pref.preflang test_pref_mod DISPLAY preflang)
