@@ -1,11 +1,17 @@
 /*
  * documentVariable.goc -- after documentVariable.asm: StudioDocumentClass:
  * the variables of the text (page and section numbers, dates and times,
- * the page and section of a context, _INDEX_NUMBERS) and the context
- * list of the "Insert Context Number" dialog.  Port32/ABI.md 13bt
- * (GeoDraw, the model).
+ * the page, section and name of a context) and the context list of the
+ * "Insert Context Number" dialog.  Port32/ABI.md 13hm.
+ *
+ * Differences from GeoWrite: the section number is the section's number
+ * (not added to the starting section number; that is only for the
+ * context's section), a context is looked for in the text object that
+ * asks only, there is a context name variable, the context number is
+ * inserted by the document.
  */
 @include "studioInt.goh"
+@include "studioObjs.goh"
 @include "studioDocObjs.goh"
 
 /* the map block's arrays (MapBlockTemp, documentData.goc) */
@@ -23,9 +29,9 @@ PrivateWord(const VisTextGraphic *graphic, word offset)
     return w;
 }
 
-static Boolean GetContextInfo(GenDocumentGetVariableParams *params,
-			      MapBlockHeader *map, word *section,
-			      word *page);
+static void GetContextInfo(GenDocumentGetVariableParams *params,
+			   MapBlockHeader *map, word *section, word *page);
+static void GetContextName(GenDocumentGetVariableParams *params);
 
 /***********************************************************************
  *		GetUserPageNumber
@@ -67,8 +73,7 @@ FormatTimeStamp(GenDocumentGetVariableParams *params, FileDateAndTime fdat)
  *		StudioDocumentGetVariable
  ***********************************************************************
  * A variable of Geoworks: the numbers (of the page, its section, the
- * totals; the page and section of a context with _INDEX_NUMBERS)
- * formatted in the graphic's VisTextNumberType (the first word of its
+ * totals; the page and section of a context) formatted in the graphic's VisTextNumberType (the first word of its
  * private data), the dates and times in its DateTimeFormat.  Others go
  * to the superclass.
  *
@@ -118,7 +123,7 @@ FormatTimeStamp(GenDocumentGetVariableParams *params, FileDateAndTime fdat)
 	    number = SectionArrayEToP(map, section, NULL)->SAE_numPages;
 	    break;
 	case VTVT_SECTION_NUMBER:
-	    number = section + map->MBH_startingSectionNum;
+	    number = section + 1;
 	    break;
 	default:	/* VTVT_NUMBER_OF_SECTIONS */
 	    number = ChunkArrayGetCount(
@@ -154,11 +159,16 @@ FormatTimeStamp(GenDocumentGetVariableParams *params, FileDateAndTime fdat)
 	}
 	FormatTimeStamp(params, fdat);
 	return;
-    } else if (type <= VTVT_CONTEXT_SECTION) {
-	/* contextRoutines (_INDEX_NUMBERS): the section and the page in
-	 * it of the context's text */
+    } else if (type <= VTVT_CONTEXT_NAME) {
+	/* contextRoutines: the section and the page in it of the context's
+	 * text, or its name */
 	map = LockMapBlock(oself);
-	(void) GetContextInfo(params, map, &section, &relPage);
+	if (type == VTVT_CONTEXT_NAME) {
+	    GetContextName(params);
+	    StudioVMUnlock(map);
+	    return;
+	}
+	GetContextInfo(params, map, &section, &relPage);
 	switch (type) {
 	case VTVT_CONTEXT_PAGE:
 	    number = GetUserPageNumber(map, section, relPage);
@@ -261,9 +271,8 @@ GetContextInfoCallback(void *element, void *enumData)
  * The type run of the text object (its block locked) with the
  * graphic's context (the second word of its private data); TRUE if
  * found, *section and *page (in the section) of the region that holds
- * it.  A large text object with type runs in which the context is not
- * found gives section 0, page 0 (and FALSE); one without type runs, or
- * a small one (no section and page), leaves them alone.
+ * it.  Not found (or no type runs, which the asm checks in EC only):
+ * section 0, page 0.
  */
 static Boolean
 FindContextRun(optr text, GenDocumentGetVariableParams *params,
@@ -279,15 +288,13 @@ FindContextRun(optr text, GenDocumentGetVariableParams *params,
     Boolean found;
     VisLargeTextRegionArrayElement *region;
 
+    *section = 0;
+    *page = 0;
     runsVar = ObjVarFindData(text, ATTR_VIS_TEXT_TYPE_RUNS);
+    EC_ERROR_IF(runsVar == NULL, MUST_HAVE_TYPE_RUNS_TO_USE_CONTEXT_VARS);
     if (runsVar == NULL)
-	return FALSE;	/* no type runs: nowhere to look */
-    runArray = *runsVar;
-
-    /* only a large object has sections and pages */
-    if (!(((VisTextInstance *) ObjDerefVis(text))->VTI_storageFlags &
-								VTSF_LARGE))
 	return FALSE;
+    runArray = *runsVar;
 
     d.GCID_context = PrivateWord(params->GDGVP_graphic, 2);
 
@@ -304,12 +311,8 @@ FindContextRun(optr text, GenDocumentGetVariableParams *params,
     found = HugeArrayEnum(file, runArray, GetContextInfoCallback, 0,
 			  0xffffffff, &d);
     VMUnlock(mem);
-    if (!found) {
-	/* not found: section 0, page 0 */
-	*section = 0;
-	*page = 0;
+    if (!found)
 	return FALSE;
-    }
 
     /* the run's region, its position to the page and section */
     region = DVFindRegionByOffset(text, d.GCID_position);
@@ -320,68 +323,43 @@ FindContextRun(optr text, GenDocumentGetVariableParams *params,
     return TRUE;
 }
 
-/***********************************************************************
- *		GetContextInfo
- ***********************************************************************
- * The section and the page in it of the graphic's context: looked for
- * in the object that asks first, then in the document's articles
- * (GetContextInfoArticleCallback).  Not found anywhere: what the last
- * search left (the asm's registers; 0, 0 to begin with here, where the
- * asm had what its caller left).
+/*
+ * GetContextInfo: the section and the page in it of the graphic's context,
+ * looked for in the object that asks (the article).  Not found: 0, 0.
  */
-typedef struct {
-    GenDocumentGetVariableParams *GCIAD_params;
-    MapBlockHeader		*GCIAD_map;
-    word			GCIAD_section;
-    word			GCIAD_page;
-} GetContextInfoArticleData;
-
-static Boolean
-GetContextInfoArticleCallback(void *element, void *enumData)
-{
-    GetContextInfoArticleData *d = enumData;
-    MemHandle mem;
-    Boolean found;
-
-    mem = VMBlockToMemBlockRef(d->GCIAD_map->MBH_meta.LMBH_handle,
-			       ((ArticleArrayElement *) element)->
-							AAE_articleBlock);
-    (void) ObjLockObjBlock(mem);
-    found = FindContextRun(ConstructOptr(mem, OptrToChunk(@ArticleText)),
-			   d->GCIAD_params, d->GCIAD_map, &d->GCIAD_section,
-			   &d->GCIAD_page);
-    MemUnlock(mem);
-    return found;
-}
-
-static Boolean
+static void
 GetContextInfo(GenDocumentGetVariableParams *params, MapBlockHeader *map,
 	       word *section, word *page)
 {
-    GetContextInfoArticleData d;
     optr obj = params->GDGVP_object;
-    Boolean found;
 
-    d.GCIAD_params = params;
-    d.GCIAD_map = map;
-    d.GCIAD_section = 0;
-    d.GCIAD_page = 0;
-
-    /* the object doing the query first */
     (void) ObjLockObjBlock(OptrToHandle(obj));
-    found = FindContextRun(obj, params, map, &d.GCIAD_section,
-			   &d.GCIAD_page);
+    (void) FindContextRun(obj, params, map, section, page);
     MemUnlock(OptrToHandle(obj));
+}
 
-    /* then the articles */
-    if (!found)
-	found = ChunkArrayEnum(ConstructOptr(map->MBH_meta.LMBH_handle,
-					     OptrToChunk(@ArticleArray)),
-			       &d, GetContextInfoArticleCallback);
+/*
+ * GetContextName: the name of the graphic's context (the token in the
+ * second word of its private data) in the buffer, as long as it fits
+ * (null-terminated)
+ */
+static void
+GetContextName(GenDocumentGetVariableParams *params)
+{
+    optr obj = params->GDGVP_object;
+    NameArrayMaxElement name;
+    word size, len;
 
-    *section = d.GCIAD_section;
-    *page = d.GCIAD_page;
-    return found;
+    (void) ObjLockObjBlock(OptrToHandle(obj));
+    size = @call obj::MSG_VIS_TEXT_FIND_NAME_BY_TOKEN(
+			PrivateWord(params->GDGVP_graphic, 2), &name);
+    len = size - sizeof(VisTextNameArrayElement);
+    if (len >= GEN_DOCUMENT_GET_VARIABLE_BUFFER_SIZE)
+	len = GEN_DOCUMENT_GET_VARIABLE_BUFFER_SIZE - 1;
+    memcpy(params->GDGVP_buffer,
+	   (byte *) &name + sizeof(VisTextNameArrayElement), len);
+    params->GDGVP_buffer[len] = 0;
+    MemUnlock(OptrToHandle(obj));
 }
 
 /***********************************************************************
@@ -441,28 +419,73 @@ StudioDocumentTOCListCommon(optr doc, Message msg, optr list, word index)
 }
 
 /***********************************************************************
- *		StudioDocumentGetTokenForContext
+ *		StudioDocumentListIndexToNameToken
  ***********************************************************************
  * The name token of the context of the list's index (the article being
- * edited, the current file), kept in the graphic so the type run can be
- * found later.
+ * edited): the type run's token to find the context with later.
  */
-@extern method StudioDocumentClass, MSG_STUDIO_DOCUMENT_GET_TOKEN_FOR_CONTEXT
+static word
+StudioDocumentListIndexToNameToken(optr doc, word index)
 {
     MapBlockHeader *map;
     optr article;
-    NameArrayMaxElement name;
     word token;
 
-    (void) pself;
-    map = LockMapBlock(oself);
+    map = LockMapBlock(doc);
     article = LockArticleBeingEdited(map);
-
-    token = @call article::MSG_VIS_TEXT_FIND_NAME_BY_INDEX((char *) &name, 0,
-							   VTNT_CONTEXT,
-							   context);
-
+    token = @call article::MSG_STUDIO_ARTICLE_PAGE_NAME_INDEX_TO_TOKEN(index);
     MemUnlock(OptrToHandle(article));
     StudioVMUnlock(map);
     return token;
+}
+
+/***********************************************************************
+ *		StudioDocumentInsertVariableGraphic
+ ***********************************************************************
+ * A variable graphic of Geoworks' type with format (the first word of
+ * its private data) and token (the second), drawn from the baseline, in
+ * place of the target text's selection.  (The asm sets the high word of
+ * the range's start twice and leaves the end 0: kept.)
+ */
+static void
+StudioDocumentInsertVariableGraphic(word type, word format, word token)
+{
+    VisTextGraphic graphic;
+
+    memset(&graphic, 0, sizeof(graphic));
+    graphic.VTG_type = VTGT_VARIABLE;
+    graphic.VTG_flags = VTGF_DRAW_FROM_BASELINE;
+    graphic.VTG_data.VTGD_variable.VTGV_manufacturerID =
+						MANUFACTURER_ID_GEOWORKS;
+    graphic.VTG_data.VTGD_variable.VTGV_type = type;
+    memcpy(&graphic.VTG_data.VTGD_variable.VTGV_privateData[0], &format,
+	   sizeof(word));
+    memcpy(&graphic.VTG_data.VTGD_variable.VTGV_privateData[2], &token,
+	   sizeof(word));
+    EncapsulateToTargetVisText(
+	@record VisTextClass::MSG_VIS_TEXT_REPLACE_WITH_GRAPHIC(graphic, 0, 0,
+				0, VIS_TEXT_RANGE_SELECTION));
+}
+
+/***********************************************************************
+ *		StudioDocumentInsertContextNumber
+ ***********************************************************************
+ * MSG_STUDIO_DOCUMENT_INSERT_CONTEXT_NUMBER: the number type, format and
+ * context selected in the dialog's lists inserted as a variable.
+ */
+@extern method StudioDocumentClass, MSG_STUDIO_DOCUMENT_INSERT_CONTEXT_NUMBER
+{
+    word type, format, index;
+
+    (void) pself;
+    type = @call InsertContextNumberNumberList::
+				MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    EC_ERROR_IF(type < VTVT_CONTEXT_PAGE || type > VTVT_CONTEXT_SECTION,
+		-1);
+    format = @call InsertContextNumberFormatList::
+				MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    index = @call InsertContextNumberContextList::
+				MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    StudioDocumentInsertVariableGraphic(type, format,
+			StudioDocumentListIndexToNameToken(oself, index));
 }

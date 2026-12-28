@@ -50,6 +50,7 @@ foreach(f Article/articleManager
           Document/documentNotify Document/documentPage
           Document/documentScroll Document/documentSearchSp
           Document/documentSection Document/documentUtils
+          Document/documentOpenClose Document/documentVariable
           Main/mainManager UI/uiManager UI/uiPageName)
   list(APPEND _studio_goc ${cd}/${f}.goc)
 endforeach()
