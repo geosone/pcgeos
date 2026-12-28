@@ -993,7 +993,8 @@ endif()
 if(TARGET geode_pdfvu AND TARGET geode_pdftest)
   set(_pdf_embeds)
   foreach(_d 01_text 02_cid_fonts 03_graphics 04_color 05_images 06_filters
-             07_pages_links 08_file_structure 09_rc4_no_password)
+             07_pages_links 08_file_structure 09_rc4_no_password
+             10_rc4_password)
     string(SUBSTRING ${_d} 0 2 _n)
     geos_test_embed(pdfdoc${_n}
                     ${PROJECT_SOURCE_DIR}/Appl/PDFViewer/testdocs/${_d}.pdf

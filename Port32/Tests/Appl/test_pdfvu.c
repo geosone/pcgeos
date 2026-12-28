@@ -33,7 +33,8 @@
 PV_EMBEDDED(PV_DECL)
 extern const unsigned char berkeley_fnt[];
 extern const unsigned long berkeley_fnt_size;
-#define PV_DOC(X) X(01) X(02) X(03) X(04) X(05) X(06) X(07) X(08) X(09)
+#define PV_DOC(X) X(01) X(02) X(03) X(04) X(05) X(06) X(07) X(08) X(09) X(10)
+#define NPLAIN 9		/* (the 10th has a password) */
 #define PV_DOCDECL(n) extern const unsigned char pdfdoc##n[]; \
     extern const unsigned long pdfdoc##n##_size;
 PV_DOC(PV_DOCDECL)
@@ -181,7 +182,7 @@ static const struct {
 #define PV_ROW(n) { "PDF" #n ".PDF", pdfdoc##n, &pdfdoc##n##_size, 0 },
     PV_DOC(PV_ROW)
 };
-static const unsigned pagesOf[] = { 3, 1, 2, 3, 3, 2, 10, 2, 2 };
+static const unsigned pagesOf[] = { 3, 1, 2, 3, 3, 2, 10, 2, 2, 2 };
 
 int main(int argc, char **argv)
 {
@@ -294,7 +295,7 @@ int main(int argc, char **argv)
     printf("empty viewer: %u white, %u dark samples\n", white, dark);
 
     /* 2.-5. each document: opened, its page count, drawn, closed */
-    for (d = 0; d < (int) (sizeof(docs) / sizeof(docs[0])); d++) {
+    for (d = 0; d < NPLAIN; d++) {
 
 	strcpy(st->PDTS_name, docs[d].name);
 	step(2);
@@ -316,6 +317,32 @@ int main(int argc, char **argv)
 	step(5);
 	CHECK(V(0) == 0);
     }
+    /* 7.-10. the document with a password: the box asks, a wrong password
+     * is asked again, the right one ("user") opens it (2 pages) */
+    strcpy(st->PDTS_name, docs[9].name);
+    step(7);
+    POLL(8, V(0));
+    printf("%s: password box up %u\n", docs[9].name, V(0));
+    CHECK(V(0));
+    strcpy(st->PDTS_name, "xx");
+    step(9);
+    step(10);
+    TimerSleep(30);
+    step(8);
+    printf("  wrong password: box still up %u\n", V(0));
+    CHECK(V(0));
+    strcpy(st->PDTS_name, "user");
+    step(9);
+    step(10);
+    POLL(3, V(0) == 1 && V(1));
+    printf("  right password: documents %u, open %u\n", V(0), V(1));
+    CHECK(V(0) == 1 && V(1));
+    step(4);
+    printf("  pages \"%s\" (%u), expected %u\n", st->PDTS_text, V(1),
+	   pagesOf[9]);
+    CHECK(V(1) == pagesOf[9]);
+    step(5);
+    CHECK(V(0) == 0);
     /* 6. quit */
     step(6);
     WAIT_FOR(!Find("pdfvu   "));
