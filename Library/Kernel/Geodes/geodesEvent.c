@@ -65,6 +65,13 @@ KEvent *EventOf(EventHandle ev)
     return he->HE_addr;
 }
 
+/* the error check of an event handle (the asm's ECCheckEventHandle:
+ * fatal if it is not an event) */
+void ECCheckEventHandle(EventHandle eh)
+{
+    (void) EventOf(eh);
+}
+
 static KQueue *QueueOf(QueueHandle qh)
 {
     HandleEntry *he = HandleEntryOf(qh);
