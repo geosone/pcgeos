@@ -79,69 +79,15 @@ ObjToVMRef(optr obj)
  ***********************************************************************/
 
 /*
- * ValidateTopBottomMarginForHeaderFooter: will the new top (bottom)
- * margin still hold a header (footer)?  If not and the first master page
- * has one, the user is asked whether to go on and lose it.  TRUE if the
- * user does not want to go on.
- */
-static Boolean
-HeaderFooterLost(optr doc, word vmBlock, Boolean footer)
-{
-    MemHandle mem;
-    MasterPageBlockHeader *hdr;
-    dword ref;
-
-    /* checkExistingHeaderFooter: does the master page have one? */
-    mem = StudioVMBlockToMemBlock(doc, vmBlock);
-    hdr = ObjLockObjBlock(mem);
-    ref = footer ? hdr->MPBH_footer : hdr->MPBH_header;
-    MemUnlock(mem);
-    if (!(ref >> 16))
-	return FALSE;
-    /* we are going to delete the header or footer: better warn the
-     * user */
-    return DisplayQuestion(footer ? @FooterDataLostString
-				  : @HeaderDataLostString) != IC_YES;
-}
-
-static Boolean
-ValidateTopBottomMarginForHeaderFooter(optr doc,
-				       SectionArrayElement *section,
-				       word bottomMargin, word topMargin)
-{
-    word vmBlock = section->SAE_masterPages[0];
-    sword minMargin = HEADER_FOOTER_INSET_Y + HEADER_FOOTER_SPACING +
-		      MINIMUM_HEADER_FOOTER_HEIGHT;
-
-    /* the header first (then on to the bottom margin), then the
-     * footer */
-    if ((sword) ConvertToPixels(topMargin) < minMargin &&
-	HeaderFooterLost(doc, vmBlock, FALSE))
-	return TRUE;
-    if ((sword) ConvertToPixels(bottomMargin) < minMargin &&
-	HeaderFooterLost(doc, vmBlock, TRUE))
-	return TRUE;
-    return FALSE;
-}
-
-/*
  * ValidateNewPageSetup: is the new page setup (newSetup) legal for the
- * section with the page size?  The error told if not (TRUE).
+ * page size?  The error told if not (TRUE).  (Studio does not check the
+ * header and footer against the new margins.)
  */
 static Boolean
-ValidateNewPageSetup(optr doc, MapBlockHeader *map,
-		     SectionArrayElement *section,
-		     const SectionArrayElement *newSetup)
+ValidateNewPageSetup(MapBlockHeader *map, const SectionArrayElement *newSetup)
 {
     word bx, ax;
     optr error;
-
-    /* will the new top and bottom margins hold the existing header and
-     * footer? */
-    if (ValidateTopBottomMarginForHeaderFooter(doc, section,
-					       newSetup->SAE_bottomMargin,
-					       newSetup->SAE_topMargin))
-	return TRUE;
 
     /* to be legal in Y the columns must be at least
      * MINIMUM_COLUMN_HEIGHT high */
@@ -191,13 +137,9 @@ GetValueDistance(optr value)
  * checked first; recalculated if anything but the page numbering
  * changed.
  *
- * The asm called GetSectionToOperateOn twice: for the check with the
- * registers (the query's string, table and flags) left over from the
- * dialog's values, then for the change with the title page query.  The
- * C asks once (the second query) and uses the answer for both.  The asm
- * did not look at the carry: a dismissed query gave the section of the
- * InteractionCommand's value (IC_NULL 0, IC_DISMISS 1); the C leaves the
- * page setup unchanged then.
+ * The asm did not look at the carry of GetSectionToOperateOn: a dismissed
+ * query gave the section of the InteractionCommand's value (IC_NULL 0,
+ * IC_DISMISS 1); the C leaves the page setup unchanged then.
  */
 @extern method StudioDocumentClass, MSG_STUDIO_DOCUMENT_CHANGE_PAGE_SETUP
 {
@@ -226,23 +168,26 @@ GetValueDistance(optr value)
 
     map = LockMapBlock(oself);
 
-    if (GetSectionToOperateOn(oself, map, @PageSetupTitlePageString,
-			      &EditHeaderTitlePageTable,
-			      (CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
-			      (GIT_MULTIPLE_RESPONSE <<
-			       CDBF_INTERACTION_TYPE_OFFSET),
-			      &sectionNum))
-	goto done;
-
     /* is this new page setup legal, given the page size? */
-    section = SectionArrayEToP(map, sectionNum, &size);
-    if (ValidateNewPageSetup(oself, map, section, &ns))
+    if (ValidateNewPageSetup(map, &ns))
 	goto done;
 
     IgnoreUndoAndFlush();
     StudioVMDirty(map);
 
     SuspendDocument(oself, map);
+
+    /* the section to change */
+    if (GetSectionToOperateOn(oself, map, @PageSetupTitlePageString,
+			      &EditHeaderTitlePageTable,
+			      (CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+			      (GIT_MULTIPLE_RESPONSE <<
+			       CDBF_INTERACTION_TYPE_OFFSET),
+			      &sectionNum)) {
+	UnsuspendDocument(oself, map);
+	AcceptUndo();
+	goto done;
+    }
 
     /* has anything changed that requires recalculation? */
     section = SectionArrayEToP(map, sectionNum, &size);
@@ -529,13 +474,19 @@ ChangeSectionPageSizeCallback(optr doc, MapBlockHeader *map,
 }
 
 /*
- * StudioDocumentReportPageSize: a new page size: the document's graphics
+ * StudioDocumentReportPageSize (the print control's report: the platform
+ * emulation is reset; StudioDocumentSetPlatform: it is not; the same code
+ * and the page size notification after, even if the size was illegal):
+ * a new page size: the document's graphics
  * moved and resized page by page (space inserted or deleted at the right
  * and bottom of each page), each section's master pages changed and
  * recalculated, the views told
  */
-@extern method StudioDocumentClass, MSG_PRINT_REPORT_PAGE_SIZE
+static void
+ReportPageSizeCommon(optr oself, const PageSizeReport *psr,
+		     Boolean resetEmulation)
 {
+    StudioDocumentInstance *pself;
     word newWidth = (word) psr->PSR_width;
     word newHeight = (word) psr->PSR_height;
     PageLayout layout = psr->PSR_layout;
@@ -550,6 +501,11 @@ ChangeSectionPageSizeCallback(optr doc, MapBlockHeader *map,
     dword y;
 
     map = LockMapBlock(oself);
+
+    /* (the low byte of the emulation state: no emulation) */
+    if (resetEmulation)
+	map->MBH_currentEmulationState =
+	    (map->MBH_currentEmulationState & 0xff00) | PET_NONE;
 
     /* is the new page size legal for the page setup? */
     if (ValidateNewPageSize(map, newWidth, newHeight))
@@ -655,7 +611,14 @@ ChangeSectionPageSizeCallback(optr doc, MapBlockHeader *map,
     AcceptUndo();
 
 done:
+    SendNotification(oself, map, NF_PAGE_SIZE);
     StudioVMUnlock(map);
+}
+
+@extern method StudioDocumentClass, MSG_PRINT_REPORT_PAGE_SIZE
+{
+    (void) pself;
+    ReportPageSizeCommon(oself, psr, TRUE);
 }
 
 /*
@@ -774,7 +737,7 @@ CreateDeleteHeaderFooter(MemHandle mem, Boolean footer, sword left,
 		      ConstructOptr(mem, OptrToChunk(@MasterPageBody)),
 		      (ClassStruct *) &StudioHdrFtrGuardianClass,
 		      GRAPHIC_STYLE_HEADER_FOOTER,
-		      footer ? TEXT_STYLE_FOOTER : TEXT_STYLE_HEADER,
+		      TEXT_STYLE_NORMAL,
 		      HEADER_FOOTER_LOCKS);
     hdr = MemDeref(mem);
     if (footer)
@@ -896,17 +859,16 @@ RecalcMPFlowRegions(optr doc, MapBlockHeader *map,
 	   section->SAE_rightMargin : section->SAE_leftMargin;
     left = ConvertToPixels(left);
 
-    /* the columns (the extra pixels of the remainder spread from the
-     * left) */
+    /* the columns.  (The asm restores the remainder with the registers at
+     * the end of each column: every column gets an extra pixel if there
+     * is a remainder, not only the first ones as in GeoWrite.) */
     for (column = section->SAE_numColumns; column != 0; column--) {
 	/* a rule after every column but the last, if there are rules */
 	rule = column != 1 && section->SAE_ruleWidth != 0;
 
 	right = (word) (left + columnWidth);
-	if (remainder) {
+	if (remainder)
 	    right++;
-	    remainder--;
-	}
 	top = ConvertToPixels(section->SAE_topMargin);
 	bottom = (word) (map->MBH_pageSize.XYS_height -
 			 ConvertToPixels(section->SAE_bottomMargin));
@@ -989,4 +951,150 @@ ReapplyCommon(optr oself, Boolean reset)
 {
     (void) pself;
     ReapplyCommon(oself, FALSE);
+}
+
+/***********************************************************************
+ *		Platform emulation
+ ***********************************************************************/
+
+/*
+ * StudioDocumentPlatformStatus: the platform list's status message
+ * (selection the PlatformEmulationType): the custom width and height are
+ * enabled for PET_CUSTOM only, the toolbox boolean for the platforms
+ * with a toolbox (neither none nor custom).
+ */
+@extern method StudioDocumentClass, MSG_STUDIO_DOCUMENT_PLATFORM_STATUS
+{
+    (void) pself;
+    (void) numSelections;
+    (void) stateFlags;
+    if (selection == PET_CUSTOM) {
+	@call CustomWidthValue::MSG_GEN_SET_ENABLED(VUM_NOW);
+	@call CustomHeightValue::MSG_GEN_SET_ENABLED(VUM_NOW);
+    } else {
+	@call CustomWidthValue::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+	@call CustomHeightValue::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    }
+    if (selection == PET_NONE || selection == PET_CUSTOM)
+	@call EmulationBooleanGroup::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    else
+	@call EmulationBooleanGroup::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/* the page size (width, height) of each platform and the size of its
+ * toolbox, in pixels (by PlatformEmulationType) */
+static const word PlatformWidthHeightTable[5][2] = {
+    {0, 0}, {0, 0}, {426, 284}, {254, 316}, {638, 358}
+};
+static const word ToolbarWidthHeightTable[5][2] = {
+    {0, 0}, {0, 0}, {0, 60}, {0, 50}, {0, 57}
+};
+
+/*
+ * StudioDocumentSetPlatform: the platform of the dialog (list and toolbox
+ * boolean) becomes the page size of the document, after asking the user:
+ * no emulation is the size the document had before (saved when going to
+ * an emulation), custom is the size of the two values, a platform the
+ * size of its screen less its toolbox; the application's margins are
+ * added (half of the top plus bottom, the left plus right, in pixels).
+ * The page size is then reported without resetting the emulation and
+ * the hot spots of the current page calculated again.
+ */
+@extern method StudioDocumentClass, MSG_STUDIO_DOCUMENT_SET_PLATFORM
+{
+    word emulationState, emulationType;
+    PlatformEmulationState oldState;
+    PageSizeReport report;
+    MapBlockHeader *map;
+    word xMargins, yMargins, width, height, page;
+    StudioApplicationInstance *sai;
+    MemHandle appMem;
+
+    (void) pself;
+    memset(&report, 0, sizeof report);
+    map = LockMapBlock(oself);
+    oldState = map->MBH_currentEmulationState;
+
+    /* GetEmulationState: the item (platform) and the boolean (toolbox) */
+    emulationState = (word) @call EmulationBooleanGroup::
+			MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+    EC_ERROR_IF(emulationState & PES_PLATFORM, STUDIO_INTERNAL_LOGIC_ERROR);
+    emulationState |= (word) @call EmulationItemGroup::
+			MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    map->MBH_currentEmulationState = emulationState;
+    emulationType = emulationState & PES_PLATFORM;
+
+    /* nothing selected: no change */
+    if ((byte) emulationState == (byte) GIGS_NONE)
+	goto noChange;
+
+    if (ComplexQuery(@PlatformEmulationWarnString, NULL,
+		     (CDT_QUESTION << CDBF_DIALOG_TYPE_OFFSET) |
+		     (GIT_AFFIRMATION << CDBF_INTERACTION_TYPE_OFFSET))
+	!= IC_YES)
+	goto noChange;
+
+    /* GetAppPageSizeAndMargins: the application's data */
+    appMem = OptrToHandle(@StudioApp);
+    MemLock(appMem);
+    sai = ObjDerefGen(@StudioApp);
+    report.PSR_width = sai->SAI_uiData.UIUD_pageSize.XYS_width;
+    report.PSR_height = sai->SAI_uiData.UIUD_pageSize.XYS_height;
+    report.PSR_layout = sai->SAI_uiData.UIUD_pageInfo;
+    yMargins = (word) ((word) (sai->SAI_uiData.UIUD_section.SAE_topMargin +
+			       sai->SAI_uiData.UIUD_section.SAE_bottomMargin)
+		       >> 3);
+    xMargins = (word) ((word) (sai->SAI_uiData.UIUD_section.SAE_leftMargin +
+			       sai->SAI_uiData.UIUD_section.SAE_rightMargin)
+		       >> 3);
+    MemUnlock(appMem);
+
+    /* from no emulation: this is the size the user had */
+    if ((byte) oldState == PET_NONE) {
+	map->MBH_userSize.XYS_width = (word) report.PSR_width;
+	map->MBH_userSize.XYS_height = (word) report.PSR_height;
+    }
+
+    if ((byte) emulationState == PET_NONE) {
+	width = map->MBH_userSize.XYS_width;
+	height = map->MBH_userSize.XYS_height;
+    } else {
+	if ((byte) emulationState == PET_CUSTOM) {
+	    width = GetValueInteger(@CustomWidthValue);
+	    height = GetValueInteger(@CustomHeightValue);
+	    map->MBH_customSize.XYS_width = width;
+	    map->MBH_customSize.XYS_height = height;
+	} else {
+	    width = PlatformWidthHeightTable[emulationType][0];
+	    height = PlatformWidthHeightTable[emulationType][1];
+	    if (emulationState & PES_TOOLBOX) {
+		width = (word) (width -
+				ToolbarWidthHeightTable[emulationType][0]);
+		height = (word) (height -
+				 ToolbarWidthHeightTable[emulationType][1]);
+	    }
+	}
+	width = (word) (width + xMargins);
+	height = (word) (height + yMargins);
+    }
+    StudioVMUnlock(map);
+
+    report.PSR_width = width;
+    report.PSR_height = height;
+    ReportPageSizeCommon(oself, &report, FALSE);
+
+    /* the hot spots of the current page calculated again (not for page
+     * 0, as the asm's test of the page with jcxz) */
+    pself = ObjDerefGen(oself);
+    page = pself->SDI_currentPage;
+    pself->SDI_currentPage = 0;
+    if (page) {
+	@call oself::MSG_STUDIO_DOCUMENT_RECALC_HOTSPOTS(1);
+	pself = ObjDerefGen(oself);
+	pself->SDI_currentPage = page;
+    }
+    return;
+
+noChange:
+    StudioVMUnlock(map);
 }
