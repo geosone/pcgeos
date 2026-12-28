@@ -1,13 +1,8 @@
 /*
  * mainProcess.goc -- after mainProcess.asm: StudioProcessClass: the
- * token, the process's insert messages (column break, variables,
- * date and time, context numbers), miscSettings.  Port32/ABI.md 13bt
- * (GeoDraw, the model).
- *
- * Not in this build: StudioProcessOpenApplication (GPC), the _VS150
- * print dialog, merge file and launch routines, SetImportStyleSheet
- * (PRODUCT_TOOLS) and the batch import/export of _BATCH_RTF (with the
- * batchInfo variable): no C.
+ * tokens, the state of the book, the process's insert messages (column
+ * break, variables, date and time), the help editor's book files and
+ * content file lists, miscSettings.  Port32/ABI.md 13hm.
  *
  * The insert messages run on the process thread; the lists they read
  * are UI objects (called across threads), the text that gets the
@@ -15,6 +10,7 @@
  */
 @include "studioInt.goh"
 @include "studioObjs.goh"
+@include "studioDocObjs.goh"
 
 /* the options of MiscSettingsList (idata; set at attach and by
  * MSG_STUDIO_APPLICATION_UPDATE_MISC_SETTINGS, mainAppUI.goc) */
@@ -26,19 +22,68 @@ StudioMiscSettings miscSettings;
 
 /*
  * StudioProcessUIInstallToken: the superclass first (the application's
- * token), then the document's token ("WDAT", Geoworks) from
- * DatafileMonikerList unless the token database has it.  The moniker
- * list is in a data resource: already relocated.
+ * token), then the document's token ("SDAT", Geoworks) from
+ * DatafileMonikerList and the book file's ("cntb") from
+ * BookFileMonikerList, each unless the token database has it.  The moniker
+ * lists are in data resources: already relocated.
  */
 @extern method StudioProcessClass, MSG_GEN_PROCESS_INSTALL_TOKEN
 {
     @callsuper();
-    if (TokenGetTokenInfo(TOKEN_CHARS('W', 'D', 'A', 'T'),
-			  MANUFACTURER_ID_GEOWORKS, NULL))
+    if (!TokenGetTokenInfo(TOKEN_CHARS('S', 'D', 'A', 'T'),
+			   MANUFACTURER_ID_GEOWORKS, NULL))
+	(void) TokenDefineToken(TOKEN_CHARS('S', 'D', 'A', 'T'),
+				MANUFACTURER_ID_GEOWORKS,
+				@DatafileMonikerList, 0);
+    if (!TokenGetTokenInfo(TOKEN_CHARS('c', 'n', 't', 'b'),
+			   MANUFACTURER_ID_GEOWORKS, NULL))
+	(void) TokenDefineToken(TOKEN_CHARS('c', 'n', 't', 'b'),
+				MANUFACTURER_ID_GEOWORKS,
+				@BookFileMonikerList, 0);
+}
+
+/***********************************************************************
+ *		The state of the book
+ ***********************************************************************/
+
+static word GetNameFromText(optr obj, char *buffer);
+
+/*
+ * StudioProcessCloseApplication: the name of the book (if there is one)
+ * is the extra state: a block with the name, for the next open.
+ */
+@extern method StudioProcessClass, MSG_GEN_PROCESS_CLOSE_APPLICATION
+{
+    FileLongName name;
+    MemHandle state = 0;
+
+    memset(name, 0, sizeof(name));
+    if (GetNameFromText(@BookNameText, name)) {
+	state = MemAlloc(sizeof(FileLongName), HF_SWAPABLE, HAF_LOCK);
+	memcpy(MemDeref(state), name, sizeof(FileLongName));
+	MemUnlock(state);
+    }
+    return state;
+}
+
+/*
+ * StudioProcessOpenApplication: the superclass first, then the page name
+ * control may be enabled; a state block has the book of the last time,
+ * which the application loads (its name in the status bar), else the
+ * application's book info is reset.
+ */
+@extern method StudioProcessClass, MSG_GEN_PROCESS_OPEN_APPLICATION
+{
+    @callsuper();
+    @send StudioPageNameControl::MSG_SLPNC_SET_ALLOW_ENABLE(TRUE);
+    if (!extraState) {
+	@call GeodeGetAppObject(0)::MSG_STUDIO_APPLICATION_RESET_BOOK_INFO();
 	return;
-    (void) TokenDefineToken(TOKEN_CHARS('W', 'D', 'A', 'T'),
-			    MANUFACTURER_ID_GEOWORKS,
-			    @DatafileMonikerList, 0);
+    }
+    SetText(@BookNameStatusBar, (const char *) MemLock(extraState));
+    MemUnlock(extraState);
+    @call GeodeGetAppObject(0)::MSG_STUDIO_APPLICATION_LOAD_BOOK(
+					OptrToChunk(@BookNameStatusBar));
 }
 
 /***********************************************************************
@@ -125,7 +170,7 @@ GetNowAsTimeStamp(void)
 }
 
 /***********************************************************************
- *		Context numbers (_INDEX_NUMBERS)
+ *		The context list of the document
  ***********************************************************************/
 
 /*
@@ -166,17 +211,13 @@ SetPrivateWord(VisTextGraphic *graphic, word offset, word value)
  * graphic of the manufacturer's type with data (the first word of the
  * private data), drawn from the baseline, in place of the target text's
  * selection.  Geoworks' stored date and time keep now in the second and
- * third words; the context types (_INDEX_NUMBERS) keep in the second
- * word the type run token of the context selected in the context list,
- * which the model document maps from the list's index.
+ * third words.
  */
 static void
 InsertVariableGraphic(ManufacturerID manufID, word type, word data)
 {
     VisTextGraphic graphic;
     FileDateAndTime stamp;
-    word index, token;
-    optr model = NullOptr;
 
     memset(&graphic, 0, sizeof(graphic));
     graphic.VTG_type = VTGT_VARIABLE;
@@ -190,17 +231,6 @@ InsertVariableGraphic(ManufacturerID manufID, word type, word data)
 	    stamp = GetNowAsTimeStamp();
 	    SetPrivateWord(&graphic, 2, (word) stamp);		/* date */
 	    SetPrivateWord(&graphic, 4, (word) (stamp >> 16));	/* time */
-	} else if (type >= VTVT_CONTEXT_PAGE &&
-		   type <= VTVT_CONTEXT_SECTION) {
-	    index = @call InsertContextNumberContextList::
-				MSG_GEN_ITEM_GROUP_GET_SELECTION();
-	    (void) @call StudioDocGroup::MSG_META_GET_MODEL_EXCL(&model);
-	    /* (without a model document the asm's message went to handle
-	     * 0, which left the index in cx: the index is kept) */
-	    token = model ?
-		@call model::MSG_STUDIO_DOCUMENT_GET_TOKEN_FOR_CONTEXT(index) :
-		index;
-	    SetPrivateWord(&graphic, 2, token);
 	}
     }
 
@@ -227,13 +257,6 @@ InsertVariableCommon(optr typeList, optr formatList)
     InsertVariableGraphic(MANUFACTURER_ID_GEOWORKS, type, format);
 }
 
-/* StudioProcessInsertContextNumber (_INDEX_NUMBERS) */
-@extern method StudioProcessClass, MSG_STUDIO_PROCESS_INSERT_CONTEXT_NUMBER
-{
-    InsertVariableCommon(@InsertContextNumberNumberList,
-			 @InsertContextNumberFormatList);
-}
-
 /* StudioProcessInsertNumber */
 @extern method StudioProcessClass, MSG_STUDIO_PROCESS_INSERT_NUMBER
 {
@@ -256,4 +279,556 @@ InsertVariableCommon(optr typeList, optr formatList)
 @extern method StudioProcessClass, MSG_STUDIO_PROCESS_INSERT_VARIABLE_GRAPHIC
 {
     InsertVariableGraphic(manufID, type, data);
+}
+
+/***********************************************************************
+ *		The help editor's book files
+ ***********************************************************************/
+
+/* the text of a text object (called) in the buffer; its length */
+static word
+GetNameFromText(optr obj, char *buffer)
+{
+    return @call obj::MSG_VIS_TEXT_GET_ALL_PTR(buffer);
+}
+
+/* obj enabled or disabled now */
+void
+SetStateLow(optr obj, Boolean enabled)
+{
+    if (enabled)
+	@send obj::MSG_GEN_SET_ENABLED(VUM_NOW);
+    else
+	@send obj::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+}
+
+/*
+ * SetBookFilePath: the current directory (pushed: the caller pops it) is
+ * the one of the book file selector; OBFE_PATH_NOT_FOUND if it cannot be
+ * set.
+ */
+static OpenBookFileError
+SetBookFilePath(void)
+{
+    PathName path;
+    DiskHandle disk;
+
+    FilePushDir();
+    disk = @call BookFileSelector::MSG_GEN_PATH_GET_DISK_HANDLE();
+    (void) @call BookFileSelector::MSG_GEN_PATH_GET(path, sizeof(path));
+    if (!FileSetCurrentPath(disk, path))
+	return OBFE_PATH_NOT_FOUND;
+    return OBFE_NONE;
+}
+
+/*
+ * GetBookName: the book name from a text object, or from the selection
+ * of the book file selector (a file, not a directory or a volume); FALSE
+ * if there is none.
+ */
+static Boolean
+GetBookName(optr nameObject, char *buffer)
+{
+    word flags;
+
+    if (nameObject != @BookFileSelector)
+	return GetNameFromText(nameObject, buffer) != 0;
+    flags = (word) @call BookFileSelector::
+			MSG_GEN_FILE_SELECTOR_GET_SELECTION(buffer);
+    if (flags & GFSEF_NO_ENTRIES)
+	return FALSE;
+    return (flags & GFSEF_TYPE) == (GFSET_FILE << 14);
+}
+
+/*
+ * VerifyBookFile: the file has the book token and the protocol of the
+ * map block.
+ */
+static OpenBookFileError
+VerifyBookFile(VMFileHandle file)
+{
+    GeodeToken token;
+    BookFileHeader *header;
+    MemHandle mem;
+    OpenBookFileError err = OBFE_NONE;
+
+    if (FileGetHandleExtAttributes(file, FEA_TOKEN, &token, sizeof(token)) ||
+	token.GT_manufID != MANUFACTURER_ID_GEOWORKS ||
+	memcmp(token.GT_chars, "cntb", 4))
+	return OBFE_NOT_BOOK_FILE;
+    header = (BookFileHeader *) VMLock(file, VMGetMapBlock(file), &mem);
+    if (header->BFH_protocolMajor != BOOK_FILE_PROTO_MAJOR ||
+	header->BFH_protocolMinor != BOOK_FILE_PROTO_MINOR)
+	err = OBFE_WRONG_PROTOCOL;
+    VMUnlock(mem);
+    return err;
+}
+
+/*
+ * OpenBookFile: the book file of the name (in the buffer) that the
+ * object has (a text object or the book file selector), in the book
+ * file selector's directory, opened and verified.  *file is the file if
+ * OBFE_NONE.
+ */
+OpenBookFileError
+OpenBookFile(char *name, optr nameObject, VMFileHandle *file)
+{
+    OpenBookFileError err;
+    VMFileHandle f;
+
+    *file = 0;
+    err = SetBookFilePath();
+    if (err == OBFE_NONE) {
+	if (!GetBookName(nameObject, name))
+	    err = OBFE_NAME_NOT_FOUND;
+	else {
+	    f = VMOpen(name, VMAF_FORCE_READ_WRITE, VMO_OPEN, 0);
+	    if (!f)
+		err = ThreadGetError() == VM_FILE_NOT_FOUND ?
+			OBFE_FILE_NOT_FOUND : OBFE_ERROR_OPENING_FILE;
+	    else {
+		err = VerifyBookFile(f);
+		if (err == OBFE_NONE)
+		    *file = f;
+		else
+		    (void) VMClose(f, FILE_NO_ERRORS);
+	    }
+	}
+    }
+    FilePopDir();
+    return err;
+}
+
+/***********************************************************************
+ *		The book file's contents
+ ***********************************************************************/
+
+/* the viewer features or tools that are set in the list */
+static word
+GetViewerFlags(optr list)
+{
+    return @call list::MSG_GEN_BOOLEAN_GROUP_GET_SELECTED_BOOLEANS();
+}
+
+/* the content file count of the list (the number of its items) */
+static word
+GetFileCount(void)
+{
+    return @call BookContentFileList::MSG_GEN_DYNAMIC_LIST_GET_NUM_ITEMS();
+}
+
+/* the item of the main file list that is selected, GIGS_NONE if none */
+static word
+GetMainFileSelection(void)
+{
+    return @call MainFileList::MSG_GEN_ITEM_GROUP_GET_SELECTION();
+}
+
+/*
+ * GetPathName: the full path of the content file location selection into
+ * the buffer; TRUE if there is none.
+ */
+static Boolean
+GetPathName(char *buffer)
+{
+    (void) @call BookPathFileSelector::
+			MSG_GEN_FILE_SELECTOR_GET_FULL_SELECTION_PATH(buffer);
+    return buffer[0] == 0;
+}
+
+/*
+ * GetFirstPageInfo: the main file and the first page's context name into
+ * the header (unless no main file is selected).
+ */
+static void
+GetFirstPageInfo(BookFileHeader *header)
+{
+    word item = GetMainFileSelection();
+
+    if (item == GIGS_NONE)
+	return;
+    header->BFH_firstFile = item;
+    (void) GetNameFromText(@FirstPageContextName, header->BFH_firstPage);
+}
+
+/*
+ * GetContentFileNames: the file name list copied to the book's name list
+ * block (dirty).
+ */
+static void
+GetContentFileNames(VMFileHandle file, BookFileHeader *header)
+{
+    MemHandle mem;
+    byte *names;
+
+    if (!header->BFH_count)
+	return;
+    names = (byte *) VMLock(file, header->BFH_nameList, &mem);
+    memcpy(names, MemLock(contentFileList),
+	   header->BFH_count * sizeof(FileLongName));
+    VMDirty(mem);
+    VMUnlock(mem);
+    MemUnlock(contentFileList);
+}
+
+/*
+ * GenerateBookFileLow: the header filled from the UI: the viewer features
+ * and tools (the tools have the title if the features have), the content
+ * file location, the first page, the names of the content files.  The
+ * string for DisplayError if there is no location, else NullOptr.
+ */
+static optr
+GenerateBookFileLow(VMFileHandle file, BookFileHeader *header)
+{
+    word count;
+
+    header->BFH_featureFlags = GetViewerFlags(@ViewerFeaturesList);
+    header->BFH_toolFlags = GetViewerFlags(@ViewerToolsList) | BFF_BOOK_TITLE;
+    if (!(header->BFH_featureFlags & BFF_BOOK_TITLE))
+	header->BFH_toolFlags &= ~BFF_BOOK_TITLE;
+    if (GetPathName(header->BFH_path))
+	return @BadBookPathString;
+    GetFirstPageInfo(header);
+    count = GetFileCount();
+    if (header->BFH_count)
+	VMFree(file, header->BFH_nameList);
+    header->BFH_count = count;
+    header->BFH_nameList = count ?
+		VMAlloc(file, count * sizeof(FileLongName), 0) : 0;
+    GetContentFileNames(file, header);
+    return NullOptr;
+}
+
+/*
+ * StudioProcessGenerateBookFile: the book file (the name in the status
+ * bar) written from the UI, created if it does not exist.
+ */
+@extern method StudioProcessClass, MSG_STUDIO_PROCESS_GENERATE_BOOK_FILE
+{
+    FileLongName bookName;
+    VMFileHandle file = 0;
+    BookFileHeader *header;
+    MemHandle mem;
+    optr error = NullOptr;
+    Boolean created = FALSE;
+
+    memset(bookName, 0, sizeof(bookName));
+    if (SetBookFilePath() != OBFE_NONE)
+	error = @ErrorCreatingBookFileString;
+    else if (OpenBookFile(bookName, @BookNameStatusBar, &file) !=
+	     OBFE_NONE) {
+	file = CreateFileLow(HFT_BOOK, bookName);
+	if (!file)
+	    error = @ErrorCreatingBookFileString;
+	else {
+	    VMSetMapBlock(file, VMAlloc(file, sizeof(BookFileHeader), 0));
+	    created = TRUE;
+	}
+    }
+    if (!error) {
+	header = (BookFileHeader *) VMLock(file, VMGetMapBlock(file), &mem);
+	if (created)
+	    memset(header, 0, sizeof(BookFileHeader));
+	header->BFH_protocolMajor = BOOK_FILE_PROTO_MAJOR;
+	header->BFH_protocolMinor = BOOK_FILE_PROTO_MINOR;
+	error = GenerateBookFileLow(file, header);
+	VMDirty(mem);
+	VMUnlock(mem);
+    }
+    if (error)
+	DisplayError(error);
+    if (file)
+	(void) VMClose(file, FILE_NO_ERRORS);
+    FilePopDir();
+}
+
+/***********************************************************************
+ *		Loading and defining a book
+ ***********************************************************************/
+
+/*
+ * StudioProcessLoadBook: the book file selector's notification: a book
+ * that is opened (double click) dismisses the selector and is loaded by
+ * the application.
+ */
+@extern method StudioProcessClass, MSG_STUDIO_PROCESS_LOAD_BOOK
+{
+    word flags;
+
+    flags = (word) @call BookFileSelector::
+			MSG_GEN_FILE_SELECTOR_GET_SELECTION(NULL);
+    if (!(flags & GFSEF_OPEN))
+	return;
+    (void) @call BookFileSelector::MSG_GEN_GUP_INTERACTION_COMMAND(
+								IC_DISMISS);
+    @call GeodeGetAppObject(0)::MSG_STUDIO_APPLICATION_LOAD_BOOK(
+					OptrToChunk(@BookFileSelector));
+}
+
+/*
+ * StudioProcessSaveBookOptions: the book file written (queued to the
+ * process, so the UI is done changing).
+ */
+static void
+SaveBookOptions(optr oself)
+{
+    @send ,forceQueue oself::MSG_STUDIO_PROCESS_GENERATE_BOOK_FILE();
+}
+
+@extern method StudioProcessClass, MSG_STUDIO_PROCESS_SAVE_BOOK_OPTIONS
+{
+    SaveBookOptions(oself);
+}
+
+/*
+ * StudioProcessDefineBook: the user has named a new book (BookNameText)
+ * in the document directory.  A book of that name that exists (or a file
+ * of another protocol) is replaced if the user says so; any other file
+ * of that name is an error.  The book info is reset, the name shown, the
+ * book dialogs' triggers enabled, the file written.
+ */
+@extern method StudioProcessClass, MSG_STUDIO_PROCESS_DEFINE_BOOK
+{
+    FileLongName name;
+    VMFileHandle file;
+    OpenBookFileError err;
+    optr error;
+
+    name[0] = 0;
+    (void) @call BookFileSelector::MSG_GEN_PATH_SET(name, SP_DOCUMENT);
+    err = OpenBookFile(name, @BookNameText, &file);
+    if (err != OBFE_FILE_NOT_FOUND) {
+	if (err == OBFE_NONE || err == OBFE_WRONG_PROTOCOL) {
+	    if (err == OBFE_NONE)
+		(void) VMClose(file, FILE_NO_ERRORS);
+	    if (DisplayQuestion(@QueryReplaceBookFile) != IC_YES) {
+		@send BookNameText::MSG_VIS_TEXT_DELETE_ALL();
+		return;
+	    }
+	} else {
+	    error = (err == OBFE_NOT_BOOK_FILE) ? @NameInUseString :
+						  @ErrorCreatingBookFileString;
+	    DisplayError(error);
+	    return;
+	}
+    }
+    ResetBookInfoCommon();
+    SetText(@BookNameStatusBar, name);
+    SetStateLow(@ManageFilesTrigger, TRUE);
+    SetStateLow(@BookOptionsTrigger, TRUE);
+    SaveBookOptions(oself);
+}
+
+/*
+ * StudioProcessBookFeaturesChanged: a viewer feature that is off takes
+ * its tool away (unselected, disabled), one that is on enables it.
+ */
+static const optr toolFeatureTable[15] = {
+    @ViewerToolBackBoolean,		/* BFF_BACK */
+    @ViewerToolPrevNextPageBoolean,	/* BFF_PREV_NEXT */
+    @ViewerToolHistoryListBoolean,	/* BFF_HISTORY */
+    @ViewerToolMainPageBoolean,		/* BFF_MAIN_PAGE */
+    0, 0, 0, 0, 0, 0, 0, 0, 0,		/* (BFF_UNUSED...) */
+    @ViewerToolSendBoolean,		/* BFF_SEND */
+    @ViewerToolFindBoolean		/* BFF_FIND */
+};
+
+@extern method StudioProcessClass, MSG_STUDIO_PROCESS_BOOK_FEATURES_CHANGED
+{
+    word i, id, features = selectedBooleans;
+    optr tool;
+
+    (void) indeterminateBooleans;
+    (void) changedBooleans;
+    for (i = 0; i < 15; i++) {
+	tool = toolFeatureTable[i];
+	if (!tool)
+	    continue;
+	if (!((features >> i) & 1)) {
+	    id = @call tool::MSG_GEN_BOOLEAN_GET_IDENTIFIER();
+	    @send ViewerToolsList::MSG_GEN_BOOLEAN_GROUP_SET_BOOLEAN_STATE(id,
+									  FALSE);
+	}
+	SetStateLow(tool, (features >> i) & 1);
+    }
+}
+
+/***********************************************************************
+ *		The content files of the book
+ ***********************************************************************/
+
+/*
+ * InitializeContentFileList: both lists (the content files and the main
+ * file) set to count items, the remove trigger disabled (nothing is
+ * selected).
+ */
+void
+InitializeContentFileList(word count)
+{
+    @send BookContentFileList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(count);
+    @send MainFileList::MSG_GEN_DYNAMIC_LIST_INITIALIZE(count);
+    SetStateLow(@BookContentFileRemoveTrigger, FALSE);
+}
+
+/*
+ * StudioProcessGetContentFileMoniker: the name of an item of the lists
+ */
+@extern method StudioProcessClass, MSG_STUDIO_PROCESS_GET_CONTENT_FILE_MONIKER
+{
+    char *names;
+
+    (void) oself;
+    names = (char *) MemLock(contentFileList);
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(item,
+				names + item * sizeof(FileLongName));
+    MemUnlock(contentFileList);
+}
+
+/*
+ * CheckForDuplicateFile: the index of the name in the content file
+ * list, -1 if it is not in it.
+ */
+static int
+CheckForDuplicateFile(const char *name)
+{
+    word i, count = GetFileCount();
+    const char *names;
+    int found = -1;
+
+    if (!count || !contentFileList)
+	return -1;
+    names = (const char *) MemLock(contentFileList);
+    for (i = 0; i < count; i++)
+	if (!LocalCmpStrings(name, names + i * sizeof(FileLongName), 0)) {
+	    found = i;
+	    break;
+	}
+    MemUnlock(contentFileList);
+    return found;
+}
+
+/*
+ * StudioProcessAddContentFile: the name in the content file name text
+ * added to the end of the list, unless it is in it already (the main
+ * file selection is kept, or the first file is made the main file if
+ * there was none); the text emptied.
+ */
+@extern method StudioProcessClass, MSG_STUDIO_PROCESS_ADD_CONTENT_FILE
+{
+    FileLongName name;
+    word count, selection;
+    char *list;
+
+    memset(name, 0, sizeof(name));
+    (void) GetNameFromText(@ContentFileNameText, name);
+    if (CheckForDuplicateFile(name) >= 0) {
+	DisplayError(@FileAlreadyInListString);
+    } else {
+	selection = GetMainFileSelection();
+	if (selection == GIGS_NONE)
+	    selection = 0;
+	if (!contentFileList) {
+	    count = 0;
+	    contentFileList = MemAlloc(sizeof(FileLongName), HF_SWAPABLE,
+				       HAF_ZERO_INIT | HAF_LOCK);
+	} else {
+	    count = GetFileCount();
+	    contentFileList = MemReAlloc(contentFileList,
+					 (count + 1) * sizeof(FileLongName),
+					 HAF_NO_ERR | HAF_LOCK);
+	}
+	list = (char *) MemDeref(contentFileList);
+	memcpy(list + count * sizeof(FileLongName), name,
+	       sizeof(FileLongName));
+	InitializeContentFileList(count + 1);
+	MemUnlock(contentFileList);
+	SetMainFileSelection(selection);
+    }
+    @send ContentFileNameText::MSG_VIS_TEXT_DELETE_ALL();
+}
+
+/*
+ * RemoveFilesFromList: the files of the selection (numSelected indexes)
+ * taken out of the content file list: a new block of the others, 0 if
+ * there are none (the old one is not touched).
+ */
+static MemHandle
+RemoveFilesFromList(word count, word numSelected, const word *selected)
+{
+    word i, remaining = count - numSelected, copied = 0;
+    char *old, *new;
+    MemHandle list;
+
+    if (!remaining)
+	return 0;
+    old = (char *) MemLock(contentFileList);
+    for (i = 0; i < numSelected; i++)
+	if (selected[i] < count)
+	    old[selected[i] * sizeof(FileLongName)] = 0;
+    list = MemAlloc(remaining * sizeof(FileLongName), HF_SWAPABLE,
+		    HAF_ZERO_INIT | HAF_LOCK);
+    new = (char *) MemDeref(list);
+    for (i = 0; i < count && copied < remaining; i++) {
+	if (old[i * sizeof(FileLongName)]) {
+	    memcpy(new + copied * sizeof(FileLongName),
+		   old + i * sizeof(FileLongName), sizeof(FileLongName));
+	    copied++;
+	}
+    }
+    MemUnlock(list);
+    MemUnlock(contentFileList);
+    return list;
+}
+
+/*
+ * StudioProcessRemoveContentFile: the selected content files taken out of
+ * the list.  The main file is kept (by its name) if it is still in the
+ * list.
+ */
+@extern method StudioProcessClass, MSG_STUDIO_PROCESS_REMOVE_CONTENT_FILE
+{
+    word count = GetFileCount(), numSelected, mainFile;
+    FileLongName mainName;
+    word *selected;
+    MemHandle selMem, old;
+    int index;
+
+    if (!count)
+	return;
+    mainName[0] = 0;
+    mainFile = GetMainFileSelection();
+    if (mainFile != GIGS_NONE && mainFile < count) {
+	memcpy(mainName,
+	       (char *) MemLock(contentFileList) +
+			mainFile * sizeof(FileLongName), sizeof(FileLongName));
+	MemUnlock(contentFileList);
+    }
+    selMem = MemAlloc(count * sizeof(word), HF_SWAPABLE,
+		      HAF_LOCK | HAF_NO_ERR);
+    selected = (word *) MemDeref(selMem);
+    numSelected = @call BookContentFileList::
+			MSG_GEN_ITEM_GROUP_GET_MULTIPLE_SELECTIONS(selected,
+								   count);
+    old = contentFileList;
+    contentFileList = RemoveFilesFromList(count, numSelected, selected);
+    if (old)
+	MemFree(old);
+    MemFree(selMem);
+    InitializeContentFileList(count - numSelected);
+    index = CheckForDuplicateFile(mainName);
+    if (index >= 0)
+	SetMainFileSelection(index);
+}
+
+/*
+ * StudioProcessContentSelectionChanged: "Remove" is enabled while
+ * something is selected
+ */
+@extern method StudioProcessClass,
+	MSG_STUDIO_PROCESS_CONTENT_SELECTION_CHANGED
+{
+    (void) oself;
+    (void) selection;
+    (void) stateFlags;
+    SetStateLow(@BookContentFileRemoveTrigger, numSelections != 0);
 }
