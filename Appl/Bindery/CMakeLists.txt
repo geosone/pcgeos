@@ -43,7 +43,13 @@ foreach(f Article/articleManager
           Document/documentDraw Document/documentFlow Document/documentFrame
           Document/documentHdrFtr Document/documentHead Document/documentMerge
           Document/documentMergeScrap Document/documentRegion
-          Document/documentUserSection
+          Document/documentUserSection Document/documentArticle
+          Document/documentConvert Document/documentDocument
+          Document/documentImpex Document/documentManip
+          Document/documentMasterPage Document/documentMisc
+          Document/documentNotify Document/documentPage
+          Document/documentScroll Document/documentSearchSp
+          Document/documentSection Document/documentUtils
           Main/mainManager UI/uiManager UI/uiPageName)
   list(APPEND _studio_goc ${cd}/${f}.goc)
 endforeach()
