@@ -33,7 +33,7 @@
     X(prefbg) X(preflo) X(saver) X(svtest) X(sand) X(sandpref) X(hostmse) \
     X(msser) X(prefsndn) X(sound) X(prefbrow) X(prefint) X(prefpag) X(hprefcn) X(preflvl) X(prefuic) \
     X(prefsock) X(netutils) X(loopback) X(tcpip) X(socket) X(accpnt) X(resolver) \
-    X(prefpm) X(hostpwr) X(nopower) X(prefappl) X(preflang) X(preflink)
+    X(prefpm) X(hostpwr) X(nopower) X(prefappl) X(preflang) X(preflink) X(preflf)
 #define PM_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 PM_EMBEDDED(PM_DECL)
@@ -435,6 +435,19 @@ int main(int argc, char **argv)
 	step(142);
 	printf("applied: ini name \"%s\", baudRate %u, port %u, drives "
 	       "written %u\n", st->PMS_text, V(0), V(1), V(2));
+    }
+    if (!strcmp(m, "preflf")) {
+	step(151);
+	printf("load: autosave %u minutes, system size %u, editable size %u, "
+	       "same ticked %u\n", V(0), V(1), V(2), V(3));
+	step(152);
+	printf("large, 7 minutes, applied: editable followed %u, [ui] fontsize "
+	       "%u, [system] fontsize %u, editableTextFontsize %u, font berkeley "
+	       "%u, autosaveTime %u s, state files deleted %u, overstrike %u\n",
+	       V(0), V(1), V(2), V(3), V(4), V(5), V(6), V(7));
+	step(153);
+	printf("not the same: system stays %u; ticked again: editable %u\n",
+	       V(0), V(1));
     }
     /* 3. closed */
     step(3);
