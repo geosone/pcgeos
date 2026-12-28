@@ -2,4 +2,5 @@
 geos_sources(text_goc
   tgGraphic.goc
   tgNumber.goc
+  tgOptimize.goc
   tgReplace.goc)

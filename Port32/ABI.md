@@ -8803,7 +8803,7 @@ the test as the hardware would; the master volume.
 - **VisTextFormatNumber** (`tgNumber.goc`, exported): a number as
   digits, letters or a roman numeral for the handlers of variable
   graphics.
-- **Not yet:** tgOptimize (compressing a graphic's bitmaps: it needs
+- **Not yet:** tgOptimize (compressing a graphic's bitmaps; the C is the asm's no-compression path only: it needs
   the bitmap library), the recalculation of variable graphics for printing, a gstring format of
   a copy (GenerateGStringFormatIfAppropriate).
 - **Test:** `library.text` step 38: a gstring in a chunk inserted

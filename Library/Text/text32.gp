@@ -82,6 +82,7 @@ export BorderControlClass
 export TextRulerControlClass
 export TextCountControlClass
 export VisTextFormatNumber
+export VisTextGraphicCompressGraphic
 export TabControlClass
 export CharFGColorControlClass
 export CharBGColorControlClass

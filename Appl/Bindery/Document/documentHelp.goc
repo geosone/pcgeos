@@ -1026,3 +1026,265 @@ AddSpaceToNameArray(HelpLocals *l)
     VMUnlock(mem);
 }
 
+
+/***********************************************************************
+ *		AddPageInfoToNameArray
+ ***********************************************************************
+ * The page numbers and the previous and next pages (name tokens) of the
+ * help file's context names: the page array (a name token for each page
+ * of the document with a name, -1 for the others) packed to its names,
+ * then each context name found in it told its number (from 1) and its
+ * neighbours (-1: none; up is always none).  Names not in the array are
+ * left alone; file names are skipped.
+ */
+static word
+CoalescePageArray(word *pages, word count)
+{
+    word i, n = 0;
+
+    for (i = 0; i < count; i++)
+	if (pages[i] != CA_NULL_ELEMENT)
+	    pages[n++] = pages[i];
+    for (i = n; i < count; i++)
+	pages[i] = CA_NULL_ELEMENT;
+    return n;
+}
+
+static void
+AddPageInfoToNameArray(HelpLocals *l, word totalPages)
+{
+    MemHandle pmem, nmem;
+    word *pages = VMLock(l->helpFile, l->pageArrayVM, &pmem);
+    optr array = LockElementArray(l->helpFile, l->nameArrayVM, &nmem);
+    word valid = CoalescePageArray(pages, totalPages);
+    word count = ChunkArrayGetCount(array), i, idx;
+    PageNameArrayElement *e;
+
+    for (i = count; i-- > 0; ) {
+	e = ChunkArrayElementToPtr(array, i, NULL);
+	if (e->PNAE_meta.VTNAE_meta.NAE_meta.REH_refCount.WAAH_high ==
+	    EA_FREE_ELEMENT)
+	    continue;
+	if (e->PNAE_meta.VTNAE_data.VTND_type == VTNT_FILE)
+	    continue;
+	EC_ERROR_IF(e->PNAE_meta.VTNAE_data.VTND_type != VTNT_CONTEXT,
+		    FAILED_ASSERTION_GENERATING_HELP_FILE);
+	for (idx = 0; idx < valid && pages[idx] != i; idx++)
+	    ;
+	if (idx == valid)
+	    continue;
+	e->PNAE_pageNumber = (word) (idx + 1);
+	e->PNAE_upPage = CA_NULL_ELEMENT;
+	e->PNAE_prevPage = idx ? pages[idx - 1] : CA_NULL_ELEMENT;
+	e->PNAE_nextPage = (idx == valid - 1) ? CA_NULL_ELEMENT
+					      : pages[idx + 1];
+    }
+    VMUnlock(pmem);
+    VMDirty(nmem);
+    VMUnlock(nmem);
+}
+
+/***********************************************************************
+ *		CheckForTOCPage
+ ***********************************************************************
+ * For a content file: is there a page named "TOC" (a name TOC and a
+ * type run with it)?  If not the user is warned.
+ */
+typedef struct {
+    VMFileHandle	file;
+    word		context;
+} TOCData;
+
+typedef struct {
+    optr	elements;
+    word	context;
+} TypeEnumData;
+
+static Boolean
+GetContextTypeRunCallback(void *element, void *enumData)
+{
+    TextRunArrayElement *run = element;
+    TypeEnumData *te = enumData;
+    optr elements = te->elements;
+    word context = te->context;
+    VisTextType *t = ChunkArrayElementToPtr(elements, run->TRAE_token, NULL);
+
+    return t->VTT_context == context;
+}
+
+/* (GetContextTypeRun) an article: TRUE if a type run has the context */
+static Boolean
+GetContextTypeRun(void *element, void *enumData)
+{
+    ArticleArrayElement *a = element;
+    TOCData *d = enumData;
+    MemHandle mem, dmem, emem;
+    optr text;
+    word *runsVar, runArray;
+    TextLargeRunArrayHeader *dir;
+    LMemBlockHeader *elements;
+    TypeEnumData e;
+    Boolean found;
+
+    mem = VMVMBlockToMemBlock(d->file, a->AAE_articleBlock);
+    (void) ObjLockObjBlock(mem);
+    text = ConstructOptr(mem, OptrToChunk(@ArticleText));
+    runsVar = ObjVarFindData(text, ATTR_VIS_TEXT_TYPE_RUNS);
+    EC_ERROR_IF(runsVar == NULL, MUST_HAVE_TYPE_RUNS_TO_USE_CONTEXT_VARS);
+    found = FALSE;
+    if (runsVar) {
+	runArray = *runsVar;
+	dir = VMLock(d->file, runArray, &dmem);
+	elements = VMLock(d->file, dir->TLRAH_elementVMBlock, &emem);
+	VMUnlock(dmem);
+	e.elements = ConstructOptr(emem, elements->LMBH_offset);
+	e.context = d->context;
+	found = HugeArrayEnum(d->file, runArray, GetContextTypeRunCallback,
+			      0, 0xffffffff, &e);
+	VMUnlock(emem);
+    }
+    MemUnlock(mem);
+    return found;
+}
+
+static void
+CheckForTOCPage(HelpLocals *l)
+{
+    MapBlockHeader *map;
+    word names, token = CA_NULL_ELEMENT;
+    MemHandle mem;
+    optr array;
+    TOCData d;
+
+    if (l->fileType != HFT_CONTENT)
+	return;
+    map = LockMapBlock(l->documentObj);
+    names = map->MBH_nameElements;
+    StudioVMUnlock(map);
+    array = LockElementArray(l->writeFile, names, &mem);
+    token = NameArrayFind(array, "TOC", 0, NULL);
+    VMUnlock(mem);
+    if (token != CA_NULL_ELEMENT) {
+	d.file = l->writeFile;
+	d.context = token;
+	map = LockMapBlock(l->documentObj);
+	if (ChunkArrayEnum(ConstructOptr(map->MBH_meta.LMBH_handle,
+					 OptrToChunk(@ArticleArray)),
+			   &d, GetContextTypeRun)) {
+	    StudioVMUnlock(map);
+	    return;
+	}
+	StudioVMUnlock(map);
+    }
+    (void) PutupHelpBox(HELP_WARNING, @WarningNoTOCPageString);
+}
+
+/***********************************************************************
+ *		StudioDocumentGenerateHelpFile
+ ***********************************************************************
+ * A content or help file from the document (flags: HFF_HELP_FILE for a
+ * help file): the options asked, the compress library loaded if the text
+ * is compressed, the names checked, the file created, the element arrays
+ * (char and para attributes without style references, graphics with
+ * their data, types, names) copied, each page with a name copied through
+ * a temporary text object, the graphics compressed if wanted, room and
+ * page numbers added to the names, the file closed.  After an error in
+ * the copying the file stays (GeoWrite deletes it).
+ */
+@extern method StudioDocumentClass, MSG_STUDIO_DOCUMENT_GENERATE_HELP_FILE
+{
+    HelpLocals l;
+    GeodeHandle lib = 0;
+    MapBlockHeader *map;
+    HelpFileMapBlock *hmap;
+    word totalPages;
+    Boolean error;
+
+    (void) pself;
+    memset(&l, 0, sizeof l);
+    l.compressType = HCT_NONE;
+    l.helpFlags = (HelpFileFlags) (flags | HFF_CREATED_BY_STUDIO);
+    l.fileType = (flags & HFF_HELP_FILE) ? HFT_HELP : HFT_CONTENT;
+    if (GetHelpOptions(&l) != IC_CREATE_HELP)
+	return;
+    if (l.helpOptions & HO_COMPRESS_TEXT) {
+	if (LoadCompressLibrary(&lib))
+	    return;
+	l.compressType = HCT_PKZIP;
+    }
+    l.compressLib = lib;
+    l.documentObj = oself;
+    l.writeFile = GetFileHandle(oself);
+
+    /* SuspendAndMarkBusy */
+    map = LockMapBlock(oself);
+    SuspendDocument(oself, map);
+    StudioVMUnlock(map);
+    MarkBusy();
+
+    CheckForTOCPage(&l);
+    CheckFixHelpNames(oself);
+
+    if (CreateHelpFile(&l, &hmap))
+	goto quit;
+
+    map = LockMapBlock(oself);
+    hmap->HFMB_flags = l.helpFlags;
+
+    /* CopyElementArrays: the character, paragraph, graphic, type and
+     * name elements copied */
+    hmap->HFMB_charAttrs = VMCopyVMBlock(l.writeFile,
+					 map->MBH_charAttrElements,
+					 l.helpFile);
+    NukeStyleSheetRefs(l.helpFile, hmap->HFMB_charAttrs);
+    hmap->HFMB_paraAttrs = VMCopyVMBlock(l.writeFile,
+					 map->MBH_paraAttrElements,
+					 l.helpFile);
+    NukeStyleSheetRefs(l.helpFile, hmap->HFMB_paraAttrs);
+    hmap->HFMB_graphics = VMCopyVMBlock(l.writeFile,
+					map->MBH_graphicElements,
+					l.helpFile);
+    /* the graphics' data (VM chains of the elements) too */
+    CopyGraphicData(l.writeFile, l.helpFile, map, hmap);
+    hmap->HFMB_types = VMCopyVMBlock(l.writeFile, map->MBH_typeElements,
+				     l.helpFile);
+    hmap->HFMB_names = VMCopyVMBlock(l.writeFile, map->MBH_nameElements,
+				     l.helpFile);
+    hmap->HFMB_protocolMajor = HELP_FILE_PROTO_MAJOR;
+    hmap->HFMB_protocolMinor = HELP_FILE_PROTO_MINOR;
+    hmap->HFMB_compressType = l.compressType;
+    l.nameArrayVM = hmap->HFMB_names;
+
+    /* the temporary text object for copying the text (no regions) */
+    l.tempText = AllocTempText(VTSF_MULTIPLE_CHAR_ATTRS |
+			       VTSF_MULTIPLE_PARA_ATTRS | VTSF_TYPES |
+			       VTSF_GRAPHICS, 0, l.helpFile, hmap);
+    l.pageArrayVM = AllocPageArray(&l, map);
+    DBUnlock(hmap);
+    l.pageCount = 0;
+
+    /* each page of each article */
+    l.pageCallback = CopyOneHelpPage;
+    error = EnumArticlesForDocumentPages(map, &l);
+
+    FreeTempText(l.tempText);
+    totalPages = map->MBH_totalPages;
+    StudioVMUnlock(map);
+    if (!error) {
+	if (l.helpOptions & HO_COMPRESS_GRAPHICS)
+	    CompressGraphicData(&l);
+	AddSpaceToNameArray(&l);
+	AddPageInfoToNameArray(&l, totalPages);
+    }
+    VMFree(l.helpFile, l.pageArrayVM);
+    (void) VMClose(l.helpFile, FILE_NO_ERRORS);
+    DestroyNotificationDialog(&l);
+
+quit:
+    if (l.compressLib)
+	GeodeFreeLibrary(l.compressLib);
+    map = LockMapBlock(oself);
+    UnsuspendDocument(oself, map);
+    StudioVMUnlock(map);
+    MarkNotBusy();
+}
