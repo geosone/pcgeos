@@ -33,7 +33,7 @@
     X(prefbg) X(preflo) X(saver) X(svtest) X(sand) X(sandpref) X(hostmse) \
     X(msser) X(prefsndn) X(sound) X(prefbrow) X(prefint) X(prefpag) X(hprefcn) X(preflvl) X(prefuic) \
     X(prefsock) X(netutils) X(loopback) X(tcpip) X(socket) X(accpnt) X(resolver) \
-    X(prefpm) X(hostpwr) X(nopower) X(prefappl) X(preflang) X(preflink) X(preflf) X(prefspui)
+    X(prefpm) X(hostpwr) X(nopower) X(prefappl) X(preflang) X(preflink) X(preflf) X(prefspui) X(tweakui)
 #define PM_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 PM_EMBEDDED(PM_DECL)
@@ -247,6 +247,15 @@ int main(int argc, char **argv)
 	     "[form]\r\nForm One = 1\r\n");
 #undef PUTS
     }
+    if (!strcmp(m, "tweakui")) {
+	/* the consumer UI's link (DESKTOP of the top directory), which
+	 * going back to Motif deletes (not on DOS: 8.3 names) */
+	Put("DESKTOP", NULL, 0);
+	ClearDir("DESKTOP");
+#ifndef GEOS_HOST_DOS32
+	Put("DESKTOP/NewDeal Easy Desktop", "link", 4);
+#endif
+    }
     if (!strcmp(m, "prefappl")) {
 	ClearDir("WORLD");
 	Put("SYSTEM/DISTAPPL", NULL, 0);
@@ -254,7 +263,7 @@ int main(int argc, char **argv)
 	    pfmbtest_geode_size);
     }
     Put("SYSTEM/SAVERS", NULL, 0);
-#define PM_PUT(n) Put(!strncmp(#n, "pref", 4) || !strcmp(#n, "hprefcn") ? \
+#define PM_PUT(n) Put(!strncmp(#n, "pref", 4) || !strcmp(#n, "hprefcn") || !strcmp(#n, "tweakui") ? \
 		      "SYSTEM/PREF/" #n ".geo" : \
 		      !strcmp(#n, "loopback") || !strcmp(#n, "tcpip") ? "SYSTEM/SOCKET/" #n ".geo" : \
 		      !strcmp(#n, "hostpwr") || !strcmp(#n, "nopower") ? \
@@ -266,6 +275,8 @@ int main(int argc, char **argv)
 		      "SYSTEM/" #n ".geo", n##_geode, n##_geode_size);
     PM_FILES(PM_PUT)
     Put("PRIVDATA", NULL, 0);
+    if (!strcmp(m, "tweakui"))
+	ClearDir("PRIVDATA");	/* (the schemes file of an earlier run) */
     Put("PRIVDATA/PREF", NULL, 0);
     ClearDir("PRIVDATA/PREF");
     Put("PRIVDATA/STATE", NULL, 0);
@@ -494,6 +505,41 @@ int main(int argc, char **argv)
 	step(165);
 	printf("advanced: CINI.INI of %u bytes, the four files in order %u, "
 	       "[paths] ini CINI.INI %u\n", V(0), V(1), V(2));
+    }
+    if (!strcmp(m, "tweakui")) {
+	step(171);
+	printf("load: section %u, appearance usable %u, express usable %u, "
+	       "express options %#x, small icons enabled %u, size %u, area "
+	       "%u, %u schemes\n", V(0), V(1), V(2), V(3), V(4), V(5), V(6),
+	       V(7));
+	step(172);
+	printf("express menu: usable %u, appearance %u, apps %u; back: "
+	       "appearance %u, express %u\n", V(0), V(1), V(2), V(3), V(4));
+	step(173);
+	printf("Cyan, post-applied: title bars %u, gradient %u, dark %u, "
+	       "light %u, rest not written %u, area %u\n", V(0), V(1), V(2),
+	       V(3), V(4), V(5));
+	step(174);
+	printf("Sedona (a gradient), post-applied: title bars %u, gradient "
+	       "%u, selection %u\n", V(0), V(1), V(2));
+	step(175);
+	printf("Motif, applied: specific %u, launcher %u, no environment "
+	       "app %u, state files once %u, link gone %u (was there %u), "
+	       "accelerators %u, reset after crash %u\n", V(0), V(1), V(2),
+	       V(3), V(4), V(7), V(5), V(6));
+	step(176);
+	printf("Easy Desktop, applied: specific %u, launcher %u, advanced "
+	       "launcher %u, environment app %u\n", V(0), V(1), V(2), V(3));
+	step(177);
+	printf("advanced options: reset %u, no reset box %u, reboot %u, no "
+	       "confirm %u, no help editor %u, document options %u, no "
+	       "accelerators %u\n", V(0), V(1), V(2), V(3), V(4), V(5), V(6));
+	step(178);
+	printf("editable text size 14: list followed %u, reboot info %u, "
+	       "ini %u, menus %u, folders %u, reset: reboot info %u, size "
+	       "%u\n", V(0), V(1), V(2), V(3), V(4), V(5), V(6));
+	step(179);
+	printf("schemes file: before %u, after Save %u\n", V(0), V(1));
     }
     /* 3. closed */
     step(3);
