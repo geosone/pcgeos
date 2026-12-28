@@ -408,10 +408,13 @@ static void ReadWriteTests(Boolean native, word size)
 	    FileClose(f, FALSE);
 	}
 	if (native) {
-	    GeosFileType t;
+	    /* (the attribute is a word, GeosFileType is an int in 32 bits:
+	     * the upper half of an enum here was stack garbage, which made
+	     * this fail on DOS now and then) */
+	    word t = 0xffff;
 
 	    CHECK(FileGetPathExtAttributes(out.FMAR_filename, FEA_FILE_TYPE,
-					   &t, sizeof(t)) != 0 ||
+					   &t, 2) != 0 ||
 		  t == GFT_NOT_GEOS_FILE);
 	} else {
 	    CHECK(FileGetPathExtAttributes(out.FMAR_filename, FEA_TOKEN, &tok,
