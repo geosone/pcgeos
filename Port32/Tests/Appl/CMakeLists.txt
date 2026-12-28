@@ -1009,6 +1009,15 @@ if(TARGET geode_pdfvu AND TARGET geode_pdftest)
                           berkeley ${_pdf_embeds})
   geos_add_test(app.pdfvu.docs test_pdfvu DISPLAY)
 endif()
+# The Universal Installer (Appl/Install/Instf) driven by iftest: an install
+# document of the DOS16 layout opened, Install pressed, the installed DOS and
+# GEOS file looked at (through the GEOS file system and on the host)
+if(TARGET geode_instf AND TARGET geode_iftest)
+  geos_test_program(test_instf
+                    EMBED ui motif hostvid vidmem styles text ruler color spool
+                          math ansic instf iftest berkeley)
+  geos_add_test(app.instf.install test_instf DISPLAY)
+endif()
 # Note Taker (Appl/NTaker) the same way, driven by ntktest: up with its
 # document, a note made with New, text typed, saved, closed, opened again,
 # the note checked through the Pen library, quit

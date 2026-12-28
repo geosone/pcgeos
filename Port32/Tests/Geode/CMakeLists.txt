@@ -623,6 +623,15 @@ if(TARGET geode_pdfvu)
              INCLUDES ${CMAKE_BINARY_DIR}/Appl/PDFViewer/goc/pdfvu32)
   geos_geode_depends(pdftest geode_pdfvu)
 endif()
+# the driver of app.instf.install
+if(TARGET geode_instf)
+  geos_geode(iftest GP iftest.gp GOC iftest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Install/Shared
+                      ${PROJECT_SOURCE_DIR}/Appl/Install/Instf
+                      ${PROJECT_SOURCE_DIR}/CInclude/Ansi
+                      ${CMAKE_BINARY_DIR}/Appl/Install/Instf/goc/instf32)
+  geos_geode_depends(iftest geode_instf)
+endif()
 # the driver of app.ntaker, as dextest GeoDex's
 if(TARGET geode_ntaker)
   geos_geode(ntktest GP ntktest.gp GOC ntktest.goc
