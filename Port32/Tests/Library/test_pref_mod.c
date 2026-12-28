@@ -33,7 +33,7 @@
     X(prefbg) X(preflo) X(saver) X(svtest) X(sand) X(sandpref) X(hostmse) \
     X(msser) X(prefsndn) X(sound) X(prefbrow) X(prefint) X(prefpag) X(hprefcn) X(preflvl) X(prefuic) \
     X(prefsock) X(netutils) X(loopback) X(tcpip) X(socket) X(accpnt) X(resolver) \
-    X(prefpm) X(hostpwr) X(nopower)
+    X(prefpm) X(hostpwr) X(nopower) X(prefappl)
 #define PM_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 PM_EMBEDDED(PM_DECL)
@@ -215,6 +215,11 @@ int main(int argc, char **argv)
     Put("SYSTEM/MOUSE", NULL, 0);
     Put("SYSTEM/SOCKET", NULL, 0);
     Put("SYSTEM/POWER", NULL, 0);
+    if (!strcmp(m, "prefappl")) {
+	Put("SYSTEM/DISTAPPL", NULL, 0);
+	Put("SYSTEM/DISTAPPL/pfmbtest.geo", pfmbtest_geode,
+	    pfmbtest_geode_size);
+    }
     Put("SYSTEM/SAVERS", NULL, 0);
 #define PM_PUT(n) Put(!strncmp(#n, "pref", 4) || !strcmp(#n, "hprefcn") ? \
 		      "SYSTEM/PREF/" #n ".geo" : \
@@ -399,6 +404,18 @@ int main(int argc, char **argv)
 	step(105);
 	printf("pre-apply: none %u, driver 1 %u, driver 2 %u, not left "
 	       "loaded %u\n", V(0), V(1), V(2), V(3));
+    }
+    if (!strcmp(m, "prefappl")) {
+	step(111);
+	printf("load: %u disabled, %u enabled applications, Add enabled %u, "
+	       "Remove not %u\n", V(0), V(1), V(2), V(3));
+	step(112);
+	step(113);
+	printf("Add: %u disabled, %u enabled, Add not enabled %u, Remove "
+	       "enabled %u\n", V(0), V(1), V(2), V(3));
+	step(114);
+	step(115);
+	printf("Remove: %u disabled, %u enabled\n", V(0), V(1));
     }
     /* 3. closed */
     step(3);
