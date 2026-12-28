@@ -165,6 +165,7 @@ includes geodes that are obsolete for Port32 by design (marked *obsolete*).
 | Breadbox internet: bbxbrow, newsread, bbxchat, ftpc, webbox | Appl/Breadbox/* | ≈ 2000 / 122000 C | the networking libraries above |
 | bbxmail (Appl/dil/bbxmail) | 26.8k | 13hi, amd64 (start and quit) |
 | email (Appl/GPCMail, Global Email) | 38.6k | 13hj, amd64 (start and quit) |
+| bindery (Appl/Bindery, Studio) | 55k | 13hm, in progress: 17 of ~50 files, geode builds but is incomplete (amd64 build only) |
 | Breadbox other: bnkr30, bbxcd (ported, 13eh), hmbase, geozip, hinv10, graphvwr, bbgrmt, row4, vacman, munch, snake, battle, column, frcell, ffind, dirlist, macror | Appl/Breadbox/* | ≈ 500 / 125000 C | game, sound, cards, extui, minizip, svglib … |
 | EduApps: fontmgck, laserl, oliner, xwm | Appl/EduApps/* | 31 / 24418 C | gsol, basicdb, treplib, compress |
 
