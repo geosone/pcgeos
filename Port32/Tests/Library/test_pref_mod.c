@@ -33,7 +33,7 @@
     X(prefbg) X(preflo) X(saver) X(svtest) X(sand) X(sandpref) X(hostmse) \
     X(msser) X(prefsndn) X(sound) X(prefbrow) X(prefint) X(prefpag) X(hprefcn) X(preflvl) X(prefuic) \
     X(prefsock) X(netutils) X(loopback) X(tcpip) X(socket) X(accpnt) X(resolver) \
-    X(prefpm) X(hostpwr) X(nopower) X(prefappl)
+    X(prefpm) X(hostpwr) X(nopower) X(prefappl) X(preflang)
 #define PM_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 PM_EMBEDDED(PM_DECL)
@@ -205,7 +205,10 @@ int main(int argc, char **argv)
     snprintf(ini, sizeof(ini), "%s[parallel]\r\ndevice1 = %s%clpt1.prn\r\n%s",
 	     ini0, top, sep,
 	     /* the power module: the host power driver loaded at boot */
-	     !strcmp(m, "prefpm") ? "[system]\r\npower = Host Power Management Driver\r\n" : "");
+	     !strcmp(m, "prefpm") ? "[system]\r\npower = Host Power Management Driver\r\n" :
+	     /* the language module: three languages, the first in use */
+	     !strcmp(m, "preflang") ?
+	     "[system]\r\nsystemLanguage = English\r\navailableSystemLanguages = {\r\nEnglish\r\nDeutsch\r\nFrancais\r\n}\r\n" : "");
     Put("SYSTEM", NULL, 0);
     Put("SYSTEM/PREF", NULL, 0);
     ClearDir("SYSTEM/PREF");
@@ -416,6 +419,14 @@ int main(int argc, char **argv)
 	step(114);
 	step(115);
 	printf("Remove: %u disabled, %u enabled\n", V(0), V(1));
+    }
+    if (!strcmp(m, "preflang")) {
+	step(121);
+	printf("load: %u languages, %u selected, second is \"Deutsch\" %u \n",
+	       V(0), V(1), V(2));
+	step(122);
+	printf("apply: modified %u, [system] systemLanguage = \"Deutsch\" %u\n", V(0),
+	       V(1));
     }
     /* 3. closed */
     step(3);
