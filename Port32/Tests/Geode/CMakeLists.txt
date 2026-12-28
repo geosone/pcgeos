@@ -123,6 +123,13 @@ if(TARGET geode_write)
                       ${CMAKE_BINARY_DIR}/Appl/GeoWrite/goc/write32)
   geos_geode_depends(gwtest geode_write)
 endif()
+# the driver of app.bindery, as gwtest GeoWrite's
+if(TARGET geode_bindery)
+  geos_geode(bytest GP bytest.gp GOC bytest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Bindery
+                      ${CMAKE_BINARY_DIR}/Appl/Bindery/goc/bindery32)
+  geos_geode_depends(bytest geode_bindery)
+endif()
 # the driver of app.tlounge (with the IRC server it talks to)
 if(TARGET geode_tlounge)
   geos_geode(irctest GP irctest.gp GOC irctest.goc

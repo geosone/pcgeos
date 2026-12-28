@@ -42,6 +42,19 @@ if(TARGET geode_write)
   geos_add_test(app.geowrite test_geowrite DISPLAY)
 endif()
 
+# Bindery (Appl/Bindery, "Studio") the same way, driven by bytest: up, a
+# new document, its text replaced and typed, saved, closed and opened
+# again, quit
+if(TARGET geode_bindery)
+  geos_test_program(test_bindery
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math spline bitmap grobj impex ansic spell
+                          hyprlnk hotspot bindery bytest pscript filestr eps
+                          compress convert ssmeta berkeley
+                    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+  geos_add_test(app.bindery test_bindery DISPLAY)
+endif()
+
 # the Scrapbook (Appl/ScrapBk) the same way, driven by sbtest: up with
 # its default document, text pasted from the clipboard (paste, paste at
 # end), next, a scrap renamed, previous, copy, delete, saved, closed and

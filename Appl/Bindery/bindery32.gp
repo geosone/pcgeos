@@ -38,6 +38,11 @@ library ruler
 library bitmap
 library hyprlnk
 library hotspot
+# (Port32 imports by name, from the library named: bindery.gp reaches
+# SplinePointControlClass and StyleSheetOpenFileForImport through the
+# libraries it names; here they are named)
+library spline
+library styles
 library	spool
 library impex
 library spell

@@ -1,0 +1,399 @@
+/*
+ * bytest.goc -- the driver of the app.bindery test
+ * (Port32/Tests/Appl/test_bindery.c): a process of its own that sends
+ * Bindery's objects (Appl/Bindery, "Studio", the application of "[ui]
+ * execOnStartup") what the user would, as gwtest.goc does GeoWrite's.
+ * Bindery's objects are found by their resource and chunk (the constants
+ * of its uic and goc output, bindery32_res.h and bindery32_objs.h of its
+ * build directory), its document's objects by the document's blocks; the
+ * checks made here count in byState, the test prints them.
+ */
+@include <stdapp.goh>
+@include <spool.goh>
+@include "studioInt.goh"
+#include "bindery32_res.h"
+#include "bindery32_objs.h"
+#include <string.h>
+
+typedef struct {
+    GeodeHandle	BYTS_process;
+    word	BYTS_attached;
+    word	BYTS_checks, BYTS_fails, BYTS_failLine;
+    word	BYTS_failLines[32];
+    word	BYTS_vals[16];		/* of the last step, to print */
+    char	BYTS_text[64];		/* of the last step, to print */
+} BYTState;
+
+BYTState byState;
+
+#define CHECK(c) \
+    do { byState.BYTS_checks++; if (!(c)) { \
+	if (byState.BYTS_fails < 32) \
+	    byState.BYTS_failLines[byState.BYTS_fails] = __LINE__; \
+	byState.BYTS_fails++; \
+	if (!byState.BYTS_failLine) byState.BYTS_failLine = __LINE__; } \
+    } while (0)
+
+#define VAL(i, v)	(byState.BYTS_vals[i] = (word) (v))
+
+@class BYTProcessClass, GenProcessClass;
+    @message void MSG_BYT_STEP(word step);
+@endc
+@classdecl BYTProcessClass, neverSaved;
+
+/* Bindery's geode */
+static GeodeHandle by;
+
+/* an object of Bindery's by its name in the .ui files */
+#define BY(name) \
+    ConstructOptr(GeodeGetGeodeResourceHandle(by, __goc_xrs_##name), \
+		  __goc_xch_##name)
+
+@method BYTProcessClass, MSG_META_ATTACH_PROCESS
+{
+    (void) value1;
+    (void) value2;
+    byState.BYTS_process = GeodeGetProcessHandle();
+    byState.BYTS_attached++;
+}
+
+/* ---------------------------------------------------------------------
+ * Helpers
+ * ------------------------------------------------------------------- */
+
+/* o built by the specific UI and on the screen */
+static Boolean Realized(optr o)
+{
+    Boolean r;
+
+    if (!OptrToHandle(o))
+	return FALSE;
+    ObjLockObjBlock(OptrToHandle(o));
+    r = VisCheckIfSpecBuilt(o) &&
+	(((VisInstance *) ObjDerefVis(o))->VI_attrs & VA_REALIZED);
+    MemUnlock(OptrToHandle(o));
+    return r;
+}
+
+static Boolean StrIs(const char *a, const char *b)
+{
+    while (*a && *a == *b)
+	a++, b++;
+    return *a == *b;
+}
+
+/* the open document (0: none) */
+static optr Doc(void)
+{
+    if (!@call BY(StudioDocGroup)::MSG_GEN_COUNT_CHILDREN())
+	return 0;
+    return @call BY(StudioDocGroup)::MSG_GEN_FIND_CHILD_AT_POSITION(0);
+}
+
+/* an instance variable of the document's GenDocument part */
+static GenDocumentInstance *DocLock(optr doc)
+{
+    (void) ObjLockObjBlock(OptrToHandle(doc));
+    return (GenDocumentInstance *) ObjDerefGen(doc);
+}
+
+/* the document's main article: ArticleText of the block the first
+ * element of the map block's article array names */
+static optr Article(optr doc)
+{
+    FileHandle fh;
+    VMBlockHandle map, block = 0;
+    MemHandle mh;
+    ArticleArrayElement *aae;
+    word size;
+
+    if (!doc)
+	return 0;
+    fh = DocLock(doc)->GDI_fileHandle;
+    MemUnlock(OptrToHandle(doc));
+    if (!fh || !(map = VMGetMapBlock(fh)))
+	return 0;
+    (void) VMLock(fh, map, &mh);
+    if (ChunkArrayGetCount(ConstructOptr(mh, __goc_xch_ArticleArray))) {
+	aae = ChunkArrayElementToPtrHandles(mh, __goc_xch_ArticleArray, 0,
+					    &size);
+	block = aae->AAE_articleBlock;
+    }
+    VMUnlock(mh);
+    if (!block)
+	return 0;
+    return ConstructOptr(VMVMBlockToMemBlock(fh, block),
+			 __goc_xch_ArticleText);
+}
+
+/* the article's text (its first 63 characters) in byState.BYTS_text,
+ * its size */
+static word Text(optr article)
+{
+    static char buf[4096];
+    word n;
+
+    byState.BYTS_text[0] = 0;
+    if (!article)
+	return 0xffff;
+    n = (word) @call article::MSG_VIS_TEXT_GET_TEXT_SIZE();
+    if (n >= sizeof(buf))
+	return n;
+    buf[0] = 0;
+    (void) @call article::MSG_VIS_TEXT_GET_ALL_PTR(buf);
+    {
+	word i;
+
+	/* (the paragraph ends as '|', to print) */
+	for (i = 0; i < sizeof(byState.BYTS_text) - 1 && buf[i]; i++)
+	    byState.BYTS_text[i] = buf[i] == '\r' ? '|' : buf[i];
+	byState.BYTS_text[i] = 0;
+    }
+    return n;
+}
+
+/* the document's main view: MainView of its display's block */
+static optr MainView(optr doc)
+{
+    MemHandle dh;
+
+    if (!doc)
+	return 0;
+    dh = DocLock(doc)->GDI_display;
+    MemUnlock(OptrToHandle(doc));
+    return dh ? ConstructOptr(dh, __goc_xch_MainView) : 0;
+}
+
+/* the document's page count (the map block's MBH_totalPages) */
+static word TotalPages(optr doc)
+{
+    FileHandle fh;
+    MemHandle mh;
+    MapBlockHeader *m;
+    word n;
+
+    if (!doc)
+	return 0;
+    fh = DocLock(doc)->GDI_fileHandle;
+    MemUnlock(OptrToHandle(doc));
+    m = VMLock(fh, VMGetMapBlock(fh), &mh);
+    n = m->MBH_totalPages;
+    VMUnlock(mh);
+    return n;
+}
+
+/* Bindery's queues worked off: its UI thread (the application object)
+ * and its process thread (the document group) */
+static void Sync(void)
+{
+    word i;
+
+    for (i = 0; i < 3; i++) {
+	(void) @call BY(StudioApp)::MSG_GEN_APPLICATION_GET_STATE();
+	(void) @call BY(StudioDocGroup)::MSG_GEN_COUNT_CHILDREN();
+	TimerSleep(2);
+    }
+}
+
+/* a key as the keyboard gives it, to the application (its focus) */
+static void Key(word c)
+{
+    @call BY(StudioApp)::MSG_META_KBD_CHAR(c, CF_FIRST_PRESS, 0);
+    @call BY(StudioApp)::MSG_META_KBD_CHAR(c, CF_RELEASE, 0);
+}
+
+/* a file in DOCUMENT: open by none (deny-write open works) */
+static Boolean DocFree(const char *name)
+{
+    FileHandle fh;
+
+    FilePushDir();
+    FileSetStandardPath(SP_DOCUMENT);
+    fh = FileOpen(name, FILE_ACCESS_R | FILE_DENY_RW);
+    if (fh)
+	FileClose(fh, FALSE);
+    FilePopDir();
+    return fh != 0;
+}
+
+/* the document's parameters: DOCUMENT\BYTest */
+static void DocParams(DocumentCommonParams *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->DCP_diskHandle = SP_DOCUMENT;
+    memcpy(p->DCP_name, "BYTest", 7);
+}
+
+static const char text1[] = "Hello from bytest. ";
+static const char typed[] = "Typed!";
+static const char textAll[] = "Hello from bytest. Typed!";
+
+@method BYTProcessClass, MSG_BYT_STEP
+{
+    optr doc, o;
+
+    memset(byState.BYTS_vals, 0, sizeof(byState.BYTS_vals));
+    byState.BYTS_text[0] = 0;
+    if (!by)
+	by = GeodeFind("bindery ", GEODE_NAME_SIZE, 0, 0);
+    if (!by) {
+	CHECK(by != 0);
+	return;
+    }
+    switch (step) {
+    case 1:
+	/* (polled) Bindery up: its primary on the screen, the New/Open
+	 * dialog of the document control up (modal), no document */
+	VAL(0, @call BY(StudioApp)::MSG_GEN_APPLICATION_GET_STATE());
+	VAL(1, @call BY(StudioDocGroup)::MSG_GEN_COUNT_CHILDREN());
+	VAL(2, Realized(BY(StudioPrimary)));
+	o = @call BY(StudioApp)::MSG_GEN_APPLICATION_GET_MODAL_WIN();
+	VAL(3, o != 0 && Realized(o));
+	break;
+    case 2:
+	/* the primary's children, the threads: the UI thread runs the
+	 * ui-object resources, the process thread the document group */
+	VAL(0, @call BY(StudioPrimary)::MSG_GEN_COUNT_CHILDREN());
+	CHECK(byState.BYTS_vals[0] != 0);
+	CHECK(GeodeGetUIThread(by) != 0 &&
+	      GeodeGetUIThread(by) != ProcInfo(by));
+	CHECK((ThreadHandle) MemGetInfo(OptrToHandle(BY(StudioPrimary)),
+					MGIT_OTHER_INFO) ==
+	      GeodeGetUIThread(by));
+	CHECK((ThreadHandle) MemGetInfo(OptrToHandle(BY(StudioDocGroup)),
+					MGIT_OTHER_INFO) == ProcInfo(by));
+	break;
+    case 3: {
+	/* (polled) a new document: untitled, its article empty, its views
+	 * on the screen, the dialog gone */
+	optr art;
+
+	doc = Doc();
+	VAL(0, @call BY(StudioDocGroup)::MSG_GEN_COUNT_CHILDREN());
+	if (!doc)
+	    break;
+	VAL(1, @call doc::MSG_GEN_DOCUMENT_GET_ATTRS());
+	art = Article(doc);
+	VAL(2, art != 0 && Realized(MainView(doc)));
+	VAL(4, Text(art));
+	o = @call BY(StudioApp)::MSG_GEN_APPLICATION_GET_MODAL_WIN();
+	VAL(3, o == 0);
+	if (byState.BYTS_vals[2] && byState.BYTS_vals[3]) {
+	    /* the document and its article: the process thread's */
+	    CHECK((ThreadHandle) MemGetInfo(OptrToHandle(doc),
+					    MGIT_OTHER_INFO) == ProcInfo(by));
+	    CHECK((ThreadHandle) MemGetInfo(OptrToHandle(art),
+					    MGIT_OTHER_INFO) == ProcInfo(by));
+	    CHECK(byState.BYTS_vals[4] == 0);
+	    CHECK(byState.BYTS_vals[1] & GDA_UNTITLED);
+	    VAL(5, TotalPages(doc));
+	}
+	break;
+    }
+    case 5:
+	/* (polled) the File menu on the screen */
+	VAL(0, Realized(BY(FileMenu)));
+	break;
+    case 7:
+	/* (polled) the File menu gone */
+	VAL(0, !Realized(BY(FileMenu)));
+	break;
+    case 8: {
+	/* the text: the article's text replaced, its cursor at the end,
+	 * more typed at the keyboard (to the focus, the article) */
+	optr art;
+
+	doc = Doc();
+	art = Article(doc);
+	CHECK(art != 0);
+	if (!art)
+	    break;
+	@call art::MSG_VIS_TEXT_REPLACE_ALL_PTR(text1, 0);
+	Sync();
+	VAL(0, Text(art));
+	CHECK(byState.BYTS_vals[0] == sizeof(text1) - 1);
+	CHECK(StrIs(byState.BYTS_text, text1));
+	@call art::MSG_VIS_TEXT_SELECT_END();
+	{
+	    const char *s;
+
+	    for (s = typed; *s; s++)
+		Key((byte) *s);
+	}
+	Sync();
+	break;
+    }
+    case 9:
+	/* (polled) the typed text in the article, the document dirty */
+	doc = Doc();
+	VAL(0, Text(Article(doc)));
+	VAL(1, @call doc::MSG_GEN_DOCUMENT_GET_ATTRS());
+	VAL(2, StrIs(byState.BYTS_text, textAll));
+	VAL(3, (byState.BYTS_vals[1] & GDA_DIRTY) != 0);
+	break;
+    case 16: {
+	/* saved as DOCUMENT\BYTest */
+	DocumentCommonParams p;
+	DocFileOrError fe;
+	FileLongName name;
+
+	doc = Doc();
+	DocParams(&p);
+	VAL(0, !@call doc::MSG_GEN_DOCUMENT_SAVE_AS(&fe, &p));
+	CHECK(byState.BYTS_vals[0]);
+	Sync();
+	doc = Doc();
+	VAL(1, @call doc::MSG_GEN_DOCUMENT_GET_ATTRS());
+	CHECK(!(byState.BYTS_vals[1] & (GDA_UNTITLED | GDA_DIRTY)));
+	memset(name, 0, sizeof(name));
+	@call doc::MSG_GEN_DOCUMENT_GET_FILE_NAME(name);
+	memcpy(byState.BYTS_text, name, sizeof(byState.BYTS_text) - 1);
+	CHECK(StrIs(name, "BYTest"));
+	break;
+    }
+    case 17:
+	/* closed: no document, the file not held open */
+	VAL(0, @call Doc()::MSG_GEN_DOCUMENT_CLOSE(0));
+	CHECK(byState.BYTS_vals[0] == DQS_OK);
+	Sync();
+	VAL(1, @call BY(StudioDocGroup)::MSG_GEN_COUNT_CHILDREN());
+	VAL(2, DocFree("BYTest"));
+	CHECK(!byState.BYTS_vals[1] && byState.BYTS_vals[2]);
+	break;
+    case 18: {
+	/* opened again: the text as it was */
+	DocumentCommonParams p;
+
+	DocParams(&p);
+	doc = @call BY(StudioDocGroup)::
+	    MSG_GEN_DOCUMENT_GROUP_OPEN_DOC(&p);
+	CHECK(doc != 0);
+	Sync();
+	VAL(0, @call BY(StudioDocGroup)::MSG_GEN_COUNT_CHILDREN());
+	CHECK(byState.BYTS_vals[0] == 1);
+	if (!doc)
+	    break;
+	VAL(1, @call doc::MSG_GEN_DOCUMENT_GET_ATTRS());
+	CHECK(!(byState.BYTS_vals[1] & (GDA_UNTITLED | GDA_DIRTY)));
+	VAL(2, Text(Article(doc)));
+	CHECK(StrIs(byState.BYTS_text, textAll));
+	break;
+    }
+    case 19:
+	/* (polled) the dialog of the document control gone, the views
+	 * up */
+	o = @call BY(StudioApp)::MSG_GEN_APPLICATION_GET_MODAL_WIN();
+	VAL(0, (o == 0 || !Realized(o)) && Realized(MainView(Doc())));
+	break;
+    case 20:
+	/* quit (File > Exit) */
+	@send BY(StudioApp)::MSG_META_QUIT();
+	break;
+    }
+}
+
+/* a step on the process thread, from the test (MF_CALL) */
+void BYTStep(word step)
+{
+    @call ConstructOptr(byState.BYTS_process, 0)::MSG_BYT_STEP(step);
+}
