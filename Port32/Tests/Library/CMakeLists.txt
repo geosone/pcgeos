@@ -1331,3 +1331,9 @@ geos_test_program(test_mbtranswin
                   INCLUDES ${PROJECT_SOURCE_DIR}/Library/Mailbox
                   EMBED dmbody dmtrans)
 geos_add_test(library.mailbox.transwin test_mbtranswin)
+# the IrLMP library (Library/Irlmp): the IR object database so far
+# (Port32/ABI.md 13hz)
+if(TARGET geode_irlmp)
+  geos_test_program(test_irlmp EMBED irlmp ansic math ui)
+  geos_add_test(library.irlmp test_irlmp)
+endif()

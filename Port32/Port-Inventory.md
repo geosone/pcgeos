@@ -54,6 +54,7 @@ includes geodes that are obsolete for Port32 by design (marked *obsolete*).
 | accpnt | Library/AccPnt | 8297 | C port (13cv), both |
 | net | Library/Net | 6027 | both |
 | netutils | Library/NetUtils | 4832 | C port (13cw), both |
+| irlmp | Library/Irlmp | 24395 | C port in progress (13hz): Irdb (IR object database) and the library entry; Utils, Irlmp, Isap, Ttp, state machines, Ias next; needs the IRLAP driver (Driver/Socket/IRLAP, 25.6k asm) for a real link |
 | ppp | Driver/Socket/PPP | 12658 / 21997 C | C port (13dm, 13dn): protocol core, MS-CHAP, socket link driver + serial side; address controller, passive mode, counters, CCP Predictor 1; manual login (13ed), modem, password dialog done; PAD, ECI open |
 | modem | Driver/Modem | 5320 / 1480 C | C port (13ds): Hayes dialer, response parser, notifiers; PPP dials over it; PAD, ECI open |
 | modemc | Library/ModemC | 1046 | both |

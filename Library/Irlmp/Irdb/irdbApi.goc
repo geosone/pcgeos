@@ -1,0 +1,239 @@
+/***********************************************************************
+ * irdbApi.goc -- after irdbApi.asm: the API of the IR object database
+ * (IAS objects): open and close (counted), create and delete an entry
+ * (a class name and the client's handle), add an attribute, delete the
+ * entries of a client, delete the file.  IrdbGetValueByClass is in
+ * irdbGetValueInternal.goc.  Port32/ABI.md 13hz.
+ *
+ * The C API: the error value (IrdbErrorType, 0 for none) is returned,
+ * the results are out parameters (irlmpInt.goh).
+ ***********************************************************************/
+@include "irlmpInt.goh"
+
+/* IrdbOpenDatabase: the first client makes the file (and reads the ini
+ * file); the other clients share it */
+word _pascal
+IrdbOpenDatabase(void)
+{
+    word status, err = IET_OK;
+    VMFileHandle fh;
+
+    IUGrabLibrarySem();
+    if (irdbFileHandle == 0) {
+	fh = IIOpenDatabaseFile(&status);
+	if (fh == 0) {
+	    err = IET_OPEN_ERROR;
+	    goto exit;
+	}
+	irdbFileHandle = fh;
+	if (status != VM_CREATE_OK) {
+	    if (!IICheckDatabaseFileProtocol()) {
+		/* no good any more */
+		IIDeleteDatabaseFile();
+		fh = IIOpenDatabaseFile(&status);
+		if (fh == 0) {
+		    err = IET_OPEN_ERROR;
+		    goto exit;
+		}
+		irdbFileHandle = fh;
+		status = VM_CREATE_OK;
+	    } else if (VMGetMapBlock(irdbFileHandle) == 0) {
+		/* VMOpen truncated it: nothing in it */
+		status = VM_CREATE_OK;
+	    }
+	}
+	if (status == VM_CREATE_OK) {
+	    if (IIInitializeDatabaseFile()) {
+		err = IET_MEM_ERROR;
+		goto exit;
+	    }
+	} else {
+	    /* objects that must not be in the database any more */
+	    IICleanUpDatabaseFile();
+	}
+    }
+    irdbClientCount++;
+exit:
+    IUReleaseLibrarySem();
+    return err;
+}
+
+/* IrdbCloseDatabase: the last client closes the file */
+word _pascal
+IrdbCloseDatabase(void)
+{
+    word err = IET_OK;
+
+    IUGrabLibrarySem();
+    if (irdbClientCount > 0 && --irdbClientCount == 0) {
+	VMFileHandle fh = irdbFileHandle;
+
+	irdbFileHandle = 0;
+	if (VMClose(fh, FALSE))
+	    err = IET_DISK_FULL;		/* "not really" (the asm) */
+    }
+    IUReleaseLibrarySem();
+    return err;
+}
+
+/* IrdbCreateEntryLow: an entry with this class name (length bytes, 0:
+ * null terminated); the ID is the one of the last entry plus one.  
+ * flags is the IrdbCreateEntryFlags (ICEF_PERMANENT). */
+word
+IrdbCreateEntryLow(const char *classname, word length, word clientHandle,
+		   word flags, word *objectID)
+{
+    VMBlockHandle blk;
+    ChunkHandle ch;
+    MemHandle mh;
+    optr arr;
+    IrdbObjArrayEntry *e;
+    word id;
+
+    if (length == 0)
+	length = strlen(classname);
+    IUGetObjArray(&blk, &ch);
+    VMLock(irdbFileHandle, blk, &mh);
+    arr = ConstructOptr(mh, ch);
+    id = IIGetNewObjectID(arr);
+    e = ChunkArrayAppend(arr, sizeof(IrdbObjArrayEntry) - 1 + length);
+    if (e == NULL) {
+	VMUnlock(mh);
+	return IET_MEM_ERROR;
+    }
+    e->IOAE_attrsBlockHandle = 0;
+    e->IOAE_attrsChunkHandle = 0;
+    e->IOAE_objectID = id;
+    e->IOAE_classNameSize = (byte) length;
+    e->IOAE_clientHandle = clientHandle;
+    e->IOAE_flags = (byte) flags;
+    memcpy(e->IOAE_className, classname, length);
+    IUUnlockBlockAndUpdateFile(mh);
+    *objectID = id;
+    return IET_OK;
+}
+
+word _pascal
+IrdbCreateEntry(const char *classname, word length, word clientHandle,
+		word flags, word *objectID)
+{
+    word err;
+
+    IUGrabLibrarySem();
+    /* (the asm says persistent objects are disallowed, but it kept the
+     * flags it was given in a local before clearing al: they are used) */
+    err = IrdbCreateEntryLow(classname, length, clientHandle, flags,
+			     objectID);
+    IUReleaseLibrarySem();
+    return err;
+}
+
+/* IrdbDeleteEntry: the entry and its attributes */
+word _pascal
+IrdbDeleteEntry(word objectID)
+{
+    VMBlockHandle blk;
+    ChunkHandle ch;
+    MemHandle mh;
+    optr arr;
+    word n, err = IET_OK;
+
+    IUGrabLibrarySem();
+    IUGetObjArray(&blk, &ch);
+    VMLock(irdbFileHandle, blk, &mh);
+    arr = ConstructOptr(mh, ch);
+    n = IUGetObjectFromObjectID(arr, objectID);
+    if (n == 0xffff) {
+	VMUnlock(mh);
+	err = IET_NO_SUCH_OBJECT;
+    } else {
+	IUDeleteObjectFromObjectArray(arr,
+				      ChunkArrayElementToPtr(arr, n, NULL));
+	IUUnlockBlockAndUpdateFile(mh);
+    }
+    IUReleaseLibrarySem();
+    return err;
+}
+
+/* IrdbAddAttributeLow: as IrdbAddAttribute, the library semaphore held */
+word
+IrdbAddAttributeLow(word objectID, const char *attrName, word attrNameSize,
+		    word dataType, const void *data, word dataLength,
+		    word *count)
+{
+    VMBlockHandle blk;
+    ChunkHandle ch;
+    MemHandle mh;
+    optr arr;
+    word n, err = IET_OK;
+
+    EC_ERROR_IF(dataType > IIVT_USER_STRING, IRDB_INVALID_ATTRIBUTE_TYPE);
+    IUGetObjArray(&blk, &ch);
+    VMLock(irdbFileHandle, blk, &mh);
+    arr = ConstructOptr(mh, ch);
+    n = IUGetObjectFromObjectID(arr, objectID);
+    if (n == 0xffff) {
+	VMUnlock(mh);
+	return IET_NO_SUCH_OBJECT;
+    }
+    if (!IIAddAttributeToAttributeArray(
+	    ChunkArrayElementToPtr(arr, n, NULL), dataType, attrName,
+	    attrNameSize, data, dataLength, count))
+	err = IET_MEM_ERROR;
+    IUUnlockBlockAndUpdateFile(mh);
+    return err;
+}
+
+word _pascal
+IrdbAddAttribute(word objectID, const char *attrName, word attrNameSize,
+		 word dataType, const void *data, word dataLength,
+		 word *count)
+{
+    word err;
+
+    IUGrabLibrarySem();
+    err = IrdbAddAttributeLow(objectID, attrName, attrNameSize, dataType,
+			      data, dataLength, count);
+    IUReleaseLibrarySem();
+    return err;
+}
+
+/* IrdbDeleteUsingClientHandle: the (first) entry of this client, if it is
+ * not permanent */
+void
+IrdbDeleteUsingClientHandle(word clientHandle)
+{
+    VMBlockHandle blk;
+    ChunkHandle ch;
+    MemHandle mh;
+    optr arr;
+    word n, count;
+
+    IUGrabLibrarySem();
+    if (irdbFileHandle != 0 && IUGetObjArray(&blk, &ch)) {
+	VMLock(irdbFileHandle, blk, &mh);
+	arr = ConstructOptr(mh, ch);
+	count = ChunkArrayGetCount(arr);
+	for (n = 0; n < count; n++) {
+	    IrdbObjArrayEntry *e = ChunkArrayElementToPtr(arr, n, NULL);
+
+	    if (e->IOAE_clientHandle == clientHandle) {
+		if (!(e->IOAE_flags & ICEF_PERMANENT))
+		    IUDeleteObjectFromObjectArray(arr, e);
+		break;
+	    }
+	}
+	IUUnlockBlockAndUpdateFile(mh);
+    }
+    IUReleaseLibrarySem();
+}
+
+/* IrdbDestroyDatabase: delete the file (the library is detached) */
+void
+IrdbDestroyDatabase(void)
+{
+    FilePushDir();
+    FileSetStandardPath(SP_USER_DATA);
+    FileDelete(irdbDatabaseFileName);
+    FilePopDir();
+}

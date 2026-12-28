@@ -1,0 +1,397 @@
+/***********************************************************************
+ * irdbInternal.goc -- after irdbInternal.asm: the internals of the IR
+ * object database: the database file (a VM file in SP_USER_DATA with an
+ * object array in the map block), the attribute arrays, reading the
+ * objects of the ini file (category IRDB, key Objects: a list of
+ * categories, each with ClassName, Permanent and Attributes; the
+ * attribute NAME has the keys NAME_type and NAME_data), the new object
+ * IDs, cleaning up the objects that are not permanent.
+ * Port32/ABI.md 13hz.
+ *
+ * Differences from the asm: a file that VMOpen truncated has no map
+ * block, it is initialized like a new one (the asm trusted the protocol
+ * numbers of the file); the file extended attributes are set one by one,
+ * not with FEA_MULTIPLE.
+ ***********************************************************************/
+@include "irlmpInt.goh"
+
+const char irdbDatabaseFileName[] = "IR Object Database";
+
+static const char irdbIniCategory[] = "IRDB";
+static const char irdbIniObjectKey[] = "Objects";
+static const char irdbIniClassNameKey[] = "ClassName";
+static const char irdbIniAttributesKey[] = "Attributes";
+static const char irdbIniPermanentKey[] = "Permanent";
+static const char irdbIniAttrTypeSuffix[] = "_type";
+static const char irdbIniAttrDataSuffix[] = "_data";
+
+/* IICreateVMChunkArray: a new VM block with an LMem heap and a chunk
+ * array of this element size in it (0: variable size); returns the block
+ * (0: it failed), the chunk in *chunk.  The block is written and
+ * unlocked. */
+VMBlockHandle
+IICreateVMChunkArray(word elementSize, ChunkHandle *chunk)
+{
+    VMBlockHandle blk = VMAllocLMem(irdbFileHandle, LMEM_TYPE_GENERAL, 0);
+    MemHandle mh;
+    ChunkHandle ch;
+
+    VMLock(irdbFileHandle, blk, &mh);
+    ch = ChunkArrayCreate(mh, elementSize, 0, 0);
+    if (ch == 0) {
+	VMUnlock(mh);
+	VMFree(irdbFileHandle, blk);
+	VMUpdate(irdbFileHandle);
+	return 0;
+    }
+    *chunk = ch;
+    VMDirty(mh);
+    VMUnlock(mh);
+    return blk;
+}
+
+/* IIObjArrayFileBlockAndChunkHandles: the VM block and chunk of the
+ * object array of the open file */
+void
+IIObjArrayFileBlockAndChunkHandles(VMBlockHandle *block, ChunkHandle *chunk)
+{
+    (void) IUGetObjArray(block, chunk);
+}
+
+/* IIGetNewObjectID: the ID of the last element plus one (0 if there is
+ * none); the array is locked */
+word
+IIGetNewObjectID(optr arr)
+{
+    word count = ChunkArrayGetCount(arr);
+    IrdbObjArrayEntry *e;
+
+    if (count == 0)
+	return 0;
+    e = ChunkArrayElementToPtr(arr, count - 1, NULL);
+    return e->IOAE_objectID + 1;
+}
+
+/* IIOpenDatabaseFile: (re)create the file in SP_USER_DATA; *status is
+ * the VMStatus of VMOpen; 0 if it failed */
+VMFileHandle
+IIOpenDatabaseFile(word *status)
+{
+    VMFileHandle fh;
+
+    FilePushDir();
+    FileSetStandardPath(SP_USER_DATA);
+    fh = VMOpen((char *) irdbDatabaseFileName,
+		VMAF_FORCE_SHARED_MULTIPLE | VMAF_FORCE_READ_WRITE,
+		VMO_CREATE_TRUNCATE, 0);
+    *status = ThreadGetError();
+    FilePopDir();
+    if (fh)
+	HandleModifyOwner(fh, GeodeGetCodeProcessHandle());
+    return fh;
+}
+
+/* IIIrdbFileSetExtAttrs: the token, the protocol and the flags of the
+ * file */
+static void
+IIIrdbFileSetExtAttrs(VMFileHandle fh)
+{
+    GeodeToken tok;
+    ProtocolNumber proto;
+    word flags = 0;
+
+    memcpy(tok.GT_chars, IRDB_FILE_TOKEN, 4);
+    tok.GT_manufID = MANUFACTURER_ID_GEOWORKS;
+    proto.PN_major = IRDB_FILE_MAJOR_PROTOCOL;
+    proto.PN_minor = IRDB_FILE_MINOR_PROTOCOL;
+    FileSetHandleExtAttributes(fh, FEA_TOKEN, &tok, sizeof(tok));
+    FileSetHandleExtAttributes(fh, FEA_PROTOCOL, &proto, sizeof(proto));
+    FileSetHandleExtAttributes(fh, FEA_FLAGS, &flags, sizeof(flags));
+    VMUpdate(fh);
+}
+
+/* IICheckDatabaseFileProtocol: TRUE if the file has our protocol */
+Boolean
+IICheckDatabaseFileProtocol(void)
+{
+    ProtocolNumber proto;
+
+    if (FileGetHandleExtAttributes(irdbFileHandle, FEA_PROTOCOL, &proto,
+				   sizeof(proto)))
+	return FALSE;
+    return proto.PN_major == IRDB_FILE_MAJOR_PROTOCOL &&
+	proto.PN_minor <= IRDB_FILE_MINOR_PROTOCOL;
+}
+
+/* IIDeleteDatabaseFile: close the file, delete it */
+void
+IIDeleteDatabaseFile(void)
+{
+    VMClose(irdbFileHandle, TRUE);
+    irdbFileHandle = 0;
+    FilePushDir();
+    FileSetStandardPath(SP_USER_DATA);
+    FileDelete(irdbDatabaseFileName);
+    FilePopDir();
+}
+
+/* IICleanUpDatabaseFile: delete the objects that are not permanent */
+void
+IICleanUpDatabaseFile(void)
+{
+    VMBlockHandle blk;
+    ChunkHandle ch;
+    MemHandle mh;
+    optr arr;
+    word n;
+
+    if (!IUGetObjArray(&blk, &ch))
+	return;
+    VMLock(irdbFileHandle, blk, &mh);
+    arr = ConstructOptr(mh, ch);
+    for (n = ChunkArrayGetCount(arr); n > 0; n--) {
+	IrdbObjArrayEntry *e = ChunkArrayElementToPtr(arr, n - 1, NULL);
+
+	if (!(e->IOAE_flags & ICEF_PERMANENT))
+	    IUDeleteObjectFromObjectArray(arr, e);
+    }
+    IUUnlockBlockAndUpdateFile(mh);
+}
+
+/* IIAddAttributeName: a chunk with the name in the block of the
+ * attribute array; 0 if it failed */
+static ChunkHandle
+IIAddAttributeName(MemHandle mh, const char *name, word size)
+{
+    ChunkHandle ch = LMemAlloc(mh, size);
+
+    if (ch)
+	memcpy(LMemDeref(ConstructOptr(mh, ch)), name, size);
+    return ch;
+}
+
+/* IIAddStringOrSequenceData: a chunk with the octet sequence or the
+ * user string (length bytes, 0 for a string: null terminated) */
+static ChunkHandle
+IIAddStringOrSequenceData(MemHandle mh, word type, const void *data,
+			  word length)
+{
+    ChunkHandle ch;
+
+    EC_ERROR_IF(type != IIVT_USER_STRING && type != IIVT_OCTET_SEQUENCE,
+		IRDB_INVALID_ATTRIBUTE_TYPE);
+    if (type == IIVT_USER_STRING && length == 0)
+	length = strlen((const char *) data);
+    ch = LMemAlloc(mh, length);
+    if (ch)
+	memcpy(LMemDeref(ConstructOptr(mh, ch)), data, length);
+    return ch;
+}
+
+/* IIAddAttributeToAttributeArray: append the attribute to the array of
+ * the object (made if there is none); *count is the number of attributes
+ * afterwards.  The data are as for IrdbAddAttribute (irlmpInt.goh).
+ * FALSE if it ran out of memory. */
+Boolean
+IIAddAttributeToAttributeArray(IrdbObjArrayEntry *e, word type,
+			       const char *name, word nameSize,
+			       const void *data, word dataLength, word *count)
+{
+    MemHandle mh;
+    ChunkHandle arr, nameCh, dataCh = 0;
+    optr a;
+    IrdbAttrArrayEntry *ae;
+
+    if (!IUGetAttributeArray(e, &mh, &arr))
+	return FALSE;
+    a = ConstructOptr(mh, arr);
+    if (nameSize == 0)
+	nameSize = strlen(name);
+    nameCh = IIAddAttributeName(mh, name, nameSize);
+    if (nameCh == 0) {
+	VMUnlock(mh);
+	return FALSE;
+    }
+    if (type != IIVT_MISSING && type != IIVT_INTEGER) {
+	dataCh = IIAddStringOrSequenceData(mh, type, data,
+					   type == IIVT_USER_STRING ?
+					   (dataLength & 0xff) : dataLength);
+	if (dataCh == 0) {
+	    LMemFree(ConstructOptr(mh, nameCh));
+	    VMUnlock(mh);
+	    return FALSE;
+	}
+    }
+    ae = ChunkArrayAppend(a, sizeof(IrdbAttrArrayEntry));
+    if (ae == NULL) {
+	VMUnlock(mh);
+	return FALSE;
+    }
+    ae->IAAE_attrNameSize = (byte) nameSize;
+    ae->IAAE_attrName = nameCh;
+    ae->IAAE_attrType = (byte) type;
+    memset(&ae->IAAE_attrData, 0, sizeof(ae->IAAE_attrData));
+    switch (type) {
+    case IIVT_INTEGER: {
+	/* the dword in the order of the IAS frames: big-endian */
+	dword v;
+
+	memcpy(&v, data, sizeof(v));
+	ae->IAAE_attrData.AD_integer[0] = (byte) (v >> 24);
+	ae->IAAE_attrData.AD_integer[1] = (byte) (v >> 16);
+	ae->IAAE_attrData.AD_integer[2] = (byte) (v >> 8);
+	ae->IAAE_attrData.AD_integer[3] = (byte) v;
+	break;
+    }
+    case IIVT_OCTET_SEQUENCE:
+	ae->IAAE_attrData.AD_octetSequence.OSD_data = dataCh;
+	ae->IAAE_attrData.AD_octetSequence.OSD_size = dataLength;
+	break;
+    case IIVT_USER_STRING:
+	ae->IAAE_attrData.AD_userString.USD_data = dataCh;
+	ae->IAAE_attrData.AD_userString.USD_charSet = dataLength >> 8;
+	ae->IAAE_attrData.AD_userString.USD_size =
+	    (dataLength & 0xff) ? (dataLength & 0xff) :
+	    (byte) strlen((const char *) data);
+	break;
+    }
+    *count = ChunkArrayGetCount(a);
+    IUUnlockBlockAndUpdateFile(mh);
+    return TRUE;
+}
+
+/* IIReadAttributeData: the data of the attribute NAME (the type is read
+ * from NAME_type) from the ini category, added to the object */
+static Boolean
+IIReadAttribute(const char *category, word objectID, char *attrName,
+		word nameSize)
+{
+    char key[IRDB_ATTRIBUTE_AND_CLASS_NAME_MAX_LENGTH +
+	     IRDB_ATTRIBUTE_INI_SUFFIX_MAX_LENGTH + 1];
+    word type, count, size;
+    MemHandle blk;
+    Boolean err;
+
+    memcpy(key, attrName, nameSize);
+    strcpy(key + nameSize, irdbIniAttrTypeSuffix);
+    if (InitFileReadInteger(category, key, &type))
+	return TRUE;
+    strcpy(key + nameSize, irdbIniAttrDataSuffix);
+    switch (type) {
+    case IIVT_INTEGER: {
+	byte *p;
+	dword v;
+
+	if (InitFileReadDataBlock(category, key, &blk, &size))
+	    return TRUE;
+	p = MemLock(blk);
+	if (size != sizeof(dword)) {
+	    /* IRDB_WARNING_INVALID_INTEGER_FROM_INI_FILE */
+	    MemFree(blk);
+	    return TRUE;
+	}
+	/* the four bytes of the ini file are in the order of the frames */
+	v = ((dword) p[0] << 24) | ((dword) p[1] << 16) |
+	    ((dword) p[2] << 8) | p[3];
+	MemFree(blk);
+	return IrdbAddAttributeLow(objectID, attrName, nameSize,
+				   IIVT_INTEGER, &v, 0, &count) != IET_OK;
+    }
+    case IIVT_OCTET_SEQUENCE:
+	if (InitFileReadDataBlock(category, key, &blk, &size))
+	    return TRUE;
+	err = IrdbAddAttributeLow(objectID, attrName, nameSize,
+				  IIVT_OCTET_SEQUENCE, MemLock(blk), size,
+				  &count) != IET_OK;
+	MemFree(blk);
+	return err;
+    case IIVT_USER_STRING:
+	/* the character set is ASCII (0) */
+	if (InitFileReadStringBlock(category, key, &blk, 0, &size))
+	    return TRUE;
+	err = IrdbAddAttributeLow(objectID, attrName, nameSize,
+				  IIVT_USER_STRING, MemLock(blk), 0,
+				  &count) != IET_OK;
+	MemFree(blk);
+	return err;
+    default:
+	/* IIVT_MISSING: the name only */
+	return IrdbAddAttributeLow(objectID, attrName, nameSize,
+				   IIVT_MISSING, NULL, 0, &count) != IET_OK;
+    }
+}
+
+/* IIReadIniObject: one object of the ini file: the class name, whether it
+ * is permanent, its attributes */
+static void
+IIReadIniObject(const char *category)
+{
+    char attrName[IRDB_ATTRIBUTE_AND_CLASS_NAME_MAX_LENGTH +
+		  IRDB_ATTRIBUTE_INI_SUFFIX_MAX_LENGTH + 2];
+    word size, objectID, section;
+    Boolean permanent = FALSE;
+    word flags;
+
+    if (InitFileReadStringBuffer(category, irdbIniClassNameKey, attrName,
+				 IRDB_ATTRIBUTE_AND_CLASS_NAME_MAX_LENGTH,
+				 &size))
+	return;
+    (void) InitFileReadBoolean(category, irdbIniPermanentKey, &permanent);
+    flags = permanent ? ICEF_PERMANENT : 0;
+    if (IrdbCreateEntryLow(attrName, 0, 0, flags, &objectID) != IET_OK)
+	return;
+    for (section = 0;; section++) {
+	if (InitFileReadStringSectionBuffer(category, irdbIniAttributesKey,
+					    section, attrName,
+					    IRDB_ATTRIBUTE_AND_CLASS_NAME_MAX_LENGTH,
+					    &size))
+	    break;
+	if (IIReadAttribute(category, objectID, attrName, strlen(attrName)))
+	    break;
+    }
+}
+
+/* IIReadIniFile: the objects of the ini file */
+static void
+IIReadIniFile(void)
+{
+    char objectName[IRDB_INI_OBJECT_NAME_MAX_LENGTH + 1];
+    word section, size;
+
+    for (section = 0;; section++) {
+	if (InitFileReadStringSectionBuffer(irdbIniCategory,
+					    irdbIniObjectKey, section,
+					    objectName,
+					    IRDB_INI_OBJECT_NAME_MAX_LENGTH,
+					    &size))
+	    break;
+	IIReadIniObject(objectName);
+    }
+}
+
+/* IIInitializeDatabaseFile: the extended attributes, the map block with
+ * the object array, the objects of the ini file.  TRUE: it failed. */
+Boolean
+IIInitializeDatabaseFile(void)
+{
+    VMBlockHandle map, arrBlock;
+    ChunkHandle arrChunk;
+    IrdbFileMapBlock *mb;
+    MemHandle mh;
+
+    IIIrdbFileSetExtAttrs(irdbFileHandle);
+    map = VMAlloc(irdbFileHandle, sizeof(IrdbFileMapBlock), 0);
+    arrBlock = IICreateVMChunkArray(0, &arrChunk);
+    if (arrBlock == 0) {
+	VMFree(irdbFileHandle, map);
+	return TRUE;
+    }
+    mb = VMLock(irdbFileHandle, map, &mh);
+    mb->IFMB_objArrayVMBlockHandle = arrBlock;
+    mb->IFMB_objArrayChunkHandle = arrChunk;
+    mb->IFMB_unused = 0;
+    VMSetMapBlock(irdbFileHandle, map);
+    IUUnlockBlockAndUpdateFile(mh);
+    IIReadIniFile();
+    return FALSE;
+}

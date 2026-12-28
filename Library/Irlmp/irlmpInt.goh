@@ -1,0 +1,165 @@
+/***********************************************************************
+ * irlmpInt.goh -- the IrLMP library (irlmp.lib) in C: what its files
+ * share.  The 16-bit sources are irlmpGeode.def, irlmpConstant.def,
+ * irlmpIrdb.def and Irdb/irdbConstant.def; the C API of the 16-bit build
+ * is CInclude/irlmp.h.  Port32/ABI.md 13hz.
+ *
+ * The asm routines take *ds:si (a locked LMem block and a chunk) and give
+ * their result in registers and the carry flag.  Here they take the
+ * block and chunk handles (or an optr), and return the error value
+ * (0: no error) with the result in an out parameter.
+ *
+ * The data in the chunk arrays of the database is byte-addressed: the
+ * elements have a variable size, so their words are at any address.  Its
+ * structures are packed.
+ ***********************************************************************/
+@include <stdapp.goh>
+#include <ec.h>
+#include <heap.h>
+#include <lmem.h>
+#include <chunkarr.h>
+#include <vm.h>
+#include <file.h>
+#include <geode.h>
+#include <library.h>
+#include <initfile.h>
+#include <thread.h>
+#include <sem.h>
+#include <string.h>
+
+/* --- irlmpIrdb.def: IrdbErrorType (returned in ax) --- */
+typedef enum {
+    IET_OK = 0,
+    IET_OPEN_ERROR = 2,
+    IET_SHARE = 4,
+    IET_DISK_FULL = 6,
+    IET_MEM_ERROR = 8,
+    /* not in the asm: IrdbDeleteEntry and IrdbAddAttribute give an
+     * unspecified ax when the object ID is not in the database */
+    IET_NO_SUCH_OBJECT = 10
+} IrdbErrorType;
+
+/* --- irlmp.def / CInclude/irlmp.h: IrlmpIasValueType --- */
+#define IIVT_MISSING		0
+#define IIVT_INTEGER		1
+#define IIVT_OCTET_SEQUENCE	2
+#define IIVT_USER_STRING	3
+
+#define ICEF_PERMANENT		0x80
+
+/* --- irdbConstant.def --- */
+typedef struct GEOS_PACKED {
+    word	IFMB_objArrayVMBlockHandle;
+    word	IFMB_objArrayChunkHandle;
+    word	IFMB_unused;
+} IrdbFileMapBlock;
+
+typedef struct GEOS_PACKED {
+    word	IOAE_objectID;
+    word	IOAE_clientHandle;
+    byte	IOAE_flags;		/* IrdbCreateEntryFlags */
+    word	IOAE_attrsBlockHandle;	/* VM block of the attribute array */
+    word	IOAE_attrsChunkHandle;
+    byte	IOAE_classNameSize;	/* without the null */
+    char	IOAE_className[1];
+} IrdbObjArrayEntry;
+
+typedef struct GEOS_PACKED {
+    word	OSD_size;
+    word	OSD_data;		/* chunk of the data */
+} OctetSeqData;
+
+typedef struct GEOS_PACKED {
+    byte	USD_charSet;
+    byte	USD_size;
+    word	USD_data;		/* chunk of the string */
+} UserStrData;
+
+/* AD_integer (4 bytes, in the order of the IAS frames: the big-endian
+ * value), the octet sequence (4 bytes) or the user string (4 bytes) */
+typedef union GEOS_PACKED {
+    byte	AD_integer[4];
+    OctetSeqData AD_octetSequence;
+    UserStrData	AD_userString;
+} AttrData;
+
+typedef struct GEOS_PACKED {
+    byte	IAAE_attrType;		/* IrlmpIasValueType */
+    word	IAAE_attrName;		/* chunk of the name */
+    byte	IAAE_attrNameSize;
+    AttrData	IAAE_attrData;
+} IrdbAttrArrayEntry;
+
+#define IRDB_INI_OBJECT_NAME_MAX_LENGTH			(13 + 5)
+#define IRDB_ATTRIBUTE_AND_CLASS_NAME_MAX_LENGTH	0xff
+#define IRDB_ATTRIBUTE_INI_SUFFIX_MAX_LENGTH		5
+#define IRDB_FILE_MAJOR_PROTOCOL	1
+#define IRDB_FILE_MINOR_PROTOCOL	0
+#define IRDB_FILE_TOKEN			"IRDB"
+
+/* irlmpConstant.def (Warnings, FatalErrors: the codes of the library) */
+typedef enum {
+    IRDB_INVALID_ATTRIBUTE_TYPE = 0x7b00
+} IrlmpFatalErrors;
+
+/* --- the Irdb routines (irdbApi.goc) --- */
+extern word _pascal IrdbOpenDatabase(void);
+extern word _pascal IrdbCloseDatabase(void);
+/* classname: length bytes (length 0: null terminated); *objectID is set
+ * when the result is 0 */
+extern word _pascal IrdbCreateEntry(const char *classname, word length,
+				    word clientHandle, word flags,
+				    word *objectID);
+extern word _pascal IrdbDeleteEntry(word objectID);
+/* integer: data points to the dword value; octet sequence: dataLength
+ * bytes; user string: the low byte of dataLength is its length (0: null
+ * terminated), the high byte its character set.  *count is the number of
+ * attributes of the object afterwards. */
+extern word _pascal IrdbAddAttribute(word objectID, const char *attrName,
+				     word attrNameSize, word dataType,
+				     const void *data, word dataLength,
+				     word *count);
+extern void IrdbDeleteUsingClientHandle(word clientHandle);
+extern void IrdbDestroyDatabase(void);
+extern word IrdbAddAttributeLow(word objectID, const char *attrName,
+				word attrNameSize, word dataType,
+				const void *data, word dataLength,
+				word *count);
+extern word IrdbCreateEntryLow(const char *classname, word length,
+			       word clientHandle, word flags,
+			       word *objectID);
+
+/* --- irdbUtils.goc --- */
+extern void IUGrabLibrarySem(void);
+extern void IUReleaseLibrarySem(void);
+extern VMFileHandle irdbFileHandle;
+extern word irdbClientCount;
+extern SemaphoreHandle irdbLibrarySem;
+/* the object array of the file: the VM block and the chunk (FALSE: no
+ * map block) */
+extern Boolean IUGetObjArray(VMBlockHandle *block, ChunkHandle *chunk);
+/* the number of the element with this ID in the locked array, or 0xffff */
+extern word IUGetObjectFromObjectID(optr arr, word objectID);
+extern void IUUnlockBlockAndUpdateFile(MemHandle mh);
+extern void IUDeleteObjectFromObjectArray(optr arr, IrdbObjArrayEntry *e);
+/* the attribute array of an object (made when it has none yet): locked,
+ * *mh is the memory block; FALSE if it could not be made */
+extern Boolean IUGetAttributeArray(IrdbObjArrayEntry *e, MemHandle *mh,
+				   ChunkHandle *chunk);
+
+/* --- irdbInternal.goc --- */
+extern Boolean IIInitializeDatabaseFile(void);
+extern VMFileHandle IIOpenDatabaseFile(word *status);
+extern Boolean IICheckDatabaseFileProtocol(void);
+extern void IIDeleteDatabaseFile(void);
+extern void IICleanUpDatabaseFile(void);
+extern word IIGetNewObjectID(optr arr);
+extern Boolean IIAddAttributeToAttributeArray(IrdbObjArrayEntry *e,
+					      word type, const char *name,
+					      word nameSize, const void *data,
+					      word dataLength, word *count);
+extern void IIObjArrayFileBlockAndChunkHandles(VMBlockHandle *block,
+					       ChunkHandle *chunk);
+extern VMBlockHandle IICreateVMChunkArray(word elementSize,
+					  ChunkHandle *chunk);
+extern const char irdbDatabaseFileName[];
