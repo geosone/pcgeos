@@ -306,7 +306,7 @@ int main(int argc, char **argv)
     printf("primary: %u children\n", V(0));
     /* 3. "New" in the dialog: an untitled document, its views up, the
      * dialog gone */
-    Click(196, 150);
+    Click(196, 172);
     POLL(3, V(0) == 1 && V(2) && V(3));
     printf("new: documents %u, attrs %#x, views %u, dialog gone %u, "
 	   "text %u, pages %u\n", V(0), V(1), V(2), V(3), V(4), V(5));
