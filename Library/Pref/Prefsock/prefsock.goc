@@ -1,0 +1,342 @@
+/***********************************************************************
+ * prefsock.goc -- after prefsock.asm: the Socket Module of Preferences.
+ * A list of the socket drivers (SYSTEM\SOCKET, token SKDR) and an Edit
+ * button: Edit loads the driver, shows the options its
+ * SocketDriverPrefOptions ask for (type, address, sublayer, port,
+ * media, baud rate, packet size) in the edit dialog, adds the driver's
+ * own preference controller if it has one (SGIT_PREF_CTRL), and keeps
+ * the driver loaded until the dialog is dismissed.  The options are
+ * saved in the driver's own category of the ini file.
+ * Port32/ABI.md 13hr.
+ ***********************************************************************/
+@include "prefsockInt.goh"
+@include "prefsockObjs.goh"
+
+@classdecl PrefSocketDialogClass;
+@classdecl PrefSocketEditClass;
+
+@extern method PrefSocketDialogClass, MSG_PREF_INIT;
+@extern method PrefSocketDialogClass, MSG_PREF_SOCKET_DRIVER_SELECTED;
+@extern method PrefSocketDialogClass, MSG_GEN_GUP_INTERACTION_COMMAND;
+@extern method PrefSocketEditClass, MSG_GEN_INTERACTION_INITIATE;
+@extern method PrefSocketEditClass, MSG_GEN_GUP_INTERACTION_COMMAND;
+@extern method PrefSocketEditClass, MSG_PREF_SOCKET_PORT_SELECTED;
+
+/* the socket driver being edited (the asm's idata) */
+static GeodeHandle driverHandle = 0;
+static SocketDriverInfoStruct *driverInfo = NULL;
+static word prefInfo = 0;		/* its SocketDriverPrefOptions */
+static ChunkHandle prefControl = 0;	/* its preference controller */
+
+/* PrefSocketGetPrefUITree: the root of the module's UI (PMET_FETCH_UI) */
+optr _pascal PrefSocketGetPrefUITree(void)
+{
+    return @PrefSocketRoot;
+}
+
+/* PrefSocketGetModuleInfo: PMF_USER, all levels, its monikers, "PFSK" */
+void _pascal PrefSocketGetModuleInfo(PrefModuleInfo *info)
+{
+    info->PMI_requiredFeatures = PMF_USER;
+    info->PMI_prohibitedFeatures = 0;
+    info->PMI_minLevel = 0;
+    info->PMI_maxLevel = UIIL_MAX_LEVEL;
+    info->PMI_monikerList = @PrefSocketMonikerList;
+    info->PMI_monikerToken.GT_chars[0] = 'P';
+    info->PMI_monikerToken.GT_chars[1] = 'F';
+    info->PMI_monikerToken.GT_chars[2] = 'S';
+    info->PMI_monikerToken.GT_chars[3] = 'K';
+    info->PMI_monikerToken.GT_manufID = MANUFACTURER_ID_APP_LOCAL;
+}
+
+/* ---------------------------------------------------------------------
+ * The dialog: the driver list
+ * ------------------------------------------------------------------- */
+
+/* PSDPrefInit: the driver list built, nothing chosen */
+@method PrefSocketDialogClass, MSG_PREF_INIT
+{
+    optr list = MOBJ(@PrefSocketDriverList);
+
+    @callsuper();
+    @call list::MSG_PREF_DYNAMIC_LIST_BUILD_ARRAY();
+    @call list::MSG_GEN_ITEM_GROUP_SET_NONE_SELECTED(FALSE);
+}
+
+/* PSDPrefSocketDriverSelected: Edit can be pressed */
+@method PrefSocketDialogClass, MSG_PREF_SOCKET_DRIVER_SELECTED
+{
+    (void) selection;
+    @call MOBJ(@PrefSocketEditButton)::MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/* the driver loaded for editing, if any, unloaded */
+static void UnloadPreviousDriver(void)
+{
+    GeodeHandle gh = driverHandle;
+
+    driverHandle = 0;
+    driverInfo = NULL;
+    if (gh)
+	GeodeFreeDriver(gh);
+}
+
+/* the box "Unable to load the requested driver." */
+static void DisplayLoadDriverError(void)
+{
+    (void) UserStandardDialogOptr(NULL, NULL, NullOptr, NullOptr,
+				  @LoadDriverErrorString,
+		(CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) |
+		(GIT_NOTIFICATION << CDBF_INTERACTION_TYPE_OFFSET));
+}
+
+/*
+ * DosNameOf: the DOS file name of the file of the current directory that
+ * has this GEOS name.  A GEOS name can have a '/' ("TCP/IP Driver"),
+ * which Port32's path code (ABI.md 13c) takes for a separator: such a
+ * file is opened by its DOS name.
+ */
+static Boolean DosNameOf(const char *geosName, char *dos, word size)
+{
+    FileExtAttrDesc match[2], ret[2];
+    FileEnumParams fep;
+    FileLongName g;
+    MemHandle names = 0;
+    word count, noFit = 0;
+
+    memset(g, 0, sizeof(g));
+    strncpy(g, geosName, sizeof(g) - 1);
+    memset(match, 0, sizeof(match));
+    match[0].FEAD_attr = FEA_NAME;
+    match[0].FEAD_value = g;
+    match[0].FEAD_size = sizeof(g);
+    match[1].FEAD_attr = FEA_END_OF_LIST;
+    memset(ret, 0, sizeof(ret));
+    ret[0].FEAD_attr = FEA_DOS_NAME;
+    ret[0].FEAD_value = (void *) 0;
+    ret[0].FEAD_size = size;
+    ret[1].FEAD_attr = FEA_END_OF_LIST;
+    memset(&fep, 0, sizeof(fep));
+    fep.FEP_searchFlags = FESF_GEOS_EXECS | FESF_GEOS_NON_EXECS;
+    fep.FEP_returnAttrs = ret;
+    fep.FEP_returnSize = size;
+    fep.FEP_matchAttrs = match;
+    fep.FEP_bufSize = 1;
+    count = FileEnum(&fep, &names, &noFit);
+    if (!count || !names)
+	return FALSE;
+    strncpy(dos, MemLock(names), size - 1);
+    dos[size - 1] = 0;
+    MemFree(names);
+    return TRUE;
+}
+
+/* the application object of this module's process */
+static optr AppObject(void)
+{
+    return GeodeGetAppObject(GeodeGetProcessHandle());
+}
+
+/*
+ * PrefSocketConfigureEditDialog: the options the driver asks for
+ * (SocketDriverPrefOptions, one bit each) usable, the others not.  The
+ * bits are those of the table below (the asm's PrefOptionTable: the
+ * first eight bits are not used, as in the asm).
+ */
+static void ConfigureEditDialog(optr oself, word options)
+{
+    optr table[16];
+    word i;
+
+    memset(table, 0, sizeof(table));
+    table[8] = MOBJ(@PrefSocketMediaOption);
+    table[9] = MOBJ(@PrefSocketSerialPortOption);
+    table[10] = MOBJ(@PrefSocketBaudrateOption);
+    table[11] = MOBJ(@PrefSocketUnitList);
+    table[12] = MOBJ(@PrefSocketMaxPktSize);
+    table[13] = MOBJ(@PrefSocketSublayerOption);
+    table[14] = MOBJ(@PrefSocketAddressOption);
+    table[15] = MOBJ(@PrefSocketTypeOption);
+    for (i = 0; i < 16; i++) {
+	if (!OptrToChunk(table[i]))
+	    continue;
+	if (options & (1 << i))
+	    @call table[i]::MSG_GEN_SET_USABLE(VUM_NOW);
+	else
+	    @call table[i]::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    }
+}
+
+/*
+ * PrefSocketInstantiateCustomUI: the driver's preference controller
+ * (the class SGIT_PREF_CTRL gives) made, modal, loading and saving its
+ * options, added to the edit dialog and made usable.
+ */
+static void InstantiateCustomUI(optr oself)
+{
+    optr dialog = MOBJ(@PrefSocketEditDialog), ctrl;
+    DriverRegs r;
+    ClassStruct *cls;
+    PrefInteractionInstance *pi;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = SGIT_PREF_CTRL;
+    if (DriverCall(&driverInfo->SDIS_common, DR_SOCKET_GET_INFO, &r))
+	return;
+    cls = (ClassStruct *) r.DR_farPtr;
+    if (!cls)
+	return;
+    prefControl = ObjInstantiate(OptrToHandle(oself), cls);
+    ctrl = ConstructOptr(OptrToHandle(oself), prefControl);
+    @call ctrl::MSG_GEN_INTERACTION_SET_ATTRS(GIA_MODAL, 0);
+    pi = (PrefInteractionInstance *) ObjDerefPref(ctrl);
+    pi->PII_attrs = PIA_LOAD_OPTIONS_ON_INITIATE | PIA_SAVE_OPTIONS_ON_APPLY;
+    @call dialog::MSG_GEN_ADD_CHILD(ctrl, CCF_MARK_DIRTY | CCO_LAST);
+    @call ctrl::MSG_GEN_SET_USABLE(VUM_NOW);
+}
+
+/*
+ * PrefSocketLaunchEditDialog: the driver chosen loaded (the application
+ * marked busy meanwhile), the edit dialog configured for its options,
+ * its controller attached, the dialog brought up.  A driver that does
+ * not load: the error box.
+ */
+static void LaunchEditDialog(optr oself)
+{
+    optr app = AppObject();
+    TocItemPath path;
+    GeodeLoadError err = 0;
+    GeodeHandle gh;
+    char *name, *slash;
+    DiskHandle disk;
+
+    @call app::MSG_GEN_APPLICATION_MARK_APP_COMPLETELY_BUSY();
+    UnloadPreviousDriver();
+    @call MOBJ(@PrefSocketDriverList)::MSG_PREF_TOC_LIST_GET_SELECTED_ITEM_PATH(&path);
+    /* the driver of the list's directory: its file name, the directory
+     * the current one meanwhile */
+    disk = path.TIP_disk;
+    name = path.TIP_path;
+    slash = strrchr(name, '\\');
+    FilePushDir();
+    if (slash) {
+	*slash = 0;
+	(void) FileSetCurrentPath(disk, name);
+	*slash = '\\';
+	name = slash + 1;
+    }
+    gh = GeodeUseDriver(name, 0, 0, &err);
+    if (!gh && err == GLE_FILE_NOT_FOUND) {
+	char dos[16];
+
+	if (DosNameOf(name, dos, sizeof(dos)))
+	    gh = GeodeUseDriver(dos, 0, 0, &err);
+    }
+    FilePopDir();
+    MemFree(path.TIP_pathBlock);
+    if (!gh) {
+	@call app::MSG_GEN_APPLICATION_MARK_APP_NOT_COMPLETELY_BUSY();
+	DisplayLoadDriverError();
+	return;
+    }
+    driverHandle = gh;
+    driverInfo = (SocketDriverInfoStruct *) GeodeInfoDriver(gh);
+    prefInfo = driverInfo->SDIS_prefInfo;
+    ConfigureEditDialog(oself, prefInfo);
+    prefControl = 0;
+    if (prefInfo & SDPO_CUSTOM_UI)
+	InstantiateCustomUI(oself);
+    @call MOBJ(@PrefSocketEditDialog)::MSG_GEN_INTERACTION_INITIATE();
+}
+
+/*
+ * PSDGupInteractionCommand: Edit (IC_APPLY) brings up the edit dialog
+ * of the driver chosen instead of applying; IC_DISMISS unloads the
+ * driver.
+ */
+@method PrefSocketDialogClass, MSG_GEN_GUP_INTERACTION_COMMAND
+{
+    if (command == IC_APPLY) {
+	LaunchEditDialog(oself);
+	return TRUE;
+    }
+    if (command == IC_DISMISS)
+	UnloadPreviousDriver();
+    return @callsuper();
+}
+
+/* ---------------------------------------------------------------------
+ * The edit dialog
+ * ------------------------------------------------------------------- */
+
+/*
+ * PSEGenInteractionInitiate: the driver's name (the list's selected
+ * file, without its directory and an "EC " in front) the title, its
+ * permanent name the init file category; the superclass; the
+ * controller's box; the application not busy again.
+ */
+@method PrefSocketEditClass, MSG_GEN_INTERACTION_INITIATE
+{
+    TocItemPath path;
+    char *name, *slash, *category;
+    optr app = AppObject();
+
+    @call MOBJ(@PrefSocketDriverList)::MSG_PREF_TOC_LIST_GET_SELECTED_ITEM_PATH(&path);
+    name = path.TIP_path;
+    slash = strrchr(name, '\\');
+    if (slash)
+	name = slash + 1;
+    if (!strncmp(name, "EC ", 3))
+	name += 3;
+    @call oself::MSG_GEN_REPLACE_VIS_MONIKER_TEXT(name, VUM_NOW);
+    MemFree(path.TIP_pathBlock);
+
+    /* the driver's own category */
+    category = ObjVarAddData(oself, ATTR_GEN_INIT_FILE_CATEGORY,
+			     GEODE_NAME_SIZE + 1);
+    memset(category, 0, GEODE_NAME_SIZE + 1);
+    (void) GeodeGetInfo(driverHandle, GGIT_PERM_NAME_ONLY, category);
+
+    @callsuper();
+    if (prefControl)
+	@call ConstructOptr(OptrToHandle(oself), prefControl)::
+	    MSG_GEN_INTERACTION_INITIATE();
+    @send,forceQueue app::MSG_GEN_APPLICATION_MARK_APP_NOT_COMPLETELY_BUSY();
+}
+
+/* PrefSocketUnloadDriver: the driver's controller taken out of the
+ * dialog and destroyed (the driver stays loaded until the next one is:
+ * its objects may not be gone yet) */
+static void UnloadDriver(optr oself)
+{
+    optr ctrl;
+
+    if (!(prefInfo & SDPO_CUSTOM_UI) || !prefControl)
+	return;
+    ctrl = ConstructOptr(OptrToHandle(oself), prefControl);
+    prefControl = 0;
+    @call ctrl::MSG_GEN_SET_NOT_USABLE(VUM_NOW);
+    @call oself::MSG_GEN_REMOVE_CHILD(ctrl, CCF_MARK_DIRTY);
+    @call ctrl::MSG_GEN_CONTROL_DESTROY_UI();
+    @call ctrl::MSG_GEN_DESTROY(VUM_NOW, 0);
+}
+
+/* PSEGenGupInteractionCommand: IC_DISMISS takes the controller away */
+@method PrefSocketEditClass, MSG_GEN_GUP_INTERACTION_COMMAND
+{
+    if (command == IC_DISMISS)
+	UnloadDriver(oself);
+    return @callsuper();
+}
+
+/* PSEPrefSocketPortSelected: the serial port options for a serial
+ * port (the fourth entry on), not for LPT1 to LPT3 */
+@method PrefSocketEditClass, MSG_PREF_SOCKET_PORT_SELECTED
+{
+    optr trigger = MOBJ(@PrefSocketSerialPortOption);
+
+    if (selection < 3)
+	@call trigger::MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    else
+	@call trigger::MSG_GEN_SET_ENABLED(VUM_NOW);
+}

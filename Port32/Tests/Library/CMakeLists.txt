@@ -410,7 +410,8 @@ geos_test_program(test_pref_mod
                   EMBED ui motif hostvid vidmem styles text ruler color
                         config pfmbtest ansic math berkeley stream serial
                         parallel prefcomp prefvid prefmous prefbg
-                        preflo saver svtest sand sandpref hostmse msser prefsndn sound prefbrow prefint prefpag hprefcn preflvl prefuic)
+                        preflo saver svtest sand sandpref hostmse msser prefsndn sound prefbrow prefint prefpag hprefcn preflvl prefuic
+                        prefsock netutils loopback tcpip socket accpnt resolver)
 geos_add_test(library.pref.prefcomp test_pref_mod DISPLAY prefcomp)
 geos_add_test(library.pref.prefvid test_pref_mod DISPLAY prefvid)
 geos_add_test(library.pref.prefmous test_pref_mod DISPLAY prefmous)
@@ -423,6 +424,7 @@ geos_add_test(library.pref.prefpag test_pref_mod DISPLAY prefpag)
 geos_add_test(library.pref.hprefcn test_pref_mod DISPLAY hprefcn)
 geos_add_test(library.pref.preflvl test_pref_mod DISPLAY preflvl)
 geos_add_test(library.pref.prefuic test_pref_mod DISPLAY prefuic)
+geos_add_test(library.pref.prefsock test_pref_mod DISPLAY prefsock)
 # The screen saver library (saver.geo) and the way savers start: the UI
 # turns the input manager's screen saver on ([ui] screenBlanker), the
 # Lights Out Launcher (lol.geo) starts Geode/svtest.goc, a saver on the

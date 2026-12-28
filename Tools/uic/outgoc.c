@@ -280,6 +280,57 @@ ChunkSym(const char *name, int len)
     return NullSymbol;
 }
 
+static void EspExprTo(Str *out, const char *in, int len);
+
+/*
+ * GfpBackslashPath: a GenFilePath <disk, <C_BACKSLASH, "NAME", 0>> (the
+ * path "\NAME", a backslash character, the name string and the null
+ * written one after the other as the asm's db) is written as
+ * {disk, "\\NAME"}.  Returns 0 (and writes nothing) for other operands.
+ */
+static int
+GfpBackslashPath(const char *args, int alen, Str *out)
+{
+    char buf[256], disk[128], name[128];
+    char *comma, *q1, *q2, *p;
+    int n;
+
+    if (alen <= 0 || alen >= (int) sizeof(buf)) {
+	return 0;
+    }
+    memcpy(buf, args, alen);
+    buf[alen] = 0;
+    p = strstr(buf, "C_BACKSLASH");
+    if (p == NULL) {
+	return 0;
+    }
+    q1 = strchr(p, '"');
+    q2 = q1 ? strchr(q1 + 1, '"') : NULL;
+    comma = strchr(buf, ',');
+    if (q2 == NULL || comma == NULL || comma > p ||
+	q2 - q1 - 1 >= (int) sizeof(name)) {
+	return 0;
+    }
+    memcpy(name, q1 + 1, q2 - q1 - 1);
+    name[q2 - q1 - 1] = 0;
+    p = buf;
+    while (*p == '<' || isspace((unsigned char) *p)) {
+	p++;
+    }
+    n = comma - p;
+    if (n <= 0 || n >= (int) sizeof(disk)) {
+	return 0;
+    }
+    memcpy(disk, p, n);
+    disk[n] = 0;
+    StrAdd(out, "{", 1);
+    EspExprTo(out, disk, -1);
+    StrAdd(out, ", \"\\\\", -1);
+    StrAdd(out, name, -1);
+    StrAdd(out, "\"}", 2);
+    return 1;
+}
+
 /* the operands of a GenFilePath: only the disk, as <disk> or <disk,>
  * (or <disk, 0>: the path an empty string) */
 static int
@@ -1435,6 +1486,12 @@ EspData(const char *in, int *count, int bytes)
 		    StrAdd(&s, wbuf, -1);
 		} else if (alen == 0) {
 		    StrAdd(&s, "{0}", 3);
+		} else if (WordIs(word, wlen, "genfilepath") &&
+			   GfpBackslashPath(args, alen, &s)) {
+		    /* GenFilePath <disk, <C_BACKSLASH, "NAME", 0>>: the
+		     * path "\NAME" (a character and a string in a
+		     * structure of the asm), written by
+		     * GfpBackslashPath as {disk, "\\NAME"} */
 		} else if (WordIs(word, wlen, "genfilepath") &&
 			   GfpDiskOnly(args, alen)) {
 		    /* GenFilePath <disk> or <disk,>: the path left empty,

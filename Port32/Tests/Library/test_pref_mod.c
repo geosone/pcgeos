@@ -31,7 +31,8 @@
 #define PM_FILES(X) \
     X(stream) X(serial) X(parallel) X(prefcomp) X(prefvid) X(prefmous) \
     X(prefbg) X(preflo) X(saver) X(svtest) X(sand) X(sandpref) X(hostmse) \
-    X(msser) X(prefsndn) X(sound) X(prefbrow) X(prefint) X(prefpag) X(hprefcn) X(preflvl) X(prefuic)
+    X(msser) X(prefsndn) X(sound) X(prefbrow) X(prefint) X(prefpag) X(hprefcn) X(preflvl) X(prefuic) \
+    X(prefsock) X(netutils) X(loopback) X(tcpip) X(socket) X(accpnt) X(resolver)
 #define PM_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 PM_EMBEDDED(PM_DECL)
@@ -209,9 +210,11 @@ int main(int argc, char **argv)
     Put("SYSTEM/VIDEO/vidmem.geo", vidmem_geode, vidmem_geode_size);
     Put("SYSTEM/VIDEO/hostvid.geo", hostvid_geode, hostvid_geode_size);
     Put("SYSTEM/MOUSE", NULL, 0);
+    Put("SYSTEM/SOCKET", NULL, 0);
     Put("SYSTEM/SAVERS", NULL, 0);
 #define PM_PUT(n) Put(!strncmp(#n, "pref", 4) || !strcmp(#n, "hprefcn") ? \
 		      "SYSTEM/PREF/" #n ".geo" : \
+		      !strcmp(#n, "loopback") || !strcmp(#n, "tcpip") ? "SYSTEM/SOCKET/" #n ".geo" : \
 		      !strcmp(#n, "hostmse") || !strcmp(#n, "msser") ? \
 		      "SYSTEM/MOUSE/" #n ".geo" : \
 		      !strcmp(#n, "svtest") || !strncmp(#n, "sand", 4) ? \
@@ -352,6 +355,29 @@ int main(int argc, char **argv)
 	       "test's saver none %u\n", V(0), V(2), V(1));
     }
 
+    if (!strcmp(m, "prefsock")) {
+	step(91);
+	printf("load: %u socket drivers listed, none chosen %u, Edit not "
+	       "enabled %u\n", V(0), V(1), V(2));
+	step(92);
+	printf("driver chosen: Edit enabled %u\n", V(0));
+	step(93);
+	POLL(94, V(0));
+	printf("Edit: edit dialog up %u, category is the driver's %u, "
+	       "driver loaded %u, controller added (7 children, up) %u, "
+	       "no option of the module %u, title the driver's name %u\n", V(0), V(1), V(3), V(4), V(5), V(6));
+	step(95);
+	printf("edit dialog dismissed: closed %u, controller taken out %u\n",
+	       V(0), V(1));
+	step(97);
+	POLL(98, V(0));
+	printf("TCP/IP driver: edit dialog up %u, category the driver's %u, no "
+	       "controller (6 children) %u, its four options usable %u, the "
+	       "others not %u, driver loaded %u\n", V(0), V(1), V(2),
+	       V(3), V(4), V(5));
+	step(96);
+	printf("dialog dismissed: driver unloaded %u\n", V(0));
+    }
     /* 3. closed */
     step(3);
     printf("closed: realized %u\n", V(0));
