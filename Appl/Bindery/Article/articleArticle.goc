@@ -1,23 +1,52 @@
 /*
  * articleArticle.goc -- after articleArticle.asm: StudioArticleClass, the
  * text of an article: its regions (append, last, current), attribute
- * token substitution, search and spell, cross-section replace.
+ * token substitution, search and spell, cross-section replace; and what
+ * Studio adds to GeoWrite's: the page names (a page name graphic is a
+ * variable graphic of type VTVT_CONTEXT_NAME at the start of a page, its
+ * private data the name token in word 2 and the file and graphic IDs in
+ * words 4, 6 and 8; the context of the page is the name), the hyperlink
+ * text style, the styles library's indeterminate style bug.
  *
- * An article is a VisLargeText whose vis parent is the document's
- * content (set by MSG_STUDIO_ARTICLE_SET_VIS_PARENT, a one-way link); it
- * runs on the process thread like the document.  The asm's VisCallParent
- * is an @call to VisFindParent (nothing without a parent, as the
- * kernel's VisCallParent, whose reply is zeroed).
+ * An article is a VisLargeText whose vis parent is the document
+ * (set by MSG_STUDIO_ARTICLE_SET_VIS_PARENT, a one-way link); it runs on
+ * the process thread like the document.  The asm's VisCallParent is an
+ * @call to VisFindParent (nothing without a parent, as the kernel's
+ * VisCallParent, whose reply is zeroed).
+ *
+ * The asm's EnumPageNameGraphics (the graphic run array scanned for
+ * page name graphics in a range, a callback for each) is
+ * EnumPageNameGraphics here with a C callback and the callback's own
+ * data instead of the stack frame the callbacks inherited.
  *
  * Not ported: StudioArticleSelectAll (ifdef GPC, off).  Port32/ABI.md
- * 13bt (GeoDraw, the model).
+ * 13bt (GeoDraw, the model), 13hm (Bindery).
  */
 @include "studioInt.goh"
+@include "studioObjs.goh"
 @include "studioDocObjs.goh"
+
+/* the flags of the dialogs the page names show */
+#define ERROR_NOTIFICATION_FLAGS \
+	((CustomDialogBoxFlags) ((CDT_ERROR << CDBF_DIALOG_TYPE_OFFSET) | \
+				 (GIT_NOTIFICATION << \
+				  CDBF_INTERACTION_TYPE_OFFSET)))
+#define WARNING_NOTIFICATION_FLAGS \
+	((CustomDialogBoxFlags) ((CDT_WARNING << CDBF_DIALOG_TYPE_OFFSET) | \
+				 (GIT_NOTIFICATION << \
+				  CDBF_INTERACTION_TYPE_OFFSET)))
+
+/* the styles library's "defining an indeterminate style" bug: set by
+ * DescribeAttrs when the text of the attributes is the test string */
+static Boolean styleIndeterminate = FALSE;
 
 /***********************************************************************
  *		Helpers
  ***********************************************************************/
+
+/* the region array of the article (in its own block) */
+#define RegionArray(oself) \
+	ConstructOptr(OptrToHandle(oself), OptrToChunk(@ArticleRegionArray))
 
 /*
  * GetRegionPos: the position of a region of the article (its element of
@@ -29,9 +58,7 @@ GetRegionPos(optr oself, word region, word *x, dword *y)
 {
     VisLargeTextRegionArrayElement *e;
 
-    e = ChunkArrayElementToPtr(ConstructOptr(OptrToHandle(oself),
-					OptrToChunk(@ArticleRegionArray)),
-			       region, NULL);
+    e = ChunkArrayElementToPtr(RegionArray(oself), region, NULL);
     *x = (word) e->VLTRAE_spatialPosition.PD_x;
     *y = (dword) e->VLTRAE_spatialPosition.PD_y;
 }
@@ -98,13 +125,685 @@ AppendDeleteCommon(optr oself, word region, Boolean append)
     @call oself::MSG_META_UNSUSPEND();
 }
 
+/* a word of the private data of a variable graphic */
+static word
+GetPrivateWord(const VisTextGraphic *g, word offset)
+{
+    word w;
+
+    memcpy(&w, &g->VTG_data.VTGD_variable.VTGV_privateData[offset],
+	   sizeof(w));
+    return w;
+}
+
+static void
+SetPrivateWord(VisTextGraphic *g, word offset, word w)
+{
+    memcpy(&g->VTG_data.VTGD_variable.VTGV_privateData[offset], &w,
+	   sizeof(w));
+}
+
+/* the position of a run of a run array (the high byte zero-extended) */
+static dword
+RunPosition(const TextRunArrayElement *run)
+{
+    return ((dword) (byte) run->TRAE_position.WAAH_high << 16) |
+	   (word) run->TRAE_position.WAAH_low;
+}
+
+/***********************************************************************
+ *		IsGraphicAPageNameGraphic
+ ***********************************************************************
+ * TRUE if the graphic element of the token (in the graphic element
+ * array) is a page name graphic: a variable graphic of the type
+ * context name; *nameToken the name token in it (the asm: carry clear).
+ */
+Boolean
+IsGraphicAPageNameGraphic(optr graphicArray, word token, word *nameToken)
+{
+    VisTextGraphic *g;
+
+    if (token == CA_NULL_ELEMENT)
+	return FALSE;
+    g = ChunkArrayElementToPtr(graphicArray, token, NULL);
+    if (g->VTG_type != VTGT_VARIABLE ||
+	g->VTG_data.VTGD_variable.VTGV_type != VTVT_CONTEXT_NAME)
+	return FALSE;
+    *nameToken = GetPrivateWord(g, 2);
+    return TRUE;
+}
+
+/***********************************************************************
+ *		EnumPageNameGraphics
+ ***********************************************************************
+ * The page name graphics (the runs of the graphic run array whose
+ * graphic is a page name graphic) from start to before end, the
+ * callback called for each: with the graphic's position, its element
+ * token and its name token (the graphic element array locked, *elements
+ * and its memory block for dirtying); TRUE to stop.  Returns TRUE if
+ * the callback stopped it (the asm: carry).  No graphic runs: FALSE.
+ */
+typedef struct {
+    optr	PNG_elements;	/* the graphic element array (locked) */
+    MemHandle	PNG_elementMem;
+    dword	PNG_position;	/* of the graphic */
+    word	PNG_token;	/* the graphic's element */
+    word	PNG_name;	/* the page name's token */
+} PageNameGraphic;
+
+typedef Boolean (*PageNameCallback)(PageNameGraphic *g, void *data);
+
+typedef struct {
+    optr		EPN_elements;
+    MemHandle		EPN_elementMem;
+    dword		EPN_start;
+    dword		EPN_end;
+    PageNameCallback	EPN_callback;
+    void		*EPN_data;
+    Boolean		EPN_stopped;
+} EnumPageNameData;
+
+static Boolean
+EnumPageNameRun(void *element, void *enumData)
+{
+    EnumPageNameData *d = enumData;
+    TextRunArrayElement *run = element;
+    PageNameGraphic g;
+    dword pos = RunPosition(run);
+
+    if (d->EPN_end <= pos)
+	return TRUE;		/* past the range (not stopped) */
+    if (d->EPN_start > pos)
+	return FALSE;
+    if (!IsGraphicAPageNameGraphic(d->EPN_elements, run->TRAE_token,
+				   &g.PNG_name))
+	return FALSE;
+    g.PNG_elements = d->EPN_elements;
+    g.PNG_elementMem = d->EPN_elementMem;
+    g.PNG_position = pos;
+    g.PNG_token = run->TRAE_token;
+    if (d->EPN_callback(&g, d->EPN_data)) {
+	d->EPN_stopped = TRUE;
+	return TRUE;
+    }
+    return FALSE;
+}
+
+static Boolean
+EnumPageNameGraphics(optr oself, dword start, dword end,
+		     PageNameCallback callback, void *data)
+{
+    word *runsVar, runArray;
+    VMFileHandle file;
+    MemHandle dirMem;
+    TextLargeRunArrayHeader *dir;
+    LMemBlockHeader *elements;
+    EnumPageNameData d;
+
+    runsVar = ObjVarFindData(oself, ATTR_VIS_TEXT_GRAPHIC_RUNS);
+    if (!runsVar)
+	return FALSE;
+    runArray = *runsVar;
+    file = (VMFileHandle) MemGetInfo(OptrToHandle(oself),
+				     MGIT_OWNER_OR_VM_FILE_HANDLE);
+
+    /* the graphic element array: the first chunk of the element block of
+     * the run array */
+    dir = VMLock(file, runArray, &dirMem);
+    d.EPN_elementMem = 0;
+    elements = VMLock(file, dir->TLRAH_elementVMBlock, &d.EPN_elementMem);
+    VMUnlock(dirMem);
+    d.EPN_elements = ConstructOptr(d.EPN_elementMem, elements->LMBH_offset);
+    d.EPN_start = start;
+    d.EPN_end = end;
+    d.EPN_callback = callback;
+    d.EPN_data = data;
+    d.EPN_stopped = FALSE;
+    (void) HugeArrayEnum(file, runArray, EnumPageNameRun, 0, 0xffffffff,
+			 &d);
+    VMUnlock(d.EPN_elementMem);
+    return d.EPN_stopped;
+}
+
+/***********************************************************************
+ *		Page and region ranges
+ ***********************************************************************/
+
+/*
+ * GetPageRangeAndNumber: the page (region) that holds the position: its
+ * text range (a column break that ends it not in it) and number; the
+ * last region if the position is past the end.
+ */
+static void
+GetPageRangeAndNumber(optr oself, dword pos, dword *start, dword *end,
+		      word *page)
+{
+    optr array = RegionArray(oself);
+    word count = ChunkArrayGetCount(array), i;
+    dword offset = 0;
+    VisLargeTextRegionArrayElement *e = NULL;
+
+    for (i = 0; i < count; i++) {
+	e = ChunkArrayElementToPtr(array, i, NULL);
+	offset += e->VLTRAE_charCount;
+	if (pos < offset)
+	    break;
+    }
+    if (i == count)
+	i = count - 1;		/* past the last region: the last */
+    *page = i;
+    *end = offset;
+    if (e->VLTRAE_flags & VLTRF_ENDED_BY_COLUMN_BREAK)
+	(*end)--;
+    *start = offset - e->VLTRAE_charCount;
+}
+
+/* the page of the range's start */
+static void
+GetPageRangeFromVisTextRangeStart(optr oself, const VisTextRange *range,
+				  dword *start, dword *end, word *page)
+{
+    GetPageRangeAndNumber(oself, range->VTR_start, start, end, page);
+}
+
+/*
+ * GetPageRangeFromPageNumber: the text range of the page: not the
+ * column break that ends it (all pages but the last)
+ */
+static void
+GetPageRangeFromPageNumber(optr oself, word page, dword *start, dword *end)
+{
+    optr array = RegionArray(oself);
+    word count = ChunkArrayGetCount(array), i;
+    dword offset = 0;
+    VisLargeTextRegionArrayElement *e;
+
+    EC_ERROR_IF(page >= count, -1);
+    if (page >= count)
+	page = count - 1;
+    for (i = 0; i < page; i++) {
+	e = ChunkArrayElementToPtr(array, i, NULL);
+	offset += e->VLTRAE_charCount;
+    }
+    e = ChunkArrayElementToPtr(array, page, NULL);
+    *start = offset;
+    *end = offset + e->VLTRAE_charCount;
+    if (page + 1 != count)
+	(*end)--;
+}
+
+/* the range of the whole article */
+static dword
+GetTextSize(optr oself)
+{
+    return @call oself::MSG_VIS_TEXT_GET_TEXT_SIZE();
+}
+
+/*
+ * GetTypeRunBoundsLow: the bounds of the type run that holds the
+ * position
+ */
+static void
+GetTypeRunBoundsLow(optr oself, dword pos, VisTextRange *bounds)
+{
+    @call oself::MSG_VIS_TEXT_GET_RUN_BOUNDS(bounds, OFFSET_FOR_TYPE_RUNS,
+					     pos);
+}
+
+/* MSG_VIS_TEXT_SET_CONTEXT to the superclass: not the page name logic
+ * of this class' handler */
+static void
+SetContextCallSuper(optr oself, VisTextSetContextFlags flags, word context,
+		    dword start, dword end)
+{
+    (void) @callsuper oself::StudioArticleClass::MSG_VIS_TEXT_SET_CONTEXT(
+						flags, context, end, start);
+}
+
+/***********************************************************************
+ *		Page names
+ ***********************************************************************/
+
+/* GetPageName: the name token of the first page name graphic in the range
+ * (CA_NULL_ELEMENT if none) */
+static Boolean
+GetPageNameCallback(PageNameGraphic *g, void *data)
+{
+    *(word *) data = g->PNG_name;
+    return TRUE;
+}
+
+static word
+GetPageName(optr oself, dword start, dword end)
+{
+    word name = CA_NULL_ELEMENT;
+
+    (void) EnumPageNameGraphics(oself, start, end, GetPageNameCallback,
+				&name);
+    return name;
+}
+
+/*
+ * NameTokenToListIndex: the index in the page name list of the name
+ * (the token); CA_NULL_ELEMENT (-1, GIGS_NONE) stays
+ */
+static word
+NameTokenToListIndex(optr oself, word token)
+{
+    VisTextNotifyTypeChange n;
+
+    if (token == CA_NULL_ELEMENT)
+	return token;
+    memset(&n, 0, sizeof(n));
+    n.VTNTC_type.VTT_context = token;
+    n.VTNTC_type.VTT_hyperlinkName = -1;
+    n.VTNTC_type.VTT_hyperlinkFile = -1;
+    @call oself::MSG_VIS_TEXT_NAME_TOKENS_TO_LIST_INDICES(&n);
+    return n.VTNTC_index.VTT_context;
+}
+
+/*
+ * GeneratePageNameNotification: the notification block (a reference
+ * count of 1) for the page name of the list index: the index, the
+ * length of the name and the name; CA_NULL_ELEMENT (the empty
+ * notification): GIGS_NONE, no name.
+ */
+static MemHandle
+GeneratePageNameNotification(optr oself, word index,
+			     PageNameChangeType changeType)
+{
+    NameArrayMaxElement element;
+    const char *name;
+    word length;
+    MemHandle block;
+    NotifyPageNameChange *n;
+
+    if (index == CA_NULL_ELEMENT) {
+	name = "";
+	length = 0;
+    } else {
+	memset(&element, 0, sizeof(element));
+	(void) @call oself::MSG_VIS_TEXT_FIND_NAME_BY_INDEX(
+				(char *) &element, 0, VTNT_CONTEXT, index);
+	name = (const char *) &element + sizeof(VisTextNameArrayElement);
+	length = strlen(name);
+    }
+    block = MemAlloc(sizeof(NotifyPageNameChange) + length,
+		     HF_DYNAMIC | HF_SHARABLE, HAF_ZERO_INIT | HAF_NO_ERR);
+    n = MemLock(block);
+    n->NPNC_index = index == CA_NULL_ELEMENT ? GIGS_NONE : index;
+    n->NPNC_length = length;
+    n->NPNC_changeType = changeType;
+    memcpy(n->NPNC_name, name, length);
+    MemUnlock(block);
+    MemInitRefCount(block, 1);
+    return block;
+}
+
+/* the notification of the page name's index sent to the document (which
+ * sends it on) */
+static void
+GenerateAndSendPageNameNotification(optr oself, word index,
+				    PageNameChangeType changeType)
+{
+    MemHandle block = GeneratePageNameNotification(oself, index,
+						   changeType);
+    optr parent = VisFindParent(oself);
+
+    if (parent)
+	@call parent::MSG_STUDIO_DOCUMENT_SEND_PAGE_NOTIFICATION(block);
+    else
+	MemDecRefCount(block);
+}
+
+/* PageChangedLow: the page is the page of the name token */
+static void
+PageChangedLow(optr oself, word nameToken)
+{
+    GenerateAndSendPageNameNotification(oself,
+				NameTokenToListIndex(oself, nameToken),
+				PNCT_CHANGE_PAGE);
+}
+
+/*
+ * GetWholePageNameGraphicID: the three words of the page name graphic's
+ * ID: the file's ID (high and low word) and the document's next unique
+ * graphic ID
+ */
+static void
+GetWholePageNameGraphicID(optr oself, word id[3])
+{
+    VMFileHandle file = (VMFileHandle) MemGetInfo(OptrToHandle(oself),
+					MGIT_OWNER_OR_VM_FILE_HANDLE);
+    FileID fileID = 0;
+    optr parent = VisFindParent(oself);
+
+    (void) FileGetHandleExtAttributes(file, FEA_FILE_ID, &fileID,
+				      sizeof(fileID));
+    id[0] = (word) (fileID >> 16);
+    id[1] = (word) fileID;
+    id[2] = parent ? @call parent::MSG_STUDIO_DOCUMENT_GET_PAGE_NAME_GRAPHIC_ID()
+		   : 0;
+}
+
+/*
+ * DoPageNameAlreadyUsedDialog: the dialog (the string of the document's
+ * data, the name the first argument)
+ */
+static void
+DoPageNameAlreadyUsedDialog(optr oself, CustomDialogBoxFlags flags,
+			    optr string, word nameToken)
+{
+    NameArrayMaxElement element;
+    word size;
+    char buffer[sizeof(NameArrayMaxElement) + 1];
+
+    memset(&element, 0, sizeof(element));
+    size = @call oself::MSG_VIS_TEXT_FIND_NAME_BY_TOKEN(nameToken, &element);
+    memcpy(buffer, &element, size);
+    buffer[size] = 0;
+    (void) DoStandardDialog(flags, string,
+			    buffer + sizeof(VisTextNameArrayElement));
+}
+
+/*
+ * StudioArticleInsertVariableGraphic: a variable graphic of the type
+ * (with the word of private data and the name token) at the start of the
+ * range
+ */
+static void
+StudioArticleInsertVariableGraphic(optr oself, dword position,
+				   VisTextVariableType type, word data0,
+				   word nameToken)
+{
+    VisTextGraphic g;
+    word id[3];
+
+    memset(&g, 0, sizeof(g));
+    g.VTG_type = VTGT_VARIABLE;
+    g.VTG_flags = VTGF_DRAW_FROM_BASELINE;
+    g.VTG_data.VTGD_variable.VTGV_manufacturerID = MANUFACTURER_ID_GEOWORKS;
+    g.VTG_data.VTGD_variable.VTGV_type = type;
+    SetPrivateWord(&g, 0, data0);
+    SetPrivateWord(&g, 2, nameToken);
+    GetWholePageNameGraphicID(oself, id);
+    SetPrivateWord(&g, 4, id[0]);
+    SetPrivateWord(&g, 6, id[1]);
+    SetPrivateWord(&g, 8, id[2]);
+    @call oself::MSG_VIS_TEXT_REPLACE_WITH_GRAPHIC(g, 0, 0, position,
+						   position);
+}
+
+/***********************************************************************
+ *		Pasting
+ ***********************************************************************/
+
+/*
+ * FixupPageNameGraphic: a pasted page name graphic: the context of its
+ * character (the type run in the pasted text) its name, and its IDs the
+ * ones of this document
+ */
+static Boolean
+FixupPageNameGraphic(PageNameGraphic *g, void *data)
+{
+    optr oself = *(optr *) data;
+    VisTextTypeDiffs diffs;
+    VisTextType type;
+    VisTextGraphic *vg;
+    word id[3];
+
+    @call oself::MSG_VIS_TEXT_GET_TYPE(0, &diffs, &type,
+				       g->PNG_position + 1, g->PNG_position);
+    EC_ERROR_IF(diffs & VTTF_MULTIPLE_CONTEXTS, -1);
+    EC_ERROR_IF(type.VTT_context == CA_NULL_ELEMENT, -1);
+    vg = ChunkArrayElementToPtr(g->PNG_elements, g->PNG_token, NULL);
+    EC_ERROR_IF(vg->VTG_type != VTGT_VARIABLE, -1);
+    EC_ERROR_IF(vg->VTG_data.VTGD_variable.VTGV_type != VTVT_CONTEXT_NAME,
+		-1);
+    SetPrivateWord(vg, 2, type.VTT_context);
+    GetWholePageNameGraphicID(oself, id);
+    /* (the object's block may have moved: the element array is in the
+     * file's block) */
+    vg = ChunkArrayElementToPtr(g->PNG_elements, g->PNG_token, NULL);
+    SetPrivateWord(vg, 4, id[0]);
+    SetPrivateWord(vg, 6, id[1]);
+    SetPrivateWord(vg, 8, id[2]);
+    VMDirty(g->PNG_elementMem);
+    return FALSE;
+}
+
+/* SetStoredContextOnPageNameGraphic: the context stored in the graphic
+ * set on its character (queued, it goes to SetContext's stored-context
+ * counting) */
+typedef struct {
+    optr	SSC_text;
+    dword	SSC_count;
+} SetStoredContextData;
+
+static Boolean
+SetStoredContextOnPageNameGraphic(PageNameGraphic *g, void *data)
+{
+    SetStoredContextData *d = data;
+    optr text = d->SSC_text;
+    VisTextGraphic *vg = ChunkArrayElementToPtr(g->PNG_elements,
+						g->PNG_token, NULL);
+    word context = GetPrivateWord(vg, 2);
+
+    @send, forceQueue text::MSG_VIS_TEXT_SET_CONTEXT(VTCF_TOKEN, context,
+						     g->PNG_position + 1,
+						     g->PNG_position);
+    d->SSC_count++;
+    return FALSE;
+}
+
+/*
+ * StudioArticleReplaceWithTransferFormat: the text pasted (the
+ * superclass), the page name graphics in it fixed up (the contexts of
+ * their characters, the IDs of this document), then the pasted range's
+ * context cleared and the stored contexts of the page name graphics set
+ * on them (queued: the contexts of other pages' names are not to be set
+ * by the paste), and the hyperlink text style updated
+ */
+@extern method StudioArticleClass,
+		MSG_VIS_TEXT_REPLACE_WITH_TEXT_TRANSFER_FORMAT
+{
+    TextTransferBlockHeader *t;
+    MemHandle mem;
+    VMBlockHandle text;
+    dword count;
+    VisTextRange sel, range;
+    SetStoredContextData ssc;
+    dword *var;
+
+    (void) pself;
+    @call oself::MSG_META_SUSPEND();
+
+    /* the number of characters of the transfer item (with the null) */
+    t = VMLock(file, block, &mem);
+    text = VMCHAIN_GET_VM_BLOCK(t->TTBH_text);
+    VMUnlock(mem);
+    count = text ? HugeArrayGetCount(file, text) : 0;
+
+    @callsuper();
+
+    @call oself::MSG_VIS_TEXT_GET_SELECTION_RANGE(&sel);
+    if (count) {
+	/* the pasted text, before the selection (the cursor) */
+	range.VTR_end = sel.VTR_end;
+	range.VTR_start = sel.VTR_end - (count - 1);
+
+	(void) EnumPageNameGraphics(oself, range.VTR_start, range.VTR_end,
+				    FixupPageNameGraphic, &oself);
+	SetContextCallSuper(oself, VTCF_TOKEN, CA_NULL_ELEMENT,
+			    range.VTR_start, range.VTR_end);
+
+	ssc.SSC_text = oself;
+	ssc.SSC_count = 0;
+	(void) EnumPageNameGraphics(oself, range.VTR_start, range.VTR_end,
+				    SetStoredContextOnPageNameGraphic, &ssc);
+	if (ssc.SSC_count) {
+	    var = ObjVarAddData(oself, ATTR_SA_SET_STORED_CONTEXT_COUNT,
+				sizeof(dword));
+	    *var = ssc.SSC_count;
+	}
+
+	/* SetHyperlinkStyleOnPastedText */
+	@send, forceQueue oself::
+		MSG_STUDIO_ARTICLE_UPDATE_HYPERLINK_STYLE_FOR_PASTE(&range);
+    }
+    @call oself::MSG_META_UNSUSPEND();
+}
+
+/*
+ * StudioArticleUpdateHyperlinkStyleForPaste: the range's boxed style
+ * (the hyperlinks' show style) cleared (no undo), then the hyperlinks
+ * boxed if the document shows them
+ */
+@extern method StudioArticleClass,
+		MSG_STUDIO_ARTICLE_UPDATE_HYPERLINK_STYLE_FOR_PASTE
+{
+    VisTextRange r = *range;
+    optr parent;
+    VisTextExtendedStyles toSet = 0, toClear = VTES_BOXED;
+
+    (void) pself;
+    @call oself::MSG_META_SUSPEND();
+    @call oself::MSG_VIS_TEXT_SET_FEATURES(0, VTF_ALLOW_UNDO);
+    @call oself::MSG_VIS_TEXT_SET_TEXT_STYLE(VTES_BOXED, 0, 0, 0, r.VTR_end,
+					     r.VTR_start);
+    parent = VisFindParent(oself);
+    if (parent &&
+	(@call parent::MSG_STUDIO_DOCUMENT_GET_MISC_FLAGS() &
+	 MSDF_SHOW_HYPERLINKS)) {
+	toSet = VTES_BOXED;
+	toClear = 0;
+    }
+    (void) @callsuper oself::StudioArticleClass::
+		MSG_VIS_TEXT_SET_HYPERLINK_TEXT_STYLE(toClear, toSet, 0, 0,
+						      r.VTR_end, r.VTR_start);
+    @call oself::MSG_VIS_TEXT_SET_FEATURES(VTF_ALLOW_UNDO, 0);
+    @call oself::MSG_META_UNSUSPEND();
+}
+
+/***********************************************************************
+ *		Filtering the page name graphic's deletion
+ ***********************************************************************/
+
+static Boolean
+IsPageNameGraphicHere(PageNameGraphic *g, void *data)
+{
+    (void) g;
+    (void) data;
+    return TRUE;
+}
+
+/*
+ * StudioArticleFilterViaReplaceParams: a replace of exactly one
+ * character that is a page name graphic: not with text; while its
+ * deletion is being cleared (ATTR_SA_CLEAR_PAGE_NAME_CHAR_COUNT: one
+ * for each graphic being deleted) it goes through; otherwise only
+ * without a selection, the neighbouring character deleted instead (the
+ * cursor moved there) -- not the page name graphic itself.  The rest
+ * the superclass.  Returns TRUE to reject.
+ */
+@extern method StudioArticleClass, MSG_VIS_TEXT_FILTER_VIA_REPLACE_PARAMS
+{
+    dword *var, selStart, selEnd, start, newStart;
+    VisTextRange sel;
+
+    if (params->VTRP_range.VTR_end - params->VTRP_range.VTR_start != 1 ||
+	!EnumPageNameGraphics(oself, params->VTRP_range.VTR_start,
+			      params->VTRP_range.VTR_end,
+			      IsPageNameGraphicHere, NULL))
+	return @callsuper();
+
+    /* a page name graphic is going away */
+    if (params->VTRP_insCount)
+	return TRUE;
+
+    var = ObjVarFindData(oself, ATTR_SA_CLEAR_PAGE_NAME_CHAR_COUNT);
+    if (var) {
+	if (--*var == 0)
+	    ObjVarDeleteData(oself, ATTR_SA_CLEAR_PAGE_NAME_CHAR_COUNT);
+	return @callsuper();
+    }
+
+    selStart = pself->VTI_selectStart;
+    selEnd = pself->VTI_selectEnd;
+    if (selStart != selEnd) {
+	UserStandardSound(SST_ERROR);
+	return TRUE;
+    }
+
+    /* the neighbouring character: before the graphic if the cursor is
+     * after it, else after it */
+    start = params->VTRP_range.VTR_start;
+    newStart = start + (selStart > start ? -1 : 1);
+    if (newStart != (dword) -1 && newStart != GetTextSize(oself)) {
+	sel.VTR_start = newStart;
+	sel.VTR_end = newStart;
+	@send, forceQueue oself::MSG_VIS_TEXT_SELECT_RANGE(sel.VTR_end,
+							   sel.VTR_start);
+	params->VTRP_range.VTR_start = newStart;
+	params->VTRP_range.VTR_end = newStart + 1;
+	@send, forceQueue oself::MSG_VIS_TEXT_REPLACE_TEXT(params);
+    }
+    params->VTRP_range.VTR_start = start;
+    params->VTRP_range.VTR_end = start + 1;
+    return TRUE;
+}
+
+/*
+ * StudioArticleKbdChar: Ctrl+Enter (the control keys only) clears the
+ * context of the selection (the character before the cursor with none)
+ */
+@extern method StudioArticleClass, MSG_META_KBD_CHAR
+{
+    VisTextRange r;
+    byte shift = flags >> 8;
+
+    (void) pself;
+    @callsuper();
+    if (character != ((VC_ISCTRL << 8) | VC_ENTER) ||
+	!(shift & (SS_LCTRL | SS_RCTRL)) ||
+	(shift & ~(SS_LCTRL | SS_RCTRL)))
+	return;
+    @call oself::MSG_VIS_TEXT_GET_SELECTION_RANGE(&r);
+    if (r.VTR_end == GetTextSize(oself)) {
+	/* (nothing before the very start: the asm wrapped) */
+	if (r.VTR_start == 0)
+	    return;
+	r.VTR_start--;
+    } else {
+	r.VTR_end++;
+    }
+    SetContextCallSuper(oself, VTCF_TOKEN, CA_NULL_ELEMENT, r.VTR_start,
+			r.VTR_end);
+}
+
+/*
+ * StudioArticleRecalcHotspots: the hot spots of the pages recalculated
+ * (the range from the first page's start to the last page's end)
+ */
+@extern method StudioArticleClass, MSG_STUDIO_ARTICLE_RECALC_HOTSPOTS
+{
+    VisTextRange r;
+    dword dummy;
+
+    (void) pself;
+    GetPageRangeFromPageNumber(oself, firstPage, &r.VTR_start, &dummy);
+    GetPageRangeFromPageNumber(oself, lastPage, &dummy, &r.VTR_end);
+    @call oself::MSG_HSTEXT_RECALC_HOT_SPOTS(&r);
+}
+
 /***********************************************************************
  *		StudioArticleClass
  ***********************************************************************/
 
 /*
- * StudioArticleCurrentRegionChanged: the document's position (rulers,
- * page) set to the region's
+ * StudioArticleCurrentRegionChanged: the page's name told (the page
+ * changed), then the document's position (rulers, page) set to the
+ * region's
  */
 @extern method StudioArticleClass, MSG_VIS_LARGE_TEXT_CURRENT_REGION_CHANGED
 {
@@ -113,6 +812,7 @@ AppendDeleteCommon(optr oself, word region, Boolean append)
     dword y;
 
     (void) pself;
+    @call oself::MSG_STUDIO_ARTICLE_PAGE_CHANGED(region);
     GetRegionPos(oself, region, &x, &y);
     parent = VisFindParent(oself);
     if (parent)
@@ -203,7 +903,7 @@ AppendDeleteCommon(optr oself, word region, Boolean append)
 }
 
 /*
- * StudioArticleSetVisParent: the vis parent (the content) set as the
+ * StudioArticleSetVisParent: the vis parent (the document) set as the
  * one-way parent link
  */
 @extern method StudioArticleClass, MSG_STUDIO_ARTICLE_SET_VIS_PARENT
@@ -226,4 +926,634 @@ AppendDeleteCommon(optr oself, word region, Boolean append)
 {
     (void) pself;
     DisplayError(@CrossSectionReplaceAbortedString);
+}
+
+/***********************************************************************
+ *		Page name notification
+ ***********************************************************************/
+
+/*
+ * HandleVariableGraphicDeletion: a page name graphic was deleted: the
+ * context of its type run cleared; if it is being deleted by us
+ * (ATTR_SA_IGNORE_DELETE_VARIABLE_GRAPHICS, one for each) nothing else;
+ * the page's name (the graphic before it on the page, else after it)
+ * told to the page name list
+ */
+static void
+HandleVariableGraphicDeletion(optr oself, dword graphicPos)
+{
+    dword *var, pageStart, pageEnd;
+    VisTextRange run;
+    word page, name;
+
+    var = ObjVarFindData(oself, ATTR_SA_IGNORE_DELETE_VARIABLE_GRAPHICS);
+    if (var) {
+	if (--*var == 0)
+	    ObjVarDeleteData(oself, ATTR_SA_IGNORE_DELETE_VARIABLE_GRAPHICS);
+	return;
+    }
+    GetTypeRunBoundsLow(oself, graphicPos, &run);
+    SetContextCallSuper(oself, VTCF_TOKEN, CA_NULL_ELEMENT, run.VTR_start,
+			run.VTR_end);
+    GetPageRangeAndNumber(oself, graphicPos, &pageStart, &pageEnd, &page);
+    name = GetPageName(oself, pageStart, graphicPos);
+    if (name == CA_NULL_ELEMENT)
+	name = GetPageName(oself, graphicPos + 1, pageEnd);
+    GenerateAndSendPageNameNotification(oself,
+				NameTokenToListIndex(oself, name),
+				PNCT_DELETE_VARIABLE_GRAPHIC);
+}
+
+static Boolean
+CountPageNameGraphicsCallback(PageNameGraphic *g, void *data)
+{
+    (void) g;
+    (*(dword *) data)++;
+    return FALSE;
+}
+
+typedef struct {
+    word	MPN_name;
+    dword	MPN_count;
+} MatchPageNameData;
+
+/* MatchPageNameTwiceCallback: stops at the second graphic of the name */
+static Boolean
+MatchPageNameTwiceCallback(PageNameGraphic *g, void *data)
+{
+    MatchPageNameData *d = data;
+
+    if (g->PNG_name != d->MPN_name)
+	return FALSE;
+    return ++d->MPN_count == 2;
+}
+
+/*
+ * HandleVariableGraphicInsertion: a page name graphic was inserted: its
+ * name the page's context; a warning if the page has several names or
+ * the name is already used on another page
+ */
+static void
+HandleVariableGraphicInsertion(optr oself, dword pos)
+{
+    dword pageStart, pageEnd, count = 0;
+    word page, pageName, name;
+    optr warn = NullOptr;
+    MatchPageNameData m;
+
+    GetPageRangeAndNumber(oself, pos, &pageStart, &pageEnd, &page);
+    pageName = GetPageName(oself, pageStart, pageEnd);
+    (void) EnumPageNameGraphics(oself, pageStart, pageEnd,
+				CountPageNameGraphicsCallback, &count);
+    if (count != 1) {
+	EC_ERROR_IF(count < 1, -1);
+	warn = @TooManyNamesOnPageWarningString;
+    }
+
+    /* the name of the graphic the context of its character */
+    name = GetPageName(oself, pos, pos + 1);
+    SetContextCallSuper(oself, VTCF_TOKEN, name, pos, pos + 1);
+
+    /* the name used on another page too? */
+    m.MPN_name = name;
+    m.MPN_count = 0;
+    if (EnumPageNameGraphics(oself, 0, GetTextSize(oself),
+			     MatchPageNameTwiceCallback, &m))
+	warn = warn ? @TooManyOnPageAndAlreadyUsedWarningString :
+		      @PageNameAlreadyUsedWarningString;
+    if (warn)
+	DoPageNameAlreadyUsedDialog(oself, WARNING_NOTIFICATION_FLAGS, warn,
+				    name);
+
+    /* the page's name: the list cleared, then set */
+    PageChangedLow(oself, CA_NULL_ELEMENT);
+    PageChangedLow(oself, pageName);
+}
+
+/*
+ * StudioArticleNotifyWithDataBlock: the notification of a variable
+ * graphic inserted or deleted (sent by the hot spot text): a page name
+ * graphic is handled here; the superclass gets everything.  (The
+ * asm decremented the notification's reference count itself and the
+ * superclass' Meta handler did again: the count of 1 of the hot spot
+ * text's sender underflowed; the superclass alone frees it here.)
+ */
+@extern method StudioArticleClass, MSG_META_NOTIFY_WITH_DATA_BLOCK
+{
+    NotifyDeleteVariableGraphic *n;
+    VisTextVariableType type;
+    VariableGraphicActionType action;
+    dword pos;
+
+    (void) pself;
+    if (manufID == MANUFACTURER_ID_GEOWORKS &&
+	notificationType == GWNT_DELETE_VARIABLE_GRAPHIC) {
+	n = MemLock(data);
+	type = n->NDVG_type;
+	pos = n->NDVG_position;
+	action = n->NDVG_action;
+	MemUnlock(data);
+	if (type == VTVT_CONTEXT_NAME) {
+	    if (action == VGAT_INSERT)
+		HandleVariableGraphicInsertion(oself, pos);
+	    else {
+		EC_ERROR_IF(action != VGAT_DELETE, -1);
+		HandleVariableGraphicDeletion(oself, pos);
+	    }
+	}
+    }
+    @callsuper();
+}
+
+/* StudioArticlePageChanged: the page's name told to the page name list */
+@extern method StudioArticleClass, MSG_STUDIO_ARTICLE_PAGE_CHANGED
+{
+    dword start, end;
+
+    (void) pself;
+    GetPageRangeFromPageNumber(oself, page, &start, &end);
+    PageChangedLow(oself, GetPageName(oself, start, end));
+}
+
+/* StudioArticleGetPageName: the name token of the page of the range's
+ * start */
+@extern method StudioArticleClass, MSG_STUDIO_ARTICLE_GET_PAGE_NAME
+{
+    dword start, end;
+    word pageNumber;
+
+    (void) pself;
+    GetPageRangeFromVisTextRangeStart(oself, range, &start, &end,
+				      &pageNumber);
+    return GetPageName(oself, start, end);
+}
+
+/* StudioArticlePageNameIndexToToken: the name token of the page name
+ * list's index (CA_NULL_ELEMENT: none) */
+@extern method StudioArticleClass, MSG_STUDIO_ARTICLE_PAGE_NAME_INDEX_TO_TOKEN
+{
+    word token;
+
+    (void) pself;
+    if (index == CA_NULL_ELEMENT)
+	return CA_NULL_ELEMENT;
+    token = @call oself::MSG_VIS_TEXT_FIND_NAME_BY_INDEX(NULL, 0,
+							 VTNT_CONTEXT, index);
+    EC_ERROR_IF(token == CA_NULL_ELEMENT, -1);
+    return token;
+}
+
+/*
+ * StudioArticleSetDisplayMode: the regions are spaced in the modes up
+ * to condensed, in the others not
+ */
+@extern method StudioArticleClass, MSG_VIS_LARGE_TEXT_SET_DISPLAY_MODE
+{
+    pself->VLTI_regionSpacing = mode <= VLTDM_CONDENSED ?
+				DISPLAY_MODE_REGION_SPACING : 0;
+    @callsuper();
+}
+
+/***********************************************************************
+ *		Drawing the page name graphics
+ ***********************************************************************/
+
+/*
+ * GetVariableStringAndSize: the width of the page name graphic's string
+ * (the document's: the name) in the buffer: 0 (nothing drawn) unless
+ * invisibles are shown
+ */
+static word
+GetVariableStringAndSize(optr oself, GStateHandle gstate,
+			 VisTextGraphic *graphic, char *buffer)
+{
+    GenDocumentGetVariableParams p;
+    optr parent;
+
+    buffer[0] = 0;
+    if (!(miscSettings & SMS_SHOW_INVISIBLES))
+	return 0;
+    parent = VisFindParent(oself);
+    if (!parent)
+	return 0;
+    memset(&p, 0, sizeof(p));
+    p.GDGVP_buffer = buffer;
+    p.GDGVP_graphic = graphic;
+    p.GDGVP_object = oself;
+    @call parent::MSG_GEN_DOCUMENT_GET_VARIABLE(&p);
+    return GrTextWidth(gstate, buffer, 0);
+}
+
+/*
+ * StudioArticleGraphicVariableDraw: a page name graphic: its name in
+ * cyan; the others the superclass
+ */
+@extern method StudioArticleClass, MSG_VIS_TEXT_GRAPHIC_VARIABLE_DRAW
+{
+    char buf[GEN_DOCUMENT_GET_VARIABLE_BUFFER_SIZE];
+    word width;
+
+    (void) pself;
+    if (graphic->VTG_data.VTGD_variable.VTGV_type != VTVT_CONTEXT_NAME)
+	return @callsuper();
+    width = GetVariableStringAndSize(oself, gstate, graphic, buf);
+    if (width) {
+	GrSaveState(gstate);
+	GrSetTextColor(gstate, CF_INDEX, C_CYAN, 0, 0);
+	GrDrawTextAtCP(gstate, buf, 0);
+	GrRestoreState(gstate);
+    }
+    return MAKE_SIZE_DWORD(width, 0);
+}
+
+@extern method StudioArticleClass, MSG_VIS_TEXT_GRAPHIC_VARIABLE_SIZE
+{
+    char buf[GEN_DOCUMENT_GET_VARIABLE_BUFFER_SIZE];
+
+    (void) pself;
+    if (graphic->VTG_data.VTGD_variable.VTGV_type != VTVT_CONTEXT_NAME)
+	return @callsuper();
+    return MAKE_SIZE_DWORD(GetVariableStringAndSize(oself, gstate, graphic,
+						    buf), 0);
+}
+
+/***********************************************************************
+ *		Hyperlinks and names
+ ***********************************************************************/
+
+/*
+ * StudioArticleFollowHyperlink: not with the text tool: the text tool
+ * made the current tool (the hyperlink's target is not to be edited
+ * with another tool); then the superclass follows it
+ */
+@extern method StudioArticleClass, MSG_VIS_TEXT_FOLLOW_HYPERLINK
+{
+    optr parent = VisFindParent(oself);
+    Boolean grobjText;
+
+    (void) pself;
+    if (parent && !IsTextTool(parent, &grobjText))
+	SetStudioTool();
+    @callsuper();
+}
+
+/* ForceRedrawIfShowingInvisibles: the view redrawn if the page names are
+ * visible (they changed) */
+static void
+ForceRedrawIfShowingInvisibles(void)
+{
+    if (miscSettings & SMS_SHOW_INVISIBLES)
+	@send StudioViewControl::MSG_GVC_REDRAW();
+}
+
+/* StudioArticleRenameName: a renamed context (page name) redraws the
+ * invisibles */
+@extern method StudioArticleClass, MSG_VIS_TEXT_RENAME_NAME
+{
+    (void) pself;
+    @callsuper();
+    if (data->VTNCP_data.VTND_type == VTNT_CONTEXT &&
+	data->VTNCP_data.VTND_file == 0)
+	ForceRedrawIfShowingInvisibles();
+}
+
+/* StudioArticleSetHyperlink: with the redraws held (suspended) */
+@extern method StudioArticleClass, MSG_VIS_TEXT_SET_HYPERLINK
+{
+    (void) pself;
+    @call oself::MSG_META_SUSPEND();
+    @callsuper();
+    @call oself::MSG_META_UNSUSPEND();
+}
+
+@extern method StudioArticleClass, MSG_META_TEXT_SET_HYPERLINK
+{
+    (void) pself;
+    @call oself::MSG_META_SUSPEND();
+    @callsuper();
+    @call oself::MSG_META_UNSUSPEND();
+}
+
+/***********************************************************************
+ *		StudioArticleSetContext
+ ***********************************************************************/
+
+/*
+ * CheckIfPageNameAlreadyUsed: TRUE (the error shown) if a page name
+ * graphic of the name is in the article
+ */
+static Boolean
+MatchPageNameCallback(PageNameGraphic *g, void *data)
+{
+    return g->PNG_name == *(word *) data;
+}
+
+static Boolean
+CheckIfPageNameAlreadyUsed(optr oself, word name)
+{
+    if (!EnumPageNameGraphics(oself, 0, GetTextSize(oself),
+			      MatchPageNameCallback, &name))
+	return FALSE;
+    DoPageNameAlreadyUsedDialog(oself, ERROR_NOTIFICATION_FLAGS,
+				@PageNameAlreadyUsedErrorString, name);
+    return TRUE;
+}
+
+/*
+ * ReplaceCurrentContextCallback: the first page name graphic of the
+ * page is given the name; stops there, its position kept
+ */
+typedef struct {
+    word	RCC_name;
+    dword	RCC_position;
+} ReplaceContextData;
+
+static Boolean
+ReplaceCurrentContextCallback(PageNameGraphic *g, void *data)
+{
+    ReplaceContextData *d = data;
+    VisTextGraphic *vg = ChunkArrayElementToPtr(g->PNG_elements,
+						g->PNG_token, NULL);
+
+    SetPrivateWord(vg, 2, d->RCC_name);
+    /* (the asm did not dirty the element) */
+    VMDirty(g->PNG_elementMem);
+    d->RCC_position = g->PNG_position;
+    return TRUE;
+}
+
+/*
+ * FigureRangeAndSetContextThere: the name the context of the page: if
+ * the page has a page name graphic it is renamed and the context set on
+ * its type run; otherwise one is inserted at the range's start and the
+ * context set on its character
+ */
+static void
+FigureRangeAndSetContextThere(optr oself, VisTextSetContextFlags flags,
+			      word name, VisTextRange *r)
+{
+    dword pageStart, pageEnd;
+    word page;
+    ReplaceContextData d;
+
+    GetPageRangeFromVisTextRangeStart(oself, r, &pageStart, &pageEnd, &page);
+    d.RCC_name = name;
+    d.RCC_position = 0;
+    if (EnumPageNameGraphics(oself, pageStart, pageEnd,
+			     ReplaceCurrentContextCallback, &d)) {
+	GetTypeRunBoundsLow(oself, d.RCC_position, r);
+    } else {
+	StudioArticleInsertVariableGraphic(oself, r->VTR_start,
+					   VTVT_CONTEXT_NAME, 0, name);
+	r->VTR_end = r->VTR_start + 1;
+    }
+    SetContextCallSuper(oself, flags, name, r->VTR_start, r->VTR_end);
+}
+
+/*
+ * DeletePageNameGraphic: queued: the replace of the graphic's character
+ * with nothing (its position less the ones deleted before: the queue is
+ * run after the deletes ahead of it)
+ */
+typedef struct {
+    optr	DPN_text;
+    dword	DPN_count;
+} DeletePageNameData;
+
+static Boolean
+DeletePageNameGraphic(PageNameGraphic *g, void *data)
+{
+    DeletePageNameData *d = data;
+    optr text = d->DPN_text;
+    VisTextReplaceParameters p;
+
+    memset(&p, 0, sizeof(p));
+    p.VTRP_range.VTR_start = g->PNG_position - d->DPN_count;
+    p.VTRP_range.VTR_end = p.VTRP_range.VTR_start + 1;
+    p.VTRP_insCount = 0;
+    p.VTRP_flags = VTRF_FILTER;
+    @send, forceQueue text::MSG_VIS_TEXT_REPLACE_TEXT(&p);
+    d->DPN_count++;
+    return FALSE;
+}
+
+/*
+ * DeletePageNameGraphicsInRange: the page name graphics in the range
+ * deleted (queued, with undo off); the deletes are told to
+ * FilterViaReplaceParams (the count to let through) and
+ * HandleVariableGraphicDeletion (the count to ignore)
+ */
+static void
+DeletePageNameGraphicsInRange(optr oself, dword start, dword end)
+{
+    DeletePageNameData d;
+    dword *var;
+
+    @send, forceQueue oself::MSG_VIS_TEXT_SET_FEATURES(0, VTF_ALLOW_UNDO);
+    d.DPN_text = oself;
+    d.DPN_count = 0;
+    (void) EnumPageNameGraphics(oself, start, end, DeletePageNameGraphic,
+				&d);
+    @send, forceQueue oself::MSG_VIS_TEXT_SET_FEATURES(VTF_ALLOW_UNDO, 0);
+    if (!d.DPN_count)
+	return;
+    var = ObjVarFindData(oself, ATTR_SA_IGNORE_DELETE_VARIABLE_GRAPHICS);
+    if (!var) {
+	var = ObjVarAddData(oself, ATTR_SA_IGNORE_DELETE_VARIABLE_GRAPHICS,
+			    sizeof(dword));
+	*var = 0;
+    }
+    *var += d.DPN_count;
+    var = ObjVarAddData(oself, ATTR_SA_CLEAR_PAGE_NAME_CHAR_COUNT,
+			sizeof(dword));
+    *var = d.DPN_count;
+}
+
+/*
+ * StudioArticleClearContextLow: the context cleared on the pages the
+ * range touches (their whole text), the page name graphics there
+ * deleted; the change type: one page or several
+ */
+static PageNameChangeType
+StudioArticleClearContextLow(optr oself, VisTextSetContextFlags flags,
+			     word context, VisTextRange *r)
+{
+    dword s, e, pageStart2, pageEnd2;
+    word page;
+    PageNameChangeType changeType;
+
+    GetPageRangeFromVisTextRangeStart(oself, r, &s, &e, &page);
+    r->VTR_start = s;
+    GetPageRangeAndNumber(oself, r->VTR_end, &pageStart2, &pageEnd2, &page);
+    r->VTR_end = pageEnd2;
+    changeType = r->VTR_start == pageStart2 ? PNCT_SET_CONTEXT :
+					      PNCT_CLEAR_MULTIPLE_CONTEXTS;
+    SetContextCallSuper(oself, flags, context, r->VTR_start, r->VTR_end);
+    DeletePageNameGraphicsInRange(oself, r->VTR_start, r->VTR_end);
+    return changeType;
+}
+
+/*
+ * StudioArticleSetContext: a context (a page name) set on the range: the
+ * superclass only if it is one of the stored contexts being set on the
+ * pasted page name graphics (ATTR_SA_SET_STORED_CONTEXT_COUNT, one for
+ * each); otherwise the range's page (not the range itself) gets the
+ * context, a page name graphic made for it; no context clears the pages'
+ * contexts and deletes their page name graphics.  The page name list
+ * told.
+ */
+@extern method StudioArticleClass, MSG_VIS_TEXT_SET_CONTEXT
+{
+    dword *var;
+    VisTextRange r;
+    word listIndex, token;
+    PageNameChangeType changeType = PNCT_SET_CONTEXT;
+
+    (void) pself;
+    var = ObjVarFindData(oself, ATTR_SA_SET_STORED_CONTEXT_COUNT);
+    if (var) {
+	if (--*var == 0)
+	    ObjVarDeleteData(oself, ATTR_SA_SET_STORED_CONTEXT_COUNT);
+	@callsuper();
+	return;
+    }
+
+    @call oself::MSG_META_SUSPEND();
+    r.VTR_start = rangeStart;
+    r.VTR_end = rangeEnd;
+    @call oself::MSG_VIS_TEXT_GET_RANGE(&r, 0);
+
+    if (flags & VTCF_TOKEN) {
+	listIndex = NameTokenToListIndex(oself, context);
+	token = context;
+    } else {
+	/* the context is the page name list's index */
+	listIndex = context;
+	token = @call oself::MSG_STUDIO_ARTICLE_PAGE_NAME_INDEX_TO_TOKEN(
+								context);
+	context = token;
+	flags |= VTCF_TOKEN;
+    }
+
+    if (token == CA_NULL_ELEMENT) {
+	changeType = StudioArticleClearContextLow(oself, flags, context, &r);
+    } else {
+	if (flags & VTCF_ENSURE_CONTEXT_NOT_ALREADY_SET) {
+	    if (CheckIfPageNameAlreadyUsed(oself, token)) {
+		@call oself::MSG_META_UNSUSPEND();
+		return;
+	    }
+	    flags &= ~VTCF_ENSURE_CONTEXT_NOT_ALREADY_SET;
+	}
+	FigureRangeAndSetContextThere(oself, flags, token, &r);
+    }
+    GenerateAndSendPageNameNotification(oself, listIndex, changeType);
+    ForceRedrawIfShowingInvisibles();
+    @call oself::MSG_META_UNSUSPEND();
+}
+
+/***********************************************************************
+ *		The hyperlink text style
+ ***********************************************************************/
+
+/*
+ * StudioArticleSetHyperlinkTextStyle: the whole text: the document's
+ * show-hyperlinks flag follows the boxed style; busy, no undo, the
+ * redraws held while the superclass does it
+ */
+@extern method StudioArticleClass, MSG_VIS_TEXT_SET_HYPERLINK_TEXT_STYLE
+{
+    optr parent;
+    MiscStudioDocumentFlags set = MSDF_SHOW_HYPERLINKS, clear = 0;
+
+    (void) pself;
+    if (rangeStart == 0 && rangeEnd == TEXT_ADDRESS_PAST_END) {
+	if (!(extBitsToSet & VTES_BOXED)) {
+	    clear = MSDF_SHOW_HYPERLINKS;
+	    set = 0;
+	}
+	parent = VisFindParent(oself);
+	if (parent)
+	    @call parent::MSG_STUDIO_DOCUMENT_SET_MISC_FLAGS(set, clear);
+    }
+    MarkBusy();
+    IgnoreUndoNoFlush();
+    @call oself::MSG_META_SUSPEND();
+    @callsuper();
+    @call oself::MSG_META_UNSUSPEND();
+    AcceptUndo();
+    MarkNotBusy();
+}
+
+/***********************************************************************
+ *		Styles
+ ***********************************************************************/
+
+/*
+ * StudioArticleDescribeAttrs: the superclass, then whether the text
+ * object of the attributes holds the test string (the styles library
+ * describes an indeterminate style with it) is kept for DefineStyle.
+ * (The asm did this only for a styles library of release 2.0 or older
+ * by its release check, which for this library's release 6.0 is
+ * true; it is done always.)
+ */
+@extern method StudioArticleClass, MSG_META_STYLED_OBJECT_DESCRIBE_ATTRS
+{
+    optr textObject = params->SSCDAP_textObject;
+    optr buffer = @BufferStringForTestingForIndeterminateStyle;
+    optr test = @StringUsedForTestingForIndeterminateStyle;
+    ChunkHandle chunk;
+    const char *text, *testString;
+
+    (void) pself;
+    @callsuper();
+    chunk = @call textObject::MSG_VIS_TEXT_GET_ALL_OPTR(buffer);
+    (void) MemLock(OptrToHandle(buffer));
+    text = LMemDeref(ConstructOptr(OptrToHandle(buffer), chunk));
+    (void) MemLock(OptrToHandle(test));
+    testString = LMemDeref(test);
+    styleIndeterminate = strncmp(text, testString, strlen(testString)) == 0;
+    MemUnlock(OptrToHandle(test));
+    MemUnlock(OptrToHandle(buffer));
+}
+
+/*
+ * DefineStyle (MSG_META_STYLED_OBJECT_DEFINE_STYLE, _REDEFINE_STYLE): not
+ * for an indeterminate style or one with a boxed character (a hyperlink
+ * style): the error told; the superclass otherwise
+ */
+static Boolean
+CanDefineStyle(optr oself)
+{
+    VisTextCharAttrDiffs diffs;
+    VisTextCharAttr attr;
+
+    if (styleIndeterminate) {
+	(void) ComplexQuery(@ErrorCanNotDefineInteterminateStyle, NULL,
+			    ERROR_NOTIFICATION_FLAGS);
+	return FALSE;
+    }
+    memset(&attr, 0, sizeof(attr));
+    (void) @call oself::MSG_VIS_TEXT_GET_CHAR_ATTR(0, &diffs, &attr, 0,
+						   VIS_TEXT_RANGE_SELECTION);
+    if (attr.VTCA_extendedStyles & VTES_BOXED) {
+	(void) ComplexQuery(@ErrorCanNotDefineStyleWithBoxedCharAttr, NULL,
+			    ERROR_NOTIFICATION_FLAGS);
+	return FALSE;
+    }
+    return TRUE;
+}
+
+@extern method StudioArticleClass, MSG_META_STYLED_OBJECT_DEFINE_STYLE
+{
+    (void) pself;
+    if (CanDefineStyle(oself))
+	@callsuper();
+}
+
+@extern method StudioArticleClass, MSG_META_STYLED_OBJECT_REDEFINE_STYLE
+{
+    (void) pself;
+    if (CanDefineStyle(oself))
+	@callsuper();
 }

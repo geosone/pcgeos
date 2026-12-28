@@ -34,10 +34,9 @@ geos_uic(studioDocObjs ${cd}/Document/documentManager.ui
          HEADERS "MasterPageTempUI:MasterPageBlockHeader=0, 0, 0, {0}")
 
 # The ported .goc files, one per asm file (a file is added here when its asm
-# is ported and reviewed).  Work in progress: Article/articleArticle and
-# Main/main{Process,App,AppUI} and most of Document/ are still to do.
+# is ported and reviewed).
 set(_studio_goc)
-foreach(f Article/articleManager
+foreach(f Article/articleManager Article/articleArticle
           Document/documentManager Document/documentAttrMgr
           Document/documentBody Document/documentData Document/documentDisplay
           Document/documentDraw Document/documentFlow Document/documentFrame
