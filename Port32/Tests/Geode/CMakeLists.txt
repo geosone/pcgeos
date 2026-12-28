@@ -632,6 +632,15 @@ if(TARGET geode_instf)
                       ${CMAKE_BINARY_DIR}/Appl/Install/Instf/goc/instf32)
   geos_geode_depends(iftest geode_instf)
 endif()
+# the driver of app.icreat.open
+if(TARGET geode_icreat)
+  geos_geode(ictest GP ictest.gp GOC ictest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Install/Shared
+                      ${PROJECT_SOURCE_DIR}/Appl/Install/Instc
+                      ${PROJECT_SOURCE_DIR}/CInclude/Ansi
+                      ${CMAKE_BINARY_DIR}/Appl/Install/Instc/goc/instc32)
+  geos_geode_depends(ictest geode_icreat)
+endif()
 # the driver of app.ntaker, as dextest GeoDex's
 if(TARGET geode_ntaker)
   geos_geode(ntktest GP ntktest.gp GOC ntktest.goc

@@ -1017,6 +1017,13 @@ if(TARGET geode_instf AND TARGET geode_iftest)
                     EMBED ui motif hostvid vidmem styles text ruler color spool
                           math ansic instf iftest berkeley)
   geos_add_test(app.instf.install test_instf DISPLAY)
+  # the Install Creator opening such a document
+  if(TARGET geode_icreat AND TARGET geode_ictest)
+    geos_test_program(test_icreat
+                      EMBED ui motif hostvid vidmem styles text ruler color
+                            spool math ansic icreat ictest berkeley)
+    geos_add_test(app.icreat.open test_icreat DISPLAY)
+  endif()
 endif()
 # Note Taker (Appl/NTaker) the same way, driven by ntktest: up with its
 # document, a note made with New, text typed, saved, closed, opened again,
