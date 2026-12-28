@@ -552,6 +552,8 @@ if(TARGET geode_apptest)
   list(APPEND _apps geopoint:geopoint: grafcalc:grafcalc:math+cell+parse)
   # Appl/PDFViewer (xpdf)
   list(APPEND _apps pdfvu:pdfvu:zlib+ijgjpeg)
+  # Appl/Install (RABE-Soft): the Install Creator and the Universal Installer
+  list(APPEND _apps icreat:ICreat:ansic+math instf:install:ansic)
   # Appl/Tools
   list(APPEND _apps sngen:sngen: wlgen:wlgen:wmlib prntscrn:prntscrn:ansic+spool resedit:resedit:bitmap htmltest:htmltest:htmlimpx+html4par+extgraph+impex+ansic)
   # the DOS launcher: the default launcher runs the command interpreter
