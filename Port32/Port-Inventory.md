@@ -160,7 +160,7 @@ includes geodes that are obsolete for Port32 by design (marked *obsolete*).
 | grafcalc | Appl/GrafCalc | 7811 C (built as it is, 13ff; app.grafcalc, a smoke test) | |
 | geopoint | Appl/GeoPoint | 6433 C (built as it is, 13fe; app.geopoint, a smoke test) | |
 | wordmat | Appl/WordMat | 4536 C (ported) | wmlib; `app.wordmat` (13eb) |
-| instc, instf | Appl/Install/* | 0 / 16282 C | |
+| instc, instf | Appl/Install/* | 16282 C (built as it is, 13ho; app.icreat, app.instf, app.instf.install, app.icreat.open) | |
 | isdesk | Appl/FileMgrs2/ISDesk | (CommonDesktop) | isui |
 | Breadbox internet: bbxbrow, newsread, bbxchat, ftpc, webbox | Appl/Breadbox/* | ≈ 2000 / 122000 C | the networking libraries above |
 | bbxmail (Appl/dil/bbxmail) | 26.8k | 13hi, amd64 (start and quit) |
