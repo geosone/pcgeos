@@ -1,0 +1,139 @@
+/***********************************************************************
+ * ttpUtils.goc -- after ttpUtils.asm: the TinyTP PDU (one byte before
+ * the data: the credit, bit 7 the M bit that the asm ignores), the credit
+ * and the transmit queue.  The endpoint is locked only inside these
+ * functions, never while IrlmpDataRequest or the client runs.  They run
+ * under the library lock.  Port32/ABI.md 13ih.
+ ***********************************************************************/
+@include "irlmpInt.goh"
+
+/* TTPMakePDU: the TinyTP header in the byte before the data of a
+ * IrlmpConnectArgs or IrlmpDataArgs (same first three fields); a buffer
+ * is made if it has no data */
+void
+TTPMakePDU(IrlmpDataArgs *a, byte credit)
+{
+    MemHandle blk;
+    byte *p;
+
+    EC_ERROR_IF(credit & 0x80, IRLMP_TINY_TP_ILLEGAL_INITIAL_CREDIT);
+    if (a->IDA_dataSize == 0) {
+	optr b = UtilsAllocHugeLMemDataLocked(TTP_HEADER_SIZE);
+
+	HugeLMemUnlock(OptrToHandle(b));
+	a->IDA_dataOffset = TTP_HEADER_SIZE;
+	a->IDA_data = b;
+    } else {
+	EC_ERROR_IF(a->IDA_dataOffset < TTP_HEADER_SIZE,
+		    IRLMP_TINY_TP_DATA_HEADER_TOO_SMALL);
+    }
+    a->IDA_dataSize++;
+    a->IDA_dataOffset--;
+    blk = OptrToHandle(a->IDA_data);
+    HugeLMemLock(blk);
+    p = (byte *) LMemDeref(a->IDA_data) + a->IDA_dataOffset;
+    *p = credit;
+    HugeLMemUnlock(blk);
+}
+
+/* TTPGetDeltaCreditFromPDU: the delta credit out of the PDU (the M bit
+ * ignored); the args are changed to the data for the client, *dataSize is
+ * its size; without data the buffer is freed */
+byte
+TTPGetDeltaCreditFromPDU(IrlmpDataArgs *a, word *dataSize)
+{
+    MemHandle blk;
+    byte credit = 0;
+
+    if (a->IDA_dataSize == 0) {		/* not a TinyTP PDU */
+	*dataSize = 0;
+	return 0;
+    }
+    blk = OptrToHandle(a->IDA_data);
+    HugeLMemLock(blk);
+    credit = *((byte *) LMemDeref(a->IDA_data) + a->IDA_dataOffset) & 0x7f;
+    HugeLMemUnlock(blk);
+    a->IDA_dataSize--;
+    a->IDA_dataOffset++;
+    *dataSize = a->IDA_dataSize;
+    if (a->IDA_dataSize == 0) {
+	HugeLMemFree(a->IDA_data);
+	a->IDA_data = 0;
+    }
+    return credit;
+}
+
+/* TTPDetermineCreditToAdvance: at most 127 of the available credit; the
+ * endpoint is locked */
+word
+TTPDetermineCreditToAdvance(IrlmpEndpoint *e)
+{
+    word c = e->IE_availCredit;
+
+    e->IE_availCredit = 0;
+    if (c > 127) {
+	e->IE_availCredit = c - 127;
+	c = 127;
+    }
+    e->IE_remoteCredit += c;
+    return c;
+}
+
+/* TTPCheckCredit: credit to advance to the peer: in a data PDU without
+ * data */
+void
+TTPCheckCredit(word ep)
+{
+    IrlmpDataArgs a;
+    IrlmpEndpoint *e = UtilsGetEndpointLockedExcl(ep);
+    word c;
+
+    if (e->IE_availCredit == 0) {
+	MemUnlockExcl(utilsEndpointBlock);
+	return;
+    }
+    c = TTPDetermineCreditToAdvance(e);
+    MemUnlockExcl(utilsEndpointBlock);
+    a.IDA_dataSize = 0;
+    a.IDA_dataOffset = 0;
+    a.IDA_data = 0;
+    TTPMakePDU(&a, (byte) c);
+    if (IrlmpDataRequest(ep, &a) && a.IDA_data)
+	HugeLMemFree(a.IDA_data);
+}
+
+/* TTPCheckTxQueue: the queued requests that the send credit allows; a
+ * queued disconnect request goes out when the data before it is sent */
+void
+TTPCheckTxQueue(word ep)
+{
+    TTPQueueEntry q;
+    IrlmpEndpoint *e;
+    word c;
+
+    for (;;) {
+	e = UtilsGetEndpointLockedExcl(ep);
+	c = e->IE_sendCredit;
+	MemUnlockExcl(utilsEndpointBlock);
+	if (c == 0 || TTPTxQueueDeQueueHead(ep, &q))
+	    return;
+	if (q.TQE_type != TQET_DATA_REQUEST) {
+	    TTPTxQueueFlush(ep);
+	    IrlmpDisconnectRequest(ep, &q.TQE_data, IDR_USER_REQUEST);
+	    return;
+	}
+	e = UtilsGetEndpointLockedExcl(ep);
+	c = TTPDetermineCreditToAdvance(e);
+	MemUnlockExcl(utilsEndpointBlock);
+	TTPMakePDU(&q.TQE_data, (byte) c);
+	if (IrlmpDataRequest(ep, &q.TQE_data) && q.TQE_data.IDA_data)
+	    HugeLMemFree(q.TQE_data.IDA_data);
+	/* a request with data uses a send credit, a credit-only PDU not */
+	if (q.TQE_data.IDA_dataSize > 1) {
+	    e = UtilsGetEndpointLockedExcl(ep);
+	    if (e->IE_sendCredit)
+		e->IE_sendCredit--;
+	    MemUnlockExcl(utilsEndpointBlock);
+	}
+    }
+}

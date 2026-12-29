@@ -19551,7 +19551,7 @@ except `IrlmpCallbackData` below.
   status as before.
 - **Not in this stage**: the IAS server (a Connect PDU to the LSAP of the
   IAS gets the Disconnect PDU of a PDU without endpoint; `IUStartIasServer`
-  fails), TinyTP (`IEF_TINY_TP`, `TTPIrlmpCallback`), the address
+  fails), the address
   conflicts of the discovery (the asm does nothing either), the IAS client
   FSM, the shutdown control list.  `IrlmpStatusRequest` etc. as in the asm.
 - Data PDUs have a 2-byte header (the LSAP-Sels), the control PDUs 4
@@ -19573,3 +19573,48 @@ connection answered by the library, a Connect PDU with data
 PDU for an LSAP without endpoint, a Disconnect PDU with data.  (One library
 per process: two stacks over the pty are not possible, so the second
 station is the peer of the driver and the test.)
+
+### 13ih, stage 2: TinyTP (Library/Irlmp/Ttp)
+
+TinyTP is the flow control above IrLMP: a byte before the client's data
+(the credit, bit 7 the M bit that the asm ignores too).  The asm files
+`ttpApi`, `ttpCallback`, `ttpQueue`, `ttpUtils`, `ttpC` are now `Ttp/*.goc`.
+
+- Exports appended to `irlmp32.gp` after `IrlmpGetPacketSize` (47):
+  `TTPRegister` 48, `TTPUnregister` 49, `TTPConnectRequest` 50,
+  `TTPConnectResponse` 51, `TTPDataRequest` 52, `TTPTxQueueGetFreeCount` 53,
+  `TTPDisconnectRequest` 54, `TTPStatusRequest` 55, `TTPAdvanceCredit` 56;
+  the C signatures of `CInclude/irlmp.h`.  Each takes the library lock.
+- `TTPRegister` is `IrlmpRegister` plus `IEF_TINY_TP` in the endpoint and
+  the transmit queue: a chunk array of `TTPQueueEntry` (the request and its
+  type, data or disconnect) in the endpoint block (`IE_txQueue`), at most
+  `TTP_MAX_TX_QUEUE_COUNT` (4) entries, then `IE_TTP_TX_QUEUE_FULL`.
+- `IUCallEndpoint` calls `TTPIrlmpCallback` for a TinyTP endpoint: the
+  credit is taken out of the data PDU (`IE_sendCredit` +=), a data PDU
+  without data is not given to the client (its buffer freed), the types
+  become `TTPIC_*` (`IIC_LAST_VALUE` + 2, 4, 6, 8, 10 = 0x14..0x1c), a
+  status confirmation with entries in the queue gets `CS_UNACKED_DATA`,
+  a disconnect indication flushes the queue (the buffers are freed; the
+  asm only emptied the array).  A connect indication or confirmation takes
+  the initial send credit from the TTP byte.
+- A data request without send credit (or behind others) is queued; the
+  credit that arrives (data or credit-only PDU) sends the queue in order;
+  a queued disconnect request goes out after the data before it.  Each PDU
+  carries at most 127 of the credit the client advanced
+  (`TTPAdvanceCredit`: a PDU without data at once); the rest goes with the
+  next PDU.  `TTPConnectRequest/Response` send credit 0.
+- `TTPUnregister` waits (sleeps 1 s at a time, library lock released) until
+  the LSAP is disconnected, as the asm does.
+- The endpoint is locked exclusive only inside the helpers, never across
+  `IrlmpDataRequest` or a client callback.
+
+Test: `library.irlmp.stack`, scenario `ScenarioTtp`: connect out with the
+Connect PDU (TTP byte 0) and the Confirm PDU (credit 3); 7 data requests
+(3 sent, 4 queued, the 8th `IE_TTP_TX_QUEUE_FULL`, free count 7 → 0); the
+status confirmation with `CS_UNACKED_DATA`; credit-only PDUs (2, then 5 with
+the M bit) send the queue in order; `TTPAdvanceCredit(200)` = a PDU with 127
+and 73 with the next data; data PDUs from the peer (credit-only: no
+indication; with M bit: data); a queued disconnect behind a queued data
+request (data PDU, then the Disconnect PDU); a Connect PDU with credit 5
+and data from the peer, `TTPConnectResponse`, the Disconnect PDU,
+`TTPUnregister`.

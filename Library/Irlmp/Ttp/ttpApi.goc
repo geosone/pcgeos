@@ -1,0 +1,151 @@
+/***********************************************************************
+ * ttpApi.goc -- after ttpApi.asm: the requests of a TinyTP client.  The
+ * credit protocol: the client may send as many data PDUs as it has send
+ * credit (what the peer advanced); without credit a data request is
+ * queued (TTP_MAX_TX_QUEUE_COUNT of them, then IE_TTP_TX_QUEUE_FULL), and
+ * the credit that arrives sends the queue.  Each PDU also advances the
+ * credit the client has made available (TTPAdvanceCredit) up to 127.
+ * The caller holds the library lock (ttpC.goc).  Port32/ABI.md 13ih.
+ ***********************************************************************/
+@include "irlmpInt.goh"
+
+word
+TTPApiRegister(byte *lsapSel, word extra, IrlmpCallbackProc *cb, word *client)
+{
+    IrlmpEndpoint *e;
+    word err, q;
+
+    err = IrlmpRegister(lsapSel, extra, cb, client);
+    if (err)
+	return err;
+    q = TTPTxQueueCreate();
+    e = UtilsGetEndpointLockedExcl(*client);
+    e->IE_flags |= IEF_TINY_TP;
+    e->IE_txQueue = q;
+    e->IE_availCredit = e->IE_remoteCredit = e->IE_sendCredit = 0;
+    MemUnlockExcl(utilsEndpointBlock);
+    return IE_SUCCESS;
+}
+
+/* TTPApiUnregister: the asm waits until the LSAP is disconnected (the
+ * status request of a connected one succeeds) */
+word
+TTPApiUnregister(word client)
+{
+    IrlmpEndpoint *e;
+    word q;
+
+    while (LsapFsmCheckIfConnected(client)) {
+	MainUnlock();
+	TimerSleep(60);
+	MainLock();
+    }
+    TTPTxQueueFlush(client);
+    e = UtilsGetEndpointLockedExcl(client);
+    q = e->IE_txQueue;
+    e->IE_txQueue = 0;
+    if (q)
+	LMemFree(ConstructOptr(utilsEndpointBlock, q));
+    MemUnlockExcl(utilsEndpointBlock);
+    IrlmpUnregister(client);
+    return IE_SUCCESS;
+}
+
+static void
+TAZeroCredit(word client, Boolean keepSend)
+{
+    IrlmpEndpoint *e = UtilsGetEndpointLockedExcl(client);
+
+    e->IE_availCredit = 0;
+    if (!keepSend)
+	e->IE_sendCredit = 0;
+    e->IE_remoteCredit = 0;
+    MemUnlockExcl(utilsEndpointBlock);
+}
+
+word
+TTPApiConnectRequest(word client, IrlmpConnectArgs *args)
+{
+    TAZeroCredit(client, FALSE);
+    TTPMakePDU((IrlmpDataArgs *) args, 0);
+    return IrlmpConnectRequest(client, args);
+}
+
+word
+TTPApiConnectResponse(word client, IrlmpDataArgs *args)
+{
+    TAZeroCredit(client, TRUE);
+    TTPMakePDU(args, 0);
+    return IrlmpConnectResponse(client, args);
+}
+
+/* TTPApiDisconnectRequest: queued behind the data that waits for credit */
+word
+TTPApiDisconnectRequest(word client, IrlmpDataArgs *args)
+{
+    IrlmpDataArgs none;
+
+    if (args == NULL) {
+	none.IDA_dataSize = 0;
+	none.IDA_dataOffset = 0;
+	none.IDA_data = 0;
+	args = &none;
+    }
+    if (TTPTxQueueGetCount(client))
+	TTPTxQueueAppendTail(client, args, TQET_DISCONNECT_REQUEST);
+    else
+	IrlmpDisconnectRequest(client, args, IDR_USER_REQUEST);
+    return IE_SUCCESS;
+}
+
+word
+TTPApiDataRequest(word client, IrlmpDataArgs *args)
+{
+    IrlmpEndpoint *e;
+    word n, c;
+
+    if (!LsapFsmCheckIfConnected(client))
+	return IE_LSAP_DISCONNECTED;
+    if (args->IDA_dataSize == 0)
+	return IE_SUCCESS;
+    n = TTPTxQueueGetCount(client);
+    if (n >= TTP_MAX_TX_QUEUE_COUNT)
+	return IE_TTP_TX_QUEUE_FULL;
+    e = UtilsGetEndpointLockedExcl(client);
+    if (n || e->IE_sendCredit == 0) {
+	MemUnlockExcl(utilsEndpointBlock);
+	TTPTxQueueAppendTail(client, args, TQET_DATA_REQUEST);
+	return IE_SUCCESS;
+    }
+    c = TTPDetermineCreditToAdvance(e);
+    e->IE_sendCredit--;
+    MemUnlockExcl(utilsEndpointBlock);
+    TTPMakePDU(args, (byte) c);
+    return IrlmpDataRequest(client, args);
+}
+
+/* TTPApiTxQueueGetFreeCount: the send credits and the free entries of
+ * the queue: as many data requests are taken */
+word
+TTPApiTxQueueGetFreeCount(word client)
+{
+    IrlmpEndpoint *e;
+    word n = TTPTxQueueGetCount(client), c;
+
+    e = UtilsGetEndpointLockedExcl(client);
+    c = TTP_MAX_TX_QUEUE_COUNT - n + e->IE_sendCredit;
+    MemUnlockExcl(utilsEndpointBlock);
+    return c;
+}
+
+/* TTPApiAdvanceCredit: more credit for the peer, sent in a PDU without
+ * data */
+void
+TTPApiAdvanceCredit(word client, word credits)
+{
+    IrlmpEndpoint *e = UtilsGetEndpointLockedExcl(client);
+
+    e->IE_availCredit += credits;
+    MemUnlockExcl(utilsEndpointBlock);
+    TTPCheckCredit(client);
+}

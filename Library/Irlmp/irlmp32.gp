@@ -68,3 +68,12 @@ export IrlmpStatusRequest
 export IrlmpDataRequest
 export IrlmpUDataRequest
 export IrlmpGetPacketSize
+export TTPRegister
+export TTPUnregister
+export TTPConnectRequest
+export TTPConnectResponse
+export TTPDataRequest
+export TTPTxQueueGetFreeCount
+export TTPDisconnectRequest
+export TTPStatusRequest
+export TTPAdvanceCredit

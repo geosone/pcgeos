@@ -219,7 +219,16 @@ typedef struct {
 #define E_DATA		45
 #define E_UDATA		46
 #define E_PACKET	47
-static void *fn[48];
+#define E_TTPREG	48
+#define E_TTPUNREG	49
+#define E_TTPCONN	50
+#define E_TTPRESP	51
+#define E_TTPDATA	52
+#define E_TTPFREE	53
+#define E_TTPDISC	54
+#define E_TTPSTAT	55
+#define E_TTPADV	56
+static void *fn[64];
 static void *nuCreate, *nuAllocLock, *nuFree, *nuLock, *nuUnlock;
 
 typedef void CbProc(word client, word type, word extra, void *data,
@@ -243,6 +252,8 @@ static struct {
     unsigned char connData[64];
     int connLen;
     word lastClient;
+    int nTtp;
+    word lastStatus;
 } L;
 static MemHandle huge;
 
@@ -267,6 +278,14 @@ static void Cb(word client, word type, word extra, void *data, word status)
 {
     L.lastClient = client;
     L.extra = extra;
+    if (type >= 0x14) {		/* TinyTP kinds: the same events */
+	static const word map[] = { IIC_CONNECT_INDICATION,
+		IIC_CONNECT_CONFIRMATION, IIC_DISCONNECT_INDICATION,
+		IIC_DATA_INDICATION, IIC_STATUS_CONFIRMATION };
+
+	L.nTtp++;
+	type = map[(type - 0x14) / 2];
+    }
     switch (type) {
     case IIC_DISCOVER_DEVICES_CONFIRMATION: {
 	optr arr = *(optr *) data;
@@ -316,6 +335,7 @@ static void Cb(word client, word type, word extra, void *data, word status)
 	    L.nUData++;
 	break;
     case IIC_STATUS_CONFIRMATION:
+	L.lastStatus = status;
 	L.nStatusConf++;
 	break;
     default:
@@ -347,6 +367,8 @@ static int RxIs(const unsigned char *want, int n)
 {
     return b.rxLen == n && memcmp(b.rx, want, n) == 0;
 }
+
+static void ScenarioTtp(void);
 
 static void Scenario(void)
 {
@@ -514,9 +536,223 @@ static void Scenario(void)
     WAIT(b.nDisc >= 2);
     TimerSleep(30);
 
+    ScenarioTtp();
+
     ((void (*)(word)) fn[E_UNREGISTER])(client);
     ((void (*)(word)) fn[E_UNREGISTER])(client2);
     ((void (*)(word)) fn[E_UNREGISTER])(clientDisc);
+}
+
+/* ---- TinyTP: credit, the transmit queue, the PDU header ---- */
+
+static void Quiet(void)
+{
+    int k;
+
+    for (k = 0; k < 150; k++) {
+	IrlapCtl c_;
+
+	memset(&c_, 0, sizeof(c_));
+	c_.op = IRC_PORT_TICK;
+	c_.p[0] = pb;
+	Call(&c_);
+	TimerSleep(1);
+    }
+}
+
+static int TtpData(word tc, const unsigned char *d, int n)
+{
+    DataArgs da;
+    int r;
+
+    da.size = n;
+    da.offset = 5;			/* TTP_HEADER_SIZE */
+    da.data = NewBuf(d, n, 5);
+    r = ((int (*)(word, DataArgs *)) fn[E_TTPDATA])(tc, &da);
+    if (r)
+	((unsigned char (*)(optr)) nuFree)(da.data);
+    return r;
+}
+
+static word TtpFree(word tc)
+{
+    return ((word (*)(word)) fn[E_TTPFREE])(tc);
+}
+
+static void ScenarioTtp(void)
+{
+    unsigned char sel = 0x06, seq[64], pdu[64], want[64];
+    word tc;
+    ConnArgs ca;
+    DataArgs da;
+    IrlapQos q;
+    int i, n, r;
+
+    for (i = 0; i < 64; i++)
+	seq[i] = (unsigned char) (0x40 + i);
+    Quiet();
+    CHECK(((int (*)(unsigned char *, word, CbProc *, word *)) fn[E_TTPREG])(&sel, 11, Cb, &tc) == 0);
+    CHECK(sel == 6 && tc != 0);
+
+    /* connect out: IrLAP, then the Connect PDU with the TTP byte (credit 0) */
+    memset(&L, 0, sizeof(L));
+    b.rxLen = 0;
+    b.nConnInd = 0;
+    b.nDisc = 0;
+    memset(&ca, 0, sizeof(ca));
+    ca.irlapAddr = 0x22222222UL;
+    ca.lsapSel = 9;
+    ca.qos.flags = QOSF_DEFAULT_PARAMS;
+    CHECK(((int (*)(word, ConnArgs *)) fn[E_TTPCONN])(tc, &ca) == 0);
+    WAIT(b.nConnInd >= 1);
+    memset(&q, 0, sizeof(q));
+    q.QOS_flags = QOSF_DEFAULT_PARAMS;
+    StationPost(sb, (ILE_RESPONSE << 8) | IRSV_CONNECT, 0, &q, sizeof(q));
+    WAIT(b.rxLen >= 5);
+    {
+	static const unsigned char w[5] = { 0x89, 0x06, 0x01, 0x00, 0x00 };
+
+	CHECK(RxIs(w, 5));
+    }
+    b.rxLen = 0;
+    {
+	static const unsigned char cc[5] = { 0x86, 0x09, 0x81, 0x00, 0x03 };
+
+	SendPdu(cc, 5);			/* we give 3 credits */
+    }
+    WAIT(L.nConnConf >= 1);
+    CHECK(L.nConnConf == 1 && L.connSel == 9 && L.connSize == 0 &&
+	  L.nTtp == 1 && L.extra == 11);
+    CHECK(TtpFree(tc) == 7);		/* 3 credits + 4 queue entries */
+
+    /* 7 data requests: three go out, four are queued, the eighth is full */
+    for (i = 0; i < 7; i++)
+	CHECK(TtpData(tc, seq + 4 * i, 4) == 0);
+    CHECK(TtpData(tc, seq, 4) == 0x18);	/* IE_TTP_TX_QUEUE_FULL */
+    CHECK(TtpFree(tc) == 0);
+    WAIT(b.rxLen >= 21);
+    TimerSleep(10);
+    CHECK(b.rxLen == 21);
+    for (i = 0; i < 3 && b.rxLen == 21; i++) {
+	want[0] = 0x09; want[1] = 0x06; want[2] = 0;
+	memcpy(want + 3, seq + 4 * i, 4);
+	CHECK(memcmp(b.rx + 7 * i, want, 7) == 0);
+    }
+    /* the status: data waits in the queue (CS_UNACKED_DATA) */
+    CHECK(((int (*)(word)) fn[E_TTPSTAT])(tc) == 0);
+    WAIT(L.nStatusConf >= 1);
+    CHECK(L.nStatusConf == 1 && (L.lastStatus & 0x4000) != 0);
+    /* the peer's credit-only PDU (2): two queued requests go out */
+    b.rxLen = 0;
+    pdu[0] = 0x06; pdu[1] = 0x09; pdu[2] = 0x02;
+    SendPdu(pdu, 3);
+    WAIT(b.rxLen >= 14);
+    TimerSleep(10);
+    CHECK(b.rxLen == 14);
+    for (i = 0; i < 2 && b.rxLen == 14; i++) {
+	want[0] = 0x09; want[1] = 0x06; want[2] = 0;
+	memcpy(want + 3, seq + 4 * (3 + i), 4);
+	CHECK(memcmp(b.rx + 7 * i, want, 7) == 0);
+    }
+    CHECK(TtpFree(tc) == 2);
+    b.rxLen = 0;
+    pdu[2] = 0x05;			/* credit 5 with the M bit: ignored */
+    pdu[2] |= 0x80;
+    SendPdu(pdu, 3);
+    WAIT(b.rxLen >= 14);
+    TimerSleep(10);
+    CHECK(b.rxLen == 14);
+    for (i = 0; i < 2 && b.rxLen == 14; i++) {
+	want[0] = 0x09; want[1] = 0x06; want[2] = 0;
+	memcpy(want + 3, seq + 4 * (5 + i), 4);
+	CHECK(memcmp(b.rx + 7 * i, want, 7) == 0);
+    }
+    CHECK(TtpFree(tc) == 4 + 3);	/* 5 - 2 credits left */
+
+    /* credit for the peer: one PDU without data, at most 127 at a time */
+    b.rxLen = 0;
+    ((void (*)(word, word)) fn[E_TTPADV])(tc, 200);
+    WAIT(b.rxLen >= 3);
+    {
+	static const unsigned char w[3] = { 0x09, 0x06, 0x7f };
+
+	CHECK(RxIs(w, 3));
+    }
+    b.rxLen = 0;
+    CHECK(TtpData(tc, seq, 4) == 0);	/* the rest (73) goes with data */
+    WAIT(b.rxLen >= 7);
+    CHECK(b.rxLen == 7 && b.rx[2] == 73 && memcmp(b.rx + 3, seq, 4) == 0);
+    b.rxLen = 0;
+    /* data from the peer: a credit-only PDU is not a data indication */
+    pdu[0] = 0x06; pdu[1] = 0x09; pdu[2] = 0x01;
+    SendPdu(pdu, 3);
+    pdu[2] = 0x80; pdu[3] = 'a'; pdu[4] = 'b';		/* M bit set */
+    SendPdu(pdu, 5);
+    WAIT(L.nData >= 1);
+    TimerSleep(10);
+    CHECK(L.nData == 1 && L.dataLen == 2 && memcmp(L.data, "ab", 2) == 0);
+    CHECK(TtpFree(tc) == 4 + 3);	/* credit: 3 - 1 + 1 */
+
+    /* the disconnect waits behind the data in the queue */
+    n = TtpFree(tc) - 4;		/* send credits */
+    for (i = 0; i < n; i++)
+	CHECK(TtpData(tc, seq + i, 1) == 0);
+    WAIT(b.rxLen >= 4 * n);
+    TimerSleep(10);
+    CHECK(b.rxLen == 4 * n);
+    b.rxLen = 0;
+    CHECK(TtpData(tc, seq + 20, 2) == 0);	/* queued: no credit */
+    da.size = 0;
+    da.offset = 0;
+    da.data = 0;
+    CHECK(((int (*)(word, DataArgs *)) fn[E_TTPDISC])(tc, &da) == 0);
+    TimerSleep(10);
+    CHECK(b.rxLen == 0 && b.nDisc == 0);
+    pdu[0] = 0x06; pdu[1] = 0x09; pdu[2] = 0x03;
+    SendPdu(pdu, 3);
+    WAIT(b.nDisc >= 1);
+    CHECK(b.rxLen == 5 + 4 && b.rx[0] == 0x09 && b.rx[1] == 0x06 &&
+	  b.rx[3] == 0x54 && b.rx[4] == 0x55);
+    CHECK(b.rx[5] == 0x89 && b.rx[6] == 0x06 && b.rx[7] == 0x02 &&
+	  b.rx[8] == 0x01);
+    CHECK(L.nDisc == 0);
+    CHECK(((int (*)(word, DataArgs *)) fn[E_TTPDATA])(tc, &da) == 6);
+
+    /* the peer connects: its Connect PDU has the credit in the TTP byte */
+    Quiet();
+    memset(&L, 0, sizeof(L));
+    b.rxLen = 0;
+    memset(&q, 0, sizeof(q));
+    q.QOS_devAddr = b.indDev;
+    q.QOS_flags = QOSF_DEFAULT_PARAMS;
+    b.nConnConf = 0;
+    StationPost(sb, (ILE_REQUEST << 8) | IRV_CONNECT, 0, &q, sizeof(q));
+    WAIT(b.nConnConf >= 1);
+    pdu[0] = 0x86; pdu[1] = 0x0b; pdu[2] = 0x01; pdu[3] = 0x00;
+    pdu[4] = 0x05; pdu[5] = 'h'; pdu[6] = 'i';
+    SendPdu(pdu, 7);
+    WAIT(L.nConnInd >= 1);
+    CHECK(L.nConnInd == 1 && L.connSel == 0x0b && L.connSize == 2 &&
+	  memcmp(L.connData, "hi", 2) == 0 && L.nTtp == 1 && L.extra == 11);
+    CHECK(TtpFree(tc) == 4 + 5);
+    da.size = 0;
+    CHECK(((int (*)(word, DataArgs *)) fn[E_TTPRESP])(tc, &da) == 0);
+    WAIT(b.rxLen >= 5);
+    {
+	static const unsigned char w[5] = { 0x8b, 0x06, 0x81, 0x00, 0x00 };
+
+	CHECK(RxIs(w, 5));
+    }
+    b.rxLen = 0;
+    pdu[0] = 0x86; pdu[1] = 0x0b; pdu[2] = 0x02; pdu[3] = 0x01;
+    SendPdu(pdu, 4);
+    WAIT(L.nDisc >= 1);
+    CHECK(L.nDisc == 1 && L.discReason == 1 && L.nTtp == 2);
+    StationPost(sb, (ILE_REQUEST << 8) | IRV_DISCONNECT, 0, NULL, 0);
+    WAIT(b.nDisc >= 2);
+    TimerSleep(30);
+    r = ((int (*)(word)) fn[E_TTPUNREG])(tc);
+    CHECK(r == 0);
 }
 
 int main(int argc, char **argv)
@@ -610,7 +846,7 @@ int main(int argc, char **argv)
     {
 	int i;
 
-	for (i = E_REGISTER; i <= E_PACKET; i++) {
+	for (i = E_REGISTER; i <= E_TTPADV; i++) {
 	    fn[i] = ProcGetLibraryEntry(lib, i);
 	    CHECK(fn[i] != 0);
 	}

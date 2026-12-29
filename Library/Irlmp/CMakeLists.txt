@@ -25,5 +25,7 @@ geos_geode(irlmp TREE SYSTEM GP irlmp32.gp
                ${il}/Irlmp/irlmpInitExit.goc ${il}/Irlmp/irlmpUtils.goc
                ${il}/Irlmp/irlmpCallback.goc ${il}/Irlmp/irlmpC.goc
                ${il}/Irlmp/irlmpApi.goc
+               ${il}/Ttp/ttpApi.goc ${il}/Ttp/ttpCallback.goc ${il}/Ttp/ttpC.goc
+               ${il}/Ttp/ttpQueue.goc ${il}/Ttp/ttpUtils.goc
            GOC_DEPENDS ${il}/irlmpInt.goh ${PROJECT_SOURCE_DIR}/Driver/Socket/IRLAP/irlapClient.h ${PROJECT_SOURCE_DIR}/Library/NetUtils/netutils32.h
            INCLUDES ${il})
