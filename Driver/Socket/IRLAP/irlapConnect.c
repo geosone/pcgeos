@@ -32,8 +32,8 @@ Get32(const byte *p)
 
 /* SendSnrmPacket: the SNRM command with our parameters; a socket client
  * adds the connection flags and its 16 bytes of address */
-static void
-SendSnrmPacket(IrlapStation *st, word flags)
+void
+IrlapSendSnrmPacket(IrlapStation *st, word flags)
 {
     byte buf[30 + 2 + IRLAP_ADDRESS_LEN];
     word size = 30;
@@ -153,7 +153,7 @@ ConnectRequestNDM(IrlapStation *st, IrlapEvent *ev)
     st->IS_connAddr = (byte) ((IrlapGenConnAddr() << 1) | IAF_CRBIT);
     st->IS_destDevAddr = dest;
     st->IS_connFlags = ev->cx;
-    SendSnrmPacket(st, ev->cx);
+    IrlapSendSnrmPacket(st, ev->cx);
     /* a default maximum turnaround time so that the F timer does not run
      * out too soon */
     st->IS_maxTurnAround = IRLAP_DEFAULT_F_TIMER_VALUE;
@@ -289,7 +289,7 @@ FTimerExpiredSETUP(IrlapStation *st, IrlapEvent *ev)
     }
     /* (the asm gives SendSnrmPacket the leftover of the sleep as the flags
      * of a socket client; the flags of the request are what is meant) */
-    SendSnrmPacket(st, st->IS_connFlags);
+    IrlapSendSnrmPacket(st, st->IS_connFlags);
     IrlapStartFTimer(st);
     st->IS_retryCount++;
 }

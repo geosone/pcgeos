@@ -206,6 +206,8 @@ IrlapRegisterActions(void)
     IrlapRegisterAction("EmptyHandler", EmptyHandler);
     IrlapRegisterDiscovery();
     IrlapRegisterConnect();
+    IrlapRegisterPXfer();
+    IrlapRegisterSXfer();
 }
 
 void
@@ -538,6 +540,13 @@ IrlapPostLocalData(IrlapStation *st, word code, word cx, dword dxbp,
     ev.code = code;
     ev.cx = cx;
     ev.dxbp = dxbp;
+    /* the requests of the client count as pending until they are taken */
+    if (code == ((ILE_REQUEST << 8) | IRV_DATA)) {
+	st->IS_pendingData++;
+	st->IS_pendingConnectedData++;
+    } else if (code == ((ILE_REQUEST << 8) | IRV_UNIT_DATA)) {
+	st->IS_pendingData++;
+    }
     if (len) {
 	ev.data = malloc(len);
 	if (!ev.data) {

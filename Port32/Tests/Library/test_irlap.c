@@ -912,6 +912,8 @@ struct Node {
     int nInd, nDiscInd, nDiscConf, lastFlags;
     IrlapDiscoveryLog lastLog;
     int confEntries;
+    unsigned char rx[4000];
+    int rxLen, nData, nUnit, nReset;
     int drop, nTx, nConnInd, nConnConf, nDisc, lastCondition, nStatus;
     unsigned long indDev;
     IrlapConnectionParams indParams;
@@ -1002,6 +1004,18 @@ static void EnvIndicate(void *ctx, const IrlapIndication *ind)
 	n->lastCondition = ind->condition;
     } else if (ind->type == NII_STATUS_INDICATION) {
 	n->nStatus++;
+    } else if (ind->type == NII_DATA_INDICATION || ind->type == NII_UNITDATA_INDICATION) {
+	if (ind->type == NII_DATA_INDICATION) {
+	    n->nData++;
+	} else {
+	    n->nUnit++;
+	}
+	if (n->rxLen + ind->dataSize <= (int) sizeof(n->rx)) {
+	    memcpy(n->rx + n->rxLen, ind->data, ind->dataSize);
+	    n->rxLen += ind->dataSize;
+	}
+    } else if (ind->type == NII_RESET_INDICATION || ind->type == NII_RESET_CONFIRMATION) {
+	n->nReset++;
     }
     if (ind->type == NII_DISCOVERY_INDICATION) {
 	n->nDiscInd++;
@@ -1384,13 +1398,13 @@ static void TestConnect(void)
     ConnectResponse(&b);
     Pump(&a, &b);
     CHECK(b.st.IS_state == IMS_RECV_S);
-    CHECK(a.st.IS_state == IMS_RECV_P);
+    CHECK(a.st.IS_state == IMS_XMIT_P);
     CHECK(a.nConnConf == 1 && a.indDev == 0x11111111UL);
     CHECK(a.st.IS_baudRate == IRLAP_SB_9600);
     CHECK(a.st.IS_maxIFrameSize == 64);
     CHECK(a.st.IS_numBof == a.st.IS_numBofComputed);
     CHECK(b.st.IS_retryN2 == 6 && b.st.IS_retryN1 == 7 && b.st.IS_retryN3 == 3);
-    CHECK(a.st.IS_fTimer != 0);
+    CHECK(a.st.IS_fTimer == 0 && a.st.IS_pTimer != 0);	/* the RR answer moved the turn to the primary */
     CHECK(b.st.IS_pTimer != 0);		/* the WD timer */
     CHECK(b.st.IS_remoteSnrmFrame != NULL);	/* kept with the default parameters, as in the asm */
     CHECK(wireSent >= 3);
@@ -1401,7 +1415,7 @@ static void TestConnect(void)
     ConnectRequest(&b, 0x11111111UL);
     Pump(&a, &b);
     CHECK(a.st.IS_state == IMS_RECV_S);
-    CHECK(b.st.IS_state == IMS_RECV_P);
+    CHECK(b.st.IS_state == IMS_XMIT_P);
     CHECK(a.nConnConf == 1 && b.nConnConf == 1);
     CHECK(a.st.IS_status & ISS_YIELD_DATA_XMIT);
     CHECK(b.st.IS_connAddr & 1);
@@ -1450,6 +1464,90 @@ static void TestConnect(void)
     CHECK(b.st.IS_state == IMS_NDM);
     CHECK(b.nConnInd == 0);
     CHECK(b.st.IS_remoteSnrmFrame != NULL);
+    StPost(&a, IRC_ST_FREE, 0, 0, 0, NULL);
+    StPost(&b, IRC_ST_FREE, 0, 0, 0, NULL);
+}
+
+static void DataRequest(Node *n, const void *data, int len)
+{
+    StLocalData(n, (ILE_REQUEST << 8) | IRV_DATA, (unsigned) len, data, len);
+}
+
+/* the stations connected and talking: a primary, b secondary */
+static void Connected(Node *a, Node *b)
+{
+    ConnReset(a, b);
+    ConnectRequest(a, 0x22222222UL);
+    Pump(a, b);
+    ConnectResponse(b);
+    Pump(a, b);
+    CHECK(a->st.IS_state == IMS_XMIT_P && b->st.IS_state == IMS_RECV_S);
+}
+
+static void TestTransfer(void)
+{
+    static Node a, b;
+    unsigned char buf[64];
+    int i, k;
+    unsigned char want[4000];
+    int wantLen = 0;
+
+    Connected(&a, &b);
+    /* the secondary answers the poll, the primary has the turn */
+    Advance(&a, &b, 10);
+    CHECK(a.st.IS_state == IMS_RECV_P || a.st.IS_state == IMS_XMIT_P);
+
+    /* ten frames from the primary: Ns wraps around */
+    for (i = 0; i < 10; i++) {
+	for (k = 0; k < 20; k++) {
+	    buf[k] = (unsigned char) (i * 20 + k);
+	}
+	DataRequest(&a, buf, 20);
+	memcpy(want + wantLen, buf, 20);
+	wantLen += 20;
+	Advance(&a, &b, 40);
+    }
+    CHECK(b.nData == 10);
+    CHECK(b.rxLen == wantLen && memcmp(b.rx, want, wantLen) == 0);
+
+    /* and ten back */
+    wantLen = 0;
+    for (i = 0; i < 10; i++) {
+	for (k = 0; k < 20; k++) {
+	    buf[k] = (unsigned char) (200 - i * 7 - k);
+	}
+	DataRequest(&b, buf, 20);
+	memcpy(want + wantLen, buf, 20);
+	wantLen += 20;
+	Advance(&a, &b, 40);
+    }
+    CHECK(a.nData == 10);
+    CHECK(a.rxLen == wantLen && memcmp(a.rx, want, wantLen) == 0);
+    CHECK(a.st.IS_pendingData == 0 && b.st.IS_pendingData == 0);
+
+    /* a lost frame: the next poll finds the wrong Nr and the frame is resent */
+    a.nData = b.nData = 0;
+    b.rxLen = 0;
+    memset(buf, 0x5a, 8);
+    a.drop = 1;
+    DataRequest(&a, buf, 8);
+    Pump(&a, &b);
+    a.drop = 0;
+    Advance(&a, &b, 200);
+    CHECK(b.nData == 1);
+    CHECK(b.rxLen == 8 && b.rx[0] == 0x5a);
+
+    /* a unit data frame in both directions */
+    a.nUnit = b.nUnit = 0;
+    StLocalData(&a, (ILE_REQUEST << 8) | IRV_UNIT_DATA, 4, "abcd", 4);
+    Advance(&a, &b, 100);
+    CHECK(b.nUnit == 1);
+
+    /* the disconnection of the primary: disc, ua */
+    StLocal(&a, (ILE_REQUEST << 8) | IRV_DISCONNECT, 0, 0);
+    Advance(&a, &b, 100);
+    CHECK(a.st.IS_state == IMS_NDM && b.st.IS_state == IMS_NDM);
+    CHECK(b.nDisc == 1 && b.lastCondition == IC_REMOTE_DISCONNECTION);
     StPost(&a, IRC_ST_FREE, 0, 0, 0, NULL);
     StPost(&b, IRC_ST_FREE, 0, 0, 0, NULL);
 }
@@ -1518,6 +1616,7 @@ int main(int argc, char **argv)
     TestNegotiate();
     TestDiscovery();
     TestConnect();
+    TestTransfer();
 
     if (fails) {
 	printf("%d FAILED\n", fails);

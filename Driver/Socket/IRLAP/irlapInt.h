@@ -175,6 +175,7 @@ typedef struct {
     word	IW_flags;
     word	IW_size;
     word	IW_seqInfo;
+    byte	*IW_buf;	/* the data of the frame (owned) */
 } IrlapWindow;
 
 /* the parameter ids (irlap.def): the high bit is the negotiation type 1 */
@@ -242,6 +243,8 @@ typedef struct {
 } IrlapDiscoveryLog;
 #define DBF_LOG_RCVD	0x01
 /* IrlapStatusIndicationType, IrlapConnectionFlags, QualityOfServiceFlags */
+#define IRIT_LOCAL	1
+#define IRIT_REMOTE	2
 #define ISIT_CONNECTED	1
 #define ISIT_BLOCKED	2
 #define ISIT_OK		3
@@ -287,6 +290,10 @@ typedef struct {
     word		connFlags;	/* IrlapConnectionFlags of a socket client's indication */
     const byte		*userAddr;	/* its 16 bytes of address */
     const IrlapConnectionParams *params;	/* the negotiated parameters */
+    const byte		*data;		/* the data of a (unit)data indication: valid during the call */
+    word		dataSize;
+    word		seqInfo;
+    word		resetType;	/* IRIT_LOCAL, IRIT_REMOTE */
 } IrlapIndication;
 
 /* what the station needs of its host (the asm's serial driver, timers,
@@ -368,6 +375,7 @@ typedef struct {
     IrlapEventQueue	IS_queue;
     byte		IS_window;	/* available windows for outgoing frames */
     word		IS_sleepTime;
+    word		IS_pendingData, IS_pendingConnectedData;
     byte		*IS_remoteSnrmFrame;	/* the SNRM frame received (owned) */
     word		IS_remoteSnrmSize;
     word		IS_connFlags;	/* IrlapConnectionFlags of our request */
@@ -434,6 +442,26 @@ extern void IrlapInitializeNegotiationParams(IrlapStation *st);
 extern Boolean IrlapNegotiateFromFrame(IrlapStation *st, const byte *frame,
 				       word len);
 extern void IrlapRegisterConnect(void);
+extern void IrlapSendUnitdata(IrlapStation *st, byte al, const IrlapEvent *ev, word cx);
+extern void IrlapSendDataWithPFbitClear(IrlapStation *st, IrlapEvent *ev);
+extern void IrlapSendDataWithPFbitSet(IrlapStation *st, IrlapEvent *ev);
+extern void IrlapResendRejFrames(IrlapStation *st, byte ctrl);
+extern void IrlapResendSrejFrame(IrlapStation *st, byte ctrl);
+extern void IrlapDataIndication(IrlapStation *st, const IrlapEvent *ev);
+extern void IrlapUnitdataIndication(IrlapStation *st, const IrlapEvent *ev);
+extern void IrlapResetIndication(IrlapStation *st, word type);
+extern void IrlapResetConfirm(IrlapStation *st);
+extern void IrlapCheckRecoverFromBlocked(IrlapStation *st);
+extern void IrlapSendSnrmPacket(IrlapStation *st, word flags);
+extern void IrlapRegisterPXfer(void);
+extern void IrlapRegisterSXfer(void);
+extern void IrlapSendIFrame(IrlapStation *st, byte pf, const byte *data, word len, word seqInfo);
+extern void IrlapStartPTimer(IrlapStation *st);
+extern void IrlapStopPTimer(IrlapStation *st);
+extern void IrlapStopAllTimers(IrlapStation *st);
+extern void IrlapUpdateNrReceived(IrlapStation *st, byte ctrl);
+extern void IrlapReleaseBufferedData(IrlapStation *st);
+extern void IrlapStartWDTimer(IrlapStation *st);
 extern void IrlapStopCWDTimer(IrlapStation *st);
 extern void IrlapStartFTimer(IrlapStation *st);
 extern void IrlapStopFTimer(IrlapStation *st);

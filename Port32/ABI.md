@@ -19362,3 +19362,29 @@ Test (`TestConnect`): the usual connection with the bytes of the SNRM
 retry counts N1-N3, the first RR poll and the states RECV_P/RECV_S; contending
 SNRMs; no answer (five SNRMs by the F timer, then `IC_CONNECTION_FAILURE`); media busy;
 refusal by DM; an SNRM for someone else.
+
+### 13ig, stage 5: the information transfer (`irlapData.c`, `irlapPXfer.c`, `irlapSXfer.c`)
+
+The data helpers of `irlapActions.asm` and `irlapUtil.asm` (`SendDataWithPFbitClear/Set`,
+`UpdateNrReceived`, `ResendRejFrames`, `ResendSrejFrame`, `ReleaseBufferedData`,
+`StopAllTimers`, the P timer, the data, unit data, reset and status
+indications, `CheckRecoverFromBlocked`) and the actions of the primary
+(`irlapPXfer.asm`: NDM unit data, XMIT_P, RECV_P, the RESET states, BUSY_P,
+BUSY_WAIT_P, PCLOSE) and of the secondary (XMIT_S, RECV_S with the WD timer).
+An `IrlapWindow` keeps the bytes of its frame (`IW_buf`, owned, freed when the
+frame is acknowledged or the buffered data is released); a data request
+carries its fragment in the event block instead of a HugeLMem buffer, and
+`IrlapPostLocalData` counts `IS_pendingData` / `IS_pendingConnectedData` for
+the requests (the asm's strategy does it).  Indications: `NII_DATA_INDICATION`
+and `NII_UNITDATA_INDICATION` carry `data`/`dataSize`/`seqInfo` valid during the
+call, `NII_RESET_INDICATION` the `resetType`.
+
+Deviations: `RecvXidRspRECV_P` does not renegotiate (the asm's
+`RenegotiateConnection` is not ported); `RecvInvalidSeqRECV_S` and the default
+handlers send no FRMR yet; the label `yieldDataXmit` of `RecvRrCmdRECV_S` is not
+reachable in the asm either, so `ISS_YIELD_DATA_XMIT` stays set.  Not yet in the
+secondary: RESET_S, RESET_CHECK_S, BUSY_S, BUSY_WAIT_S, SCLOSE, ERROR_S.
+Test `library.irlap` (`TestTransfer`): two stations connect, ten I frames in
+both directions (Ns wraps), a lost frame resent after the poll, a UI frame, the
+disconnect.  After the connection the secondary's RR answer now moves the turn
+to the primary (state XMIT_P).
