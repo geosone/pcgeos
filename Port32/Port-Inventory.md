@@ -149,7 +149,7 @@ includes geodes that are obsolete for Port32 by design (marked *obsolete*).
 | pyramid | Appl/Games/Pyramid | 3469 (done, 13cp) | cards |
 | msweep | Appl/Games/Mine | 2442 (done, 13cs) | game |
 | geoladde | Appl/Games/GeoLadder | 0 / 9596 C | sound |
-| launcher | Appl/Launcher | 2332 (C port, 13hk; app.launcher) | the DOS program launcher (the master launcher runs the command interpreter through DosExec); GeoManager still makes no DOS launchers: the copy of the geode with its strings changed needs GeodeFindResource for Port32 geodes |
+| launcher | Appl/Launcher | 2332 (C port, 13hk; app.launcher) | the DOS program launcher (the master launcher runs the command interpreter through DosExec); GeoManager makes and edits DOS launchers as launcher files (13if) |
 | bstartup | Appl/Startup/BStartup | 2529 (C port, 13hl; app.bstartup) | the Bullet's startup: welcome, pen calibration (Zoomer emulation on the host), date and time; IStartup, JStartup, RStartup are blocked on missing libraries |
 | sclock, trayapps | Appl/SysTray/* | 972 / 1852 C (C ports: trayapps 13fc, app.trayapps; sclock 13fd, app.sclock) | |
 | reader | Appl/Reader | 440 (C port, 13fb; app.reader) | conview |
@@ -234,7 +234,7 @@ Simp4Bit}`, `Video/VGAlike/Cyber16`.
 | Library/Kernel/Format/format.c | `DiskFormat`: done for dos32 floppy drives (DOS IOCTL, ctest `kernel.format`); missing: fixed disks and partitions, the BIOS-only paths for DOS before 3.2 (not needed), floppies on GonWare |
 | Library/Kernel/Diskcopy/diskcopyHigh.c | `DiskCopy`: done for dos32 floppy drives (whole disk in memory; ctest `kernel.diskcopy.*`, two drives; the one-drive swap is written but has no test) |
 | Library/Kernel/Dosappl/dosapplMain.c | `DosExec` (run a DOS program, restart GEOS); dos32; decided not to port now: the asm shut GEOS down and had the 16-bit loader restart it after the program, which Loader32 does not do (it needs the video mode, keyboard, timer and mouse given back and taken again, ghal_cleanup in reverse, and the DJGPP image kept in memory); linux later: host programs (PLAN P8a) |
-| Appl/FileMgrs2/CommonDesktop/CMain/cmainLauncher.goc | DOS launchers (the launcher app is ported, 13hk; needs GeodeFindResource for Port32 geodes and a way to rewrite a launcher geode's strings) |
+| Appl/FileMgrs2/CommonDesktop/CMain/cmainLauncher.goc | DOS launchers (launcher files, ABI.md 13if) |
 | Appl/FileMgrs2/CommonDesktop/CMain/cmainZoomer.goc | RFSD (remote file system, Zoomer link) |
 | Library/Bitmap/tool.goc | `ToolCallBitmap` |
 | Library/User/Help/helpHelp.goc | `ThreadBorrowStackSpace` (not needed) |
@@ -286,7 +286,7 @@ gaps among them.
 4. **`conview` and Reader** (22k asm). GeoFile with `ffile`
    (C).
 5. **dos32 system gaps:**
-   - `DosExec` (13hk: host programs through `ghal_exec`; dos32 compiled only) and the launcher app (13hk); GeoManager's DOS launchers (Edit Launcher, `cmainCreateLauncher`) need GeodeFindResource and a way to change the LauncherStrings resource and monikers of a Port32 geode (`DiskFormat` and `DiskCopy` are done for floppies);
+   - `DosExec` (13hk: host programs through `ghal_exec`; dos32 compiled only) and the launcher app (13hk); GeoManager's DOS launchers are launcher files (13if) (`DiskFormat` and `DiskCopy` are done for floppies);
    - bus mice and `t1000`;
    - the IFS/DOS decision is made (HostFS stays, see the Drivers table;
      DOS drivers for CD-ROM and network drives come when wanted).

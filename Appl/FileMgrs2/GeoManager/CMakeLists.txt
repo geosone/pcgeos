@@ -95,4 +95,5 @@ geos_geode(manager TREE SYSTEM/SYSAPPL GP manager32.gp REV geomanager.rev
                        ${_cd}/cdesktopInt.goh ${_cd}/cdesktopClasses.goh
                        ${_cd}/cdesktopGlobal.goh ${_cd}/cdesktopProto.goh
                        ${_cd}/cdesktopUIClasses.goh
-           INCLUDES ${_cd} ${managerObjs_UI_DIR})
+           INCLUDES ${_cd} ${managerObjs_UI_DIR}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/../../Launcher)

@@ -82,16 +82,47 @@ if(TARGET geode_slides)
 endif()
 
 # GeoManager (Appl/FileMgrs2/GeoManager) the same way, driven by gmtest:
-# up, quit
+# up, quit; the launcher made in it (Create Launcher, Edit Launcher) is
+# opened again: the launcher application runs the command interpreter
+# ($SHELL: dxshell) with the arguments of the launcher file (not on
+# dos32: no DosExec run there yet)
 if(TARGET geode_manager)
+  set(_gm_launch "")
+  if(TARGET geode_launcher AND NOT GEOS_HOST STREQUAL "dos32")
+    set(_gm_launch launcher)
+  endif()
   geos_test_program(test_geomanager
                     EMBED ui motif hostvid vidmem styles text ruler color spool
                           math compress ansic shell
                           manager gmtest foldered openwith linktool cvttool
                           berkeley
-                          university tokenseed
-                    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal)
+                          university tokenseed ${_gm_launch}
+                    INCLUDES ${PROJECT_SOURCE_DIR}/CInclude/Internal
+                              ${PROJECT_SOURCE_DIR}/Appl/Launcher)
   geos_add_test(app.geomanager test_geomanager DISPLAY)
+  if(_gm_launch)
+    target_compile_definitions(test_geomanager PRIVATE GM_LAUNCH)
+    if(NOT TARGET dxshell)
+      add_executable(dxshell dxshell.c)
+      set_target_properties(dxshell PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${GEOS_TESTS_DIR})
+    endif()
+    add_dependencies(test_geomanager dxshell)
+    set(_gmmark ${GEOS_TESTS_DIR}/dxshell-gm.mark)
+    set(_gmenv "SHELL=$<TARGET_FILE:dxshell>;DXSHELL_MARK=${_gmmark}")
+    list(FIND CMAKE_CROSSCOMPILING_EMULATOR -L _gmi)
+    if(NOT _gmi EQUAL -1)
+      math(EXPR _gmi "${_gmi} + 1")
+      list(GET CMAKE_CROSSCOMPILING_EMULATOR ${_gmi} _gmroot)
+      list(APPEND _gmenv "QEMU_LD_PREFIX=${_gmroot}")
+    endif()
+    add_test(NAME app.geomanager.prepare
+             COMMAND ${CMAKE_COMMAND} -E remove -f ${_gmmark})
+    set_tests_properties(app.geomanager.prepare PROPERTIES
+      FIXTURES_SETUP gmmark)
+    set_tests_properties(app.geomanager PROPERTIES
+      FIXTURES_REQUIRED gmmark ENVIRONMENT "${_gmenv}")
+  endif()
 endif()
 
 # The run tree (Loader/CMakeLists.txt) as a user starts it: installed
@@ -615,9 +646,11 @@ if(TARGET geode_apptest)
     endif()
   endforeach()
   if(TARGET test_app_launcher AND NOT GEOS_HOST STREQUAL "dos32")
-    add_executable(dxshell dxshell.c)
-    set_target_properties(dxshell PROPERTIES
-      RUNTIME_OUTPUT_DIRECTORY ${GEOS_TESTS_DIR})
+    if(NOT TARGET dxshell)
+      add_executable(dxshell dxshell.c)
+      set_target_properties(dxshell PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY ${GEOS_TESTS_DIR})
+    endif()
     set(_dxmark ${GEOS_TESTS_DIR}/dxshell.mark)
     file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/dxshell.expected "dxshell ran\n")
     set(_dxenv "GEOS_AUDIO=null;GEOS_HANG_DUMP=60;SHELL=$<TARGET_FILE:dxshell>;DXSHELL_MARK=${_dxmark}")

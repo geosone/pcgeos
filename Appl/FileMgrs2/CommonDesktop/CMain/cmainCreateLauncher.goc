@@ -3,9 +3,242 @@
  * Launcher box (cmainCreateLauncher.asm: MSG_MAKE_DOS_LAUNCHER,
  * MSG_DOS_LAUNCHER_CANCEL_EDIT_BOX).
  *
- * Port32: no DOS launchers yet (see cmainLauncher.goc): the asm copied
- * the master launcher's 16-bit geode resources with the new strings
- * and monikers; the Edit Launcher box is never brought up, so there is
- * nothing to write or cancel.
+ * Port32: the asm read the entry tables and resources of the master
+ * launcher geode, swapped its LauncherStrings resource for launcherData,
+ * changed the monikers and wrote the geode out as the new file.  A
+ * Port32 launcher is a launcher file (Appl/Launcher/launcherFile.h,
+ * Port32/ABI.md 13if): the data from the box is written as the body of a
+ * GEOS data file whose token is the chosen icon and whose creator is the
+ * launcher application's.  The icon of the file is its token, the
+ * monikers need no change.
  */
 @include "cdesktopInt.goh"
+@include "managerObjs.goh"
+#include "launcherFile.h"
+#include <disk.h>
+#include <token.h>
+
+/***********************************************************************
+ *		LoadLauncherDataFromUI
+ ***********************************************************************
+ * SYNOPSIS:	The data of the box into launcherData: the flags, the
+ *		tokens, the launcher's name and the arguments.
+ ***********************************************************************/
+static void
+LauncherGrabFlagsFromUI(LauncherFileData *d)
+{
+    word flags;
+    char doc[PATH_BUFFER_SIZE];
+    GeodeToken tok;
+
+    flags = @call EditLauncherPromptReturnList::
+				MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    flags |= @call EditLauncherPromptFileList::
+				MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    flags |= @call EditLauncherConfirmList::
+				MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    flags |= @call EditLauncherUserSuppliedArgsList::
+				MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    /* a document file with a reader (the creator of its extension in
+     * geos.ini) asks to run the application or read the document */
+    @call EditLauncherDocFile::MSG_VIS_TEXT_GET_ALL_PTR(doc);
+    memset(&d->LFD_docReaderToken, 0, sizeof(GeodeToken));
+    if (doc[0] && FolderGetNonGEOSTokenOfCreator(doc, &tok)) {
+	d->LFD_docReaderToken = tok;
+	flags |= LDF_PROMPT_DOC;
+    }
+    d->LFD_flags = (byte) flags;
+}
+
+static void
+LauncherGrabTokenFromUI(void)
+{
+    word item = @call EditLauncherChooseIconList::
+				MSG_GEN_ITEM_GROUP_GET_SELECTION();
+    char chars[8];
+    word n;
+
+    if (tokenList && item < tokenListSize) {
+	launcherMonikerToken = ((GeodeToken *) MemLock(tokenList))[item];
+	MemUnlock(tokenList);
+    }
+    launcherToken = launcherMonikerToken;
+    if (@call EditLauncherOptionTokenManual::
+				MSG_GEN_ITEM_GROUP_GET_SELECTION()) {
+	/* a token of its own: four characters and a manufacturer's ID */
+	n = @call EditLauncherOptionTokenChars::
+				MSG_VIS_TEXT_GET_ALL_PTR(chars);
+	if (n == sizeof(launcherToken.GT_chars)) {
+	    memcpy(launcherToken.GT_chars, chars, n);
+	    launcherToken.GT_manufID = @call EditLauncherOptionTokenManufID::
+				MSG_GEN_VALUE_GET_INTEGER_VALUE();
+	}
+    }
+}
+
+static void
+LoadLauncherDataFromUI(LauncherFileData *d)
+{
+    LauncherGrabFlagsFromUI(d);
+    LauncherGrabTokenFromUI();
+    @call EditLauncherGeosName::MSG_VIS_TEXT_GET_ALL_PTR(launcherGeosName);
+    @call EditLauncherArgumentText::MSG_VIS_TEXT_GET_ALL_PTR(d->LFD_arguments);
+}
+
+/***********************************************************************
+ *		LauncherWriteFile
+ ***********************************************************************
+ * SYNOPSIS:	The file written: created in the place chosen when
+ *		creating (the DOS Room or the application directory,
+ *		or where the program is), else the edited file opened
+ *		again; the data in it and its file type, creator and
+ *		token set.
+ * RETURN:	the error
+ ***********************************************************************/
+static word
+LauncherWriteFile(LauncherFileData *d)
+{
+    FileHandle fh;
+    GeodeToken creator;
+    word fileType = GFT_DATA;
+    word err = 0;
+    word dest;
+    GenFilePath *gfp;
+
+    if (creatingLauncher) {
+	dest = @call EditLauncherDestinationList::
+				MSG_GEN_ITEM_GROUP_GET_SELECTION();
+	if (dest == SP_NOT_STANDARD_PATH) {
+	    if (!launchFilePathHandle) {
+		return ERROR_PATH_NOT_FOUND;
+	    }
+	    gfp = MemLock(launchFilePathHandle);
+	    err = FileSetCurrentPath(gfp->GFP_disk, gfp->GFP_path) ? 0 :
+		  ThreadGetError();
+	    MemUnlock(launchFilePathHandle);
+	    if (err) {
+		return err;
+	    }
+	} else {
+	    FileSetStandardPath((StandardPath) dest);
+	}
+	fh = FileCreate(launcherGeosName, FILE_CREATE_ONLY | FILE_ACCESS_RW |
+			FILE_DENY_RW, FILE_ATTR_NORMAL);
+    } else {
+	gfp = MemLock(launchFilePathHandle);
+	err = FileSetCurrentPath(gfp->GFP_disk, gfp->GFP_path) ? 0 :
+	      ThreadGetError();
+	MemUnlock(launchFilePathHandle);
+	if (err) {
+	    return err;
+	}
+	fh = FileOpen(oldLauncherName, FILE_ACCESS_RW | FILE_DENY_RW);
+    }
+    if (!fh) {
+	return ThreadGetError();
+    }
+    err = LauncherFileWrite(fh, d);
+    if (!err) {
+	memcpy(creator.GT_chars, "LAUN", 4);
+	creator.GT_manufID = MANUFACTURER_ID_GEOWORKS;
+	err = FileSetHandleExtAttributes(fh, FEA_FILE_TYPE, &fileType,
+					 sizeof(fileType));
+    }
+    if (!err) {
+	err = FileSetHandleExtAttributes(fh, FEA_CREATOR, &creator,
+					 sizeof(creator));
+    }
+    if (!err) {
+	err = FileSetHandleExtAttributes(fh, FEA_TOKEN, &launcherToken,
+					 sizeof(launcherToken));
+    }
+    FileClose(fh, FALSE);
+    return err;
+}
+
+/***********************************************************************
+ *		LauncherHandleRename
+ ***********************************************************************
+ * SYNOPSIS:	An edited launcher whose name was changed is renamed;
+ *		a name that is taken is told to the user.
+ ***********************************************************************/
+static void
+LauncherHandleRename(void)
+{
+    word err;
+
+    if (!strcmp(launcherGeosName, oldLauncherName)) {
+	return;
+    }
+    err = FileRename(oldLauncherName, launcherGeosName);
+    if (err) {
+	if (err == ERROR_ACCESS_DENIED) {
+	    err = ERROR_LAUNCHER_NAME_CONFLICT;
+	}
+	(void) DesktopOKError(err);
+    }
+}
+
+static void
+LauncherFreeAll(void)
+{
+    if (tokenList) {
+	MemFree(tokenList);
+	tokenList = 0;
+    }
+    if (launcherData) {
+	MemFree(launcherData);
+	launcherData = 0;
+    }
+}
+
+/***********************************************************************
+ *		MakeDOSLauncher
+ ***********************************************************************
+ * SYNOPSIS:	OK in the Edit Launcher box: the launcher written.
+ ***********************************************************************/
+@extern method DesktopClass, MSG_MAKE_DOS_LAUNCHER
+{
+    LauncherFileData *d;
+    word err;
+
+    FileBatchChangeNotifications();
+    if (launcherData) {
+	d = (LauncherFileData *) MemLock(launcherData);
+	LoadLauncherDataFromUI(d);
+	@call EditLauncherBox::MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+	err = LauncherWriteFile(d);
+	MemUnlock(launcherData);
+	LauncherFreeAll();
+	if (err) {
+	    (void) DesktopOKError(err);
+	} else if (!creatingLauncher) {
+	    GenFilePath *gfp = MemLock(launchFilePathHandle);
+
+	    FileSetCurrentPath(gfp->GFP_disk, gfp->GFP_path);
+	    MemUnlock(launchFilePathHandle);
+	    LauncherHandleRename();
+	}
+	if (launchFilePathHandle) {
+	    MemFree(launchFilePathHandle);
+	    launchFilePathHandle = 0;
+	}
+	UpdateMarkedWindows();
+    }
+    FileFlushChangeNotifications();
+}
+
+/***********************************************************************
+ *		DOSLauncherCancelEditBox
+ ***********************************************************************
+ * SYNOPSIS:	Cancel of the Edit Launcher box: the data, the path
+ *		and the token list freed.
+ ***********************************************************************/
+@extern method DesktopClass, MSG_DOS_LAUNCHER_CANCEL_EDIT_BOX
+{
+    LauncherFreeAll();
+    if (launchFilePathHandle) {
+	MemFree(launchFilePathHandle);
+	launchFilePathHandle = 0;
+    }
+}

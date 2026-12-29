@@ -18,6 +18,7 @@
 #include <sysstats.h>
 #include <system.h>
 #include "ghal.h"
+#include "launcherFile.h"
 
 #include <stdio.h>
 
@@ -37,7 +38,12 @@
     X(ui) X(motif) X(hostvid) X(vidmem) X(styles) X(text) X(ruler) \
     X(color) X(spool) X(math) X(compress) X(ansic) \
     X(shell) X(manager) X(gmtest) X(foldered) X(openwith) X(linktool) \
-    X(cvttool)
+    X(cvttool) GM_LAUNCH_X(X)
+#ifdef GM_LAUNCH
+#define GM_LAUNCH_X(X) X(launcher)
+#else
+#define GM_LAUNCH_X(X)
+#endif
 #define GM_DECL(n) extern const unsigned char n##_geode[]; \
     extern const unsigned long n##_geode_size;
 GM_EMBEDDED(GM_DECL)
@@ -346,12 +352,17 @@ int main(int argc, char **argv)
     Put("USERDATA/FONT/Berkeley.fnt", berkeley_fnt, berkeley_fnt_size);
     Put("USERDATA/FONT/Universi.fnt", university_fnt, university_fnt_size);
     Put("WORLD", NULL, 0);
+#ifdef GM_LAUNCH
+    Put("WORLD/launcher.geo", launcher_geode, launcher_geode_size);
+#endif
     Put("DOCUMENT", NULL, 0);
     ClearDir("DOCUMENT");
     /* (upper case: the names as the DOS reference shows them) */
     Put("DOCUMENT/ALPHA.TXT", "alpha\r\n", 7);
     Put("DOCUMENT/BETA.TXT", "beta, longer\r\n", 14);
     Put("DOCUMENT/SUB", NULL, 0);
+    /* a DOS program, to make a launcher of (the launcher test) */
+    Put("DOCUMENT/PROG.BAT", "echo prog\r\n", 11);
     Put("geos.ini", ini, sizeof(ini) - 1);
 #define GM_REG(n) GeodeRegisterImage(#n, n##_geode, n##_geode_size);
     GM_EMBEDDED(GM_REG)
@@ -401,10 +412,10 @@ int main(int argc, char **argv)
     Shot(3);
 
     /* 4. all selected: the three entries */
-    POLL(4, V(0) && V(1) == 3 && V(3) == 7);
+    POLL(4, V(0) && V(1) == 4 && V(3) == 0x47);
     printf("select all: block %u, files %u, document %u, names %#x, "
 	   "Sub a folder %u\n", V(0), V(1), V(2), V(3), V(4));
-    CHECK(V(0) && V(1) == 3 && V(2) && V(3) == 7 && V(4));
+    CHECK(V(0) && V(1) == 4 && V(2) && V(3) == 0x47 && V(4));
 
     /* 5.-7. the view modes */
     for (m = 5; m <= 7; m++) {
@@ -452,9 +463,9 @@ int main(int argc, char **argv)
 	printf("create folder: on the disk %d\n", n < 200);
 	CHECK(n < 200);
     }
-    POLL(4, V(1) == 4);
+    POLL(4, V(1) == 5);
     printf("create folder: files in the window %u\n", V(1));
-    CHECK(V(1) == 4);
+    CHECK(V(1) == 5);
 
     /* 24.-29. File > Rename: ALPHA.TXT selected by its first letter,
      * the box with its name, Rename enabled once the user types a new
@@ -546,9 +557,9 @@ int main(int argc, char **argv)
     i = OnDisk("BETA~.TXT", 0);
     printf("delete: BETA~.TXT on the disk %d\n", i);
     CHECK(!i);
-    POLL(4, V(1) == 3);
+    POLL(4, V(1) == 4);
     printf("file operations: files in the window %u\n", V(1));
-    CHECK(V(1) == 3);
+    CHECK(V(1) == 4);
 
     /* 40.-43. File > Get Info of BETA.TXT, Cancel */
     POLL(24 | ('b' << 8), V(0) == 1 && V(1) == 2);
@@ -577,6 +588,176 @@ int main(int argc, char **argv)
 	printf("menu %d: gone %u\n", m, !V(0));
 	CHECK(!V(0));
     }
+
+    /* 60.-64. DOS Room > Create Launcher: PROG.BAT selected, the box
+     * with the name of the program and the icons of the token database;
+     * a name, arguments and the folder of the program set, OK; the
+     * launcher is a launcher file (Appl/Launcher/launcherFile.h, ABI.md
+     * 13if) in DOCUMENT with the data of the box */
+    POLL(24 | ('p' << 8), V(0) == 1 && V(1) == 0x40);
+    printf("create launcher: selected %u (names %#x)\n", V(0), V(1));
+    CHECK(V(0) == 1 && V(1) == 0x40);
+    step(60);
+    POLL(61, V(0) && V(1));
+    printf("create launcher: box %u, name prog %u, icons %u, args %#x, "
+	   "ask on return %#x, no args text %u\n", V(0), V(1), V(2), V(3),
+	   V(4), V(5));
+    CHECK(V(0) && V(1) && V(2));
+    CHECK(V(3) == 0x40 && V(4) == 0x80 && V(5));
+    Shot(61);
+    POLL(62, V(0));
+    step(63);
+    POLL(64, !V(0));
+    printf("create launcher: box gone %u\n", !V(0));
+    CHECK(!V(0));
+    {
+	LauncherFileData *d = (LauncherFileData *) malloc(sizeof(*d));
+	word err = 1;
+	GeodeToken tok, cr;
+	word ft = 0;
+	FileHandle fh = 0;
+
+	for (m = 0; m < 200 && !fh; m++) {
+	    FileSetStandardPath(SP_DOCUMENT);
+	    fh = FileOpen("MYPROG", FILE_ACCESS_R | FILE_DENY_NONE);
+	    if (!fh)
+		TimerSleep(5);
+	}
+	printf("create launcher: MYPROG opened %d\n", fh != 0);
+	CHECK(fh != 0);
+	if (fh) {
+	    err = LauncherFileRead(fh, d);
+	    memset(&tok, 0, sizeof(tok));
+	    memset(&cr, 0, sizeof(cr));
+	    CHECK(!FileGetHandleExtAttributes(fh, FEA_FILE_TYPE, &ft,
+					      sizeof(ft)));
+	    CHECK(!FileGetHandleExtAttributes(fh, FEA_TOKEN, &tok,
+					      sizeof(tok)));
+	    CHECK(!FileGetHandleExtAttributes(fh, FEA_CREATOR, &cr,
+					      sizeof(cr)));
+	    FileClose(fh, FALSE);
+	}
+	printf("create launcher: read %u, type %u, token %.4s/%u, creator "
+	       "%.4s/%u\n", err, ft, tok.GT_chars, tok.GT_manufID,
+	       cr.GT_chars, cr.GT_manufID);
+	CHECK(!err && ft == GFT_DATA);
+	CHECK(!memcmp(cr.GT_chars, "LAUN", 4) &&
+	      cr.GT_manufID == MANUFACTURER_ID_GEOWORKS);
+	CHECK(!memcmp(tok.GT_chars, "DLCH", 4) &&
+	      tok.GT_manufID == MANUFACTURER_ID_DOS_LAUNCHER);
+	if (!err) {
+	    printf("create launcher: flags %#x, file \"%s\", args \"%s\", "
+		   "directory \"%s\", disk save %u\n", d->LFD_flags,
+		   d->LFD_launchFile, d->LFD_arguments,
+		   d->LFD_workingDirectory, d->LFD_diskSaveSize);
+	    CHECK(d->LFD_flags == LDF_ARGS_SET);
+	    CHECK(!strcmp(d->LFD_arguments, "-x one"));
+	    CHECK(strlen(d->LFD_launchFile) > 8 &&
+		  !strcmp(d->LFD_launchFile + strlen(d->LFD_launchFile) - 9,
+			  "\\PROG.BAT"));
+	    CHECK(d->LFD_diskSaveSize != 0);
+	    CHECK(d->LFD_customText[0]);
+	}
+	free(d);
+    }
+
+    /* 60.-64. Edit Launcher: MYPROG (in the window, selected by its
+     * first letter) read back into the box, the arguments changed */
+    POLL(4, V(1) == 5);
+    POLL(24 | ('m' << 8), V(0) == 1 && V(1) == 0x80);
+    printf("edit launcher: selected %u (names %#x)\n", V(0), V(1));
+    CHECK(V(0) == 1 && V(1) == 0x80);
+    step(60 | (1 << 8));
+    POLL(61 | (1 << 8), V(0) && V(1));
+    printf("edit launcher: box %u, name myprog %u, icons %u, args %#x, "
+	   "ask on return %#x, args text %u\n", V(0), V(1), V(2), V(3), V(4),
+	   V(5));
+    CHECK(V(0) && V(1) && V(2));
+    CHECK(V(3) == LDF_ARGS_SET && V(4) == 0 && V(5));
+    Shot(62);
+    POLL(62 | (1 << 8), V(0));
+    step(63);
+    POLL(64, !V(0));
+    printf("edit launcher: box gone %u\n", !V(0));
+    CHECK(!V(0));
+    {
+	LauncherFileData *d = (LauncherFileData *) malloc(sizeof(*d));
+	word err = 1;
+	FileHandle fh = 0;
+
+	for (m = 0; m < 200; m++) {
+	    FileSetStandardPath(SP_DOCUMENT);
+	    fh = FileOpen("MYPROG", FILE_ACCESS_R | FILE_DENY_NONE);
+	    if (fh) {
+		err = LauncherFileRead(fh, d);
+		FileClose(fh, FALSE);
+		if (!err && !strcmp(d->LFD_arguments, "-y two"))
+		    break;
+	    }
+	    TimerSleep(5);
+	}
+	printf("edit launcher: read %u, args \"%s\"\n", err,
+	       err ? "" : d->LFD_arguments);
+	CHECK(!err && !strcmp(d->LFD_arguments, "-y two"));
+	free(d);
+    }
+
+#ifdef GM_LAUNCH
+    {
+	/* the launcher file made to run the command interpreter (no
+	 * program, no disk): what the default launcher does */
+	LauncherFileData *d = (LauncherFileData *) malloc(sizeof(*d));
+	FileHandle fh;
+	word err = 1;
+
+	FileSetStandardPath(SP_DOCUMENT);
+	fh = FileOpen("MYPROG", FILE_ACCESS_RW | FILE_DENY_NONE);
+	if (fh) {
+	    err = LauncherFileRead(fh, d);
+	    if (!err) {
+		d->LFD_launchFile[0] = 0;
+		d->LFD_workingDirectory[0] = 0;
+		d->LFD_diskSaveSize = 0;
+		d->LFD_flags = LDF_ARGS_SET;
+		err = LauncherFileWrite(fh, d);
+	    }
+	    FileClose(fh, FALSE);
+	}
+	CHECK(!err);
+	free(d);
+    }
+    /* 65. File > Open on the launcher file: the launcher application is
+     * started with it as its data file, runs the command interpreter
+     * (dxshell writes its mark: the arguments of the launcher file) and
+     * quits */
+    POLL(24 | ('m' << 8), V(0) == 1 && V(1) == 0x80);
+    step(65);
+    {
+	const char *mark = getenv("DXSHELL_MARK");
+	char line[256];
+	int got = 0, ran = 0;
+
+	for (m = 0; m < 400 && !got; m++) {
+	    FILE *f = mark ? fopen(mark, "r") : NULL;
+
+	    if (f) {
+		ran = 0;
+		while (fgets(line, sizeof(line), f)) {
+		    if (!strncmp(line, "dxshell ran", 11))
+			ran = 1;
+		    if (strstr(line, "-y two"))
+			got = 1;
+		}
+		fclose(f);
+	    }
+	    if (!got)
+		TimerSleep(5);
+	}
+	printf("open launcher: the interpreter ran %d, with the arguments "
+	       "of the file %d\n", ran, got);
+	CHECK(ran && got);
+    }
+#endif
 
     /* 9.-10. the folder window closed */
     step(9);

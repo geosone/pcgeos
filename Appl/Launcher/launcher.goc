@@ -26,6 +26,7 @@
 #include <uDialog.h>
 #include <ec.h>
 #include <string.h>
+#include "launcherFile.h"
 
 @include "launcherObjs.goh"
 
@@ -102,6 +103,85 @@ LauncherErrorHandler(word error)
     MemUnlock(OptrToHandle(@NotFoundError));
 }
 
+/* SetChunk: the chunk o of LauncherStrings (locked) is size bytes of data */
+static void SetChunk(optr o, const void *data, word size)
+{
+    word old = LMemGetChunkSizeHandles(OptrToHandle(o), OptrToChunk(o));
+
+    if (!size && !old) {
+	return;
+    }
+    LMemReAlloc(o, size);
+    if (size) {
+	memcpy(LMemDeref(o), data, size);
+    }
+}
+
+/***********************************************************************
+ *		LoadLauncherFile
+ ***********************************************************************
+ * SYNOPSIS:	A launcher file (launcherFile.h, Port32/ABI.md 13if)
+ *		was opened as the document of the launcher: its
+ *		strings, flags and saved disk replace those of the
+ *		LauncherStrings resource.  A launcher without a
+ *		document is the default launcher.
+ * RETURN:	the error (0 also for no document)
+ ***********************************************************************/
+static word
+LoadLauncherFile(MemHandle block)
+{
+    AppLaunchBlock *alb;
+    LauncherFileData *d;
+    FileHandle fh;
+    word err;
+
+    if (!block) {
+	return 0;
+    }
+    alb = MemLock(block);
+    if (!alb->ALB_dataFile[0]) {
+	MemUnlock(block);
+	return 0;
+    }
+    FileSetCurrentPath(alb->ALB_diskHandle, alb->ALB_path);
+    fh = FileOpen(alb->ALB_dataFile, FILE_ACCESS_R | FILE_DENY_W);
+    MemUnlock(block);
+    if (!fh) {
+	return ThreadGetError();
+    }
+    d = (LauncherFileData *) malloc(sizeof(*d));
+    if (!d) {
+	FileClose(fh, FALSE);
+	return ERROR_INSUFFICIENT_MEMORY;
+    }
+    err = LauncherFileRead(fh, d);
+    FileClose(fh, FALSE);
+    if (!err) {
+	LockStrings();
+	*(byte *) LMemDeref(@launcherFlags) = d->LFD_flags;
+	SetChunk(@launcherFileName, d->LFD_launchFile,
+		 strlen(d->LFD_launchFile) + 1);
+	SetChunk(@launcherCommandString, d->LFD_arguments,
+		 strlen(d->LFD_arguments) + 1);
+	SetChunk(@launcherWorkingDirectory, d->LFD_workingDirectory,
+		 strlen(d->LFD_workingDirectory) + 1);
+	SetChunk(@launcherCheckFile, d->LFD_checkFile1,
+		 strlen(d->LFD_checkFile1) + 1);
+	SetChunk(@launcherCheckFile2, d->LFD_checkFile2,
+		 strlen(d->LFD_checkFile2) + 1);
+	SetChunk(@launcherDiskSave, d->LFD_diskSave, d->LFD_diskSaveSize);
+	SetChunk(@launcherDocFile, d->LFD_docFile,
+		 strlen(d->LFD_docFile) + 1);
+	*(GeodeToken *) LMemDeref(@launcherDocReaderToken) =
+	    d->LFD_docReaderToken;
+	SetChunk(@launcherAppOrDocCustomText, d->LFD_customText,
+		 strlen(d->LFD_customText) + 1);
+	UnlockStrings();
+    }
+    free(d);
+    return err;
+}
+
 /***********************************************************************
  *		MSG_GEN_PROCESS_OPEN_APPLICATION
  ***********************************************************************
@@ -117,11 +197,18 @@ static void LauncherResumeRun(byte flags);
 {
     byte flags;
     char *cmd;
+    word fileError;
 
     @callsuper();
     GCNListAdd(ConstructOptr(GeodeGetProcessHandle(), 0),
 	       MANUFACTURER_ID_GEOWORKS, GCNSLT_SHUTDOWN_CONTROL);
     if (restarting) {
+	@call LauncherApp::MSG_META_QUIT();
+	return;
+    }
+    fileError = LoadLauncherFile(launchBlock);
+    if (fileError) {
+	LauncherErrorHandler(fileError);
 	@call LauncherApp::MSG_META_QUIT();
 	return;
     }
