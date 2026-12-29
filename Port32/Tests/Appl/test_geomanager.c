@@ -363,6 +363,20 @@ int main(int argc, char **argv)
     Put("DOCUMENT/SUB", NULL, 0);
     /* a DOS program, to make a launcher of (the launcher test) */
     Put("DOCUMENT/PROG.BAT", "echo prog\r\n", 11);
+#ifdef GM_LAUNCH
+    {
+	/* a launcher geode of the 16-bit GEOS (built from our sources):
+	 * its strings are what Edit Launcher reads of such a file */
+	FILE *lf = fopen(LAUNCHER16_FIXTURE, "rb");
+	static unsigned char l16[16384];
+	size_t n = lf ? fread(l16, 1, sizeof(l16), lf) : 0;
+
+	if (lf)
+	    fclose(lf);
+	CHECK(n > 256 && n < sizeof(l16));
+	Put("PRIVDATA/LAUNCH16.GEO", l16, n);
+    }
+#endif
     Put("geos.ini", ini, sizeof(ini) - 1);
 #define GM_REG(n) GeodeRegisterImage(#n, n##_geode, n##_geode_size);
     GM_EMBEDDED(GM_REG)
@@ -701,6 +715,34 @@ int main(int argc, char **argv)
 	CHECK(!err && !strcmp(d->LFD_arguments, "-y two"));
 	free(d);
     }
+
+#ifdef GM_LAUNCH
+    {
+	/* the launcher geode of the 16-bit GEOS read as a launcher file
+	 * (the master launcher: ask before returning, no arguments, no
+	 * program, all strings empty) */
+	LauncherFileData *d = (LauncherFileData *) malloc(sizeof(*d));
+	FileHandle fh;
+	word err = 1;
+
+	FileSetStandardPath(SP_PRIVATE_DATA);
+	fh = FileOpen("LAUNCH16.GEO", FILE_ACCESS_R | FILE_DENY_NONE);
+	if (fh) {
+	    err = LauncherFileRead(fh, d);
+	    FileClose(fh, FALSE);
+	}
+	printf("16-bit launcher: read %u, flags %#x, program \"%s\", "
+	       "arguments \"%s\", custom text %u, disk save %u\n", err,
+	       err ? 0 : d->LFD_flags, err ? "?" : d->LFD_launchFile,
+	       err ? "?" : d->LFD_arguments, err ? 0 : d->LFD_customText[0],
+	       err ? 0 : d->LFD_diskSaveSize);
+	CHECK(!err && d->LFD_flags == (LDF_PROMPT_USER | LDF_NO_ARGS));
+	CHECK(!d->LFD_launchFile[0] && !d->LFD_arguments[0] &&
+	      !d->LFD_workingDirectory[0] && !d->LFD_customText[0] &&
+	      !d->LFD_diskSaveSize);
+	free(d);
+    }
+#endif
 
 #ifdef GM_LAUNCH
     {

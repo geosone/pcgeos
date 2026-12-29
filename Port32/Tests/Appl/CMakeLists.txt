@@ -101,7 +101,8 @@ if(TARGET geode_manager)
                               ${PROJECT_SOURCE_DIR}/Appl/Launcher)
   geos_add_test(app.geomanager test_geomanager DISPLAY)
   if(_gm_launch)
-    target_compile_definitions(test_geomanager PRIVATE GM_LAUNCH)
+    target_compile_definitions(test_geomanager PRIVATE GM_LAUNCH
+      "LAUNCHER16_FIXTURE=\"${PROJECT_SOURCE_DIR}/Port32/Tests/Data/launcher16.geo\"")
     if(NOT TARGET dxshell)
       add_executable(dxshell dxshell.c)
       set_target_properties(dxshell PROPERTIES
