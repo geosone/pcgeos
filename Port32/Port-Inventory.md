@@ -183,21 +183,21 @@ copies (`Hop.bak`, `old_LastWords`, the `Template` samples) are left out.
 The translators ported in the same rounds (ABI.md 13ew: Webp, Svg,
 HtmlImpx; 13ex: CSV, DBase3, DBase4; 13ey: Lotus123; 13ez: Wmf) are not in the lists any more.
 
-**Applications (40, after Reader and TrayApps: ABI.md 13fb, 13fc).** `Bindery`, `Breadbox/{babase, BIM, Bnkr30, GPCBnkr,
+**Applications (38, after Reader and TrayApps: ABI.md 13fb, 13fc).** `Bindery`, `Breadbox/{babase, BIM, Bnkr30, GPCBnkr,
 NView, palmview, radio}`, `dil/bbxmail`,
 `FileMgrs2/ISDesk`, `GClient`, `GeoFile`, `GeoPoint`, `GPCMail`,
 `GrafCalc`, `GServer`, `Installers/{ftpinst, gzipinst}`,
 `Install/{Instc, Instf}`, `Launcher`, `NinFnt`, `NTaker`, `PDFViewer`,
-`Safari2`, `SafBuild`, `Saver/Album`, `Saver/Letter/LetterPrefVM`,
+`Saver/Album`, `Saver/Letter/LetterPrefVM`,
 `Startup/{IStartup, JStartup, RStartup, Welcome,
 WinDemo}`, `Test/{KernelErrorTest, WebServ}`,
-`Tools/ProtoBiffer`. (`WClock` is ported: ABI.md 13fg; `Slides`: ABI.md 13fh; `GeoFile`: ABI.md 13fj; `FreeCell`: ABI.md 13fs; `NTaker`: ABI.md 13fu, tested on amd64 only for now.) Most of them are rated in the sources
+`Tools/ProtoBiffer`. (`WClock` is ported: ABI.md 13fg; `Slides`: ABI.md 13fh; `GeoFile`: ABI.md 13fj; `FreeCell`: ABI.md 13fs; `NTaker`: ABI.md 13fu, tested on amd64 only for now; `Safari2`: 13ic; `SafBuild`: 13id.) Most of them are rated in the sources
 section below (A to E); the ones that are new to it: 
 `WClock` (12.7k asm),
 `NinFnt` (9.6k asm), `NTaker` (13.7k asm),
-`Bindery`, `SafBuild`, `Safari2`, `GPCMail`.
+`Bindery`, `GPCMail`.
 
-**Libraries (45).** `Breadbox/{Impex/RTF, ImpGraph, NViewLib, radiolib,
+**Libraries (44).** `Breadbox/{Impex/RTF, ImpGraph, NViewLib, radiolib,
 X10DRVR}`, `CoProcessor/{Int8087, Intx87}`, `dil/bbxmail`,
 `GDI/GenPC`, `HostIf`, `Inkfix`,
 `Irlmp`, `Mailbox`, `MapHeap`,
@@ -205,6 +205,8 @@ X10DRVR}`, `CoProcessor/{Int8087, Intx87}`, `dil/bbxmail`,
 `Pref/{Preffax, Preffax2, Prefui (the old
 predecessor of Preflvl, stays)}`, `Safari`, `Swap`,
 `Trans/Graphics/Bitmap/Pcx/Redwood`. (`SpecUI/BBoxUI`, `Pcx/Redwood`, `Swap` and the gauge: looked at, not ported, ABI.md 13ic.) (Wmf and Lotus123 are ported, ABI.md 13ez and 13ey.) The next ones that
+predecessor of Preflvl, stays)}`, `SpecUI/BBoxUI`, `Swap`,
+`Trans/Graphics/Bitmap/Pcx/Redwood`. (Wmf and Lotus123 are ported, ABI.md 13ez and 13ey; `Safari`: 13ib.) The next ones that
 need only what is built already: (CSV, DBase3 and DBase4 are ported, ABI.md 13ex)
 `Hash` and `ProfPnt` are ported (ABI.md 13fp, 13fq); `MapHeap` stays (the
 GPC video memory windows, no host service). `Hyperlink` is ported (ABI.md 13fr).
@@ -420,7 +422,7 @@ Single libraries and apps among the 201, by size:
 - `Library/Irlmp` (24k asm), `Library/PCCom` (22k asm), `Appl/CDex`
   (24k C), `Appl/PicAlbum` (13k C), `Appl/NTaker` (14k asm), `Appl/WClock`
   (13k asm), `Library/Gadgets` (15k asm), `Appl/NinFnt` (9.6k asm).
-- under 10k: `Appl/Safari2`, `SafBuild`, `Library/Safari`, `Library/HotSpot`,
+- under 10k: `Library/HotSpot`,
   `PhotoPC`, `CGadget`, `BckRst`, `BkRt`, `CWrite`, `CTEdit`, `FFinder`,
   `FirstRun`, `WavPlay`, `TicTac`, `Bounce`, `coop`,
   `Hash`, `GDI`, `Inkfix`, `ProfPnt`, `Task`.
