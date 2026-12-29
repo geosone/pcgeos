@@ -311,6 +311,15 @@ int main(int argc, char **argv)
 #endif
     Put("SYSTEM/VIDEO/vidmem.geo", vidmem_geode, vidmem_geode_size);
     Put("SYSTEM/compress.geo", compress_geode, compress_geode_size);
+#ifdef APP_IMPEXFILES
+    /* the translation libraries the application imports with (the files
+     * of SYSTEM\IMPEX: GeodeUseLibrary looks there) */
+    Put("SYSTEM/IMPEX", NULL, 0);
+    Put("PRIVDATA", NULL, 0);
+    Put("PRIVDATA/WASTE", NULL, 0);	/* where the converters keep temporary files */
+    Put("SYSTEM/IMPEX/pcx.geo", pcx_geode, pcx_geode_size);
+    Put("SYSTEM/IMPEX/bmp.geo", bmp_geode, bmp_geode_size);
+#endif
     Put("SYSTEM/spool.geo", spool_geode, spool_geode_size);
     Put("PRIVDATA", NULL, 0);
     Put("PRIVDATA/SPOOL", NULL, 0);

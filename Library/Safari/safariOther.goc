@@ -1,0 +1,514 @@
+/*
+ * safariOther.goc -- after safariOther.asm: SafariGlyphClass (a gadget with
+ * an on and an off bitmap), SafariButtonClass (a glyph that sends a
+ * message when clicked), SafariBackgroundClass (an interaction with a
+ * bitmap behind it), SafariFeedbackClass (a bar of light that runs
+ * across), SafariTimebarClass (the bar of the time that is left) and
+ * SafariScoreClass (the score of a player).
+ */
+@include "safariInt.goh"
+@include "safariObjs.goh"
+#include <ec.h>
+#include <color.h>
+
+#define GLYPH(o)	((SafariGlyphInstance *) ObjDerefGen(o))
+#define FEEDBACK(o)	((SafariFeedbackInstance *) ObjDerefGen(o))
+
+/* the Bitmap of a chunk of a resource, locked (the caller unlocks the
+ * block with MemUnlock(OptrToHandle(chunk))) */
+static Bitmap *
+LockBitmap(optr chunk)
+{
+    MemLock(OptrToHandle(chunk));
+    return LMemDerefHandles(OptrToHandle(chunk), OptrToChunk(chunk));
+}
+
+/***********************************************************************
+ *		SafariGlyph
+ ***********************************************************************/
+
+/* MSG_VIS_RECALC_SIZE: the size of the off bitmap (none: 0 x 0) */
+@extern method SafariGlyphClass, MSG_VIS_RECALC_SIZE
+{
+    optr off = pself->SGI_offBitmap;
+    XYValueAsDWord size;
+
+    if (OptrToHandle(off) == 0) {
+	return MAKE_SIZE_DWORD(0, 0);
+    }
+    size = GrGetBitmapSize(LockBitmap(off));
+    MemUnlock(OptrToHandle(off));
+    return MAKE_SIZE_DWORD(DWORD_X(size), DWORD_Y(size));
+}
+
+/* MSG_VIS_DRAW: the on bitmap if the glyph is on and has one, else the
+ * off bitmap, at the top left */
+@extern method SafariGlyphClass, MSG_VIS_DRAW
+{
+    optr bitmap = pself->SGI_offBitmap;
+    Rectangle b;
+
+    VisGetBounds(oself, &b);
+    if (pself->SGI_state != 0 && OptrToHandle(pself->SGI_onBitmap) != 0) {
+	bitmap = pself->SGI_onBitmap;
+    }
+    if (OptrToHandle(bitmap) == 0) {
+	return;
+    }
+    GrDrawBitmap(gstate, b.R_left, b.R_top, LockBitmap(bitmap), NULL);
+    MemUnlock(OptrToHandle(bitmap));
+}
+
+@extern method SafariGlyphClass, MSG_SAFARI_GLYPH_SET_STATE
+{
+    pself->SGI_state = state;
+    @call oself::MSG_VIS_REDRAW_ENTIRE_OBJECT();
+}
+
+@extern method SafariGlyphClass, MSG_SAFARI_GLYPH_SET_ON_BITMAP
+{
+    pself->SGI_onBitmap = onBitmap;
+    @call oself::MSG_VIS_REDRAW_ENTIRE_OBJECT();
+}
+
+@extern method SafariGlyphClass, MSG_SAFARI_GLYPH_SET_OFF_BITMAP
+{
+    pself->SGI_offBitmap = offBitmap;
+    @call oself::MSG_VIS_REDRAW_ENTIRE_OBJECT();
+}
+
+/***********************************************************************
+ *		SafariButton
+ ***********************************************************************/
+
+/* MSG_META_START_SELECT: a click grabs the mouse and turns the glyph on */
+@extern method SafariButtonClass, MSG_META_START_SELECT
+{
+    retVal->flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+    if (!(inputState & BI_B0_DOWN)) {
+	return;
+    }
+    VisGrabMouse(oself);
+    @call oself::MSG_SAFARI_GLYPH_SET_STATE(TRUE);
+}
+
+/* MSG_META_END_SELECT: the glyph that is on sends the message of the
+ * button (queued) and goes off */
+@extern method SafariButtonClass, MSG_META_END_SELECT
+{
+    optr dest;
+    Message msg;
+
+    retVal->flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+    if (pself->SGI_state == 0) {
+	return;
+    }
+    VisReleaseMouse(oself);
+    dest = pself->SBI_destination;
+    msg = pself->SBI_message;
+    CObjMessageP(MF_FORCE_QUEUE, dest, msg, NULL, 0, NULL, 0);
+    @call oself::MSG_SAFARI_GLYPH_SET_STATE(FALSE);
+}
+
+/***********************************************************************
+ *		SafariBackground
+ ***********************************************************************/
+
+/* MSG_VIS_DRAW: the color, then the bitmap, clipped to the object (the
+ * asm stores R_bottom = R_top in its copy of the bounds, which only the
+ * position of the bitmap uses; the clip is the real bounds), then the
+ * interaction */
+@extern method SafariBackgroundClass, MSG_VIS_DRAW
+{
+    optr bitmap = pself->SBI_background;
+    Color color = pself->SBI_color;
+    Rectangle b;
+
+    GrSaveState(gstate);
+    GrSetAreaColor(gstate, CF_INDEX, color, 0, 0);
+    VisGetBounds(oself, &b);
+    GrSetClipRect(gstate, PCT_INTERSECTION, b.R_left, b.R_top, b.R_right,
+		  b.R_bottom);
+    GrFillRect(gstate, b.R_left, b.R_top, b.R_right, b.R_bottom);
+    if (OptrToHandle(bitmap) != 0) {
+	GrDrawBitmap(gstate, b.R_left, b.R_top, LockBitmap(bitmap), NULL);
+	MemUnlock(OptrToHandle(bitmap));
+    }
+    GrRestoreState(gstate);
+    @callsuper();
+}
+
+/***********************************************************************
+ *		SafariFeedback
+ ***********************************************************************/
+#define FEEDBACK_TAIL_LENGTH	64
+#define FEEDBACK_STEP_SIZE	4
+#define FEEDBACK_SPEED		(FEEDBACK_TAIL_LENGTH / 2)
+
+@extern method SafariFeedbackClass, MSG_VIS_RECALC_SIZE
+{
+    return MAKE_SIZE_DWORD(SAFARI_FEEDBACK_WIDTH, SAFARI_FEEDBACK_HEIGHT);
+}
+
+/* MSG_VIS_DRAW: black (if the object is on the screen) */
+@extern method SafariFeedbackClass, MSG_VIS_DRAW
+{
+    Rectangle b;
+
+    GrSetAreaColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+    if (!VisCheckIfVisGrown(oself)) {
+	return;
+    }
+    VisGetBounds(oself, &b);
+    GrFillRect(gstate, b.R_left, b.R_top, b.R_right, b.R_bottom);
+}
+
+/* MSG_SAFARI_FEEDBACK_FLASH_ON: a light red rectangle inside the bounds
+ * for 30 ticks, then MSG_SAFARI_FEEDBACK_FLASH_OFF */
+@extern method SafariFeedbackClass, MSG_SAFARI_FEEDBACK_FLASH_ON
+{
+    GStateHandle gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    Rectangle b;
+    word id;
+
+    GrSetAreaColor(gs, CF_INDEX, C_LIGHT_RED, 0, 0);
+    VisGetBounds(oself, &b);
+    GrFillRect(gs, b.R_left + 1, b.R_top + 1, b.R_right - 1, b.R_bottom - 1);
+    GrDestroyState(gs);
+    TimerStart(TIMER_EVENT_ONE_SHOT, oself, 30,
+	       MSG_SAFARI_FEEDBACK_FLASH_OFF, 0, &id);
+}
+
+@extern method SafariFeedbackClass, MSG_SAFARI_FEEDBACK_FLASH_OFF
+{
+    GStateHandle gs = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    Rectangle b;
+
+    GrSetAreaColor(gs, CF_INDEX, C_BLACK, 0, 0);
+    VisGetBounds(oself, &b);
+    GrFillRect(gs, b.R_left, b.R_top, b.R_right, b.R_bottom);
+    GrDestroyState(gs);
+}
+
+/* MSG_SAFARI_FEEDBACK_START: a light of the color (red, green, blue) that
+ * runs across from the left (or, if SFI_direction is negative, from the
+ * right), by a timer every 3 ticks */
+@extern method SafariFeedbackClass, MSG_SAFARI_FEEDBACK_START
+{
+    sword x1, tail;
+    TimerHandle timer;
+    word id;
+
+    pself->SFI_color.CQ_info = CF_RGB;
+    pself->SFI_color.CQ_redOrIndex = red;
+    pself->SFI_color.CQ_green = green;
+    pself->SFI_color.CQ_blue = blue;
+    if (pself->SFI_timer != NullHandle) {
+	return;
+    }
+    x1 = 0;
+    tail = -FEEDBACK_TAIL_LENGTH;
+    if (pself->SFI_direction < 0) {
+	x1 = SAFARI_FEEDBACK_WIDTH;
+	tail = FEEDBACK_TAIL_LENGTH;
+    }
+    pself->SFI_curX1 = x1;
+    pself->SFI_curX2 = x1 + tail;
+    timer = TimerStart(TIMER_EVENT_CONTINUAL, oself, 0,
+		       MSG_SAFARI_FEEDBACK_COUNTDOWN, 3, &id);
+    FEEDBACK(oself)->SFI_timer = timer;
+}
+
+/* what one step of the countdown draws with */
+typedef struct {
+    GStateHandle	FBC_gstate;
+    sword		FBC_x, FBC_y;	/* the object's position */
+    ColorQuad		FBC_color;
+} FeedbackContext;
+
+/* FBUpdateColor: a color value less by a step of the tail (none below 0) */
+static void
+FBUpdateColor(byte *v)
+{
+    byte step = 256 / (FEEDBACK_TAIL_LENGTH / FEEDBACK_STEP_SIZE);
+
+    *v = (*v < step) ? 0 : (byte) (*v - step);
+}
+
+static void
+FBUpdateColors(FeedbackContext *c)
+{
+    FBUpdateColor(&c->FBC_color.CQ_redOrIndex);
+    FBUpdateColor(&c->FBC_color.CQ_green);
+    FBUpdateColor(&c->FBC_color.CQ_blue);
+}
+
+/* FBFillRect: fill the rectangle (x1, y1, x2, y2) relative to the
+ * object (x2 may be left of x1: the graphics system takes either order) */
+static void
+FBFillRect(FeedbackContext *c, sword x1, sword y1, sword x2, sword y2)
+{
+    GrFillRect(c->FBC_gstate, x1 + c->FBC_x, y1 + c->FBC_y,
+	       x2 + c->FBC_x, y2 + c->FBC_y);
+}
+
+static void
+FBBlackRect(FeedbackContext *c, sword x1, sword x2)
+{
+    GrSetAreaColor(c->FBC_gstate, CF_INDEX, C_BLACK, 0, 0);
+    FBFillRect(c, x1, 0, x2, SAFARI_FEEDBACK_HEIGHT);
+}
+
+static void
+FBColorRect(FeedbackContext *c, sword x1, sword x2)
+{
+    GrSetAreaColor(c->FBC_gstate, c->FBC_color.CQ_info,
+		   c->FBC_color.CQ_redOrIndex, c->FBC_color.CQ_green,
+		   c->FBC_color.CQ_blue);
+    FBFillRect(c, x1, 1, x2, SAFARI_FEEDBACK_HEIGHT - 1);
+}
+
+/* FBStopTimer: stop the timer of the object (it may have stopped already:
+ * a step that was queued) */
+static void
+FBStopTimer(optr oself)
+{
+    TimerHandle timer = FEEDBACK(oself)->SFI_timer;
+
+    FEEDBACK(oself)->SFI_timer = NullHandle;
+    if (timer != NullHandle) {
+	TimerStop(timer, 0);
+    }
+}
+
+/* FBDrawLeft: a step of a light that runs to the left: the head at curX1
+ * and the tail at curX2 (to the right of it) move by FEEDBACK_SPEED; the
+ * colors fade from the head to the tail */
+static void
+FBDrawLeft(optr oself, FeedbackContext *c, sword curX, sword endX)
+{
+    SafariFeedbackInstance *pself = FEEDBACK(oself);
+    sword x;
+
+    pself->SFI_curX1 -= FEEDBACK_SPEED;
+    pself->SFI_curX2 -= FEEDBACK_SPEED;
+    if ((sword) pself->SFI_curX2 < 0) {
+	FBStopTimer(oself);
+	x = 0;
+    } else {
+	for (;;) {
+	    FBColorRect(c, curX, curX + FEEDBACK_STEP_SIZE);
+	    curX += FEEDBACK_STEP_SIZE;
+	    if (curX > endX) {
+		break;
+	    }
+	    FBUpdateColors(c);
+	}
+	x = endX;
+    }
+    FBBlackRect(c, x, SAFARI_FEEDBACK_WIDTH);
+}
+
+/* FBDrawRight: as FBDrawLeft, the other way */
+static void
+FBDrawRight(optr oself, FeedbackContext *c, sword curX, sword endX)
+{
+    SafariFeedbackInstance *pself = FEEDBACK(oself);
+    sword x;
+
+    pself->SFI_curX1 += FEEDBACK_SPEED;
+    pself->SFI_curX2 += FEEDBACK_SPEED;
+    if ((sword) pself->SFI_curX2 > SAFARI_FEEDBACK_WIDTH) {
+	FBStopTimer(oself);
+	x = SAFARI_FEEDBACK_WIDTH;
+    } else {
+	for (;;) {
+	    FBColorRect(c, curX, curX + FEEDBACK_STEP_SIZE);
+	    curX -= FEEDBACK_STEP_SIZE;
+	    if (curX < endX) {
+		break;
+	    }
+	    FBUpdateColors(c);
+	}
+	x = endX;
+    }
+    FBBlackRect(c, x, 0);
+}
+
+/* MSG_SAFARI_FEEDBACK_COUNTDOWN: one step */
+@extern method SafariFeedbackClass, MSG_SAFARI_FEEDBACK_COUNTDOWN
+{
+    FeedbackContext c;
+    sword dir = pself->SFI_direction;
+    sword curX = pself->SFI_curX1;
+    sword endX = pself->SFI_curX2;
+    GenReturnParams r;
+    Rectangle b;
+
+    if (!VisCheckIfVisGrown(oself)) {
+	return;
+    }
+    c.FBC_color = pself->SFI_color;
+    VisGetBounds(oself, &b);
+    c.FBC_x = b.R_left;
+    c.FBC_y = b.R_top;
+    c.FBC_gstate = @call oself::MSG_VIS_VUP_CREATE_GSTATE();
+    GrSetClipRect(c.FBC_gstate, PCT_INTERSECTION, b.R_left, b.R_top,
+		  b.R_right, b.R_bottom);
+    (void) r;
+    if (dir < 0) {
+	FBDrawLeft(oself, &c, curX, endX);
+    } else {
+	FBDrawRight(oself, &c, curX, endX);
+    }
+    GrDestroyState(c.FBC_gstate);
+}
+
+/***********************************************************************
+ *		SafariTimebar
+ ***********************************************************************/
+
+@extern method SafariTimebarClass, MSG_VIS_RECALC_SIZE
+{
+    return MAKE_SIZE_DWORD(SAFARI_TIMEBAR_WIDTH, SAFARI_TIMEBAR_HEIGHT);
+}
+
+@extern method SafariTimebarClass, MSG_SAFARI_TIMEBAR_SET_STATE
+{
+    pself->STBI_count = count;
+    pself->STBI_maxCount = maxCount;
+    pself->STBI_state = state;
+    @call oself::MSG_VIS_REDRAW_ENTIRE_OBJECT();
+}
+
+/* the colors of the bar, one per pixel of its width: shaded as a
+ * cylinder */
+typedef struct {
+    byte RGB_red, RGB_green, RGB_blue;
+} SafariRGB;
+
+static const SafariRGB redColors[SAFARI_TIMEBAR_WIDTH] = {
+    { 0x90, 0x00, 0x00 }, { 0xc0, 0x00, 0x00 }, { 0xe0, 0x00, 0x00 },
+    { 0xe0, 0x00, 0x00 }, { 0xf8, 0x00, 0x00 }, { 0xf8, 0x00, 0x00 },
+    { 0xe0, 0x00, 0x00 }, { 0xe0, 0x00, 0x00 }, { 0xc0, 0x00, 0x00 },
+    { 0x90, 0x00, 0x00 }
+};
+static const SafariRGB greenColors[SAFARI_TIMEBAR_WIDTH] = {
+    { 0x00, 0x90, 0x00 }, { 0x00, 0xc0, 0x00 }, { 0x00, 0xe0, 0x00 },
+    { 0x00, 0xe0, 0x00 }, { 0x00, 0xf8, 0x00 }, { 0x00, 0xf8, 0x00 },
+    { 0x00, 0xe0, 0x00 }, { 0x00, 0xe0, 0x00 }, { 0x00, 0xc0, 0x00 },
+    { 0x00, 0x90, 0x00 }
+};
+static const SafariRGB yellowColors[SAFARI_TIMEBAR_WIDTH] = {
+    { 0x90, 0x90, 0x00 }, { 0xc0, 0xc0, 0x00 }, { 0xe0, 0xe0, 0x00 },
+    { 0xe0, 0xe0, 0x00 }, { 0xf8, 0xf8, 0x00 }, { 0xf8, 0xf8, 0x00 },
+    { 0xe0, 0xe0, 0x00 }, { 0xe0, 0xe0, 0x00 }, { 0xc0, 0xc0, 0x00 },
+    { 0x90, 0x90, 0x00 }
+};
+
+/* MSG_VIS_DRAW: a black frame in light gray, the bar as high as the
+ * time that is left (count / maxCount of the height) from the bottom, in
+ * green, in red for 5 or less, in yellow when paused, with tick marks
+ * at every sixth of the full height */
+@extern method SafariTimebarClass, MSG_VIS_DRAW
+{
+    byte count = pself->STBI_count;
+    byte maxCount = pself->STBI_maxCount;
+    SafariTimebarState state = pself->STBI_state;
+    const SafariRGB *colors;
+    Color tickColor;
+    Rectangle b;
+    sword barTop, x, y;
+
+    VisGetBounds(oself, &b);
+    GrSaveState(gstate);
+    GrSetAreaColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+    GrSetLineColor(gstate, CF_INDEX, C_LIGHT_GRAY, 0, 0);
+    GrDrawRect(gstate, b.R_left, b.R_top, b.R_right, b.R_bottom);
+    if (count == 0) {
+	GrFillRect(gstate, b.R_left, b.R_top, b.R_right, b.R_bottom);
+    } else {
+	word height = (word) (b.R_bottom - b.R_top);
+	word barHeight = maxCount ?
+	    (word) (((dword) (word) (sword) (signed char) count * height) /
+		    maxCount) : 0;
+
+	barTop = b.R_bottom - barHeight;
+	/* the part above the bar, in black */
+	GrFillRect(gstate, b.R_left, b.R_top, b.R_right, barTop);
+	tickColor = C_DARK_GRAY;
+	colors = yellowColors;
+	if (state != STBS_PAUSED) {
+	    tickColor = C_VIOLET;
+	    colors = redColors;
+	    if (count > 5) {
+		tickColor = C_LIGHT_GREEN;
+		colors = greenColors;
+	    }
+	}
+	/* DrawBar: a line of the bar for each pixel of the width */
+	for (x = b.R_left; x < b.R_right; x++, colors++) {
+	    GrSetAreaColor(gstate, CF_RGB, colors->RGB_red, colors->RGB_green,
+			   colors->RGB_blue);
+	    GrFillRect(gstate, x, b.R_bottom, x + 1, barTop);
+	}
+	/* DrawTickmarks: at the multiples of a sixth of the height, from
+	 * the top of the bar down */
+	GrSetLineColor(gstate, CF_INDEX, tickColor, 0, 0);
+	y = (barTop + SAFARI_TIMEBAR_HEIGHT / 6 - 1) &
+	    ~(SAFARI_TIMEBAR_HEIGHT / 6 - 1);
+	for (; y < b.R_bottom; y += SAFARI_TIMEBAR_HEIGHT / 6) {
+	    GrDrawHLine(gstate, b.R_left, y, b.R_right);
+	}
+    }
+    GrRestoreState(gstate);
+}
+
+/***********************************************************************
+ *		SafariScore
+ ***********************************************************************/
+#define SCORE_LABEL_WIDTH	8
+
+@extern method SafariScoreClass, MSG_VIS_RECALC_SIZE
+{
+    return MAKE_SIZE_DWORD(SAFARI_SCORE_WIDTH, SAFARI_SCORE_HEIGHT);
+}
+
+/* MSG_VIS_DRAW: the black box with the picture of the label on the side
+ * of the player and the score in white (none if it is -1) */
+@extern method SafariScoreClass, MSG_VIS_DRAW
+{
+    byte score = pself->SSI_score;
+    SafariScoreSide side = pself->SSI_side;
+    Rectangle b;
+    sword labelX, x, y;
+    char buf[UHTA_NULL_TERM_BUFFER_SIZE];
+
+    GrSetAreaColor(gstate, CF_INDEX, C_BLACK, 0, 0);
+    VisGetBounds(oself, &b);
+    x = b.R_left;
+    y = b.R_top;
+    GrFillRect(gstate, b.R_left, b.R_top, b.R_right, b.R_bottom);
+    labelX = b.R_right - (SCORE_LABEL_WIDTH + 1);
+    if (side != SSS_RIGHT) {
+	labelX = x + 1;
+	x += SCORE_LABEL_WIDTH;
+    }
+    x += 3;
+    y += 9;
+    GrDrawBitmap(gstate, labelX, b.R_top, LockBitmap(@ScoreMoniker), NULL);
+    MemUnlock(OptrToHandle(@ScoreMoniker));
+    if (score == 0xff) {
+	return;
+    }
+    GrSetFont(gstate, FID_DTC_URW_SANS, MakeWWFixed(18));
+    GrSetTextColor(gstate, CF_INDEX, C_WHITE, 0, 0);
+    UtilHex32ToAscii(buf, score, UHTAF_NULL_TERMINATE);
+    GrDrawText(gstate, x, y, buf, 0);
+}
+
+@extern method SafariScoreClass, MSG_SAFARI_SCORE_SET_SCORE
+{
+    pself->SSI_score = score;
+    @call oself::MSG_VIS_REDRAW_ENTIRE_OBJECT();
+}

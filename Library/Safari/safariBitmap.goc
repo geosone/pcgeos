@@ -1,0 +1,228 @@
+/*
+ * safariBitmap.goc -- after safariBitmap.asm and safariC.asm: loading and
+ * drawing bitmaps.  A bitmap file (GIF, JPG, BMP, PCX or TIF by its
+ * extension) is imported by the matching translation library of
+ * SP_IMPORT_EXPORT_DRIVERS into a VM file; the logo is a VM file of the
+ * user data's GeoSafari directory.
+ *
+ * (The C entries SAFARIIMPORTBITMAP and SAFARIFREEBITMAP of safariC.asm
+ * are the same functions as SafariImportBitmap and SafariFreeBitmap: the
+ * exports of safari32.gp have both names.)
+ */
+@include "safariInt.goh"
+#include <ec.h>
+#include <ctype.h>
+
+/***********************************************************************
+ *		SafariFreeBitmap
+ ***********************************************************************
+ * SYNOPSIS:	Free an imported bitmap
+ * PASS:	vmbh - the VM block handle, fileHan - the VM file
+ ***********************************************************************/
+void _pascal
+SafariFreeBitmap(VMBlockHandle vmbh, FileHandle fileHan)
+{
+    VMFreeVMChain(fileHan, VMCHAIN_MAKE_FROM_VM_BLOCK(vmbh));
+}
+
+/***********************************************************************
+ *		DrawBitmapFile
+ ***********************************************************************
+ * SYNOPSIS:	Draw a bitmap of a VM file at (x, y)
+ ***********************************************************************/
+void
+DrawBitmapFile(GStateHandle gstate, sword x, sword y, VMBlockHandle bitmap,
+	       VMFileHandle file)
+{
+    GrDrawHugeBitmap(gstate, x, y, file, bitmap);
+}
+
+/***********************************************************************
+ *		LoadLogoBitmap
+ ***********************************************************************
+ * SYNOPSIS:	Open the GeoSafari logo (the file Logo of the user data's
+ *		GeoSafari directory) and find the bitmap of the display's
+ *		colors in its map block (SafariLogoMapBlock)
+ * RETURN:	TRUE on an error; else *bitmap has the VM block handle and
+ *		*file the VM file (the caller closes it)
+ ***********************************************************************/
+Boolean
+LoadLogoBitmap(VMBlockHandle *bitmap, VMFileHandle *file)
+{
+    VMFileHandle vmFile;
+    VMBlockHandle map;
+    MemHandle mh;
+    SafariLogoMapBlock *lmb;
+    Boolean error = TRUE;
+
+    FilePushDir();
+    FileSetCurrentPath(SP_USER_DATA, "GeoSafari");
+    vmFile = VMOpen("Logo", VMAF_FORCE_READ_ONLY, VMO_OPEN, 0);
+    if (vmFile != NullHandle) {
+	map = VMGetMapBlock(vmFile);
+	lmb = VMLock(vmFile, map, &mh);
+	*bitmap = GetDisplayType(NULL) ? lmb->SLMB_i16Color
+				       : lmb->SLMB_i256color;
+	*file = vmFile;
+	VMUnlock(mh);
+	error = FALSE;
+    }
+    FilePopDir();
+    return error;
+}
+
+/***********************************************************************
+ *		SameExt
+ ***********************************************************************
+ * SYNOPSIS:	Whether an extension is the one asked for, in any case
+ ***********************************************************************/
+static Boolean
+SameExt(const char *a, const char *b)
+{
+    for (; *a && *b; a++, b++) {
+	if (toupper((unsigned char) *a) != toupper((unsigned char) *b)) {
+	    return FALSE;
+	}
+    }
+    return *a == *b;
+}
+
+/***********************************************************************
+ *		GetImportLibraryName
+ ***********************************************************************
+ * SYNOPSIS:	The translation library for the extension of the file
+ *		name
+ * RETURN:	the library's file name, NULL if the extension is none
+ *		of the known ones
+ * (The asm had the names of the error checking libraries, GIFEC.GEO, in
+ * an error checking build: the port has one set of libraries.)
+ ***********************************************************************/
+static const char *
+GetImportLibraryName(const TCHAR *fileName)
+{
+    static const struct {
+	const char *ext;
+	const char *lib;
+    } formats[] = {
+	{ "GIF", "gif.geo" },
+	{ "JPG", "jpeg.geo" },
+	{ "BMP", "bmp.geo" },
+	{ "PCX", "pcx.geo" },
+	{ "TIF", "tif.geo" }
+    };
+    const char *dot = NULL;
+    const char *s;
+    word i;
+
+    for (s = fileName; *s; s++) {
+	if (*s == '.') {
+	    dot = s;
+	}
+    }
+
+    /* (the asm found the first '.' from the end of the string) */
+    if (dot == NULL) {
+	return NULL;
+    }
+    for (i = 0; i < sizeof(formats) / sizeof(formats[0]); i++) {
+	if (SameExt(dot + 1, formats[i].ext)) {
+	    return formats[i].lib;
+	}
+    }
+    return NULL;
+}
+
+/***********************************************************************
+ *		CallImportLib
+ ***********************************************************************
+ * SYNOPSIS:	Load the translation library for the file, call its
+ *		TR_IMPORT and free it again
+ * RETURN:	TRUE on an error; else *bitmap has the VM block handle
+ ***********************************************************************/
+static Boolean
+CallImportLib(ImportFrame *frame, VMBlockHandle *bitmap)
+{
+    const char *name;
+    GeodeHandle lib;
+    GeodeLoadError loadErr;
+    TransImportRoutine *importRoutine;
+    TransImportResult result;
+    TransError err;
+
+    FilePushDir();
+    FileSetStandardPath(SP_IMPORT_EXPORT_DRIVERS);
+    name = GetImportLibraryName(frame->IF_sourceFileName);
+    if (name == NULL) {
+	FilePopDir();
+	return TRUE;
+    }
+    lib = GeodeUseLibrary(name, XLATLIB_PROTO_MAJOR, XLATLIB_PROTO_MINOR,
+			  &loadErr);
+    FilePopDir();
+    if (lib == NullHandle) {
+	return TRUE;
+    }
+    memset(&result, 0, sizeof(result));
+    importRoutine = (TransImportRoutine *) ProcGetLibraryEntry(lib, TR_IMPORT);
+    err = importRoutine ? importRoutine(frame, &result)
+			: TE_IMPORT_NOT_SUPPORTED;
+    GeodeFreeLibrary(lib);
+    if (err != TE_NO_ERROR) {
+	/* (the asm compared the handle of the message with TE_CUSTOM,
+	 * not the error: a custom message was left in the heap) */
+	if (err == TE_CUSTOM && result.TIR_customMsg != NullHandle) {
+	    MemFree(result.TIR_customMsg);
+	}
+	return TRUE;
+    }
+    *bitmap = VMCHAIN_GET_VM_BLOCK(result.TIR_transferVMChain);
+    return FALSE;
+}
+
+/***********************************************************************
+ *		ImportBitmapFile
+ ***********************************************************************
+ * SYNOPSIS:	Import a bitmap file into a VM file
+ * PASS:	fileName - the name of the file (the current directory
+ *		is the one with the file), vmFile - the VM file to
+ *		import into
+ * RETURN:	the VM block handle of the bitmap, 0 on an error
+ ***********************************************************************/
+VMBlockHandle
+ImportBitmapFile(const TCHAR *fileName, VMFileHandle vmFile)
+{
+    ImportFrame frame;
+    FileHandle file;
+    VMBlockHandle bitmap = 0;
+
+    memset(&frame, 0, sizeof(frame));
+    frame.IF_transferVMFile = vmFile;
+    strncpy(frame.IF_sourceFileName, fileName,
+	    sizeof(frame.IF_sourceFileName) - 1);
+    file = FileOpen(fileName, FILE_DENY_W | FILE_ACCESS_R);
+    frame.IF_sourceFile = file;
+    frame.IF_sourcePathDisk = SP_DOCUMENT;
+    frame.IF_sourcePathName[0] = 0;
+    if (file == NullHandle) {
+	return 0;
+    }
+    frame.IF_formatNumber = 0;
+    frame.IF_importOptions = 0;
+    if (CallImportLib(&frame, &bitmap)) {
+	bitmap = 0;
+    }
+    FileClose(file, FALSE);
+    return bitmap;
+}
+
+/***********************************************************************
+ *		SafariImportBitmap
+ ***********************************************************************
+ * SYNOPSIS:	Import a bitmap file into a VM file (the API)
+ * RETURN:	the VM block handle, 0 on an error
+ ***********************************************************************/
+VMBlockHandle _pascal
+SafariImportBitmap(TCHAR *filename, FileHandle fileHan)
+{
+    return ImportBitmapFile(filename, fileHan);
+}

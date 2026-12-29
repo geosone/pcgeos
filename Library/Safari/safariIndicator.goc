@@ -1,0 +1,305 @@
+/*
+ * safariIndicator.goc -- after safariIndicator.asm: IndicatorClass (the
+ * LED of a question), IndicatorGroupClass (an interaction that holds
+ * and links the LEDs), SpacerClass and PlayerIndicatorClass (the button of
+ * a player).  The Bitmaps resource (safari.ui) has the pictures of the
+ * player buttons.
+ *
+ * (FlashRemainingIndicators and IndicatorGetNth of the asm are `if 0`.)
+ */
+@include "safariInt.goh"
+@include "safariObjs.goh"
+#include <ec.h>
+
+#define IND(o)	((IndicatorInstance *) ObjDerefGen(o))
+#define IGRP(o)	((IndicatorGroupInstance *) ObjDerefGen(o))
+#define PIND(o)	((PlayerIndicatorInstance *) ObjDerefGen(o))
+
+/***********************************************************************
+ *		IndicatorGroupInitFlashing
+ ***********************************************************************
+ * SYNOPSIS:	MSG_INDICATOR_GROUP_INIT_FLASHING: set all the indicators
+ *		flashing, five steps of the indicators N, N+5 and N+10
+ *		with a pause after each, then the next group
+ ***********************************************************************/
+static void
+SetFlashing(optr group, word n)
+{
+    optr indicator = @call group::MSG_INDICATOR_GROUP_GET_NTH(n);
+
+    if (OptrToHandle(indicator) != 0) {
+	@call indicator::MSG_INDICATOR_SET_STATE(IS_FLASHING);
+    }
+}
+
+@extern method IndicatorGroupClass, MSG_INDICATOR_GROUP_INIT_FLASHING
+{
+    word n = pself->IGI_startNum;
+    word i;
+    optr next;
+
+    for (i = 0; i < 5; i++) {
+	SetFlashing(oself, n);			/* N */
+	SetFlashing(oself, n + 5);		/* N+5 */
+	SetFlashing(oself, n + 10);		/* N+10 */
+	TimerSleep(INDICATOR_FLASH_OFFSET);
+	n++;
+    }
+    next = IGRP(oself)->IGI_nextGroup;
+    if (OptrToHandle(next) != 0) {
+	@send next::MSG_INDICATOR_GROUP_INIT_FLASHING();
+    }
+}
+
+/***********************************************************************
+ *		IndicatorGroupSetAll
+ ***********************************************************************
+ * SYNOPSIS:	MSG_INDICATOR_GROUP_SET_ALL: set the state of all the
+ *		indicators of the group, then of the next group
+ ***********************************************************************/
+@extern method IndicatorGroupClass, MSG_INDICATOR_GROUP_SET_ALL
+{
+    EventHandle ev;
+    optr next;
+
+    ev = @record IndicatorClass::MSG_INDICATOR_SET_STATE(istate);
+    @call oself::MSG_GEN_SEND_TO_CHILDREN(ev);
+    next = IGRP(oself)->IGI_nextGroup;
+    if (OptrToHandle(next) != 0) {
+	@send next::MSG_INDICATOR_GROUP_SET_ALL(istate);
+    }
+}
+
+/***********************************************************************
+ *		IndicatorGroupGetNth
+ ***********************************************************************
+ * SYNOPSIS:	MSG_INDICATOR_GROUP_GET_NTH: the Nth indicator (the group
+ *		holds SAFARI_MAX_QUESTIONS/2 of them, the others are in the
+ *		next group)
+ * RETURN:	the optr, NullOptr if there is none
+ ***********************************************************************/
+@extern method IndicatorGroupClass, MSG_INDICATOR_GROUP_GET_NTH
+{
+    optr next;
+
+    if (num < pself->IGI_startNum + SAFARI_MAX_QUESTIONS / 2) {
+	return @call oself::MSG_GEN_FIND_CHILD_AT_POSITION(
+	    num - pself->IGI_startNum);
+    }
+    next = pself->IGI_nextGroup;
+    if (OptrToHandle(next) == 0) {
+	return NullOptr;
+    }
+    return @call next::MSG_INDICATOR_GROUP_GET_NTH(num);
+}
+
+/***********************************************************************
+ *		IndicatorDraw
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_DRAW: a lit or an unlit LED (a disabled one that
+ *		is not on is not drawn), in the middle of the object
+ ***********************************************************************/
+typedef struct {
+    Color	IC_main;
+    Color	IC_light;
+    Color	IC_dark;
+} IndicatorColors;
+
+static const IndicatorColors onColors = { C_LIGHT_RED, C_WHITE, C_RED };
+static const IndicatorColors offColors =
+    { C_BLACK, C_DARK_GREY, C_DARK_GREY };
+
+@extern method IndicatorClass, MSG_VIS_DRAW
+{
+    IndicatorState state = pself->II_state;
+    const IndicatorColors *colors;
+    Rectangle b;
+    sword left, top, right, bottom, y;
+
+    GrSaveState(gstate);
+    VisGetBounds(oself, &b);
+    left = b.R_left + INDICATOR_LED_LEFT_MARGIN;
+    right = left + INDICATOR_LED_WIDTH;
+    top = b.R_top + INDICATOR_LED_TOP_MARGIN;
+    bottom = top + INDICATOR_LED_HEIGHT;
+    colors = &onColors;
+    if (!(state & IS_ON)) {
+	if (state & IS_DISABLED) {
+	    GrRestoreState(gstate);
+	    return;
+	}
+	colors = &offColors;
+    }
+    GrSetAreaColor(gstate, CF_INDEX, colors->IC_main, 0, 0);
+    GrFillRect(gstate, left, top, right, bottom);
+    /* the light edges: top and left, doubled */
+    GrSetLineColor(gstate, CF_INDEX, colors->IC_light, 0, 0);
+#if INDICATOR_WIDTH == INDICATOR_LED_WIDTH
+    right--;
+#endif
+    GrDrawHLine(gstate, left, top, right);
+    GrDrawVLine(gstate, left, top, bottom);
+    y = top + 1;
+    GrDrawHLine(gstate, left, y, right);
+    GrDrawVLine(gstate, left + 1, y, bottom);
+    /* the dark edges: right and bottom, doubled */
+    GrSetLineColor(gstate, CF_INDEX, colors->IC_dark, 0, 0);
+    GrDrawVLine(gstate, right, y, bottom);
+    GrDrawVLine(gstate, right - 1, y, bottom);
+    GrDrawHLine(gstate, left, bottom, right);
+    GrDrawHLine(gstate, left + 1, bottom - 1, right);
+    GrRestoreState(gstate);
+}
+
+@extern method IndicatorClass, MSG_VIS_RECALC_SIZE
+{
+    return MAKE_SIZE_DWORD(INDICATOR_WIDTH, INDICATOR_HEIGHT);
+}
+
+/***********************************************************************
+ *		IndicatorSetState
+ ***********************************************************************
+ * SYNOPSIS:	MSG_INDICATOR_SET_STATE: a flashing indicator has a
+ *		timer that toggles IS_ON (MSG_INDICATOR_FLASH), one that is
+ *		not any more has it stopped; redrawn (a disabled one is
+ *		only invalidated)
+ ***********************************************************************/
+@extern method IndicatorClass, MSG_INDICATOR_SET_STATE
+{
+    IndicatorState oldState = pself->II_state;
+    TimerHandle timer;
+    word id;
+
+    pself->II_state = state;
+    if (pself->II_state == oldState) {
+	return;
+    }
+    if ((state & IS_FLASHING) && pself->II_timer == NullHandle) {
+	timer = TimerStart(TIMER_EVENT_CONTINUAL, oself, INDICATOR_FLASH_TIME,
+			   MSG_INDICATOR_FLASH, INDICATOR_FLASH_TIME, &id);
+	IND(oself)->II_timer = timer;
+    }
+    pself = IND(oself);
+    if (!(pself->II_state & IS_FLASHING) && (oldState & IS_FLASHING)) {
+	timer = pself->II_timer;
+	pself->II_timer = NullHandle;
+	if (timer != NullHandle) {
+	    TimerStop(timer, 0);
+	}
+    }
+    pself = IND(oself);
+    if (pself->II_state & IS_DISABLED) {
+	@call oself::MSG_VIS_INVALIDATE();
+    } else {
+	@call oself::MSG_VIS_REDRAW_ENTIRE_OBJECT();
+    }
+}
+
+/***********************************************************************
+ *		IndicatorFlash
+ ***********************************************************************
+ * SYNOPSIS:	MSG_INDICATOR_FLASH (from the timer): toggle IS_ON
+ ***********************************************************************/
+@extern method IndicatorClass, MSG_INDICATOR_FLASH
+{
+    if (pself->II_timer == NullHandle) {
+	return;
+    }
+    @call oself::MSG_INDICATOR_SET_STATE(pself->II_state ^ IS_ON);
+}
+
+@extern method SpacerClass, MSG_VIS_RECALC_SIZE
+{
+    return MAKE_SIZE_DWORD(SPACER_WIDTH, SPACER_HEIGHT);
+}
+
+/***********************************************************************
+ *		PlayerIndicatorDraw
+ ***********************************************************************
+ * SYNOPSIS:	MSG_VIS_DRAW: the button of the player: the picture
+ *		of the state (lit or not, pressed or not) with the label in
+ *		white, in the middle (moved by a pixel when pressed)
+ ***********************************************************************/
+@extern method PlayerIndicatorClass, MSG_VIS_DRAW
+{
+    IndicatorState state = pself->II_state;
+    ChunkHandle label = pself->PII_label;
+    MemHandle bitmaps;
+    Bitmap *bm;
+    optr moniker;
+    Rectangle b;
+    char *text;
+    sword x, y, width, height;
+
+    GrSaveState(gstate);
+    VisGetBounds(oself, &b);
+    GrSetClipRect(gstate, PCT_INTERSECTION, b.R_left, b.R_top, b.R_right,
+		  b.R_bottom);
+    if (state & IS_PRESSED) {
+	moniker = (state & IS_ON) ? @ClickOnMoniker : @ClickOffMoniker;
+    } else {
+	moniker = (state & IS_ON) ? @IndOnMoniker : @IndOffMoniker;
+    }
+    bitmaps = OptrToHandle(moniker);
+    MemLock(bitmaps);
+    bm = LMemDerefHandles(bitmaps, OptrToChunk(moniker));
+    GrDrawBitmap(gstate, b.R_left, b.R_top, bm, NULL);
+    MemUnlock(bitmaps);
+    GrSetFont(gstate, FID_DTC_URW_SANS, MakeWWFixed(22));
+    GrSetTextColor(gstate, CF_INDEX, C_WHITE, 0, 0);
+    text = LMemDerefHandles(OptrToHandle(oself), label);
+    width = GrTextWidth(gstate, text, 0);
+    x = ((sword) ((b.R_right - b.R_left) - width) >> 1) + b.R_left - 1;
+    height = (sword) GrFontMetrics(gstate, GFMI_HEIGHT_ROUNDED);
+    y = ((sword) ((b.R_bottom - b.R_top) - height) >> 1) + b.R_top - 1;
+    if (state & IS_PRESSED) {
+	x++;
+	y++;
+    }
+    GrDrawText(gstate, x, y, text, 0);
+    GrRestoreState(gstate);
+}
+
+@extern method PlayerIndicatorClass, MSG_VIS_RECALC_SIZE
+{
+    return MAKE_SIZE_DWORD(PLAYER_INDICATOR_WIDTH, PLAYER_INDICATOR_HEIGHT);
+}
+
+/***********************************************************************
+ *		PlayerIndicatorStartSelect / EndSelect
+ ***********************************************************************
+ * SYNOPSIS:	MSG_META_START_SELECT: pressing a flashing button grabs
+ *		the mouse and shows it pressed; MSG_META_END_SELECT:
+ *		letting it go lights it and sends the message of the button
+ *		(PII_message) to its destination
+ ***********************************************************************/
+@extern method PlayerIndicatorClass, MSG_META_START_SELECT
+{
+    retVal->flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+    if (!(inputState & BI_B0_DOWN)) {
+	return;
+    }
+    if (!(pself->II_state & IS_FLASHING)) {
+	return;
+    }
+    VisGrabMouse(oself);
+    @call oself::MSG_INDICATOR_SET_STATE(pself->II_state | IS_PRESSED);
+}
+
+@extern method PlayerIndicatorClass, MSG_META_END_SELECT
+{
+    optr dest;
+    Message msg;
+    IndicatorState state = pself->II_state;
+
+    retVal->flags = MRF_PROCESSED | MRF_CLEAR_POINTER_IMAGE;
+    if (!(state & IS_PRESSED) || !(state & IS_FLASHING)) {
+	return;
+    }
+    @call oself::MSG_INDICATOR_SET_STATE(IS_ON);
+    pself = PIND(oself);
+    dest = pself->PII_destination;
+    msg = pself->PII_message;
+    CObjMessageP(0, dest, msg, NULL, 0, NULL, 0);
+    VisReleaseMouse(oself);
+}

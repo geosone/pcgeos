@@ -696,3 +696,11 @@ if(TARGET geode_mailbox)
                        ${PROJECT_SOURCE_DIR}/CInclude/Internal)
   geos_geode_depends(mbuitest geode_mailbox)
 endif()
+# the application of app.saftest: the objects of the GeoSafari library
+# (Library/Safari)
+geos_geode(saftest GP saftest.gp GOC saftest.goc
+           INCLUDES ${PROJECT_SOURCE_DIR}/Library/Safari
+           OPTIONS ${GEOS_OLD_GOC_OPTIONS})
+if(TARGET geode_safari)
+  geos_geode_depends(saftest geode_safari)
+endif()
