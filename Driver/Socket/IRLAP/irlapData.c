@@ -293,3 +293,25 @@ IrlapCheckRecoverFromBlocked(IrlapStation *st)
 	IrlapStatusIndication(st, ISIT_OK);
     }
 }
+
+/* PrepareFrmrFrame: the rejected control field, our Ns and Nr (swapped into
+ * the places of the FRMR counts) and the inverted C/R bit of the rejected
+ * frame, as the asm computes them from the control byte */
+void
+IrlapPrepareFrmrFrame(IrlapStation *st, byte ctrl, byte explanation)
+{
+    byte al = (byte) (st->IS_vs | st->IS_vr);
+    byte cr = (byte) ((ctrl & 0x10) ^ 0x10);
+
+    al = (byte) ((al >> 4) | (al << 4));
+    st->IS_frmrFrame[0] = ctrl;
+    st->IS_frmrFrame[1] = (byte) (al | cr);
+    st->IS_frmrFrame[2] = explanation;
+}
+
+void
+IrlapSendFrmrFrame(IrlapStation *st)
+{
+    IrlapSendUFrame(st, st->IS_connAddr, (byte) (IUR_FRMR_RSP | 0x10),
+		    st->IS_frmrFrame, 3);
+}

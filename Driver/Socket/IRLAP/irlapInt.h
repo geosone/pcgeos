@@ -375,6 +375,7 @@ typedef struct {
     IrlapEventQueue	IS_queue;
     byte		IS_window;	/* available windows for outgoing frames */
     word		IS_sleepTime;
+    byte		IS_frmrFrame[3];	/* rejected control, counts, explanation */
     word		IS_pendingData, IS_pendingConnectedData;
     byte		*IS_remoteSnrmFrame;	/* the SNRM frame received (owned) */
     word		IS_remoteSnrmSize;
@@ -455,6 +456,9 @@ extern void IrlapCheckRecoverFromBlocked(IrlapStation *st);
 extern void IrlapSendSnrmPacket(IrlapStation *st, word flags);
 extern void IrlapRegisterPXfer(void);
 extern void IrlapRegisterSXfer(void);
+extern void IrlapRegisterSXfer2(void);
+extern void IrlapPrepareFrmrFrame(IrlapStation *st, byte ctrl, byte explanation);
+extern void IrlapSendFrmrFrame(IrlapStation *st);
 extern void IrlapSendIFrame(IrlapStation *st, byte pf, const byte *data, word len, word seqInfo);
 extern void IrlapStartPTimer(IrlapStation *st);
 extern void IrlapStopPTimer(IrlapStation *st);

@@ -19388,3 +19388,18 @@ Test `library.irlap` (`TestTransfer`): two stations connect, ten I frames in
 both directions (Ns wraps), a lost frame resent after the poll, a UI frame, the
 disconnect.  After the connection the secondary's RR answer now moves the turn
 to the primary (state XMIT_P).
+
+### 13ig, stage 6: the other secondary states and FRMR (`irlapSXfer.c`, `irlapData.c`)
+
+RESET_S, RESET_CHECK_S, BUSY_S, BUSY_WAIT_S, SCLOSE, ERROR_S with their
+default handlers, `RecvSnrmCmdRECV_S`, `RecvTestCmdRECV_S` (the I field comes
+back in the test response), `RecvInvalidSeqRECV_S`, `DefaultHandlerRECV_S`, and
+`PrepareFrmrFrame` / `SendFrmrFrame` (`IS_frmrFrame[3]`: rejected control,
+counts with Ns and Nr swapped and the inverted C/R bit, explanation).
+Faithful quirks of the asm: an invalid frame is rejected with FRMR only if
+`IS_connAddr` equals the C/R bit alone (`cmp IS_connAddr, mask ICA_CR`), which
+only the station with address 0 satisfies; `DefaultHandlerRECV_S` sends the FRMR
+also after the primary-conflict disconnect.  Not yet: Xchg (RXWAIT_S, XWAIT_*),
+Sniff, `RenegotiateConnection`.  Test `TestSecondary`: reset from the primary
+(RESET_CHECK_S, response, confirm), busy and cleared, the FRMR in ERROR_S on
+the poll, DISC in SCLOSE.

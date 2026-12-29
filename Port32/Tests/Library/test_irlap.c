@@ -1552,6 +1552,78 @@ static void TestTransfer(void)
     StPost(&b, IRC_ST_FREE, 0, 0, 0, NULL);
 }
 
+static void Frame(Node *a, Node *b, Node *to, int addr, int ctrl,
+		  const void *data, int len)
+{
+    StPost(to, IRC_ST_FRAME, addr, ctrl, len, (void *) data);
+    Pump(a, b);
+}
+
+static void TestSecondary(void)
+{
+    static Node a, b;
+    unsigned char last[1200];
+    IrlapRxFrame fr;
+
+    /* the primary resets the link: SNRM, the secondary asks its client */
+    Connected(&a, &b);
+    Advance(&a, &b, 10);
+    CHECK(a.st.IS_state == IMS_XMIT_P);
+    a.nReset = b.nReset = 0;
+    StLocal(&a, (ILE_REQUEST << 8) | IRV_RESET, 0, 0);
+    Pump(&a, &b);
+    CHECK(a.st.IS_state == IMS_RESET_P);
+    CHECK(b.st.IS_state == IMS_RESET_CHECK_S);
+    CHECK(b.nReset == 1);
+    StLocal(&b, (ILE_RESPONSE << 8) | IRSV_RESET, 0, 0);
+    Pump(&a, &b);
+    Advance(&a, &b, 10);
+    CHECK(a.nReset == 1);			/* the confirmation */
+    CHECK(a.st.IS_state == IMS_XMIT_P && b.st.IS_state == IMS_RECV_S);
+    CHECK(a.st.IS_vs == 0 && b.st.IS_vr == 0);
+
+    /* the secondary is busy: RNR with the final bit, the primary waits */
+    StLocal(&b, (ILE_LOCAL_BUSY << 8) | ILBV_DETECTED, 0, 0);
+    Pump(&a, &b);
+    CHECK(b.st.IS_state == IMS_BUSY_WAIT_S);
+    Advance(&a, &b, 60);
+    CHECK(b.st.IS_state == IMS_BUSY_WAIT_S);
+    CHECK(a.st.IS_status & ISS_REMOTE_BUSY || a.st.IS_state == IMS_XMIT_P);
+    StLocal(&b, (ILE_LOCAL_BUSY << 8) | ILBV_CLEARED, 0, 0);
+    Pump(&a, &b);
+    CHECK(b.st.IS_state == IMS_RECV_S);
+
+    /* the FRMR waits in ERROR_S for the poll */
+    b.st.IS_state = IMS_ERROR_S;
+    b.st.IS_frmrFrame[0] = 0x55;
+    b.st.IS_frmrFrame[1] = 0x66;
+    b.st.IS_frmrFrame[2] = 0x01;
+    nWire = 0;
+    wireSent = 0;
+    {
+	IrlapCtl c;
+
+	StPost(&b, IRC_ST_FRAME, a.st.IS_connAddr, 0x11, 0, NULL);	/* RR:P */
+	memset(&c, 0, sizeof(c));
+	c.op = IRC_ST_RUN;
+	c.p[0] = &b.st;
+	Call(&c);
+    }
+    CHECK(b.st.IS_state == IMS_RECV_S);
+    CHECK(nWire >= 1);
+    CHECK(DrvRead(&a.st, wire[0].bytes, wire[0].n, last, 1200, &fr) == 0);
+    CHECK(fr.ctrl == 0x97 && fr.dataSize == 3);
+    CHECK(last[0] == 0x55 && last[1] == 0x66 && last[2] == 0x01);
+
+    /* a disconnect in SCLOSE and in ERROR_S */
+    b.nDisc = 0;
+    b.st.IS_state = IMS_SCLOSE;
+    Frame(&a, &b, &b, a.st.IS_connAddr, 0x53, NULL, 0);
+    CHECK(b.st.IS_state == IMS_NDM && b.nDisc == 1);
+    StPost(&a, IRC_ST_FREE, 0, 0, 0, NULL);
+    StPost(&b, IRC_ST_FREE, 0, 0, 0, NULL);
+}
+
 int main(int argc, char **argv)
 {
     char *slash;
@@ -1617,6 +1689,7 @@ int main(int argc, char **argv)
     TestDiscovery();
     TestConnect();
     TestTransfer();
+    TestSecondary();
 
     if (fails) {
 	printf("%d FAILED\n", fails);

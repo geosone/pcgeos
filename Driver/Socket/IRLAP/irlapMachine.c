@@ -208,6 +208,7 @@ IrlapRegisterActions(void)
     IrlapRegisterConnect();
     IrlapRegisterPXfer();
     IrlapRegisterSXfer();
+    IrlapRegisterSXfer2();
 }
 
 void
