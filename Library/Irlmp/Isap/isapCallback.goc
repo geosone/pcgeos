@@ -1,0 +1,126 @@
+/***********************************************************************
+ * isapCallback.goc -- after isapCallback.asm: the indications and
+ * confirmations of the native IRLAP driver.  They come on the thread of
+ * the driver's client with the client lock held, so they only copy what
+ * they get into the queue of the library (the asm sends messages with
+ * MF_FORCE_QUEUE too; the two it calls, the discovery confirmations, need
+ * the log block while the callback runs, so the log is copied).  The data
+ * of a data indication goes into a HugeLMem buffer the LSAP FSM hands to
+ * the client.  Port32/ABI.md 13ih.
+ ***********************************************************************/
+@include "irlmpInt.goh"
+#include <string.h>
+
+#define NIR_DBF_LOG_RCVD	0x01
+#define IDRT_EXPEDITED		1
+
+static void
+IsapCopyLog(DiscoveryLog *to, const NirDiscoveryLog *from)
+{
+    to->DL_flags = from->DL_flags;
+    to->DL_devAddr = from->DL_devAddr;
+    memcpy(to->DL_info, from->DL_info, sizeof(to->DL_info));
+}
+
+static void
+IsapData(const NirIndication *ind)
+{
+    IrlmpQMsg m;
+    optr buf;
+    byte *p;
+
+    if (ind->dataSize == 0 || ind->data == NULL)
+	return;
+    buf = UtilsAllocHugeLMemDataLocked(ind->dataSize);
+    if (buf == 0)
+	return;
+    p = LMemDeref(buf);
+    memcpy(p, ind->data, ind->dataSize);
+    HugeLMemUnlock(OptrToHandle(buf));
+    memset(&m, 0, sizeof(m));
+    m.msg = (ind->flags & IDRT_EXPEDITED) ? IM_LF_IRLAP_EXPEDITED_DATA_INDICATION
+					  : IM_LF_IRLAP_DATA_INDICATION;
+    /* the demultiplexer runs on the server thread: the message carries the
+     * buffer and not the endpoint yet (ep 0) */
+    m.da.IDA_data = buf;
+    m.da.IDA_dataOffset = 0;
+    m.da.IDA_dataSize = ind->dataSize;
+    MainSend(&m, FALSE);
+}
+
+void
+IsapNativeIrlapCallback(void *ctx, word client, const NirIndication *ind)
+{
+    IrlmpQMsg mm, *m = &mm;
+    word i, n;
+
+    (void) ctx;
+    (void) client;
+    if (isapClientHandle == 0)
+	return;
+    if (ind->type == NII_DATA_INDICATION) {
+	IsapData(ind);
+	return;
+    }
+    memset(m, 0, sizeof(*m));
+    switch (ind->type) {
+    case NII_DISCOVERY_INDICATION:
+	if (ind->flags & DLF_MEDIA_BUSY) {
+	    m->msg = IM_SF_IRLAP_DISCOVER_CONFIRM;	/* no log block */
+	    MainSend(m, FALSE);
+	} else if ((ind->flags & DLF_VALID) && (ind->flags & DLF_REMOTE) &&
+		   ind->log) {
+	    m->msg = IM_SF_IRLAP_DISCOVER_INDICATION;
+	    IsapCopyLog(&m->logs[0], ind->log);
+	    m->nLogs = 1;
+	    MainSend(m, FALSE);
+	}
+	break;
+    case NII_DISCOVERY_CONFIRMATION:
+	m->msg = IM_SF_IRLAP_DISCOVER_CONFIRM;
+	if (ind->block && (ind->block->DLB_flags & NIR_DBF_LOG_RCVD)) {
+	    n = ind->block->DLB_lastIndex;
+	    for (i = 0; i < n && m->nLogs < SF_MAX_LOGS; i++) {
+		if (ind->block->DLB_log[i].DL_flags & DLF_VALID)
+		    IsapCopyLog(&m->logs[m->nLogs++], &ind->block->DLB_log[i]);
+	    }
+	}
+	MainSend(m, FALSE);
+	break;
+    case NII_CONNECT_INDICATION:
+    case NII_CONNECT_CONFIRMATION:
+	m->msg = ind->type == NII_CONNECT_INDICATION
+	    ? IM_SF_IRLAP_CONNECT_INDICATION : IM_SF_IRLAP_CONNECT_CONFIRM;
+	m->a = ind->devAddr;
+	if (ind->params)
+	    m->params = *ind->params;
+	MainSend(m, FALSE);
+	break;
+    case NII_STATUS_INDICATION:
+	m->msg = IM_SF_IRLAP_STATUS_INDICATION;
+	m->a = ind->status;
+	MainSend(m, FALSE);
+	break;
+    case NII_STATUS_CONFIRMATION:
+	m->msg = IM_SF_IRLAP_STATUS_CONFIRM;
+	m->a = ind->status;
+	MainSend(m, FALSE);
+	break;
+    case NII_RESET_INDICATION:
+	m->msg = IM_SF_IRLAP_RESET_INDICATION;
+	MainSend(m, FALSE);
+	break;
+    case NII_RESET_CONFIRMATION:
+	m->msg = IM_SF_IRLAP_RESET_CONFIRM;
+	MainSend(m, FALSE);
+	break;
+    case NII_DISCONNECT_INDICATION:
+	m->msg = IM_SF_IRLAP_DISCONNECT_INDICATION;
+	m->a = ind->condition;
+	MainSend(m, FALSE);
+	break;
+    default:
+	/* unit data, QOS, primary: the asm does nothing with them */
+	break;
+    }
+}

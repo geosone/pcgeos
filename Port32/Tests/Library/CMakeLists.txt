@@ -1337,6 +1337,11 @@ geos_add_test(library.mailbox.transwin test_mbtranswin)
 if(TARGET geode_irlmp)
   geos_test_program(test_irlmp EMBED irlmp netutils ansic math ui)
   geos_add_test(library.irlmp test_irlmp)
+  if(TARGET geode_irlap)
+    geos_test_program(test_irlmpstack EMBED irlmp irlap netutils ansic math ui config color stream serial
+                      INCLUDES ${PROJECT_SOURCE_DIR}/Driver/Socket/IRLAP)
+    geos_add_test(library.irlmp.stack test_irlmpstack)
+  endif()
 endif()
 
 # the IRLAP driver's wire layer and event dispatch (Port32/ABI.md 13ig)

@@ -259,6 +259,7 @@ IrlapUnitdataIndication(IrlapStation *st, const IrlapEvent *ev)
 	}
     } else if (ev->expedited) {
 	ind.type = NII_DATA_INDICATION;
+	ind.flags = 1;			/* IDRT_EXPEDITED */
     }
     st->IS_env.indicate(st->IS_env.ctx, &ind);
 }

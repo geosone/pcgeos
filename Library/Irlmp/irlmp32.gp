@@ -58,3 +58,13 @@ export UtilsGetRequestedQOS
 export UtilsGetQOS
 export UtilsSetQOSParams
 export UtilsAllocHugeLMemDataLocked
+export IrlmpRegister
+export IrlmpUnregister
+export IrlmpDiscoverDevicesRequest
+export IrlmpConnectRequest
+export IrlmpConnectResponse
+export IrlmpDisconnectRequest
+export IrlmpStatusRequest
+export IrlmpDataRequest
+export IrlmpUDataRequest
+export IrlmpGetPacketSize

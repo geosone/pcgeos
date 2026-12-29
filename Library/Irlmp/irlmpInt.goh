@@ -287,3 +287,294 @@ extern const QualityOfService *UtilsGetRequestedQOS(void);
 extern const QualityOfService *UtilsGetQOS(void);
 extern void UtilsSetQOSParams(const IrlapConnectionParams *p);
 extern optr UtilsAllocHugeLMemDataLocked(word size);
+
+/***********************************************************************
+ * 13ih: the state machines (Isap, IrlapFsm, StationFsm, LsapFsm, Main)
+ *
+ * The asm keeps them as objects (IrlapFsmClass, StationFsmClass,
+ * LsapFsmClass) of an object block that a server thread runs, and sends
+ * them messages with ObjMessage.  The C version keeps each as a C
+ * structure and a function per message.  MSG_x_y with MF_CALL is a call
+ * of the function, MF_FORCE_QUEUE is an IMsg in the queue of the library,
+ * which the server thread (mainProcess.goc) takes out and gives to the
+ * state machine.  Everything runs under the library lock (MainLock), a
+ * recursive lock, so the state machines need no locks of their own.  The
+ * indications of the IRLAP driver only copy what they get into the queue
+ * (isapCallback.goc): the driver thread holds its client lock while it
+ * calls, and a request holds the library lock while it calls the driver.
+ ***********************************************************************/
+#include <geosdriver.h>
+#include <driver.h>
+#include "../../Driver/Socket/IRLAP/irlapClient.h"
+
+#define IE_LSAP_SEL_IN_USE		0x2
+#define IE_LSAP_DISCONNECTED		0x6
+#define IE_UNABLE_TO_LOAD_IRLAP_DRIVER	0x8
+#define IE_ALREADY_CONNECTED		0xa
+#define IE_INCOMING_CONNECTION		0xc
+#define IE_RESPONSE_WITHOUT_INDICATION	0xe
+#define IE_LSAP_NOT_DISCONNECTED	0x10
+#define IE_IAS_CONNECTED_TO_ANOTHER_ADDRESS	0x12
+#define IE_LSAP_NOT_CONNECTED_TO_IAS	0x14
+#define IE_DISCONNECT_INDICATION	0x16
+#define IE_TTP_TX_QUEUE_FULL		0x18
+
+#define IRLMP_XID_DISCOVERY_SAP		0x80
+#define IRLMP_MONITOR_LSAP_SEL		0x82
+
+#define IDR_USER_REQUEST		0x1
+#define IDR_UNEXPECTED_IRLAP_DISCONNECT	0x2
+#define IDR_FAILED_TO_ESTABLISH_IRLAP_CONNECTION 0x3
+#define IDR_IRLAP_RESET			0x4
+#define IDR_LINK_MANAGEMENT_DISCONNECT	0x5
+#define IDR_DATA_ON_DISCONNECTED_LSAP	0x6
+#define IDR_NON_RESPONSIVE_LM_MUX_CLIENT 0x7
+#define IDR_NO_AVAILABLE_LM_MUX_CLIENT	0x8
+#define IDR_UNSPECIFIED			0xff
+
+#define IDS_DISCOVERY			0x0
+#define IDS_CACHED			0x1
+#define IDS_PASSIVE			0x2
+
+/* IrlmpIndicationOrConfirmation (the callback of the client) */
+#define IIC_DISCOVER_DEVICES_INDICATION		0x0
+#define IIC_DISCOVER_DEVICES_CONFIRMATION	0x2
+#define IIC_CONNECT_INDICATION			0x4
+#define IIC_CONNECT_CONFIRMATION		0x6
+#define IIC_DISCONNECT_INDICATION		0x8
+#define IIC_STATUS_INDICATION			0xa
+#define IIC_STATUS_CONFIRMATION			0xc
+#define IIC_DATA_INDICATION			0xe
+#define IIC_UDATA_INDICATION			0x10
+#define IIC_GET_VALUE_BY_CLASS_CONFIRMATION	0x12
+
+typedef struct {
+    dword	ILI_irlapAddr;
+    byte	ILI_lsapSel;
+    byte	ILI_unused;
+} IrlmpLsapID;
+
+typedef struct {
+    word	ICA_dataSize;
+    word	ICA_dataOffset;
+    optr	ICA_data;
+    IrlmpLsapID	ICA_lsapID;
+    QualityOfService ICA_QoS;
+} IrlmpConnectArgs;
+
+/* the callback of a client (irlmp.h IrlmpCallbackType; the data is a
+ * pointer in Port32, a dword cannot hold one) */
+typedef void _pascal IrlmpCallbackProc(word client, word type, word extra,
+				       void *data, word status);
+
+#define IUS_TICKS		60		/* the server's wait: 1 s */
+
+/* the IrLAP Connection Control FSM */
+#define IFS_STANDBY		0
+#define IFS_ACTIVE		1
+#define IFS_U_CONNECT		2
+typedef struct {
+    word	IFI_state;
+    dword	IFI_peerAddress;
+    ChunkHandle	IFI_associatedSet;
+    ChunkHandle	IFI_statusSet;
+} IrlapFsm;
+extern IrlapFsm irlapFsm;
+
+/* the Station Control FSM */
+#define SFS_READY		0
+#define SFS_DISCOVERY		1
+#define SFS_RESOLVE_ADDRESS	2
+#define SF_MAX_LOGS		16
+
+/* the LSAP Connection Control FSM */
+#define LFS_DISCONNECTED	0
+#define LFS_CONNECT_PEND	1
+#define LFS_CONNECT		2
+#define LFS_DATA_TRANSFER_READY	3
+#define LFS_SETUP_PEND		4
+#define LFS_SETUP		5
+#define LSAP_WATCHDOG_TICKS	1200		/* 30 s */
+#define LF_MAX_FSMS		64
+typedef struct {
+    Boolean	LFI_used;
+    word	LFI_state;
+    word	LFI_clientHandle;	/* the endpoint of this FSM */
+    optr	LFI_connectData;	/* HugeLMem */
+    word	LFI_connectDataOffset;
+    word	LFI_connectDataSize;
+    dword	LFI_watchdogDeadline;	/* tick, 0 = none */
+} LsapFsm;
+
+/* the messages of the queue: MSG_SF_*, MSG_LF_* */
+typedef enum {
+    IM_NONE,
+    IM_SF_DISCOVER_REQUEST,		/* ep, a = slot */
+    IM_SF_LS_CONNECT_REQUEST,		/* ep, a = address */
+    IM_SF_LS_DISCONNECT_REQUEST,	/* ep, a = force */
+    IM_SF_LS_STATUS_REQUEST,		/* ep */
+    IM_SF_IRLAP_DISCOVER_CONFIRM,	/* nLogs entries (0: no log block) */
+    IM_SF_IRLAP_DISCOVER_INDICATION,	/* logs[0] */
+    IM_SF_IRLAP_CONNECT_INDICATION,	/* a = address, params */
+    IM_SF_IRLAP_CONNECT_CONFIRM,	/* params */
+    IM_SF_IRLAP_STATUS_INDICATION,	/* a = type */
+    IM_SF_IRLAP_STATUS_CONFIRM,		/* a = status */
+    IM_SF_IRLAP_RESET_INDICATION,
+    IM_SF_IRLAP_RESET_CONFIRM,
+    IM_SF_IRLAP_DISCONNECT_INDICATION,	/* a = IrlapCondition */
+    IM_LF_LS_CONNECT_CONFIRM,		/* ep, a = address */
+    IM_LF_LS_DISCONNECT_INDICATION,	/* ep, a = reason */
+    IM_LF_LS_STATUS_INDICATION,		/* ep, a = type */
+    IM_LF_LS_STATUS_CONFIRM,		/* ep, a = status */
+    IM_LF_IRLAP_DATA_INDICATION,	/* da, lsaps */
+    IM_LF_IRLAP_EXPEDITED_DATA_INDICATION,
+    IM_LF_WATCHDOG_TIMEOUT		/* ep */
+} IrlmpMsg;
+
+typedef struct {
+    word	msg;
+    word	ep;
+    dword	a;
+    word	lsaps;			/* PDU: destination LSAP-Sel high, source low */
+    IrlmpDataArgs da;
+    NirConnectionParams params;
+    word	nLogs;
+    DiscoveryLog logs[SF_MAX_LOGS];
+} IrlmpQMsg;
+
+/* Main: the server thread and the queue */
+extern void MainLock(void);
+extern void MainUnlock(void);
+extern Boolean MainCreateServerThread(void);
+extern void MainDestroyServerThread(void);
+extern void MainSend(const IrlmpQMsg *m, Boolean front);
+extern void MainSendMsg(word msg, word ep, dword a);
+extern void MainWake(void);
+extern void MainDispatch(IrlmpQMsg *m);
+extern void MainCheckWatchdogs(void);
+
+/* the IrLAP Connection Control FSM */
+extern void IrlapFsmInitialize(void);
+extern void IrlapFsmExit(void);
+extern Boolean IrlapFsmCheckIfConnected(dword *addr);
+extern void IrlapFsmLsConnectRequest(dword addr, word ep);
+extern void IrlapFsmLsDisconnectRequest(word ep, word force);
+extern void IrlapFsmLsStatusRequest(word ep);
+extern void IrlapFsmIrlapConnectConfirm(void);
+extern void IrlapFsmIrlapConnectIndication(dword addr);
+extern void IrlapFsmIrlapDisconnectIndication(word condition);
+extern void IrlapFsmIrlapStatusIndication(word type);
+extern void IrlapFsmIrlapStatusConfirm(word status);
+extern void IrlapFsmIrlapResetIndication(void);
+extern void IFConnectRequestStandby(dword addr, word ep);
+extern void IFConnectRequestUConnect(dword addr, word ep);
+extern void IFConnectRequestActive(dword addr, word ep);
+extern void IrlapFsmEnumSet(ChunkHandle set, word *elts, word *n);
+
+/* the Station Control FSM */
+extern void StationFsmInitialize(void);
+extern void StationFsmCleanup(void);
+extern void StationFsmChangeState(word state);
+extern void StationFsmHandle(IrlmpQMsg *m);
+extern void SFLeavePending(const IrlmpQMsg *m);
+extern void SFDiscoverRequestReady(word ep, word slot);
+extern void SFDiscoverConfirmDiscover(const IrlmpQMsg *m);
+extern void SFConnectRequestReady(dword addr, word ep);
+extern Boolean SUFindAddressConflicts(void);
+extern void SUUpdateDiscoveryCache(const IrlmpQMsg *m);
+extern void SUSetCache(const DiscoveryLog *logs, word n);
+extern optr SUCacheOptr(void);
+
+/* the LSAP Connection Control FSM */
+extern LsapFsm *LsapFsmCreate(void);
+extern void LsapFsmDestroy(word ep);
+extern LsapFsm *LsapFsmGetByEndpoint(word ep);
+extern void LsapFsmSendByEndpoint(word ep, IrlmpQMsg *m);
+extern Boolean LsapFsmCheckIfConnected(word ep);
+extern void LsapFsmHandle(IrlmpQMsg *m);
+extern word LFConnectRequest(word ep, IrlmpConnectArgs *args);
+extern word LFConnectResponse(word ep, IrlmpDataArgs *args);
+extern word LFDisconnectRequest(word ep, IrlmpDataArgs *args, byte reason);
+extern word LFDataRequest(word ep, IrlmpDataArgs *args);
+extern word LFUDataRequest(word ep, IrlmpDataArgs *args);
+extern void LFStartWatchdogTimer(LsapFsm *f);
+extern void LFCancelWatchdogTimer(LsapFsm *f);
+extern void LFConnectRequestDisconnected(LsapFsm *f, IrlmpConnectArgs *args);
+extern void LFConnectConfirmSetupPend(LsapFsm *f);
+extern void LFConnectConfirmConnectPend(LsapFsm *f);
+extern void LFSendDisconnectPDU(word ep, byte reason);
+extern void LFCleanEndpoint(word ep);
+
+/* Isap: the interface to the native IrLAP driver */
+extern Boolean IsapInitIrlap(void);
+extern void IsapExitIrlap(void);
+extern word IsapCheckIrlap(void);
+extern void IsapDataRequest(word size, word offset, optr data);
+extern void IsapExpeditedDataRequest(word size, word offset, optr data);
+extern void IsapConnectRequest(word flags, dword addr);
+extern void IsapConnectResponse(dword addr);
+extern void IsapDisconnectRequest(void);
+extern void IsapStatusRequest(void);
+extern void IsapNewAddressRequest(byte slot, dword addr);
+extern void IsapDiscoverRequest(byte slot);
+extern void IUCallIrlap(word function, DriverRegs *r);
+extern void IsapNativeIrlapCallback(void *ctx, word client,
+				    const NirIndication *ind);
+extern void IUDataDemultiplexer(IrlmpQMsg *m, optr data, word offset,
+				word size);
+extern void IUExpeditedDataDemultiplexer(IrlmpQMsg *m, optr data,
+					 word offset, word size);
+extern void IUFreeAndDisconnect(optr data, word lsaps);
+extern Boolean IUStartIasServer(void);
+
+/* Irlmp: the entry points and the calls of the clients' callbacks */
+typedef int IrlmpError;
+extern IrlmpError _pascal IrlmpRegister(byte *lsapSel, word extra,
+					IrlmpCallbackProc *cb, word *client);
+extern void _pascal IrlmpUnregister(word client);
+extern IrlmpError _pascal IrlmpDiscoverDevicesRequest(word client, word slot);
+extern IrlmpError _pascal IrlmpConnectRequest(word client, IrlmpConnectArgs *args);
+extern IrlmpError _pascal IrlmpConnectResponse(word client, IrlmpDataArgs *args);
+extern IrlmpError _pascal IrlmpDisconnectRequest(word client, IrlmpDataArgs *args,
+						 word reason);
+extern IrlmpError _pascal IrlmpStatusRequest(word client);
+extern IrlmpError _pascal IrlmpDataRequest(word client, IrlmpDataArgs *args);
+extern IrlmpError _pascal IrlmpUDataRequest(word client, IrlmpDataArgs *args);
+extern word _pascal IrlmpGetPacketSize(word dataSize);
+extern void IrlmpClientGone(void);
+extern void IUCallEndpoint(word ep, word type, void *data, word status);
+extern void IrlmpConnectIndication(word ep, IrlmpConnectArgs *args);
+extern void IrlmpConnectConfirm(word ep, IrlmpConnectArgs *args);
+extern void IrlmpDisconnectIndication(word ep, byte reason,
+				      IrlmpDataArgs *args);
+extern void IrlmpDisconnectIndicationNoData(word ep, byte reason);
+extern void IrlmpStatusIndication(word ep, word type);
+extern void IrlmpStatusConfirm(word ep, word status);
+extern void IrlmpDataIndication(word ep, IrlmpDataArgs *args);
+extern void IrlmpUDataIndication(word ep, IrlmpDataArgs *args);
+extern void IrlmpDiscoverConfirm(word ep, byte status);
+extern void IrlmpDiscoverIndication(word ep, byte status);
+extern word isapClientHandle;
+extern GeodeHandle isapDriverHandle;
+extern DriverStrategy *isapStrategy;
+extern void IrlmpAllocRegisterSem(void);
+extern void IrlmpFreeRegisterSem(void);
+extern SemaphoreHandle irlmpRegisterSem;
+extern word irlmpClientCount;
+extern void MainInitProcess(void);
+extern void MainExitProcess(void);
+extern void MainAllocSems(void);
+extern void MainFreeSems(void);
+#define SF_PENDING		8
+typedef struct {
+    word	SFI_state;
+    word	SFI_nPending;		/* the secondary queue */
+    IrlmpQMsg	SFI_pending[SF_PENDING];
+    MemHandle	SFI_cacheBlock;		/* the discovery cache: a chunk array */
+    ChunkHandle	SFI_cacheChunk;		/* of DiscoveryLog in an LMem block */
+    word	SFI_discoveryRequester;	/* endpoint */
+} StationFsm;
+extern StationFsm stationFsm;
+extern void SFSetQos(const NirConnectionParams *p);
+extern word LFStatusRequest(word ep);
+extern void IrlmpCCallback(IrlmpCallbackProc *cb, word client, word type, word extra, void *data, word status);

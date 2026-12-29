@@ -1,0 +1,116 @@
+/***********************************************************************
+ * lsapfsmActions.goc -- after lsapfsmActions.asm: the watchdog timer, the
+ * actions of the connect request and the connect confirmation of the
+ * LSAP Connection Control FSM.  Port32/ABI.md 13ih.
+ ***********************************************************************/
+@include "irlmpInt.goh"
+#include <string.h>
+
+/* the timer: the server thread checks the deadline (MainCheckWatchdogs) */
+void
+LFStartWatchdogTimer(LsapFsm *f)
+{
+    dword d = TimerGetCount() + LSAP_WATCHDOG_TICKS;
+
+    f->LFI_watchdogDeadline = d ? d : 1;
+}
+
+void
+LFCancelWatchdogTimer(LsapFsm *f)
+{
+    f->LFI_watchdogDeadline = 0;
+}
+
+/* the endpoint's remote LSAP-ID */
+static void
+LFSetDest(word ep, dword addr, byte sel)
+{
+    IrlmpEndpoint *e = UtilsGetEndpointLockedExcl(ep);
+
+    e->IE_destLsapID_irlapAddr = addr;
+    e->IE_destLsapID_lsapSel = sel;
+    MemUnlockExcl(utilsEndpointBlock);
+}
+
+/* what the endpoint is after a disconnection */
+void
+LFCleanEndpoint(word ep)
+{
+    LFSetDest(ep, 0, IRLMP_PENDING_CONNECT);
+}
+
+/* LFConnectRequestDisconnected: keep the user data for the Connect PDU,
+ * the remote LSAP-ID in the endpoint, the QOS; LS_Connect.request to the
+ * Station FSM; SETUP_PEND */
+void
+LFConnectRequestDisconnected(LsapFsm *f, IrlmpConnectArgs *args)
+{
+    f->LFI_state = LFS_SETUP_PEND;
+    f->LFI_connectData = args->ICA_data;
+    f->LFI_connectDataOffset = args->ICA_dataOffset;
+    f->LFI_connectDataSize = args->ICA_dataSize;
+    LFSetDest(f->LFI_clientHandle, args->ICA_lsapID.ILI_irlapAddr,
+	      args->ICA_lsapID.ILI_lsapSel);
+    UtilsSetRequestedQOS(&args->ICA_QoS);
+    MainSendMsg(IM_SF_LS_CONNECT_REQUEST, f->LFI_clientHandle,
+		args->ICA_lsapID.ILI_irlapAddr);
+}
+
+/* SETUP_PEND: the IrLAP link is up: the Connect PDU with the user data,
+ * SETUP, the watchdog */
+void
+LFConnectConfirmSetupPend(LsapFsm *f)
+{
+    optr buf;
+    word offset, size, newOffset, newSize;
+    word lsaps = UtilsEndpointGetLsaps(f->LFI_clientHandle);
+
+    f->LFI_state = LFS_SETUP;
+    if (f->LFI_connectDataSize) {
+	buf = f->LFI_connectData;
+	offset = f->LFI_connectDataOffset;
+	size = f->LFI_connectDataSize;
+    } else if (UtilsAllocPDUData(&buf, &offset, &size)) {
+	return;
+    }
+    UtilsMakeConnectPDU(lsaps, buf, offset, size, &newOffset, &newSize);
+    IsapDataRequest(newSize, newOffset, buf);
+    f->LFI_connectDataSize = 0;
+    LFStartWatchdogTimer(f);
+}
+
+/* CONNECT_PEND: LM_Connect.indication with the data of the Connect PDU;
+ * (no watchdog: the errata) */
+void
+LFConnectConfirmConnectPend(LsapFsm *f)
+{
+    IrlmpConnectArgs ca;
+    word ep = f->LFI_clientHandle;
+
+    f->LFI_state = LFS_CONNECT;
+    memset(&ca, 0, sizeof(ca));
+    ca.ICA_dataSize = f->LFI_connectDataSize;
+    if (ca.ICA_dataSize) {
+	ca.ICA_dataOffset = f->LFI_connectDataOffset;
+	ca.ICA_data = f->LFI_connectData;
+    }
+    UtilsEndpointGetDestLsapID(ep, &ca.ICA_lsapID.ILI_irlapAddr,
+			       &ca.ICA_lsapID.ILI_lsapSel);
+    f->LFI_connectDataSize = 0;
+    IrlmpConnectIndication(ep, &ca);
+}
+
+/* LFSendDisconnectPDU: a Disconnect PDU without data to the other LSAP */
+void
+LFSendDisconnectPDU(word ep, byte reason)
+{
+    optr buf;
+    word offset, size, newOffset, newSize;
+    word lsaps = UtilsEndpointGetLsaps(ep);
+
+    if (UtilsAllocPDUData(&buf, &offset, &size))
+	return;
+    UtilsMakeDisconnectPDU(lsaps, reason, buf, offset, size, &newOffset,
+			   &newSize);
+    IsapDataRequest(newSize, newOffset, buf);
+}

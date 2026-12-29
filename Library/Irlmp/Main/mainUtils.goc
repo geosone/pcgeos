@@ -1,0 +1,205 @@
+/***********************************************************************
+ * mainUtils.goc -- after mainUtils.asm: the server thread of the library
+ * and its queue.  The asm thread attaches to an event queue and its
+ * process class gets the messages; here it waits for the semaphore the
+ * senders of the queue give and takes the messages out of the queue
+ * (the library lock held) to give them to the state machines.  A wait is
+ * at most a second long: the watchdog timers of the LSAP FSMs are
+ * checked after each.  Port32/ABI.md 13ih.
+ ***********************************************************************/
+@include "irlmpInt.goh"
+#include <string.h>
+
+#define MAIN_SERVER_STACK	16384
+#define MAIN_QUEUE_SIZE		32
+
+SemaphoreHandle irlmpMainLock = 0;	/* the library lock, recursive */
+static ThreadHandle lockOwner = 0;
+static word lockDepth = 0;
+static SemaphoreHandle queueMutex = 0, serverSem = 0, readySem = 0, goneSem = 0;
+static ThreadHandle mainServerThread = 0;
+static Boolean serverQuit = FALSE;
+static IrlmpQMsg queue[MAIN_QUEUE_SIZE];
+static word qHead = 0, qCount = 0;
+static IrlmpQMsg current;		/* the message being dispatched */
+
+void
+MainLock(void)
+{
+    ThreadHandle me = (ThreadHandle) ThreadGetInfo(0, TGIT_THREAD_HANDLE);
+
+    if (lockOwner == me && lockDepth) {
+	lockDepth++;
+	return;
+    }
+    ThreadPSem(irlmpMainLock);
+    lockOwner = me;
+    lockDepth = 1;
+}
+
+void
+MainUnlock(void)
+{
+    if (--lockDepth == 0) {
+	lockOwner = 0;
+	ThreadVSem(irlmpMainLock);
+    }
+}
+
+/* MainSend: queue a message (a copy of it); from any thread.  front: it
+ * is the next the server takes (the secondary queue of the Station FSM
+ * is flushed to the front of the main queue) */
+void
+MainSend(const IrlmpQMsg *m, Boolean front)
+{
+    Boolean full = FALSE;
+
+    ThreadPSem(queueMutex);
+    if (qCount == MAIN_QUEUE_SIZE) {
+	full = TRUE;
+    } else if (front) {
+	qHead = (qHead + MAIN_QUEUE_SIZE - 1) % MAIN_QUEUE_SIZE;
+	queue[qHead] = *m;
+	qCount++;
+    } else {
+	queue[(qHead + qCount) % MAIN_QUEUE_SIZE] = *m;
+	qCount++;
+    }
+    ThreadVSem(queueMutex);
+    if (full) {
+	/* nowhere to put it: the data of it is freed */
+	if (m->da.IDA_dataSize && m->da.IDA_data)
+	    HugeLMemFree(m->da.IDA_data);
+	return;
+    }
+    if (serverSem)
+	ThreadVSem(serverSem);
+}
+
+void
+MainSendMsg(word msg, word ep, dword a)
+{
+    IrlmpQMsg m;
+
+    memset(&m, 0, sizeof(m));
+    m.msg = msg;
+    m.ep = ep;
+    m.a = a;
+    MainSend(&m, FALSE);
+}
+
+static Boolean
+MainPop(IrlmpQMsg *m)
+{
+    Boolean got = FALSE;
+
+    ThreadPSem(queueMutex);
+    if (qCount) {
+	*m = queue[qHead];
+	qHead = (qHead + 1) % MAIN_QUEUE_SIZE;
+	qCount--;
+	got = TRUE;
+    }
+    ThreadVSem(queueMutex);
+    return got;
+}
+
+static word
+MainServerThread(word arg)
+{
+    (void) arg;
+    /* IAF_INITIALIZE: the sets, the driver */
+    MainLock();
+    MainInitProcess();
+    MainUnlock();
+    ThreadVSem(readySem);
+    for (;;) {
+	ThreadPTimedSem(serverSem, IUS_TICKS);
+	if (serverQuit) {
+	    /* what the thread allocated, it frees (the heap of ansic is per
+	     * thread): the driver is released here, IrLAP first so that no
+	     * indication comes while the rest is taken apart */
+	    MainLock();
+	    MainExitProcess();
+	    MainUnlock();
+	    break;
+	}
+	MainLock();
+	while (MainPop(&current))
+	    MainDispatch(&current);
+	MainCheckWatchdogs();
+	MainUnlock();
+    }
+    ThreadVSem(goneSem);
+    return 0;
+}
+
+/* MainCreateServerThread: TRUE if it failed.  The endpoint block and the
+ * buffers (UtilsInit) are made here, by the caller. */
+Boolean
+MainCreateServerThread(void)
+{
+    if (UtilsInit())
+	return TRUE;
+    serverQuit = FALSE;
+    qHead = qCount = 0;
+    serverSem = ThreadAllocSem(0);
+    readySem = ThreadAllocSem(0);
+    goneSem = ThreadAllocSem(0);
+    HandleModifyOwner(serverSem, GeodeGetCodeProcessHandle());
+    HandleModifyOwner(readySem, GeodeGetCodeProcessHandle());
+    HandleModifyOwner(goneSem, GeodeGetCodeProcessHandle());
+    mainServerThread = ThreadCreate(PRIORITY_STANDARD, 0, MainServerThread,
+				    MAIN_SERVER_STACK,
+				    GeodeGetCodeProcessHandle());
+    if (mainServerThread == 0) {
+	ThreadFreeSem(serverSem);
+	ThreadFreeSem(readySem);
+	ThreadFreeSem(goneSem);
+	serverSem = readySem = goneSem = 0;
+	UtilsExit();
+	return TRUE;
+    }
+    ThreadPSem(readySem);
+    return FALSE;
+}
+
+/* MainDestroyServerThread: IrLAP first, so that no indication comes while
+ * the rest is taken apart */
+void
+MainDestroyServerThread(void)
+{
+    if (mainServerThread == 0)
+	return;
+    serverQuit = TRUE;
+    ThreadVSem(serverSem);
+    ThreadPSem(goneSem);
+    mainServerThread = 0;
+    ThreadFreeSem(serverSem);
+    ThreadFreeSem(readySem);
+    ThreadFreeSem(goneSem);
+    serverSem = readySem = goneSem = 0;
+    qHead = qCount = 0;
+    UtilsExit();
+}
+
+/* the semaphores of the library: the lock of the library and the
+ * queue's mutex live as long as the library */
+void
+MainAllocSems(void)
+{
+    irlmpMainLock = ThreadAllocSem(1);
+    queueMutex = ThreadAllocSem(1);
+    HandleModifyOwner(irlmpMainLock, GeodeGetCodeProcessHandle());
+    HandleModifyOwner(queueMutex, GeodeGetCodeProcessHandle());
+}
+
+void
+MainFreeSems(void)
+{
+    if (irlmpMainLock)
+	ThreadFreeSem(irlmpMainLock);
+    if (queueMutex)
+	ThreadFreeSem(queueMutex);
+    irlmpMainLock = queueMutex = 0;
+}

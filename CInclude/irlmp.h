@@ -358,6 +358,14 @@ typedef struct {
  * -------------------------------------------------------------------------*/
 typedef Handle ClientHandle;
 
+/* the data of a callback: an optr, a pointer to the arguments or the
+ * discovery chunk array; a pointer does not fit a dword in Port32 */
+#ifdef GEOS_PORT32
+typedef void *IrlmpCallbackData;
+#else
+typedef dword IrlmpCallbackData;
+#endif
+
 /* -----------------------------------------------------------------------
  * 
  *  	Indications and Confirmations For Client Callback Routine.
@@ -585,7 +593,7 @@ typedef ByteEnum IrlmpGetValueByClassReturnCode;
 typedef void _pascal IrlmpCallbackType (ClientHandle client,
 			   IrlmpIndicationOrConfirmation type,
 			   word extra,
-			   dword data, 
+			   IrlmpCallbackData data, 
 			   word status);
 
 
@@ -604,7 +612,7 @@ _pascal TTPRegister(IrlmpLsapSel *lsapSel, word extraData,
 		      PCB(void, callback, (ClientHandle client,
 					   IrlmpIndicationOrConfirmation type,
 					   word extra,
-					   dword data, 
+					   IrlmpCallbackData data, 
 					   word status)),
 		      ClientHandle *clientHandle);
 /*
@@ -736,7 +744,7 @@ _pascal IrlmpRegister(IrlmpLsapSel *lsapSel, word extraData,
 		      PCB(void, callback, (ClientHandle client,
 					   IrlmpIndicationOrConfirmation type,
 					   word extra,
-					   dword data, 
+					   IrlmpCallbackData data, 
 					   word status)),
 		      ClientHandle *clientHandle);
 /* 

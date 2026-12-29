@@ -1,0 +1,176 @@
+/***********************************************************************
+ * irlmpApi.goc -- after irlmpApi.asm and the exported functions of
+ * irlmpC.asm: the interface of the library for the clients.  A request
+ * runs with the library lock; it calls the LSAP FSM (a call, MF_CALL in
+ * the asm) and answers with the IrlmpError; what the FSMs send each other
+ * is queued and the server thread takes it.  Port32/ABI.md 13ih.
+ ***********************************************************************/
+@include "irlmpInt.goh"
+#include <string.h>
+
+/* IrlmpRegister: the server thread starts with the first client */
+IrlmpError _pascal
+IrlmpRegister(byte *lsapSel, word extra, IrlmpCallbackProc *cb, word *client)
+{
+    LsapFsm *f;
+    IrlmpEndpoint *e;
+    ChunkHandle ep;
+    word err;
+
+    ThreadPSem(irlmpRegisterSem);
+    if (irlmpClientCount == 0 && MainCreateServerThread()) {
+	ThreadVSem(irlmpRegisterSem);
+	return IE_UNABLE_TO_LOAD_IRLAP_DRIVER;
+    }
+    irlmpClientCount++;
+    ThreadVSem(irlmpRegisterSem);
+
+    err = IsapCheckIrlap();
+    if (err) {
+	IrlmpClientGone();
+	return err;
+    }
+    MainLock();
+    f = LsapFsmCreate();
+    if (f == NULL) {
+	MainUnlock();
+	IrlmpClientGone();
+	return IE_NO_FREE_LSAP_SEL;
+    }
+    err = UtilsAllocEndpointLocked(*lsapSel, &ep, &e);
+    if (err) {
+	f->LFI_used = FALSE;
+	MainUnlock();
+	IrlmpClientGone();
+	return err;
+    }
+    memcpy(e->IE_callbackC, &cb, sizeof(cb));
+    e->IE_extraWord = extra;
+    e->IE_destLsapID_irlapAddr = 0;
+    e->IE_destLsapID_lsapSel = IRLMP_PENDING_CONNECT;
+    e->IE_flags = 0;
+    *lsapSel = e->IE_lsapSel;
+    UtilsUnlockEndpoint();
+    f->LFI_clientHandle = ep;
+    *client = ep;
+    MainUnlock();
+    return IE_SUCCESS;
+}
+
+/* IrlmpUnregister: only a disconnected LSAP can (the asm answers
+ * IE_LSAP_NOT_DISCONNECTED; the C interface has no result) */
+void _pascal
+IrlmpUnregister(word client)
+{
+    MainLock();
+    if (LsapFsmCheckIfConnected(client)) {
+	MainUnlock();
+	return;
+    }
+    LsapFsmDestroy(client);
+    IrdbDeleteUsingClientHandle(client);
+    UtilsFreeEndpoint(client);
+    MainUnlock();
+    IrlmpClientGone();
+}
+
+/* IrlmpClientGone: the last client takes the server thread with it */
+void
+IrlmpClientGone(void)
+{
+    ThreadPSem(irlmpRegisterSem);
+    if (irlmpClientCount && --irlmpClientCount == 0)
+	MainDestroyServerThread();
+    ThreadVSem(irlmpRegisterSem);
+}
+
+IrlmpError _pascal
+IrlmpDiscoverDevicesRequest(word client, word slot)
+{
+    MainSendMsg(IM_SF_DISCOVER_REQUEST, client, slot);
+    return IE_SUCCESS;
+}
+
+IrlmpError _pascal
+IrlmpConnectRequest(word client, IrlmpConnectArgs *args)
+{
+    word r;
+
+    MainLock();
+    r = LFConnectRequest(client, args);
+    MainUnlock();
+    return r;
+}
+
+IrlmpError _pascal
+IrlmpConnectResponse(word client, IrlmpDataArgs *args)
+{
+    word r;
+
+    MainLock();
+    r = LFConnectResponse(client, args);
+    MainUnlock();
+    return r;
+}
+
+IrlmpError _pascal
+IrlmpDisconnectRequest(word client, IrlmpDataArgs *args, word reason)
+{
+    word r;
+
+    MainLock();
+    r = LFDisconnectRequest(client, args, (byte) reason);
+    MainUnlock();
+    return r;
+}
+
+IrlmpError _pascal
+IrlmpStatusRequest(word client)
+{
+    word r;
+
+    MainLock();
+    r = LFStatusRequest(client);
+    MainUnlock();
+    return r;
+}
+
+IrlmpError _pascal
+IrlmpDataRequest(word client, IrlmpDataArgs *args)
+{
+    word r;
+
+    MainLock();
+    r = LFDataRequest(client, args);
+    MainUnlock();
+    return r;
+}
+
+IrlmpError _pascal
+IrlmpUDataRequest(word client, IrlmpDataArgs *args)
+{
+    word r;
+
+    MainLock();
+    r = LFUDataRequest(client, args);
+    MainUnlock();
+    return r;
+}
+
+/* IrlmpGetPacketSize: the number of bytes of the biggest size in the
+ * set of IrlapParamDataSize */
+word _pascal
+IrlmpGetPacketSize(word ds)
+{
+    if (ds & IPDS_2048BYTES)
+	return 2048;
+    if (ds & IPDS_1024BYTES)
+	return 1024;
+    if (ds & IPDS_512BYTES)
+	return 512;
+    if (ds & IPDS_256BYTES)
+	return 256;
+    if (ds & IPDS_128BYTES)
+	return 128;
+    return 64;
+}

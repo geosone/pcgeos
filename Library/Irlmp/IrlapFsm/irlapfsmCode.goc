@@ -1,0 +1,174 @@
+/***********************************************************************
+ * irlapfsmCode.goc -- after irlapfsmCode.asm and irlapfsmEvents.asm:
+ * the IrLAP Connection Control FSM, which keeps whether the IrLAP link
+ * is up and which endpoints use it.  Port32/ABI.md 13ih.
+ *
+ *   STANDBY    no IrLAP connection
+ *   U_CONNECT  an Irlap_Connect.request is out
+ *   ACTIVE     connected; peerAddress is the other station
+ ***********************************************************************/
+@include "irlmpInt.goh"
+
+/* IAFCheckIfConnected: TRUE if connected, with the peer's address */
+Boolean
+IrlapFsmCheckIfConnected(dword *addr)
+{
+    *addr = irlapFsm.IFI_peerAddress;
+    return irlapFsm.IFI_peerAddress != 0;
+}
+
+void
+IrlapFsmInitialize(void)
+{
+    irlapFsm.IFI_state = IFS_STANDBY;
+    irlapFsm.IFI_peerAddress = 0;
+    irlapFsm.IFI_associatedSet = UtilsCreateSet();
+    irlapFsm.IFI_statusSet = UtilsCreateSet();
+    IsapInitIrlap();	/* if it fails, IrlmpRegister finds out (IsapCheckIrlap) */
+}
+
+void
+IrlapFsmExit(void)
+{
+    irlapFsm.IFI_state = IFS_STANDBY;
+    UtilsDestroySet(irlapFsm.IFI_associatedSet);
+    UtilsDestroySet(irlapFsm.IFI_statusSet);
+    IsapExitIrlap();
+}
+
+/* IFConnectRequest (MSG_IAF_LS_CONNECT_REQUEST): the action of the state */
+void
+IrlapFsmLsConnectRequest(dword addr, word ep)
+{
+    switch (irlapFsm.IFI_state) {
+    case IFS_STANDBY:
+	IFConnectRequestStandby(addr, ep);
+	break;
+    case IFS_ACTIVE:
+	IFConnectRequestActive(addr, ep);
+	break;
+    default:
+	IFConnectRequestUConnect(addr, ep);
+	break;
+    }
+}
+
+/* IFDisconnectRequest: the endpoint leaves the associated set; force
+ * and it is the last: IrLAP disconnects */
+void
+IrlapFsmLsDisconnectRequest(word ep, word force)
+{
+    if (irlapFsm.IFI_state == IFS_STANDBY)
+	return;
+    UtilsRemoveFromSet(irlapFsm.IFI_associatedSet, ep);
+    if (force && UtilsCountSet(irlapFsm.IFI_associatedSet) == 0) {
+	irlapFsm.IFI_state = IFS_STANDBY;
+	irlapFsm.IFI_peerAddress = 0;
+	IsapDisconnectRequest();
+    }
+}
+
+/* IFConnectConfirm: U_CONNECT -> ACTIVE, LS_Connect.confirm for each
+ * endpoint of the associated set */
+void
+IrlapFsmIrlapConnectConfirm(void)
+{
+    word elts[64], n, i;
+
+    if (irlapFsm.IFI_state != IFS_U_CONNECT)
+	return;
+    irlapFsm.IFI_state = IFS_ACTIVE;
+    IrlapFsmEnumSet(irlapFsm.IFI_associatedSet, elts, &n);
+    for (i = 0; i < n; i++)
+	MainSendMsg(IM_LF_LS_CONNECT_CONFIRM, elts[i], irlapFsm.IFI_peerAddress);
+}
+
+/* IFConnectIndication: STANDBY: a connection of the other station,
+ * Irlap_Connect.response, ACTIVE with an empty set.  U_CONNECT "never
+ * happens" (IrLAP resolves the races); ACTIVE is an error. */
+void
+IrlapFsmIrlapConnectIndication(dword addr)
+{
+    if (irlapFsm.IFI_state != IFS_STANDBY)
+	return;
+    irlapFsm.IFI_peerAddress = addr;
+    IsapConnectResponse(addr);
+    UtilsClearSet(irlapFsm.IFI_associatedSet);
+    irlapFsm.IFI_state = IFS_ACTIVE;
+}
+
+/* IFDisconnectIndication: LS_Disconnect.indication(user request) for each
+ * endpoint, then STANDBY */
+void
+IrlapFsmIrlapDisconnectIndication(word condition)
+{
+    word elts[64], n, i;
+
+    (void) condition;
+    if (irlapFsm.IFI_state == IFS_STANDBY)
+	return;
+    IrlapFsmEnumSet(irlapFsm.IFI_associatedSet, elts, &n);
+    for (i = 0; i < n; i++)
+	MainSendMsg(IM_LF_LS_DISCONNECT_INDICATION, elts[i], IDR_USER_REQUEST);
+    UtilsClearSet(irlapFsm.IFI_associatedSet);
+    irlapFsm.IFI_peerAddress = 0;
+    irlapFsm.IFI_state = IFS_STANDBY;
+}
+
+/* IFStatusRequest: the endpoint waits for the answer; the first one asks
+ * the driver */
+void
+IrlapFsmLsStatusRequest(word ep)
+{
+    word n = UtilsCountSet(irlapFsm.IFI_statusSet);
+
+    UtilsAddToSet(irlapFsm.IFI_statusSet, ep);
+    if (n == 0)
+	IsapStatusRequest();
+}
+
+/* IFStatusIndication: the monitor LSAP and every connected endpoint */
+void
+IrlapFsmIrlapStatusIndication(word type)
+{
+    word elts[64], n, i, mon;
+
+    if (irlapFsm.IFI_state == IFS_STANDBY)
+	return;
+    if (!UtilsGetEndpointByLocalLsap(IRLMP_MONITOR_LSAP_SEL, &mon))
+	MainSendMsg(IM_LF_LS_STATUS_INDICATION, mon, type);
+    IrlapFsmEnumSet(irlapFsm.IFI_associatedSet, elts, &n);
+    for (i = 0; i < n; i++)
+	MainSendMsg(IM_LF_LS_STATUS_INDICATION, elts[i], type);
+}
+
+/* IFStatusConfirm: the endpoints that asked */
+void
+IrlapFsmIrlapStatusConfirm(word status)
+{
+    word elts[64], n, i;
+
+    if (irlapFsm.IFI_state == IFS_STANDBY)
+	return;
+    IrlapFsmEnumSet(irlapFsm.IFI_statusSet, elts, &n);
+    for (i = 0; i < n; i++)
+	MainSendMsg(IM_LF_LS_STATUS_CONFIRM, elts[i], status);
+    UtilsClearSet(irlapFsm.IFI_statusSet);
+}
+
+/* IFResetIndication: ACTIVE: disconnect IrLAP, tell the endpoints */
+void
+IrlapFsmIrlapResetIndication(void)
+{
+    word elts[64], n, i;
+
+    if (irlapFsm.IFI_state != IFS_ACTIVE)
+	return;
+    IsapDisconnectRequest();
+    irlapFsm.IFI_state = IFS_STANDBY;
+    irlapFsm.IFI_peerAddress = 0;
+    IrlapFsmEnumSet(irlapFsm.IFI_associatedSet, elts, &n);
+    for (i = 0; i < n; i++)
+	MainSendMsg(IM_LF_LS_DISCONNECT_INDICATION, elts[i], IDR_IRLAP_RESET);
+    UtilsClearSet(irlapFsm.IFI_associatedSet);
+}

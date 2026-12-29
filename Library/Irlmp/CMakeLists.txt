@@ -13,5 +13,17 @@ geos_geode(irlmp TREE SYSTEM GP irlmp32.gp
                ${il}/Irdb/irdbUtils.goc
                ${il}/Utils/utilsEndpoint.goc ${il}/Utils/utilsSet.goc
                ${il}/Utils/utilsPDU.goc ${il}/Utils/utilsUtils.goc
-           GOC_DEPENDS ${il}/irlmpInt.goh ${PROJECT_SOURCE_DIR}/Library/NetUtils/netutils32.h
+               ${il}/Main/mainProcess.goc ${il}/Main/mainUtils.goc
+               ${il}/Isap/isapInitExit.goc ${il}/Isap/isapRequest.goc
+               ${il}/Isap/isapCallback.goc ${il}/Isap/isapUtils.goc
+               ${il}/IrlapFsm/irlapfsmCode.goc ${il}/IrlapFsm/irlapfsmActions.goc
+               ${il}/IrlapFsm/irlapfsmUtils.goc
+               ${il}/StationFsm/stationfsmCode.goc ${il}/StationFsm/stationfsmEvents.goc
+               ${il}/StationFsm/stationfsmActions.goc ${il}/StationFsm/stationfsmUtils.goc
+               ${il}/LsapFsm/lsapfsmUtils.goc ${il}/LsapFsm/lsapfsmCode.goc
+               ${il}/LsapFsm/lsapfsmEvents.goc ${il}/LsapFsm/lsapfsmActions.goc
+               ${il}/Irlmp/irlmpInitExit.goc ${il}/Irlmp/irlmpUtils.goc
+               ${il}/Irlmp/irlmpCallback.goc ${il}/Irlmp/irlmpC.goc
+               ${il}/Irlmp/irlmpApi.goc
+           GOC_DEPENDS ${il}/irlmpInt.goh ${PROJECT_SOURCE_DIR}/Driver/Socket/IRLAP/irlapClient.h ${PROJECT_SOURCE_DIR}/Library/NetUtils/netutils32.h
            INCLUDES ${il})

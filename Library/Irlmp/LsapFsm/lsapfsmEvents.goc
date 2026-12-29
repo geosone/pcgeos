@@ -1,0 +1,372 @@
+/***********************************************************************
+ * lsapfsmEvents.goc -- after lsapfsmEvents.asm: the events of the LSAP
+ * Connection Control FSM: the requests of the client (LM_*.request, which
+ * the API calls with the library lock held and which answer with an
+ * IrlmpError), the messages of the Station FSM (LS_*) and the data
+ * indications of IrLAP with the PDUs in them.  Port32/ABI.md 13ih.
+ *
+ * An event the state has no action for is ignored.  The asm does not free
+ * the data of a data indication it ignores; here it is freed.
+ ***********************************************************************/
+@include "irlmpInt.goh"
+#include <string.h>
+
+/* the user data of a PDU after its header */
+#define IRLMP_FRAME_HEADER_SIZE	2	/* a Data PDU: the LSAP-Sels only */
+static void
+LFStripHeader(IrlmpDataArgs *a)
+{
+    a->IDA_dataSize -= IRLMP_FRAME_HEADER_SIZE;
+    a->IDA_dataOffset += IRLMP_FRAME_HEADER_SIZE;
+}
+
+static void
+LFFree(const IrlmpDataArgs *a)
+{
+    if (a->IDA_data)
+	HugeLMemFree(a->IDA_data);
+}
+
+/* ---- LM_Connect.request ---- */
+
+word
+LFConnectRequest(word ep, IrlmpConnectArgs *args)
+{
+    LsapFsm *f = LsapFsmGetByEndpoint(ep);
+
+    if (!f)
+	return IE_LSAP_DISCONNECTED;
+    switch (f->LFI_state) {
+    case LFS_DISCONNECTED:
+	LFConnectRequestDisconnected(f, args);
+	return IE_SUCCESS;
+    case LFS_CONNECT_PEND:
+    case LFS_CONNECT:
+	IrlmpDisconnectIndicationNoData(ep, IDR_UNSPECIFIED);
+	return IE_INCOMING_CONNECTION;
+    default:
+	return IE_ALREADY_CONNECTED;
+    }
+}
+
+/* ---- LM_Connect.response: CONNECT -> DATA_TRANSFER_READY, a Connect
+ * Confirm PDU with the user data ---- */
+
+word
+LFConnectResponse(word ep, IrlmpDataArgs *args)
+{
+    LsapFsm *f = LsapFsmGetByEndpoint(ep);
+    optr buf;
+    word offset, size, newOffset, newSize, lsaps;
+
+    if (!f || f->LFI_state != LFS_CONNECT)
+	return IE_RESPONSE_WITHOUT_INDICATION;
+    f->LFI_state = LFS_DATA_TRANSFER_READY;
+    lsaps = UtilsEndpointGetLsaps(ep);
+    if (args->IDA_dataSize) {
+	buf = args->IDA_data;
+	offset = args->IDA_dataOffset;
+	size = args->IDA_dataSize;
+    } else if (UtilsAllocPDUData(&buf, &offset, &size)) {
+	return IE_SUCCESS;
+    }
+    UtilsMakeConnectConfirmPDU(lsaps, buf, offset, size, &newOffset, &newSize);
+    IsapDataRequest(newSize, newOffset, buf);
+    return IE_SUCCESS;
+}
+
+/* ---- LM_Disconnect.request: CONNECT or DATA_TRANSFER_READY: a Disconnect
+ * PDU (the reason is IDR_USER_REQUEST whatever the client passes), the
+ * IrLAP link goes if it was the last endpoint ---- */
+
+word
+LFDisconnectRequest(word ep, IrlmpDataArgs *args, byte reason)
+{
+    LsapFsm *f = LsapFsmGetByEndpoint(ep);
+    optr buf;
+    word offset, size, newOffset, newSize, lsaps;
+
+    (void) reason;
+    if (!f || (f->LFI_state != LFS_DATA_TRANSFER_READY &&
+	       f->LFI_state != LFS_CONNECT))
+	return IE_LSAP_DISCONNECTED;
+    f->LFI_state = LFS_DISCONNECTED;
+    lsaps = UtilsEndpointGetLsaps(ep);
+    if (args->IDA_dataSize) {
+	buf = args->IDA_data;
+	offset = args->IDA_dataOffset;
+	size = args->IDA_dataSize;
+    } else if (UtilsAllocPDUData(&buf, &offset, &size)) {
+	buf = 0;
+    }
+    if (buf) {
+	UtilsMakeDisconnectPDU(lsaps, IDR_USER_REQUEST, buf, offset, size,
+			       &newOffset, &newSize);
+	IsapDataRequest(newSize, newOffset, buf);
+    }
+    MainSendMsg(IM_SF_LS_DISCONNECT_REQUEST, ep, 1);
+    LFCleanEndpoint(ep);
+    return IE_SUCCESS;
+}
+
+/* ---- LM_Data.request, LM_UData.request: DATA_TRANSFER_READY only ---- */
+
+word
+LFDataRequest(word ep, IrlmpDataArgs *args)
+{
+    LsapFsm *f = LsapFsmGetByEndpoint(ep);
+    word newOffset, newSize;
+
+    if (!f || f->LFI_state != LFS_DATA_TRANSFER_READY)
+	return IE_LSAP_DISCONNECTED;
+    UtilsMakeDataPDU(UtilsEndpointGetLsaps(ep), args->IDA_data,
+		     args->IDA_dataOffset, args->IDA_dataSize, &newOffset,
+		     &newSize);
+    IsapDataRequest(newSize, newOffset, args->IDA_data);
+    return IE_SUCCESS;
+}
+
+word
+LFUDataRequest(word ep, IrlmpDataArgs *args)
+{
+    LsapFsm *f = LsapFsmGetByEndpoint(ep);
+    word newOffset, newSize;
+
+    if (!f || f->LFI_state != LFS_DATA_TRANSFER_READY)
+	return IE_LSAP_DISCONNECTED;
+    UtilsMakeDataPDU(UtilsEndpointGetLsaps(ep), args->IDA_data,
+		     args->IDA_dataOffset, args->IDA_dataSize, &newOffset,
+		     &newSize);
+    IsapExpeditedDataRequest(newSize, newOffset, args->IDA_data);
+    return IE_SUCCESS;
+}
+
+/* ---- LM_Status.request ---- */
+
+word
+LFStatusRequest(word ep)
+{
+    LsapFsm *f = LsapFsmGetByEndpoint(ep);
+
+    if (!f || (f->LFI_state != LFS_CONNECT && f->LFI_state != LFS_SETUP &&
+	       f->LFI_state != LFS_DATA_TRANSFER_READY))
+	return IE_LSAP_DISCONNECTED;
+    MainSendMsg(IM_SF_LS_STATUS_REQUEST, ep, 0);
+    return IE_SUCCESS;
+}
+
+/* ---- the PDUs of a data indication ---- */
+
+static void
+LFDataPDU(LsapFsm *f, IrlmpQMsg *m)
+{
+    switch (f->LFI_state) {
+    case LFS_DISCONNECTED:
+	LFFree(&m->da);
+	LFSendDisconnectPDU(f->LFI_clientHandle, IDR_DATA_ON_DISCONNECTED_LSAP);
+	break;
+    case LFS_DATA_TRANSFER_READY:
+	LFStripHeader(&m->da);
+	IrlmpDataIndication(f->LFI_clientHandle, &m->da);
+	break;
+    default:
+	LFFree(&m->da);		/* SETUP: an error */
+	break;
+    }
+}
+
+/* a Connect PDU on a disconnected LSAP: CONNECT_PEND, keep its data, the
+ * remote LSAP-Sel in the endpoint, the IrLAP address of the link; the
+ * Station FSM binds the LSAP to the link (LS_Connect.request) */
+static void
+LFConnectPDU(LsapFsm *f, IrlmpQMsg *m)
+{
+    word ep = f->LFI_clientHandle;
+    dword addr = 0;
+
+    if (f->LFI_state != LFS_DISCONNECTED) {
+	LFFree(&m->da);		/* SETUP, DATA_TRANSFER_READY */
+	return;
+    }
+    f->LFI_state = LFS_CONNECT_PEND;
+    f->LFI_connectDataSize = m->da.IDA_dataSize > IPDU_SIZE
+	? m->da.IDA_dataSize - IPDU_SIZE : 0;
+    if (f->LFI_connectDataSize) {
+	f->LFI_connectData = m->da.IDA_data;
+	f->LFI_connectDataOffset = m->da.IDA_dataOffset + IPDU_SIZE;
+    } else {
+	LFFree(&m->da);
+    }
+    IrlapFsmCheckIfConnected(&addr);
+    {
+	IrlmpEndpoint *e = UtilsGetEndpointLockedExcl(ep);
+
+	e->IE_destLsapID_lsapSel = (byte) (m->lsaps & 0xff);
+	e->IE_destLsapID_irlapAddr = addr;
+	MemUnlockExcl(utilsEndpointBlock);
+    }
+    MainSendMsg(IM_SF_LS_CONNECT_REQUEST, ep, addr);
+}
+
+static void
+LFConnectConfirmPDU(LsapFsm *f, IrlmpQMsg *m)
+{
+    word ep = f->LFI_clientHandle;
+    IrlmpConnectArgs ca;
+
+    switch (f->LFI_state) {
+    case LFS_DISCONNECTED:
+	LFFree(&m->da);
+	LFSendDisconnectPDU(ep, IDR_DATA_ON_DISCONNECTED_LSAP);
+	break;
+    case LFS_SETUP:
+	LFCancelWatchdogTimer(f);
+	f->LFI_state = LFS_DATA_TRANSFER_READY;
+	memset(&ca, 0, sizeof(ca));
+	ca.ICA_dataSize = m->da.IDA_dataSize > IPDU_SIZE
+	    ? m->da.IDA_dataSize - IPDU_SIZE : 0;
+	if (ca.ICA_dataSize) {
+	    ca.ICA_data = m->da.IDA_data;
+	    ca.ICA_dataOffset = m->da.IDA_dataOffset + IPDU_SIZE;
+	} else {
+	    LFFree(&m->da);
+	}
+	UtilsEndpointGetDestLsapID(ep, &ca.ICA_lsapID.ILI_irlapAddr,
+				   &ca.ICA_lsapID.ILI_lsapSel);
+	IrlmpConnectConfirm(ep, &ca);
+	break;
+    default:
+	LFFree(&m->da);		/* DATA_TRANSFER_READY: an error */
+	break;
+    }
+}
+
+/* a Disconnect PDU: DISCONNECTED; the Station FSM is called (not
+ * messaged) not to disconnect IrLAP; the client gets the reason and the
+ * data of the PDU */
+static void
+LFDisconnectPDU(LsapFsm *f, IrlmpQMsg *m)
+{
+    word ep = f->LFI_clientHandle;
+    IrlmpQMsg sm;
+    byte reason = UtilsGetParameterFromPDU(&m->da);
+
+    if (f->LFI_state != LFS_DATA_TRANSFER_READY &&
+	f->LFI_state != LFS_SETUP) {
+	LFFree(&m->da);
+	return;
+    }
+    if (f->LFI_state == LFS_SETUP)
+	LFCancelWatchdogTimer(f);
+    f->LFI_state = LFS_DISCONNECTED;
+    memset(&sm, 0, sizeof(sm));
+    sm.msg = IM_SF_LS_DISCONNECT_REQUEST;
+    sm.ep = ep;
+    sm.a = 0;
+    StationFsmHandle(&sm);
+    LFCleanEndpoint(ep);
+    m->da.IDA_dataSize = m->da.IDA_dataSize > IPDU_SIZE
+	? m->da.IDA_dataSize - IPDU_SIZE : 0;
+    if (m->da.IDA_dataSize)
+	m->da.IDA_dataOffset += IPDU_SIZE;
+    else
+	LFFree(&m->da);
+    IrlmpDisconnectIndication(ep, reason, &m->da);
+}
+
+/* ---- the messages ---- */
+
+void
+LsapFsmHandle(IrlmpQMsg *m)
+{
+    LsapFsm *f = LsapFsmGetByEndpoint(m->ep);
+    word ep = m->ep;
+
+    if (!f) {
+	/* the client is gone: its data is freed */
+	if (m->msg == IM_LF_IRLAP_DATA_INDICATION ||
+	    m->msg == IM_LF_IRLAP_EXPEDITED_DATA_INDICATION)
+	    LFFree(&m->da);
+	return;
+    }
+    switch (m->msg) {
+    case IM_LF_WATCHDOG_TIMEOUT:
+	/* only SETUP has a watchdog */
+	if (f->LFI_watchdogDeadline == 0 || f->LFI_state != LFS_SETUP)
+	    break;
+	f->LFI_state = LFS_DISCONNECTED;
+	f->LFI_watchdogDeadline = 0;
+	MainSendMsg(IM_SF_LS_DISCONNECT_REQUEST, ep, 1);
+	IrlmpDisconnectIndicationNoData(ep, IDR_NON_RESPONSIVE_LM_MUX_CLIENT);
+	break;
+    case IM_LF_LS_DISCONNECT_INDICATION:
+	if (f->LFI_state == LFS_DISCONNECTED)
+	    break;
+	if (f->LFI_state == LFS_SETUP)
+	    LFCancelWatchdogTimer(f);
+	f->LFI_state = LFS_DISCONNECTED;
+	LFCleanEndpoint(ep);
+	IrlmpDisconnectIndicationNoData(ep, (byte) m->a);
+	break;
+    case IM_LF_LS_CONNECT_CONFIRM:
+	switch (f->LFI_state) {
+	case LFS_DISCONNECTED:
+	    MainSendMsg(IM_SF_LS_DISCONNECT_REQUEST, ep, 1);
+	    break;
+	case LFS_CONNECT_PEND:
+	    LFConnectConfirmConnectPend(f);
+	    break;
+	case LFS_SETUP_PEND:
+	    LFConnectConfirmSetupPend(f);
+	    break;
+	default:
+	    break;
+	}
+	break;
+    case IM_LF_IRLAP_DATA_INDICATION:
+	switch (f->LFI_state) {
+	case LFS_CONNECT_PEND:
+	case LFS_CONNECT:
+	case LFS_SETUP_PEND:
+	    LFFree(&m->da);	/* an error */
+	    break;
+	default:
+	    switch (UtilsGetOpCodeFromPDU(&m->da)) {
+	    case IOC_DATA:
+		LFDataPDU(f, m);
+		break;
+	    case IOC_CONNECT:
+		LFConnectPDU(f, m);
+		break;
+	    case IOC_CONNECT_CONFIRM:
+		LFConnectConfirmPDU(f, m);
+		break;
+	    case IOC_DISCONNECT:
+		LFDisconnectPDU(f, m);
+		break;
+	    default:
+		LFFree(&m->da);
+		break;
+	    }
+	}
+	break;
+    case IM_LF_IRLAP_EXPEDITED_DATA_INDICATION:
+	if (f->LFI_state == LFS_DATA_TRANSFER_READY) {
+	    LFStripHeader(&m->da);
+	    IrlmpUDataIndication(ep, &m->da);
+	} else {
+	    LFFree(&m->da);
+	}
+	break;
+    case IM_LF_LS_STATUS_CONFIRM:
+	if (f->LFI_state != LFS_DISCONNECTED &&
+	    f->LFI_state != LFS_CONNECT_PEND)
+	    IrlmpStatusConfirm(ep, (word) m->a);
+	break;
+    case IM_LF_LS_STATUS_INDICATION:
+	IrlmpStatusIndication(ep, (word) m->a);
+	break;
+    default:
+	break;
+    }
+}

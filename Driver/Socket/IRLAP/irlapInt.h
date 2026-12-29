@@ -12,6 +12,7 @@
 #define _IRLAPINT_H_
 
 #include <geos.h>
+#include "irlapClient.h"
 
 /* irlap.def */
 #define IRLAP_BOF			0xc0
@@ -197,17 +198,7 @@ typedef struct {
 
 /* IrlapConnectionParams: the masks of the supported values (IPBR_, IPMTA_,
  * IPDS_, IPWS_, IPNB_, IPMT_, IPLTT_ of irlapDr.h) */
-typedef struct {
-    byte	ICP_baudRate;
-    byte	ICP_maxTurnAround;
-    byte	ICP_dataSize;
-    byte	ICP_windowSize;
-    byte	ICP_numBof;
-    byte	ICP_minTurnAround;
-    byte	ICP_linkDisconnect;
-    byte	ICP_dataSizeIn;
-    byte	ICP_windowSizeIn;
-} IrlapConnectionParams;
+typedef NirConnectionParams IrlapConnectionParams;
 
 /* the baud rates of the negotiation as SerialBaud (serialDr.h) */
 #define IRLAP_SB_115200	1
@@ -218,7 +209,7 @@ typedef struct {
 #define IRLAP_SB_2400	48
 
 /* the discovery XID frame (IrlapDiscoveryXidFrame, 35 bytes on the wire) */
-#define IRLAP_DISCOVERY_INFO_SIZE	23
+#define IRLAP_DISCOVERY_INFO_SIZE	NIR_DISCOVERY_INFO_SIZE
 #define IRLAP_LAST_DISCOVERY_XID_SLOT	0xff
 #define IXFI_DISCOVERY_XID		0x01
 #define IXDF_GEN_NEW_DEV_ADDR		0x04
@@ -243,11 +234,7 @@ typedef struct __attribute__((packed)) {
 #define DLF_INFO_SIZE_SHIFT	4
 #define IDT_DISCOVERY		0
 #define IDT_ADDRESS_RESOLUTION	1
-typedef struct {
-    word	DL_flags;
-    dword	DL_devAddr;
-    byte	DL_info[IRLAP_DISCOVERY_INFO_SIZE];
-} IrlapDiscoveryLog;
+typedef NirDiscoveryLog IrlapDiscoveryLog;
 #define DBF_LOG_RCVD	0x01
 /* IrlapStatusIndicationType, IrlapConnectionFlags, QualityOfServiceFlags */
 #define IRIT_LOCAL	1
@@ -264,46 +251,12 @@ typedef struct {
 #define IRLAP_ADDRESS_LEN	16
 /* the connection request's QualityOfService (the layout of the port: the
  * parameters as IrlapConnectionParams, the device, the flags) */
-typedef struct __attribute__((packed)) {
-    IrlapConnectionParams QOS_param;
-    dword	QOS_devAddr;
-    word	QOS_flags;
-} IrlapQos;
-typedef struct {
-    byte		DLB_flags;
-    byte		DLB_lastIndex;
-    byte		DLB_maxLogs;
-    IrlapDiscoveryLog	DLB_log[1];	/* DLB_maxLogs entries */
-} IrlapDiscoveryLogBlock;
+typedef NirQos IrlapQos;
+typedef NirDiscoveryLogBlock IrlapDiscoveryLogBlock;
 
-/* the indications to the client (NativeIrlapIndication) */
-typedef enum {
-    NII_DISCOVERY_INDICATION, NII_DISCOVERY_CONFIRMATION,
-    NII_UNITDATA_INDICATION, NII_CONNECT_INDICATION,
-    NII_CONNECT_CONFIRMATION, NII_DATA_INDICATION, NII_STATUS_INDICATION,
-    NII_STATUS_CONFIRMATION, NII_QOS_INDICATION, NII_RESET_INDICATION,
-    NII_RESET_CONFIRMATION, NII_DISCONNECT_INDICATION,
-    NII_PRIMARY_INDICATION, NII_PRIMARY_CONFIRM
-} IrlapIndicationType;
+typedef NirIndicationType IrlapIndicationType;
 
-typedef struct {
-    IrlapIndicationType	type;
-    word		flags;		/* DiscoveryLogFlags of a discovery indication */
-    const IrlapDiscoveryLog *log;	/* the remote's log of an indication */
-    IrlapDiscoveryLogBlock *block;	/* the log of a confirmation */
-    word		status;		/* ISIT_* of a status indication */
-    word		condition;	/* IrlapCondition of a disconnect indication */
-    dword		devAddr;	/* the remote (connect indication) or ours (confirm) */
-    word		connFlags;	/* IrlapConnectionFlags of a socket client's indication */
-    const byte		*userAddr;	/* its 16 bytes of address */
-    const IrlapConnectionParams *params;	/* the negotiated parameters */
-    const byte		*data;		/* the data of a (unit)data indication: valid during the call */
-    word		dataSize;
-    word		seqInfo;
-    word		resetType;	/* IRIT_LOCAL, IRIT_REMOTE */
-    word		nUnacked;	/* the frames not acknowledged (disconnect indication) */
-    const struct IrlapUnackedFrame *unacked;
-} IrlapIndication;
+typedef NirIndication IrlapIndication;
 
 /* what the station needs of its host (the asm's serial driver, timers,
  * client callback and thread); the test or the glue provides it */

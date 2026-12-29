@@ -1,0 +1,109 @@
+/***********************************************************************
+ * isapUtils.goc -- after isapUtils.asm: the demultiplexers of the data
+ * indications and the call of the IRLAP driver.  Port32/ABI.md 13ih.
+ *
+ * The demultiplexer finds the endpoint of the PDU and queues the data
+ * for its LSAP FSM (IM_LF_IRLAP_DATA_INDICATION).  A Connect PDU to the
+ * LSAP of the IAS server starts the server in the asm (IUStartIasServer,
+ * MSG_IP_START_IAS_SERVER); the IAS comes with a later stage, until then
+ * the PDU gets the Disconnect PDU of a PDU without endpoint.
+ ***********************************************************************/
+@include "irlmpInt.goh"
+#include <string.h>
+
+word isapClientHandle = 0;
+GeodeHandle isapDriverHandle = 0;
+DriverStrategy *isapStrategy = NULL;
+
+/* IUCallIrlap: the strategy of the driver, the client handle in bx */
+void
+IUCallIrlap(word function, DriverRegs *r)
+{
+    r->DR_bx = isapClientHandle;
+    if (isapStrategy)
+	isapStrategy(function, r);
+}
+
+/* IUStartIasServer: TRUE if it could not be started */
+Boolean
+IUStartIasServer(void)
+{
+    return TRUE;
+}
+
+/* IUFreeAndDisconnect: free the data and answer with a Disconnect PDU
+ * (the destination LSAP-Sel of the PDU is the source of ours) */
+void
+IUFreeAndDisconnect(optr data, word lsaps)
+{
+    optr buf;
+    word offset, size, newOffset, newSize;
+    word swapped = (word) (((lsaps & 0xff) << 8) | (lsaps >> 8));
+
+    HugeLMemFree(data);
+    if (UtilsAllocPDUData(&buf, &offset, &size))
+	return;
+    UtilsMakeDisconnectPDU(swapped, IDR_DATA_ON_DISCONNECTED_LSAP, buf,
+			   offset, size, &newOffset, &newSize);
+    IsapDataRequest(newSize, newOffset, buf);
+}
+
+/* IUDataDemultiplexer: m->lsaps is the destination LSAP-Sel in the high
+ * byte and the source in the low byte, as UtilsGetLsapsFromPDU gives them */
+void
+IUDataDemultiplexer(IrlmpQMsg *m, optr data, word offset, word size)
+{
+    IrlmpDataArgs args;
+    byte dest, src, op;
+    ChunkHandle ep;
+    word lsaps = UtilsGetLsapsFromPDU(data, offset);
+
+    args.IDA_data = data;
+    args.IDA_dataOffset = offset;
+    args.IDA_dataSize = size;
+    dest = (byte) (lsaps >> 8);
+    src = (byte) (lsaps & 0xff);
+    op = UtilsGetOpCodeFromPDU(&args);
+    if (op == IOC_CONNECT) {
+	if (dest == IRLMP_IAS_LSAP_SEL && IUStartIasServer()) {
+	    IUFreeAndDisconnect(data, lsaps);
+	    return;
+	}
+	src = IRLMP_PENDING_CONNECT;
+    }
+    if (UtilsGetEndpointByLsaps(dest, src, &ep)) {
+	IUFreeAndDisconnect(data, lsaps);
+	return;
+    }
+    m->msg = IM_LF_IRLAP_DATA_INDICATION;
+    m->ep = ep;
+    m->lsaps = lsaps;
+    m->da = args;
+    MainSend(m, FALSE);
+}
+
+void
+IUExpeditedDataDemultiplexer(IrlmpQMsg *m, optr data, word offset, word size)
+{
+    IrlmpDataArgs args;
+    ChunkHandle ep;
+    word lsaps = UtilsGetLsapsFromPDU(data, offset);
+
+    args.IDA_data = data;
+    args.IDA_dataOffset = offset;
+    args.IDA_dataSize = size;
+    if (UtilsGetOpCodeFromPDU(&args) != IOC_DATA) {
+	IUFreeAndDisconnect(data, lsaps);	/* the asm: ignored, freed */
+	return;
+    }
+    if (UtilsGetEndpointByLsaps((byte) (lsaps >> 8), (byte) (lsaps & 0xff),
+				&ep)) {
+	IUFreeAndDisconnect(data, lsaps);
+	return;
+    }
+    m->msg = IM_LF_IRLAP_EXPEDITED_DATA_INDICATION;
+    m->ep = ep;
+    m->lsaps = lsaps;
+    m->da = args;
+    MainSend(m, FALSE);
+}

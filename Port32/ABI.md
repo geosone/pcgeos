@@ -19486,3 +19486,90 @@ The address dialog of the asm is the hook `IrlapAddressDialog(log, count, userAd
 ### 13ig, stage 12: datagrams (`irlapSocket.c`)
 
 `DR_SOCKET_SEND_DATAGRAM` (the address, ports and data come from the packet, `DR_cx`/`DR_dsSi` are ignored as in the asm): the address is resolved (`ResolveDatagramAddress` = `IrlapSocketResolveDatagramAddress`: `CURRENT` goes as it is, in NDM without a discovery log a discovery is done first, a name in the log is kept, the address alias (key to value) is applied, else the address dialog hook decides and sets the alias; failure: `SDE_DESTINATION_UNREACHABLE`), then the packet's data go out as UI frames of the negotiated size with the bytes left as seqInfo: first the 28 byte `IrlapDatagramInfo` (signature `id` `sg`, offset of the data, address size and offset from the info, the ports crossed, the 16 byte address) and the data. Deviation: the asm built the info in place in the packet's header room; the C port copies info and data into one buffer, so the address of the packet can be anywhere, and puts the data at offset 28 and the address at offset 12 of the info (receivers use the offsets from the info, so asm and C senders interoperate). The packet is freed at once. The unit data indication reassembles (the first fragment is the one with the signature behind the seqInfo, an out-of-sequence one is dropped, a first fragment drops one in reassembly), compares the address with the station's own name (`IS_discoveryInfo`; a mismatch is a misdelivered datagram and freed) and passes `[DatagramHeader]` with `PT_DATAGRAM`, the ports as sent, address size/offset and the data after the info up with `SCO_RECEIVE_PACKET`. The registration returns the datagram header size 14 + 28. Test `TestDatagram` sends one to the station GEOSB (the discovery runs first) and gets one for UNKNOWN.
+
+### 13ih, stage 1: the state machines of IrLMP (Library/Irlmp: Isap, IrlapFsm, StationFsm, LsapFsm, Main, Irlmp)
+
+The asm keeps the three state machines as objects (`IrlapFsmClass`,
+`StationFsmClass`, `LsapFsmClass`) of an object block that a server thread
+runs; the machines send each other messages with `ObjMessage` (`MF_CALL`: a
+call that waits for the answer; `MF_FORCE_QUEUE`: the message goes into the
+queue of the thread).  The C port keeps each machine as a C structure
+(`IrlapFsm`, `StationFsm`, one `LsapFsm` per client in a table of 64) and
+each message as a function; the queued messages are `IrlmpQMsg`s in a ring
+of 32 (`MainSend`, `mainUtils.goc`), which the server thread (a thread of
+the library, 16 KB of stack) takes out and gives to the machine
+(`MainDispatch`, `mainProcess.goc`).  `IM_SF_*` are the messages of the
+Station FSM, `IM_LF_*` those of the LSAP FSMs; the calls are function calls
+(the Station FSM calls `IrlapFsm`, the LSAP FSM calls the Station FSM on a
+Disconnect PDU).  The deviation from the object design is on purpose (the
+coordinator's decision): the exported API and `CInclude/irlmp.h` stay,
+except `IrlmpCallbackData` below.
+
+- **The library lock** (`MainLock`, recursive) is held by every request of
+  the API and by the server thread while it takes the queue out, so the
+  machines need no locks.  A request answers with the `IrlmpError` of the
+  call (`LFConnectRequest`, ...); what it makes the machines send is
+  queued, the server thread takes it after the request (the callbacks of
+  the client are on the server thread, as in the asm; a callback may call
+  the API again, the lock is recursive).
+- **The indications of the driver** (`isapCallback.goc`) arrive on the
+  thread of the driver's client with its client lock held, and a request
+  holds the library lock while it calls the driver; so the callback only
+  copies what it gets into the queue and never takes the library lock.  The
+  discovery log of a confirmation is copied (up to 16 entries, `SF_MAX_LOGS`;
+  the asm called the Station FSM while the log block was valid), the data of
+  a data indication goes into a HugeLMem buffer of the library.  A data
+  indication has endpoint 0 in the queue; the server thread runs the
+  demultiplexer (`IUDataDemultiplexer`), which finds the endpoint and
+  queues the message for its LSAP FSM.  An expedited data indication of the
+  driver has `flags = 1` (`IDRT_EXPEDITED`; the driver set no flag before).
+- **Isap** loads `SOCKET/irlap.geo` of the system directory (the asm: the
+  long name `Socket\IRLAP Driver`) and registers as a native client
+  (`NIR_REGISTER_NATIVE_CLIENT`, the device info of `[irlmp] deviceInfo` or
+  `Geoworks GEOS`), when the server thread starts (`IrlapFsmInitialize`).
+  A request copies the bytes of a HugeLMem buffer into the driver's request
+  (the driver copies them, so `IsapDataRequest` frees the buffer where the
+  asm gave it to the driver).  `IrlapClientCallback` types of the driver
+  are in `Driver/Socket/IRLAP/irlapClient.h` now (the `Nir*` types, the
+  function codes), used by the driver and the library.
+- **The server thread** starts with the first `IrlmpRegister` (`UtilsInit`
+  first, then `MainCreateServerThread`) and ends with the last client
+  (`IrlmpClientGone`, or the detach of the library): `IrlapFsmExit` first,
+  so no indication comes while the rest is taken apart.  Its wait is at most
+  a second: the 30 s watchdog of an LSAP in the SETUP state (the asm: a
+  one-shot timer that sends `MSG_LF_WATCHDOG_TIMEOUT`) is a deadline in the
+  LSAP FSM that the thread checks (`MainCheckWatchdogs`).  An
+  `IrlmpUnregister` in a callback of the server thread keeps the thread
+  until the next one from another thread (it cannot wait for itself).
+- **The discovery cache** of the Station FSM is a chunk array of
+  `DiscoveryLog` in an LMem block of its own; the data of a discovery
+  confirmation is its optr (the client locks the block).  **The callback of
+  a client** gets a pointer (`IrlmpCallbackData`, `void *` under
+  `GEOS_PORT32`, `dword` before: a dword cannot hold a pointer) to the
+  `IrlmpConnectArgs` / `IrlmpDataArgs`, or the optr of the cache cast to a
+  pointer; the status word is the reason, the status or the discovery
+  status as before.
+- **Not in this stage**: the IAS server (a Connect PDU to the LSAP of the
+  IAS gets the Disconnect PDU of a PDU without endpoint; `IUStartIasServer`
+  fails), TinyTP (`IEF_TINY_TP`, `TTPIrlmpCallback`), the address
+  conflicts of the discovery (the asm does nothing either), the IAS client
+  FSM, the shutdown control list.  `IrlmpStatusRequest` etc. as in the asm.
+- Data PDUs have a 2-byte header (the LSAP-Sels), the control PDUs 4
+  (`IPDU_SIZE`); a Data PDU received is stripped by 2, the asm's
+  `IrlmpFrameHeader`.
+- The Station FSM keeps a request it cannot handle (a discovery or connect
+  request in DISCOVERY) in a secondary queue of 8; a change of state puts it
+  back at the front of the main queue (`StationFsmChangeState`).
+
+Test `test_irlmpstack` (`library.irlmp.stack`): the library on COM1 (a
+pty), the peer a station of the driver on the master side that the test
+drives through the control hook; the test is the peer's IrLMP and
+reads/writes the LM-PDUs byte by byte: discovery (the cache of the Station
+FSM), connect to a remote LSAP (IrLAP connect, the Connect PDU, the Connect
+Confirm PDU), data both ways, expedited data, status confirmation, the
+Disconnect PDU and the IrLAP disconnect; and as secondary: the peer's IrLAP
+connection answered by the library, a Connect PDU with data
+(`IIC_CONNECT_INDICATION`), `IrlmpConnectResponse`, the Disconnect PDU of a
+PDU for an LSAP without endpoint, a Disconnect PDU with data.  (One library
+per process: two stacks over the pty are not possible, so the second
+station is the peer of the driver and the test.)
