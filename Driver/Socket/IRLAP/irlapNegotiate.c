@@ -354,3 +354,17 @@ IrlapDefaultConnectionParams(IrlapConnectionParams *p)
     p->ICP_minTurnAround = 0x01;
     p->ICP_linkDisconnect = 0x01;
 }
+
+/* FindParameterInSnrmFrame's start of the parameters: after the addresses
+ * and the connection address of an SNRM (also in CONN, SNIFF, NDM), after the
+ * addresses of a UA frame (in SETUP and SSETUP) */
+Boolean
+IrlapNegotiateFromFrame(IrlapStation *st, const byte *frame, word len)
+{
+    word off = (st->IS_state == IMS_SETUP || st->IS_state == IMS_SSETUP) ? 8 : 9;
+
+    if (len < off) {
+	return TRUE;
+    }
+    return IrlapNegotiateConnectionParameters(st, frame + off, (word) (len - off));
+}

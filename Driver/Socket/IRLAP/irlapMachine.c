@@ -205,6 +205,7 @@ IrlapRegisterActions(void)
     done = TRUE;
     IrlapRegisterAction("EmptyHandler", EmptyHandler);
     IrlapRegisterDiscovery();
+    IrlapRegisterConnect();
 }
 
 void
@@ -524,4 +525,79 @@ IrlapRunEvents(IrlapStation *st)
 	}
     }
     return handled;
+}
+
+/* a local event with a block of data (the asm's HugeLMem buffer in dx:bp) */
+void
+IrlapPostLocalData(IrlapStation *st, word code, word cx, dword dxbp,
+		   const void *data, word len)
+{
+    IrlapEvent ev;
+
+    memset(&ev, 0, sizeof(ev));
+    ev.code = code;
+    ev.cx = cx;
+    ev.dxbp = dxbp;
+    if (len) {
+	ev.data = malloc(len);
+	if (!ev.data) {
+	    return;
+	}
+	memcpy(ev.data, data, len);
+    }
+    ev.dataSize = len;
+    IrlapPostEvent(st, &ev);
+}
+
+/* the F timer (StartFTimer, StopFTimer of irlapActions.asm): 500 ms */
+void
+IrlapStartFTimer(IrlapStation *st)
+{
+    IrlapStartTimer(st, &st->IS_fTimer, ITEV_F, IRLAP_NORMAL_FTIMER_TIMEOUT);
+}
+
+void
+IrlapStopFTimer(IrlapStation *st)
+{
+    st->IS_retryCount = 0;
+    IrlapStopTimer(st, &st->IS_fTimer);
+}
+
+/* InitializeNegotiationParams: the parameters of the .ini file */
+void
+IrlapInitializeNegotiationParams(IrlapStation *st)
+{
+    if (st->IS_env.getParams) {
+	st->IS_env.getParams(st->IS_env.ctx, &st->IS_connectionParams);
+    } else {
+	IrlapDefaultConnectionParams(&st->IS_connectionParams);
+    }
+}
+
+/* StatusIndication: a notification of the system and the client's callback */
+void
+IrlapStatusIndication(IrlapStation *st, word type)
+{
+    IrlapIndication ind;
+
+    memset(&ind, 0, sizeof(ind));
+    ind.type = NII_STATUS_INDICATION;
+    ind.status = type;
+    st->IS_env.indicate(st->IS_env.ctx, &ind);
+}
+
+/* DisconnectIndication: both timers stop; the unacked data of the transfer
+ * layer comes with its port */
+void
+IrlapDisconnectIndication(IrlapStation *st, word condition)
+{
+    IrlapIndication ind;
+
+    IrlapStatusIndication(st, ISIT_DISCONNECTED);
+    IrlapStopTimer(st, &st->IS_pTimer);
+    IrlapStopTimer(st, &st->IS_fTimer);
+    memset(&ind, 0, sizeof(ind));
+    ind.type = NII_DISCONNECT_INDICATION;
+    ind.condition = condition;
+    st->IS_env.indicate(st->IS_env.ctx, &ind);
 }

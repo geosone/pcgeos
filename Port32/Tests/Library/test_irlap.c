@@ -912,6 +912,9 @@ struct Node {
     int nInd, nDiscInd, nDiscConf, lastFlags;
     IrlapDiscoveryLog lastLog;
     int confEntries;
+    int drop, nTx, nConnInd, nConnConf, nDisc, lastCondition, nStatus;
+    unsigned long indDev;
+    IrlapConnectionParams indParams;
     IrlapDiscoveryLog confLog[16];
 };
 static WireFrame wire[MAXWIRE];
@@ -925,6 +928,10 @@ static Boolean EnvWrite(void *ctx, const byte *buf, word len)
     Node *n = ctx;
 
     CHECK(nWire < MAXWIRE && len <= sizeof(wire[0].bytes));
+    n->nTx++;
+    if (n->drop) {
+	return FALSE;
+    }
     wire[nWire].to = n->peer;
     memcpy(wire[nWire].bytes, buf, len);
     wire[nWire].n = len;
@@ -980,6 +987,22 @@ static void EnvIndicate(void *ctx, const IrlapIndication *ind)
     Node *n = ctx;
 
     n->nInd++;
+    if (ind->type == NII_CONNECT_INDICATION || ind->type == NII_CONNECT_CONFIRMATION) {
+	if (ind->type == NII_CONNECT_INDICATION) {
+	    n->nConnInd++;
+	} else {
+	    n->nConnConf++;
+	}
+	n->indDev = ind->devAddr;
+	if (ind->params) {
+	    n->indParams = *ind->params;
+	}
+    } else if (ind->type == NII_DISCONNECT_INDICATION) {
+	n->nDisc++;
+	n->lastCondition = ind->condition;
+    } else if (ind->type == NII_STATUS_INDICATION) {
+	n->nStatus++;
+    }
     if (ind->type == NII_DISCOVERY_INDICATION) {
 	n->nDiscInd++;
 	n->lastFlags = ind->flags;
@@ -1278,6 +1301,159 @@ static void TestDiscovery(void)
     StPost(&b, IRC_ST_FREE, 0, 0, 0, NULL);
 }
 
+static void StLocalData(Node *n, unsigned code, unsigned cx, const void *data,
+			int len)
+{
+    IrlapCtl c;
+
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_ST_LOCAL_DATA;
+    c.p[0] = &n->st;
+    c.n[0] = code;
+    c.n[1] = cx;
+    c.p[1] = (void *) data;
+    c.n[3] = len;
+    Call(&c);
+}
+
+static void ConnectRequest(Node *n, unsigned long dest)
+{
+    IrlapQos q;
+
+    memset(&q, 0, sizeof(q));
+    q.QOS_devAddr = dest;
+    q.QOS_flags = QOSF_DEFAULT_PARAMS;
+    StLocalData(n, (ILE_REQUEST << 8) | IRV_CONNECT, 0, &q, sizeof(q));
+}
+
+static void ConnectResponse(Node *n)
+{
+    IrlapQos q;
+
+    memset(&q, 0, sizeof(q));
+    q.QOS_flags = QOSF_DEFAULT_PARAMS;
+    StLocalData(n, (ILE_RESPONSE << 8) | IRSV_CONNECT, 0, &q, sizeof(q));
+}
+
+static void ConnReset(Node *a, Node *b)
+{
+    clockTicks = 5000;
+    memset(timers, 0, sizeof(timers));
+    nWire = 0;
+    NodeInit(a, b, 1, 0x11111111UL);
+    NodeInit(b, a, 2, 0x22222222UL);
+}
+
+static void TestConnect(void)
+{
+    static Node a, b;
+    IrlapRxFrame fr;
+    unsigned char data[1100];
+    int i;
+
+    /* the usual connection: SNRM, indication, response, UA, the first poll */
+    ConnReset(&a, &b);
+    ConnectRequest(&a, 0x22222222UL);
+    {
+	IrlapCtl c;
+
+	memset(&c, 0, sizeof(c));
+	c.op = IRC_ST_RUN;
+	c.p[0] = &a.st;
+	Call(&c);
+    }
+    CHECK(a.st.IS_state == IMS_SETUP);
+    CHECK(nWire == 1);
+    CHECK(DrvRead(&b.st, wire[0].bytes, wire[0].n, data, 1100, &fr) == 0);
+    CHECK(fr.addr == 0xff && fr.ctrl == 0x93);
+    CHECK(fr.dataSize == 30);
+    CHECK((data[8] & 1) == 1 && data[8] != 0xff);
+    CHECK(a.st.IS_connAddr == data[8]);
+    CHECK(data[9] == 0x01 && data[10] == 1 && data[11] == 0x02);	/* 9600 bps */
+    CHECK(data[12] == 0x82 && data[21] == 0x85);
+    CHECK(data[27] == 0x08 && data[29] == 0x01);
+    Pump(&a, &b);
+    CHECK(b.st.IS_state == IMS_CONN);
+    CHECK(b.nConnInd == 1 && b.indDev == 0x11111111UL);
+    CHECK(b.st.IS_connAddr == (a.st.IS_connAddr & ~1));
+    CHECK(b.st.IS_baudRate == IRLAP_SB_9600);
+    CHECK(b.st.IS_maxIFrameSize == 64 && b.st.IS_maxIFrameSizeIn == 64);
+    CHECK(b.st.IS_remoteMaxWindows == 1 && b.st.IS_maxWindows == 1);
+    CHECK(b.st.IS_linkDisconnect == 180);
+    CHECK(b.st.IS_remoteSnrmFrame != NULL && b.st.IS_remoteSnrmSize == 30);
+    ConnectResponse(&b);
+    Pump(&a, &b);
+    CHECK(b.st.IS_state == IMS_RECV_S);
+    CHECK(a.st.IS_state == IMS_RECV_P);
+    CHECK(a.nConnConf == 1 && a.indDev == 0x11111111UL);
+    CHECK(a.st.IS_baudRate == IRLAP_SB_9600);
+    CHECK(a.st.IS_maxIFrameSize == 64);
+    CHECK(a.st.IS_numBof == a.st.IS_numBofComputed);
+    CHECK(b.st.IS_retryN2 == 6 && b.st.IS_retryN1 == 7 && b.st.IS_retryN3 == 3);
+    CHECK(a.st.IS_fTimer != 0);
+    CHECK(b.st.IS_pTimer != 0);		/* the WD timer */
+    CHECK(b.st.IS_remoteSnrmFrame != NULL);	/* kept with the default parameters, as in the asm */
+    CHECK(wireSent >= 3);
+
+    /* both ask at the same time: the larger address stays primary */
+    ConnReset(&a, &b);
+    ConnectRequest(&a, 0x22222222UL);
+    ConnectRequest(&b, 0x11111111UL);
+    Pump(&a, &b);
+    CHECK(a.st.IS_state == IMS_RECV_S);
+    CHECK(b.st.IS_state == IMS_RECV_P);
+    CHECK(a.nConnConf == 1 && b.nConnConf == 1);
+    CHECK(a.st.IS_status & ISS_YIELD_DATA_XMIT);
+    CHECK(b.st.IS_connAddr & 1);
+    CHECK(a.st.IS_connAddr == (b.st.IS_connAddr & ~1));
+
+    /* nobody answers: five SNRM frames in all, then the connection failure */
+    ConnReset(&a, &b);
+    b.drop = a.drop = 1;
+    ConnectRequest(&a, 0x22222222UL);
+    Pump(&a, &b);
+    CHECK(a.nTx == 1);
+    for (i = 0; i < 4; i++) {
+	Advance(&a, &b, 30);
+	CHECK(a.st.IS_state == IMS_SETUP);
+	CHECK(a.nTx == 2 + i);
+    }
+    Advance(&a, &b, 30);
+    CHECK(a.st.IS_state == IMS_NDM);
+    CHECK(a.nTx == 5);
+    CHECK(a.nDisc == 1 && a.lastCondition == IC_CONNECTION_FAILURE);
+
+    /* the line is busy: no SNRM */
+    ConnReset(&a, &b);
+    a.st.IS_lastReceiptTime = clockTicks - 5;
+    ConnectRequest(&a, 0x22222222UL);
+    Pump(&a, &b);
+    CHECK(a.st.IS_state == IMS_NDM);
+    CHECK(a.nTx == 0);
+    CHECK(a.nDisc == 1 && a.lastCondition == IC_MEDIA_BUSY);
+
+    /* the client refuses: DM, and the requester is told */
+    ConnReset(&a, &b);
+    ConnectRequest(&a, 0x22222222UL);
+    Pump(&a, &b);
+    CHECK(b.st.IS_state == IMS_CONN);
+    StLocal(&b, (ILE_REQUEST << 8) | IRV_DISCONNECT, 0, 0);
+    Pump(&a, &b);
+    CHECK(b.st.IS_state == IMS_NDM);
+    CHECK(a.st.IS_state == IMS_NDM);
+    CHECK(a.nDisc == 1 && a.lastCondition == IC_REMOTE_DISCONNECTION);
+
+    /* an SNRM for someone else is kept but not answered */
+    ConnReset(&a, &b);
+    ConnectRequest(&a, 0x33333333UL);
+    Pump(&a, &b);
+    CHECK(b.st.IS_state == IMS_NDM);
+    CHECK(b.nConnInd == 0);
+    CHECK(b.st.IS_remoteSnrmFrame != NULL);
+    StPost(&a, IRC_ST_FREE, 0, 0, 0, NULL);
+    StPost(&b, IRC_ST_FREE, 0, 0, 0, NULL);
+}
+
 int main(int argc, char **argv)
 {
     char *slash;
@@ -1341,6 +1517,7 @@ int main(int argc, char **argv)
     TestEvents();
     TestNegotiate();
     TestDiscovery();
+    TestConnect();
 
     if (fails) {
 	printf("%d FAILED\n", fails);

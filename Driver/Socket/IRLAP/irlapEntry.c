@@ -100,6 +100,10 @@ Control(IrlapCtl *c)
 	IrlapPostLocal((IrlapStation *) c->p[0], (word) c->n[0], (word) c->n[1],
 		       (dword) c->n[2]);
 	break;
+    case IRC_ST_LOCAL_DATA:
+	IrlapPostLocalData((IrlapStation *) c->p[0], (word) c->n[0], (word) c->n[1],
+			   (dword) c->n[2], c->p[1], (word) c->n[3]);
+	break;
     case IRC_ST_FRAME:
 	IrlapPostFrame((IrlapStation *) c->p[0], (byte) c->n[0], (byte) c->n[1],
 		       (const byte *) c->p[1], (word) c->n[2]);
@@ -113,6 +117,10 @@ Control(IrlapCtl *c)
     case IRC_ST_FREE: {
 	IrlapStation *s = (IrlapStation *) c->p[0];
 
+	if (s->IS_remoteSnrmFrame) {
+	    free(s->IS_remoteSnrmFrame);
+	    s->IS_remoteSnrmFrame = NULL;
+	}
 	if (s->IS_discoveryLogBlock) {
 	    free(s->IS_discoveryLogBlock);
 	    s->IS_discoveryLogBlock = NULL;

@@ -241,6 +241,24 @@ typedef struct {
     byte	DL_info[IRLAP_DISCOVERY_INFO_SIZE];
 } IrlapDiscoveryLog;
 #define DBF_LOG_RCVD	0x01
+/* IrlapStatusIndicationType, IrlapConnectionFlags, QualityOfServiceFlags */
+#define ISIT_CONNECTED	1
+#define ISIT_BLOCKED	2
+#define ISIT_OK		3
+#define ISIT_DISCONNECTED	4
+#define ICF_SNIFF	0x8000
+#define ICF_SOCKET_INIT	0x4000
+#define QOSF_DEFAULT_PARAMS	0x8000
+#define IRLAP_DEFAULT_F_TIMER_VALUE	30
+#define IRLAP_NORMAL_FTIMER_TIMEOUT	30
+#define IRLAP_ADDRESS_LEN	16
+/* the connection request's QualityOfService (the layout of the port: the
+ * parameters as IrlapConnectionParams, the device, the flags) */
+typedef struct __attribute__((packed)) {
+    IrlapConnectionParams QOS_param;
+    dword	QOS_devAddr;
+    word	QOS_flags;
+} IrlapQos;
 typedef struct {
     byte		DLB_flags;
     byte		DLB_lastIndex;
@@ -263,6 +281,12 @@ typedef struct {
     word		flags;		/* DiscoveryLogFlags of a discovery indication */
     const IrlapDiscoveryLog *log;	/* the remote's log of an indication */
     IrlapDiscoveryLogBlock *block;	/* the log of a confirmation */
+    word		status;		/* ISIT_* of a status indication */
+    word		condition;	/* IrlapCondition of a disconnect indication */
+    dword		devAddr;	/* the remote (connect indication) or ours (confirm) */
+    word		connFlags;	/* IrlapConnectionFlags of a socket client's indication */
+    const byte		*userAddr;	/* its 16 bytes of address */
+    const IrlapConnectionParams *params;	/* the negotiated parameters */
 } IrlapIndication;
 
 /* what the station needs of its host (the asm's serial driver, timers,
@@ -280,6 +304,8 @@ typedef struct {
     void	(*indicate)(void *ctx, const IrlapIndication *ind);
     void	(*sleep)(void *ctx, word ticks);
     void	(*setBaud)(void *ctx, word baud);	/* DR_SERIAL_SET_FORMAT (SerialBaud) */
+    /* InitializeNegotiationParams: the parameters of the .ini file (NULL: the defaults) */
+    void	(*getParams)(void *ctx, IrlapConnectionParams *p);
 } IrlapEnv;
 
 /* an event of the station's queue */
@@ -342,6 +368,9 @@ typedef struct {
     IrlapEventQueue	IS_queue;
     byte		IS_window;	/* available windows for outgoing frames */
     word		IS_sleepTime;
+    byte		*IS_remoteSnrmFrame;	/* the SNRM frame received (owned) */
+    word		IS_remoteSnrmSize;
+    word		IS_connFlags;	/* IrlapConnectionFlags of our request */
 } IrlapStation;
 
 /* irlapUtil.c */
@@ -399,6 +428,17 @@ extern Boolean IrlapSendUFrame(IrlapStation *st, byte addr, byte ctrl,
 extern Boolean IrlapSendSFrame(IrlapStation *st, byte cmd);
 extern void IrlapPostEvent(IrlapStation *st, const IrlapEvent *ev);
 extern void IrlapPostLocal(IrlapStation *st, word code, word cx, dword dxbp);
+extern void IrlapPostLocalData(IrlapStation *st, word code, word cx, dword dxbp,
+			       const void *data, word len);
+extern void IrlapInitializeNegotiationParams(IrlapStation *st);
+extern Boolean IrlapNegotiateFromFrame(IrlapStation *st, const byte *frame,
+				       word len);
+extern void IrlapRegisterConnect(void);
+extern void IrlapStopCWDTimer(IrlapStation *st);
+extern void IrlapStartFTimer(IrlapStation *st);
+extern void IrlapStopFTimer(IrlapStation *st);
+extern void IrlapStatusIndication(IrlapStation *st, word type);
+extern void IrlapDisconnectIndication(IrlapStation *st, word condition);
 extern void IrlapPostFrame(IrlapStation *st, byte addr, byte ctrl,
 			   const byte *data, word len);
 extern void IrlapPostTimer(IrlapStation *st, byte kind);

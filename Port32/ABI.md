@@ -19326,3 +19326,39 @@ query frame, the answer, the end frame, both log the other with its info), eight
 slots, a request while in QUERY (put aside, handled after the return to NDM), media
 busy, address resolution (the answerer takes a new address), test frames (answered with
 the addresses exchanged after the 10 ms, not for others).  x10 on all four configs.
+
+### 13ig, stage 4: the connection set-up (`irlapConnect.c`)
+
+`ConnectRequestNDM`, `DisconnectRequestNDM`, `RecvSnrmCmdNDM`,
+`DefaultHandlerNDM` (the answer to unknown frames in NDM is gone since the
+errata: nothing), `ConnectResponseCONN`, `DisconnectRequestCONN`,
+`FTimerExpiredSETUP`, `RecvSnrmCmdSETUP`, `RecvUaRspSETUP`, `RecvDmRspSETUP`, the
+frames `SendSnrmPacket` (30 bytes; a socket client's has the connection flags and
+its 16 bytes of address: 48), `SendSnrmUaRspFrame` (29 bytes), the indications
+(`ConnectIndication`, `ConnectConfirm`, `DisconnectIndication`, `StatusIndication`),
+`StartCWDTimer`/`StopCWDTimer`, `StartFTimer`/`StopFTimer` and
+`InitializeNegotiationParams` (the `.ini` keys by `IrlapEnv.getParams`; without it the
+defaults).  The events of the client carry what the asm passes in `cx`, `dx:bp`:
+`ILE_REQUEST | IRV_CONNECT` has the `IrlapConnectionFlags` in `cx` and a
+`QualityOfService` (`IrlapQos`: nine parameter bytes, the device, the flags; the layout of
+the port) as data, `ILE_RESPONSE | IRSV_CONNECT` the `IrlapQos` as data.
+
+Kept from the asm: the SNRM is kept in the station whatever the checks say (the
+frame before it is freed), also after a refused connection and, with the default
+parameters, after the response; `RecvSnrmCmdNDM` looks at the result of the
+negotiation not at all; contending SNRMs (both stations in SETUP): the station with
+the larger device address stays primary (`ISF_srcDevAddr < IS_devAddr` unsigned: we
+are primary), the other becomes the secondary and waits one turnaround before its
+data (`ISS_YIELD_DATA_XMIT`); `RecvUaRspSETUP` leaves SETUP's state and timer as they
+are if the negotiation fails (the F timer has been stopped: the connection hangs
+until the client disconnects).  A difference from the asm: `FTimerExpiredSETUP`
+repeats the SNRM with the connection flags of the request (`IS_connFlags`), the asm
+passes what the sleep left in `ax`.  Not done: `SniffConnectRequestNDM` (a request
+with `ICF_SNIFF` is dropped), `SendFrmrFrame`/`PrepareFrmrFrame` for unknown frames of a
+secondary (with the transfer layer).
+
+Test (`TestConnect`): the usual connection with the bytes of the SNRM
+(`0xff`/`0x93`, 30 bytes, the parameter ids), the negotiated values on both sides, the
+retry counts N1-N3, the first RR poll and the states RECV_P/RECV_S; contending
+SNRMs; no answer (five SNRMs by the F timer, then `IC_CONNECTION_FAILURE`); media busy;
+refusal by DM; an SNRM for someone else.

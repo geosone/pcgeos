@@ -28,6 +28,7 @@ enum {
     IRC_PARAM_MASK,	/* n0 table (0 data size, 1 window size, 2 baud), n1 value -> n2 mask, n3 found */
     IRC_ST_INIT,	/* p0 station, p1 env, n0 device address */
     IRC_ST_LOCAL,	/* p0 station, n0 code, n1 cx, n2 dxbp: post a local event */
+    IRC_ST_LOCAL_DATA,	/* as IRC_ST_LOCAL, p1 data, n3 size */
     IRC_ST_FRAME,	/* p0 station, n0 address, n1 control, p1 data, n2 size: post a frame */
     IRC_ST_TIMER,	/* p0 station, n0 kind: post a timer expiry */
     IRC_ST_RUN,		/* p0 station -> n0 events handled */
