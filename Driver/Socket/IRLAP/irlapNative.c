@@ -20,7 +20,7 @@
 #include "irlapNative.h"
 
 #define MAX_CLIENTS	2
-#define IRLAP_REQUESTS	8
+#define IRLAP_REQUESTS	32
 
 typedef struct {
     word	code, cx, len;
@@ -144,7 +144,6 @@ Register(word function, DriverRegs *r)
 {
     int i;
     Client *c = NULL;
-    word v;
     word port = (word) r->DR_ax;
     Boolean socket = function == NIR_REGISTER_SOCKET_CLIENT;
 
@@ -159,12 +158,7 @@ Register(word function, DriverRegs *r)
 	return TRUE;
     }
     memset(c, 0, sizeof(*c));
-    if (port == IRLAP_DEFAULT_PORT) {
-	port = 0;
-	if (!InitFileReadInteger("irlap", "port", &v)) {
-	    port = v;
-	}
-    }
+    port = IrlapIniPort(port);
     c->cb = (IrlapClientCallback *) r->DR_farPtr;
     c->cctx = r->DR_esDi;
     c->socket = socket;
@@ -199,6 +193,10 @@ Register(word function, DriverRegs *r)
     }
     c->st = IrlapPortStation(c->port);
     Lock(c);
+    c->st->IS_env.getParams = IrlapIniParams;
+    if (socket) {
+	IrlapIniAddress(c->st);
+    }
     c->st->IS_maxIFrameSize = IRLAP_DEFAULT_IFRAME_SIZE;
     if (socket) {
 	c->st->IS_status |= ISS_SOCKET_CLIENT;
@@ -403,4 +401,33 @@ IrlapNativeStrategy(word function, DriverRegs *r)
 	return TRUE;
     }
     return FALSE;
+}
+
+/* for the socket layer (irlapSocket.c) */
+IrlapStation *
+IrlapNativeStation(word handle)
+{
+    Client *c = Find(handle);
+
+    return c ? c->st : NULL;
+}
+
+void
+IrlapNativeLock(word handle)
+{
+    Client *c = Find(handle);
+
+    if (c) {
+	Lock(c);
+    }
+}
+
+void
+IrlapNativeUnlock(word handle)
+{
+    Client *c = Find(handle);
+
+    if (c) {
+	Unlock(c);
+    }
 }

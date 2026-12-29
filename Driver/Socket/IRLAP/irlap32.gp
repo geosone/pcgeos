@@ -13,6 +13,7 @@ type driver, single
 
 library geos
 library ansic
+library netutils
 
 longname "IRLAP Driver"
 tokenchars "SKDR"

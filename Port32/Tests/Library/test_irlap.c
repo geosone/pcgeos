@@ -31,12 +31,15 @@
 #include "irlapInt.h"
 #include "irlapCtl.h"
 #include "irlapNative.h"
+#include <Internal/socketDr.h>
+#include <thread.h>
+#include <geode.h>
 
 extern const unsigned char irlap_geode[], ansic_geode[], math_geode[], ui_geode[],
-    config_geode[], color_geode[], stream_geode[], serial_geode[];
+    config_geode[], color_geode[], stream_geode[], serial_geode[], netutils_geode[];
 extern const unsigned long irlap_geode_size, ansic_geode_size, math_geode_size,
     ui_geode_size, config_geode_size, color_geode_size, stream_geode_size,
-    serial_geode_size;
+    serial_geode_size, netutils_geode_size;
 
 static int fails;
 #define CHECK(c) \
@@ -2040,6 +2043,203 @@ static void TestNative(void)
     Call(&c);
 }
 
+/* ---- the socket interface: a socket client (the fake library) registers
+ * with the driver on COM1 (the pty), connects to the station on the master
+ * side by its name, sends a packet in fragments, gets one and disconnects ---- */
+
+static struct {
+    int linkOpened, linkClosed, packets, size;
+    unsigned char data[1000];
+    unsigned domain;
+} lib;
+
+static Boolean LibStrategy(word op, DriverRegs *r)
+{
+    switch (op) {
+    case SCO_LINK_OPENED:
+	lib.linkOpened++;
+	break;
+    case SCO_LINK_CLOSED:
+	lib.linkClosed++;
+	break;
+    case SCO_RECEIVE_PACKET: {
+	IrlapCtl c;
+
+	memset(&c, 0, sizeof(c));
+	c.op = IRC_HUGE_TAKE;
+	c.n[0] = r->DR_cx;
+	c.n[1] = r->DR_dx;
+	c.p[0] = lib.data;
+	Call(&c);
+	lib.size = (int) c.n[2];
+	lib.packets++;
+	break;
+    }
+    }
+    return FALSE;
+}
+
+static volatile int connDone, connFail;
+static word connAx;
+static unsigned connClient;
+
+static word ConnectThread(word arg)
+{
+    DriverRegs r;
+    static const char addr[] = "GEOSB";
+
+    (void) arg;
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = connClient;
+    r.DR_cx = 60 * 30;
+    r.DR_ax = 5;
+    r.DR_dsSi = (void *) addr;
+    connFail = irlap(DR_SOCKET_LINK_CONNECT_REQUEST, &r);
+    connAx = (word) r.DR_ax;
+    connDone = 1;
+    return 0;
+}
+
+static void PostSeq(IrlapStation *st, unsigned code, unsigned cx, unsigned long seq,
+		    const void *data, int len)
+{
+    IrlapCtl c;
+
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_ST_LOCAL_DATA;
+    c.p[0] = st;
+    c.n[0] = code;
+    c.n[1] = cx;
+    c.n[2] = seq;
+    c.p[1] = (void *) data;
+    c.n[3] = len;
+    Call(&c);
+}
+
+static void TestSocket(void)
+{
+    static Node b;
+    IrlapLine lb;
+    IrlapCtl c;
+    void *pb;
+    IrlapStation *sb;
+    DriverRegs r;
+    IrlapQos q;
+    unsigned client;
+    unsigned char msg[300];
+    int i;
+    unsigned long huge;
+    unsigned long han, chunk;
+
+    memset(&b, 0, sizeof(b));
+    memset(&lb, 0, sizeof(lb));
+    lb.write = HostWrite;
+    lb.read = HostRead;
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_PORT_CREATE;
+    c.p[0] = &lb;
+    c.p[1] = (void *) EnvIndicate;
+    c.p[2] = &b;
+    c.n[0] = 0x33333333UL;
+    Call(&c);
+    pb = c.p[3];
+    sb = PortStation(pb);
+    strcpy((char *) sb->IS_discoveryXIDFrame.IDXF_discoveryInfo, "GEOSB");
+    sb->IS_status |= ISS_SOCKET_CLIENT;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = 77;
+    r.DR_farPtr = (void *) LibStrategy;
+    r.DR_dsSi = (void *) "IRLAP";
+    CHECK(!irlap(DR_SOCKET_REGISTER, &r));
+    client = (unsigned) r.DR_bx;
+    CHECK(client != 0 && (r.DR_cx >> 8) == sizeof(SequencedHeader));
+
+    connClient = client;
+    connDone = 0;
+    CHECK(ThreadCreate(PRIORITY_STANDARD, 0, ConnectThread, 8192,
+		       GeodeGetProcessHandle()) != 0);
+    NWAIT(b.nConnInd >= 1);
+    CHECK(b.nConnInd == 1);
+    memset(&q, 0, sizeof(q));
+    q.QOS_flags = QOSF_DEFAULT_PARAMS;
+    StationPost(sb, (ILE_RESPONSE << 8) | IRSV_CONNECT, 0, &q, sizeof(q));
+    NWAIT(connDone);
+    CHECK(connDone && !connFail && connAx == client);
+    CHECK(b.nDiscInd >= 1);
+
+    /* a packet of 300 bytes goes in fragments */
+    for (i = 0; i < 300; i++) {
+	msg[i] = (unsigned char) (i * 7);
+    }
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_HUGE_CREATE;
+    Call(&c);
+    huge = c.n[0];
+    CHECK(huge != 0);
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_HUGE_PACKET;
+    c.n[0] = huge;
+    c.p[0] = msg;
+    c.n[1] = 300;
+    Call(&c);
+    han = c.n[2];
+    chunk = c.n[3];
+    CHECK(han != 0);
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = client;
+    r.DR_dx = han;
+    r.DR_bp = chunk;
+    r.DR_cx = 300;
+    CHECK(!irlap(DR_SOCKET_SEND_DATA, &r));
+    NWAIT(b.rxLen >= 300 + 2 * ((300 + 63) / 64));
+    {
+	/* the frames: seqInfo (the bytes left) and up to maxIFrameSize bytes */
+	int at = 0, got = 0, left = 300;
+	Boolean ok = TRUE;
+
+	while (got < 300 && at + 2 <= b.rxLen) {
+	    int seq = b.rx[at] | (b.rx[at + 1] << 8);
+	    int n = left > (int) sb->IS_maxIFrameSizeIn ? (int) sb->IS_maxIFrameSizeIn : left;
+
+	    if (seq != left || at + 2 + n > b.rxLen ||
+		memcmp(b.rx + at + 2, msg + got, n) != 0) {
+		ok = FALSE;
+		break;
+	    }
+	    at += 2 + n;
+	    got += n;
+	    left -= n;
+	}
+	CHECK(ok && got == 300);
+    }
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_HUGE_DESTROY;
+    c.n[0] = huge;
+    Call(&c);
+
+    /* a packet from the peer, in fragments of 60, 60 and 30 (the data size is 64) */
+    PostSeq(sb, (ILE_REQUEST << 8) | IRV_DATA, 60, 150, msg, 60);
+    PostSeq(sb, (ILE_REQUEST << 8) | IRV_DATA, 60, 90, msg + 60, 60);
+    PostSeq(sb, (ILE_REQUEST << 8) | IRV_DATA, 30, 30, msg + 120, 30);
+    NWAIT(lib.packets >= 1);
+    printf("DBG packets %d pend %d state %d connAddr %x\n", lib.packets, sb->IS_pendingData, sb->IS_state, sb->IS_connAddr);
+    CHECK(lib.packets == 1 && lib.size == 150 && memcmp(lib.data, msg, 150) == 0);
+
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = client;
+    CHECK(!irlap(DR_SOCKET_DISCONNECT_REQUEST, &r));
+    NWAIT(b.nDisc >= 1);
+    CHECK(b.nDisc == 1);
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = client;
+    CHECK(!irlap(DR_SOCKET_UNREGISTER, &r));
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_PORT_DESTROY;
+    c.p[0] = pb;
+    Call(&c);
+}
+
 int main(int argc, char **argv)
 {
     char *slash;
@@ -2084,6 +2284,7 @@ int main(int argc, char **argv)
     Put("SYSTEM/color.geo", color_geode, color_geode_size);
     Put("SYSTEM/stream.geo", stream_geode, stream_geode_size);
     Put("SYSTEM/serial.geo", serial_geode, serial_geode_size);
+    Put("SYSTEM/netutils.geo", netutils_geode, netutils_geode_size);
     {
 	char ini[300];
 
@@ -2128,6 +2329,7 @@ int main(int argc, char **argv)
     TestUnacked();
     TestSerial();
     TestNative();
+    TestSocket();
 
     if (fails) {
 	printf("%d FAILED\n", fails);

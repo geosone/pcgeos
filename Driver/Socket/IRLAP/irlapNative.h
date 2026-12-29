@@ -74,4 +74,16 @@
 typedef void IrlapClientCallback(void *ctx, word client,
 				 const IrlapIndication *ind);
 
+
+extern IrlapStation *IrlapNativeStation(word handle);
+extern void IrlapNativeLock(word handle);
+extern void IrlapNativeUnlock(word handle);
+extern Boolean IrlapNativeStrategy(word function, DriverRegs *r);
+extern Boolean IrlapSocketStrategy(word function, DriverRegs *r);
+
+
+extern word IrlapIniPort(word port);
+extern void IrlapIniAddress(IrlapStation *st);
+extern void IrlapIniParams(void *ctx, IrlapConnectionParams *p);
+
 #endif

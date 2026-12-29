@@ -10,10 +10,13 @@
 #include <driver.h>
 #include <geosdriver.h>
 #include <Internal/socketDr.h>
+#include <Internal/netutils.h>
+#include <string.h>
+#include <lmem.h>
 #include "irlapInt.h"
 #include "irlapCtl.h"
+#include "irlapNative.h"
 
-extern Boolean IrlapNativeStrategy(word function, DriverRegs *r);
 static Boolean IrlapStrategy(word function, DriverRegs *r);
 
 /* SDPO_ADDRESS | SDPO_UNIT | SDPO_CUSTOM_UI */
@@ -135,6 +138,44 @@ Control(IrlapCtl *c)
     case IRC_SERIAL_OPEN:
 	c->n[2] = IrlapSerialOpen((IrlapLine *) c->p[0], (word) c->n[0], (word) c->n[1]);
 	break;
+    case IRC_HUGE_CREATE:
+	c->n[0] = HugeLMemCreate(25, 100, 7000);
+	break;
+    case IRC_HUGE_DESTROY:
+	HugeLMemDestroy((HugeLMemHandle) c->n[0]);
+	break;
+    case IRC_HUGE_PACKET: {
+	optr o;
+	MbufHeader *h;
+
+	if (HugeLMemAllocLock((HugeLMemHandle) c->n[0],
+			      (word) (c->n[1] + sizeof(SequencedHeader)), 60, &o)) {
+	    c->n[2] = c->n[3] = 0;
+	    break;
+	}
+	h = LMemDeref(o);
+	memset(h, 0, sizeof(SequencedHeader));
+	h->MH_dataSize = (word) c->n[1];
+	h->MH_dataOffset = sizeof(SequencedHeader);
+	memcpy((byte *) h + sizeof(SequencedHeader), c->p[0], c->n[1]);
+	HugeLMemUnlock(OptrToHandle(o));
+	c->n[2] = OptrToHandle(o);
+	c->n[3] = OptrToChunk(o);
+	break;
+    }
+    case IRC_HUGE_TAKE: {
+	MemHandle han = (MemHandle) c->n[0];
+	ChunkHandle ch = (ChunkHandle) c->n[1];
+	MbufHeader *h;
+
+	HugeLMemLock(han);
+	h = LMemDeref(ConstructOptr(han, ch));
+	c->n[2] = h->MH_dataSize;
+	memcpy(c->p[0], (byte *) h + h->MH_dataOffset, h->MH_dataSize);
+	HugeLMemUnlock(han);
+	HugeLMemFree(ConstructOptr(han, ch));
+	break;
+    }
     case IRC_SERIAL_CLOSE:
 	IrlapSerialClose((IrlapLine *) c->p[0]);
 	break;
@@ -169,8 +210,6 @@ IrlapStrategy(word function, DriverRegs *r)
 	if (function >= 0x4000) {
 	    return IrlapNativeStrategy(function, r);
 	}
-	/* the socket driver functions: with the stages of the state machine */
-	r->DR_ax = SDE_UNSUPPORTED_FUNCTION;
-	return TRUE;
+	return IrlapSocketStrategy(function, r);
     }
 }
