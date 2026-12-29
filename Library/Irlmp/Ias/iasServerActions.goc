@@ -1,0 +1,141 @@
+/***********************************************************************
+ * iasServerActions.goc -- after iasServerActions.asm: the actions of the
+ * IAS Server FSM.  The frames of a request are acknowledged but the last;
+ * the last executes it: GetValueByClass is answered from the Irdb, an
+ * op code that is not supported with the error return code.  Port32/ABI.md
+ * 13ih.
+ ***********************************************************************/
+@include "irlmpInt.goh"
+#include <string.h>
+
+#define IAS_MAX_REQUEST	520	/* the two names, at most 255 bytes each */
+
+void
+ISAReturningReceiveAck(IasServerFsm *s, IrlmpDataArgs *args)
+{
+    (void) s;
+    IUFreeDataArgs(args);		/* the asm consumes it, nothing else */
+}
+
+static void
+ISAFreePacketList(IasServerFsm *s)
+{
+    word i;
+
+    for (i = 0; i < s->ISFI_nPackets; i++)
+	IUFreeDataArgs(&s->ISFI_packets[i]);
+    s->ISFI_nPackets = 0;
+}
+
+/* ISAGetValueByClass: the request is the names after the control byte,
+ * in one frame or in the packets that were kept and the last frame */
+static void
+ISAGetValueByClass(IasServerFsm *s, IrlmpDataArgs *args)
+{
+    byte request[IAS_MAX_REQUEST];
+    MemHandle blk;
+    word len = 0, i;
+    Boolean ok = TRUE;
+
+    for (i = 0; i <= s->ISFI_nPackets; i++) {
+	const IrlmpDataArgs *a = i < s->ISFI_nPackets ? &s->ISFI_packets[i]
+						      : args;
+	word n;
+
+	if (a->IDA_dataSize < 1)
+	    continue;
+	n = a->IDA_dataSize - 1;
+	if (len + n > IAS_MAX_REQUEST) {
+	    ok = FALSE;
+	    break;
+	}
+	blk = OptrToHandle(a->IDA_data);
+	HugeLMemLock(blk);
+	memcpy(request + len, (byte *) LMemDeref(a->IDA_data) +
+	       a->IDA_dataOffset + 1, n);
+	HugeLMemUnlock(blk);
+	len += n;
+    }
+    if (ok) {
+	IrdbGetValueByClass(s, request, len);
+    } else {
+	ISFSetDataSize(s, IRH_DATA + 2);
+	ISFInsertData(s, IIF_CONTROL, IIOC_GET_VALUE_BY_CLASS, FALSE);
+	ISFInsertData(s, IRH_RETURN_VALUE, IGVBCRC_IRLMP_ERROR, FALSE);
+    }
+    ISFFlushData(s);
+}
+
+/* ISAExecuteCommand: the last frame of the request */
+void
+ISAExecuteCommand(IasServerFsm *s, word client, IrlmpDataArgs *args)
+{
+    byte op = (byte) (IUGetControlByte(args) & IICB_OPCODE);
+
+    (void) client;
+    if (op == IIOC_GET_VALUE_BY_CLASS) {
+	ISAGetValueByClass(s, args);
+    } else {
+	ISFInsertData(s, IIF_CONTROL, op, FALSE);
+	ISFSendByteOrWord(s, IGVBCRC_IRLMP_ERROR, FALSE);
+	ISFFlushData(s);
+    }
+    ISAFreePacketList(s);
+    IUFreeDataArgs(args);
+    s->ISFI_state = ISFS_WAITING;
+}
+
+/* ISAWaitActiveDataIndication: the first frame: the only one, or the
+ * first of several (kept, acknowledged) */
+void
+ISAWaitActiveDataIndication(IasServerFsm *s, word client, IrlmpDataArgs *args)
+{
+    byte control = IUGetControlByte(args);
+
+    if (control & IICB_LAST) {
+	s->ISFI_state = ISFS_EXECUTE;
+	ISAExecuteCommand(s, client, args);
+	return;
+    }
+    s->ISFI_packets[0] = *args;
+    s->ISFI_nPackets = 1;
+    s->ISFI_state = ISFS_RECEIVING;
+    s->ISFI_lastRequest = (byte) (control & IICB_OPCODE);
+    IUSendAck(client, s->ISFI_lastRequest);
+}
+
+/* WAITING: an acknowledgement is not a request */
+void
+ISAWaitingDataIndication(IasServerFsm *s, word client, IrlmpDataArgs *args)
+{
+    if (IUGetControlByte(args) & IICB_ACK) {
+	IUFreeDataArgs(args);
+	return;
+    }
+    s->ISFI_state = ISFS_WAIT_ACTIVE;
+    ISAWaitActiveDataIndication(s, client, args);
+}
+
+/* RECEIVING: the next frames of the request */
+void
+ISAReceivingDataIndication(IasServerFsm *s, word client, IrlmpDataArgs *args)
+{
+    byte control = IUGetControlByte(args);
+
+    if ((control & IICB_ACK) ||
+	(byte) (control & IICB_OPCODE) != s->ISFI_lastRequest) {
+	IUFreeDataArgs(args);
+	return;
+    }
+    if (control & IICB_LAST) {
+	s->ISFI_state = ISFS_EXECUTE;
+	ISAExecuteCommand(s, client, args);
+	return;
+    }
+    IUSendAck(client, s->ISFI_lastRequest);
+    if (s->ISFI_nPackets == IAS_MAX_PACKETS) {
+	IUFreeDataArgs(args);		/* lost, as in the asm */
+	return;
+    }
+    s->ISFI_packets[s->ISFI_nPackets++] = *args;
+}

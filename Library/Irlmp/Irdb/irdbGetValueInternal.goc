@@ -1,0 +1,107 @@
+/***********************************************************************
+ * irdbGetValueInternal.goc -- after irdbGetValueInternal.asm: the lookup
+ * of a GetValueByClass in the object database.  For each object of the
+ * class the objects id, the type of the attribute and its value are
+ * written to the IAS Server FSM's answer, in the byte order of IrLMP.
+ * Port32/ABI.md 13ih.
+ ***********************************************************************/
+@include "irlmpInt.goh"
+#include <string.h>
+
+static void
+IIGVBCSendBE16(IasServerFsm *s, word v)
+{
+    byte b[2];
+
+    b[0] = (byte) (v >> 8);
+    b[1] = (byte) v;
+    ISFSendData(s, b, 2);
+}
+
+/* IIGVBCLookForAttribute: the object's attribute of this name (if it has
+ * one): its object id and value */
+static void
+IIGVBCLookForAttribute(IasServerFsm *s, const IrdbObjArrayEntry *e,
+		       const byte *attr, byte attrSize, word *found)
+{
+    MemHandle mh;
+    optr arr;
+    word n, i;
+
+    if (e->IOAE_attrsBlockHandle == 0)
+	return;
+    VMLock(irdbFileHandle, e->IOAE_attrsBlockHandle, &mh);
+    arr = ConstructOptr(mh, e->IOAE_attrsChunkHandle);
+    n = ChunkArrayGetCount(arr);
+    for (i = 0; i < n; i++) {
+	IrdbAttrArrayEntry *a = ChunkArrayElementToPtr(arr, i, NULL);
+	const byte *name;
+	byte type;
+
+	if (a->IAAE_attrNameSize != attrSize)
+	    continue;
+	name = LMemDeref(ConstructOptr(mh, a->IAAE_attrName));
+	if (memcmp(name, attr, attrSize) != 0)
+	    continue;
+	IIGVBCSendBE16(s, e->IOAE_objectID);
+	(*found)++;
+	type = a->IAAE_attrType;
+	ISFSendData(s, &type, 1);
+	if (type == IIVT_INTEGER) {
+	    ISFSendData(s, a->IAAE_attrData.AD_integer, 4);
+	} else if (type == IIVT_OCTET_SEQUENCE) {
+	    word size = a->IAAE_attrData.AD_octetSequence.OSD_size;
+
+	    IIGVBCSendBE16(s, size);
+	    ISFSendData(s, LMemDeref(ConstructOptr(mh,
+		a->IAAE_attrData.AD_octetSequence.OSD_data)), size);
+	} else if (type == IIVT_USER_STRING) {
+	    byte size = a->IAAE_attrData.AD_userString.USD_size;
+	    byte charSet = a->IAAE_attrData.AD_userString.USD_charSet;
+
+	    ISFSendData(s, &charSet, 1);
+	    ISFSendData(s, &size, 1);
+	    ISFSendData(s, LMemDeref(ConstructOptr(mh,
+		a->IAAE_attrData.AD_userString.USD_data)), size);
+	}
+	break;
+    }
+    VMUnlock(mh);
+}
+
+/* IIGVBCLookForClass: every object of the class (the names are in params:
+ * size byte and name each, len bytes of them) */
+void
+IIGVBCLookForClass(IasServerFsm *s, const byte *params, word len,
+		   word *found, word *classMatch)
+{
+    VMBlockHandle blk;
+    ChunkHandle ch;
+    MemHandle mh;
+    optr arr;
+    word n, i, clen, alen;
+    const byte *cls, *attr;
+
+    if (len < 2 || (word) (2 + params[0]) > len ||
+	(word) (2 + params[0] + params[1 + params[0]]) > len)
+	return;
+    clen = params[0];
+    cls = params + 1;
+    alen = params[1 + clen];
+    attr = params + 2 + clen;
+    if (!IUGetObjArray(&blk, &ch))
+	return;
+    VMLock(irdbFileHandle, blk, &mh);
+    arr = ConstructOptr(mh, ch);
+    n = ChunkArrayGetCount(arr);
+    for (i = 0; i < n; i++) {
+	IrdbObjArrayEntry *e = ChunkArrayElementToPtr(arr, i, NULL);
+
+	if (e->IOAE_classNameSize != clen ||
+	    memcmp(e->IOAE_className, cls, clen) != 0)
+	    continue;
+	(*classMatch)++;
+	IIGVBCLookForAttribute(s, e, attr, (byte) alen, found);
+    }
+    VMUnlock(mh);
+}

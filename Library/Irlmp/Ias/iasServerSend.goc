@@ -1,0 +1,97 @@
+/***********************************************************************
+ * iasServerSend.goc -- after iasServerSend.asm: the answer of the IAS
+ * Server FSM is made in a buffer of the FSM (the asm: a HugeLMem buffer
+ * that stays locked) the size of a packet of the connection, and goes as
+ * one data request (ISFFlushData).  What does not fit is not written, as
+ * in the asm: an answer is one packet.  Port32/ABI.md 13ih.
+ ***********************************************************************/
+@include "irlmpInt.goh"
+#include <string.h>
+
+/* ISSCreateSendBuffer: an empty answer: the frame header and control byte
+ * are in front of the arguments */
+static void
+ISSCreateSendBuffer(IasServerFsm *s)
+{
+    s->ISFI_sending = TRUE;
+    s->ISFI_packetMax = IrlmpGetPacketSize(s->ISFI_frameSize);
+    if (s->ISFI_packetMax > IAS_MAX_PACKET_SIZE)
+	s->ISFI_packetMax = IAS_MAX_PACKET_SIZE;
+    s->ISFI_packetSize = IIF_ARGS;
+    memset(s->ISFI_packet, 0, IIF_ARGS);
+}
+
+/* ISFSetDataSize: the data is written from this offset on (a place for
+ * the return value and the count is kept free) */
+void
+ISFSetDataSize(IasServerFsm *s, word size)
+{
+    if (!s->ISFI_sending)
+	ISSCreateSendBuffer(s);
+    s->ISFI_packetSize = size;
+}
+
+/* ISFSendData: append */
+void
+ISFSendData(IasServerFsm *s, const void *data, word size)
+{
+    if (!s->ISFI_sending)
+	ISSCreateSendBuffer(s);
+    if (s->ISFI_packetMax - s->ISFI_packetSize < size)
+	return;
+    memcpy(s->ISFI_packet + s->ISFI_packetSize, data, size);
+    s->ISFI_packetSize += size;
+}
+
+/* ISFInsertData: a byte or a word (as the host has it) at an offset of
+ * the buffer; the size does not change */
+void
+ISFInsertData(IasServerFsm *s, word offset, word value, Boolean isWord)
+{
+    if (!s->ISFI_sending)
+	ISSCreateSendBuffer(s);
+    if (offset + (isWord ? 2 : 1) > s->ISFI_packetMax)
+	return;
+    if (isWord)
+	memcpy(s->ISFI_packet + offset, &value, 2);
+    else
+	s->ISFI_packet[offset] = (byte) value;
+}
+
+/* ISFSendByteOrWord: a byte or a word appended */
+void
+ISFSendByteOrWord(IasServerFsm *s, word value, Boolean isWord)
+{
+    byte b = (byte) value;
+
+    if (isWord)
+	ISFSendData(s, &value, 2);
+    else
+	ISFSendData(s, &b, 1);
+}
+
+/* ISFFlushData: the answer is complete: IICB_LAST, a data request to the
+ * peer */
+void
+ISFFlushData(IasServerFsm *s)
+{
+    optr b;
+    MemHandle blk;
+
+    if (!s->ISFI_sending)
+	return;
+    s->ISFI_sending = FALSE;
+    s->ISFI_packet[IIF_CONTROL] = (byte) ((s->ISFI_packet[IIF_CONTROL] |
+					   IICB_LAST) & ~IICB_ACK);
+    b = UtilsAllocHugeLMemDataLocked(s->ISFI_packetSize);
+    if (b == 0)
+	return;
+    blk = OptrToHandle(b);
+    memcpy(LMemDeref(b), s->ISFI_packet, s->ISFI_packetSize);
+    HugeLMemUnlock(blk);
+    if (IUIrlmpDataRequestLooseArgs(s->ISFI_serverHandle, b,
+				    IRLMP_FRAME_HEADER_SIZE,
+				    s->ISFI_packetSize -
+				    IRLMP_FRAME_HEADER_SIZE))
+	HugeLMemFree(b);
+}

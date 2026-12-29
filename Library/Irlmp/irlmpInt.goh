@@ -263,6 +263,7 @@ extern Boolean UtilsMemberpSet(ChunkHandle set, word elt);
 
 /* the PDUs: in a HugeLMem chunk, the data from offset on */
 #define IPDU_SIZE		4	/* the header, op code, parameter */
+#define IRLMP_FRAME_HEADER_SIZE	2	/* a Data PDU: the LSAP-Sels only */
 #define IOC_CONNECT		0x01
 #define IOC_DISCONNECT		0x02
 #define IOC_CONNECT_CONFIRM	0x81
@@ -428,7 +429,11 @@ typedef enum {
     IM_LF_LS_STATUS_CONFIRM,		/* ep, a = status */
     IM_LF_IRLAP_DATA_INDICATION,	/* da, lsaps */
     IM_LF_IRLAP_EXPEDITED_DATA_INDICATION,
-    IM_LF_WATCHDOG_TIMEOUT		/* ep */
+    IM_LF_WATCHDOG_TIMEOUT,		/* ep */
+    IM_IAS_CALL_REQUEST,		/* ep = requester, a = address, da = request */
+    IM_IAS_CLIENT_DISCONNECTED,		/* ep = the IAS client endpoint */
+    IM_IAS_DISCONNECT_IAS,		/* ep = the requester */
+    IM_IAS_SERVER_FREE			/* ep = the server endpoint, a = its number */
 } IrlmpMsg;
 
 typedef struct {
@@ -644,3 +649,159 @@ typedef enum {
     IRLMP_TINY_TP_DATA_HEADER_TOO_SMALL,
     IRLMP_TINY_TP_INVALID_DATA_PDU
 } IrlmpTtpFatalErrors;
+
+/***********************************************************************
+ * 13ih: IAS (Ias/, Irlmp/irlmpIas.goc), the client and server FSMs
+ ***********************************************************************/
+#define IICB_LAST		0x80	/* IrlmpIasControlByte */
+#define IICB_ACK		0x40
+#define IICB_OPCODE		0x3f
+#define IIOC_GET_VALUE_BY_CLASS	4
+#define IGVBCRC_SUCCESS		0
+#define IGVBCRC_NO_SUCH_CLASS	1
+#define IGVBCRC_NO_SUCH_ATTRIBUTE 2
+#define IGVBCRC_IRLMP_ERROR	0xff
+/* a frame buffer: the IrlmpFrameHeader, the control byte, the arguments */
+#define IIF_CONTROL		IRLMP_FRAME_HEADER_SIZE
+#define IIF_ARGS		(IIF_CONTROL + 1)
+#define IRH_RETURN_VALUE	IIF_ARGS	/* the answer: return value, */
+#define IRH_DATA		(IIF_ARGS + 1)	/* then the count (a word) */
+#define IIC_GET_VALUE_BY_CLASS_CONFIRMATION	0x12
+
+/* IrlmpGetValueByClassRequestArgs: the names point to the size byte of
+ * an IrlmpIasNameHeader, followed by the name */
+typedef struct {
+    dword	IGVBCRA_irlapAddr;
+    const byte	*IGVBCRA_className;
+    const byte	*IGVBCRA_attributeName;
+} IrlmpGetValueByClassRequestArgs;
+
+/* the IAS Client FSM (one: the IAS connection is shared) */
+#define ICFS_DISCONNECTED	0
+#define ICFS_CONNECTING		1
+#define ICFS_MAKE_CALL		2
+#define ICFS_CALLING		3
+#define ICFS_OUTSTANDING	4
+#define ICFS_REPLYING		5
+#define IAS_MAX_PENDING		8
+#define IAS_MAX_PACKETS		16
+#define IAS_MAX_PACKET_SIZE	2048
+typedef struct {
+    word	client;
+    dword	addr;
+    IrlmpDataArgs da;
+} IasPendingCall;
+typedef struct {
+    word	ICFI_state;
+    Boolean	ICFI_pendingFlag;
+    word	ICFI_nPending;
+    IasPendingCall ICFI_pending[IAS_MAX_PENDING];	/* the secondary queue */
+    word	ICFI_clientHandle;	/* the endpoint of the IAS connection */
+    word	ICFI_requestingClient;
+    word	ICFI_dataSize;		/* what is left of the request */
+    word	ICFI_dataOffset;
+    optr	ICFI_data;
+    byte	ICFI_frameSize;		/* IrlapParamDataSize of the connection */
+    byte	ICFI_opCode;
+    dword	ICFI_irlapAddr;
+    ChunkHandle	ICFI_requestingSet;
+    IrlmpDataArgs ICFI_reply[IAS_MAX_PACKETS];	/* a multi-frame answer */
+    word	ICFI_nReply;
+} IasClientFsm;
+extern IasClientFsm iasClient;
+
+/* iasCode.goc */
+extern void IasClientInitialize(void);
+extern void IasClientExit(void);
+extern void IasClientChangeState(word next);
+/* iasClientEvents.goc */
+extern word ICFCallRequest(word client, dword addr, IrlmpDataArgs *da);
+extern void ICFLmDisconnectIndication(void);
+extern void ICFLmConnectConfirm(IrlmpConnectArgs *args);
+extern void ICFLmDataIndication(IrlmpDataArgs *args);
+extern void ICFDisconnectIas(word client);
+extern void IasClientHandle(IrlmpQMsg *m);
+/* iasClientActions.goc */
+extern word ICACallRequestDisconnected(dword addr);
+extern void ICACallRequestMakeCall(void);
+extern void ICACallingRecv(IrlmpDataArgs *args);
+extern void ICAOutstandingRecv(IrlmpDataArgs *args);
+extern void ICAReplyingRecv(IrlmpDataArgs *args);
+/* iasConfirm.goc */
+extern void ICCallConfirm(byte control, word client, const IrlmpDataArgs *frames,
+			 word n);
+/* iasIrlmp.goc */
+extern void _pascal IasIrlmpCallback(word client, word type, word extra,
+				     void *data, word status);
+/* iasUtils.goc */
+extern byte IUGetControlByte(const IrlmpDataArgs *a);
+extern void IUFreeDataArgs(const IrlmpDataArgs *a);
+extern void IUSetControlBits(optr data, word offset, byte set, byte clear);
+extern Boolean IUCheckIfLastFrame(word frameSize, word *bytes);
+extern void IUNotifyAndRemoveRequestingEndpoints(void);
+extern void IUAddRequestingEndpoint(word client);
+extern Boolean IURemoveRequestingEndpoint(word client, word *remaining);
+extern word IUIrlmpDataRequestLooseArgs(word client, optr data, word offset,
+					word size);
+extern void IUSendAck(word client, byte opCode);
+extern void IrlmpGetValueByClassConfirm(word ep, optr arr, byte status);
+
+/* the IAS Server FSM: one for each connection to the IAS LSAP */
+#define ISFS_DISCONNECTED	0
+#define ISFS_WAITING		1
+#define ISFS_WAIT_ACTIVE	2
+#define ISFS_RECEIVING		3
+#define ISFS_EXECUTE		4
+#define ISFS_RETURNING		5
+#define IAS_MAX_SERVERS		8
+typedef struct {
+    Boolean	ISFI_used;
+    word	ISFI_state;
+    word	ISFI_serverHandle;	/* the endpoint */
+    byte	ISFI_frameSize;
+    byte	ISFI_lastRequest;
+    IrlmpDataArgs ISFI_packets[IAS_MAX_PACKETS];	/* a multi-frame request */
+    word	ISFI_nPackets;
+    Boolean	ISFI_sending;		/* a packet is being made */
+    word	ISFI_packetSize;	/* its size so far, the most it can be */
+    word	ISFI_packetMax;
+    byte	ISFI_packet[IAS_MAX_PACKET_SIZE];
+} IasServerFsm;
+extern IasServerFsm iasServers[IAS_MAX_SERVERS];
+
+extern Boolean IasStartServer(void);
+extern void IasServerHandle(IrlmpQMsg *m);
+extern void _pascal IasServerCallback(word client, word type, word extra,
+				      void *data, word status);
+extern void ISFLmConnectIndication(IasServerFsm *s, IrlmpConnectArgs *args);
+extern void ISFLmDisconnectIndication(IasServerFsm *s, word client,
+				      IrlmpDataArgs *args);
+extern void ISFLmDataIndication(IasServerFsm *s, word client,
+				IrlmpDataArgs *args);
+extern void ISAWaitingDataIndication(IasServerFsm *s, word client,
+				     IrlmpDataArgs *args);
+extern void ISAWaitActiveDataIndication(IasServerFsm *s, word client,
+					IrlmpDataArgs *args);
+extern void ISAReceivingDataIndication(IasServerFsm *s, word client,
+				       IrlmpDataArgs *args);
+extern void ISAReturningReceiveAck(IasServerFsm *s, IrlmpDataArgs *args);
+extern void ISAExecuteCommand(IasServerFsm *s, word client,
+			      IrlmpDataArgs *args);
+/* iasServerSend.goc: the answer is built in ISFI_packet */
+extern void ISFSetDataSize(IasServerFsm *s, word size);
+extern void ISFSendData(IasServerFsm *s, const void *data, word size);
+extern void ISFInsertData(IasServerFsm *s, word offset, word value,
+			  Boolean isWord);
+extern void ISFSendByteOrWord(IasServerFsm *s, word value, Boolean isWord);
+extern void ISFFlushData(IasServerFsm *s);
+/* Irdb: the answer to a GetValueByClass (params: the class name header,
+ * the name, the attribute name header, the name) */
+extern void IrdbGetValueByClass(IasServerFsm *s, const byte *params,
+			       word len);
+extern void IIGVBCLookForClass(IasServerFsm *s, const byte *params, word len,
+			       word *found, word *classMatch);
+
+/* irlmpIas.goc */
+extern IrlmpError _pascal IrlmpGetValueByClassRequest(word client,
+	IrlmpGetValueByClassRequestArgs *args);
+extern IrlmpError _pascal IrlmpDisconnectIas(word client);

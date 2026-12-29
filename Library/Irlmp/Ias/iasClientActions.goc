@@ -1,0 +1,225 @@
+/***********************************************************************
+ * iasClientActions.goc -- after iasClientActions.asm: the actions of the
+ * IAS Client FSM: connect to the IAS LSAP of the peer, send the request,
+ * take the answer.  A request that does not fit into one frame goes in
+ * several, each with the control byte, the last one with IICB_LAST, the
+ * peer acknowledges each but the last (the asm sends the first frame and
+ * stops there; the answer in several frames is not read by it either).
+ * Port32/ABI.md 13ih.
+ ***********************************************************************/
+@include "irlmpInt.goh"
+#include <string.h>
+
+/* ICACallRequestDisconnected: register an endpoint for the IAS connection
+ * and connect to the IAS LSAP of the peer; CONNECTING.  The request goes
+ * when the connection is confirmed. */
+word
+ICACallRequestDisconnected(dword addr)
+{
+    IrlmpConnectArgs ca;
+    byte sel = IRLMP_ANY_LSAP_SEL;
+    word h, err;
+
+    err = IrlmpRegister(&sel, 0, (IrlmpCallbackProc *) IasIrlmpCallback, &h);
+    if (err)
+	return err;
+    iasClient.ICFI_clientHandle = h;
+    memset(&ca, 0, sizeof(ca));
+    ca.ICA_lsapID.ILI_irlapAddr = addr;
+    ca.ICA_lsapID.ILI_lsapSel = IRLMP_IAS_LSAP_SEL;
+    ca.ICA_QoS.QOS_flags = QOSF_DEFAULT_PARAMS;
+    err = IrlmpConnectRequest(h, &ca);
+    if (err) {
+	iasClient.ICFI_clientHandle = 0;
+	IrlmpUnregister(h);
+	return err;
+    }
+    IasClientChangeState(ICFS_CONNECTING);
+    return IE_SUCCESS;
+}
+
+/* the request is not sent: the requester gets the error and the
+ * connection stays for the next */
+static void
+ICAFailRequest(void)
+{
+    word client = iasClient.ICFI_requestingClient;
+
+    iasClient.ICFI_requestingClient = 0;
+    iasClient.ICFI_data = 0;
+    iasClient.ICFI_dataSize = 0;
+    IasClientChangeState(ICFS_MAKE_CALL);
+    if (client)
+	IrlmpGetValueByClassConfirm(client, 0, IGVBCRC_IRLMP_ERROR);
+}
+
+/* ICACallRequestMakeCall: the request fits into one frame: send it with
+ * IICB_LAST, OUTSTANDING.  Else the first frame without it (the rest is
+ * copied to another buffer for the next frames), CALLING. */
+void
+ICACallRequestMakeCall(void)
+{
+    word cx = iasClient.ICFI_dataSize, client = iasClient.ICFI_clientHandle;
+    optr data = iasClient.ICFI_data;
+    word offset = iasClient.ICFI_dataOffset;
+    Boolean last = IUCheckIfLastFrame(iasClient.ICFI_frameSize, &cx);
+    word err;
+
+    if (last) {
+	IUSetControlBits(data, offset, IICB_LAST, IICB_ACK);
+	iasClient.ICFI_data = 0;
+	iasClient.ICFI_dataSize = 0;
+	err = IUIrlmpDataRequestLooseArgs(client, data, offset, cx);
+	if (err) {
+	    HugeLMemFree(data);
+	    ICAFailRequest();
+	    return;
+	}
+	IasClientChangeState(ICFS_OUTSTANDING);
+    } else {
+	word rest = iasClient.ICFI_dataSize - cx;
+	optr buf = UtilsAllocHugeLMemDataLocked(IIF_ARGS + rest);
+	MemHandle from = OptrToHandle(data), to = OptrToHandle(buf);
+
+	if (buf == 0) {
+	    HugeLMemFree(data);
+	    ICAFailRequest();
+	    return;
+	}
+	HugeLMemLock(from);
+	iasClient.ICFI_opCode = (byte) (*((byte *) LMemDeref(data) + offset) &
+					IICB_OPCODE);
+	memset(LMemDeref(buf), 0, IIF_ARGS);
+	memcpy((byte *) LMemDeref(buf) + IIF_ARGS,
+	       (byte *) LMemDeref(data) + offset + cx, rest);
+	HugeLMemUnlock(from);
+	HugeLMemUnlock(to);
+	iasClient.ICFI_data = buf;
+	iasClient.ICFI_dataOffset = IIF_ARGS;
+	iasClient.ICFI_dataSize = rest;
+	IUSetControlBits(data, offset, 0, IICB_LAST | IICB_ACK);
+	err = IUIrlmpDataRequestLooseArgs(client, data, offset, cx);
+	if (err) {
+	    HugeLMemFree(data);
+	    HugeLMemFree(buf);
+	    ICAFailRequest();
+	    return;
+	}
+	IasClientChangeState(ICFS_CALLING);
+    }
+}
+
+/* ICACallingRecv: the acknowledgement of a frame of the request: the next
+ * one */
+void
+ICACallingRecv(IrlmpDataArgs *args)
+{
+    byte control = IUGetControlByte(args);
+    word n, err, rest = iasClient.ICFI_dataSize;
+    Boolean last;
+    optr buf;
+    MemHandle from, to;
+
+    IUFreeDataArgs(args);
+    if (!(control & IICB_ACK))
+	return;
+    n = rest + 1;			/* the control byte */
+    last = IUCheckIfLastFrame(iasClient.ICFI_frameSize, &n);
+    n--;				/* the arguments of this frame */
+    buf = UtilsAllocHugeLMemDataLocked(IIF_ARGS + n);
+    if (buf == 0) {
+	HugeLMemFree(iasClient.ICFI_data);
+	ICAFailRequest();
+	return;
+    }
+    from = OptrToHandle(iasClient.ICFI_data);
+    to = OptrToHandle(buf);
+    HugeLMemLock(from);
+    memset(LMemDeref(buf), 0, IIF_ARGS);
+    *((byte *) LMemDeref(buf) + IIF_CONTROL) =
+	(byte) (iasClient.ICFI_opCode | (last ? IICB_LAST : 0));
+    memcpy((byte *) LMemDeref(buf) + IIF_ARGS,
+	   (byte *) LMemDeref(iasClient.ICFI_data) + iasClient.ICFI_dataOffset,
+	   n);
+    HugeLMemUnlock(from);
+    HugeLMemUnlock(to);
+    iasClient.ICFI_dataOffset += n;
+    iasClient.ICFI_dataSize -= n;
+    err = IUIrlmpDataRequestLooseArgs(iasClient.ICFI_clientHandle, buf,
+				      IIF_CONTROL, n + 1);
+    if (err) {
+	HugeLMemFree(buf);
+	HugeLMemFree(iasClient.ICFI_data);
+	ICAFailRequest();
+	return;
+    }
+    if (last) {
+	HugeLMemFree(iasClient.ICFI_data);
+	iasClient.ICFI_data = 0;
+	iasClient.ICFI_dataSize = 0;
+	IasClientChangeState(ICFS_OUTSTANDING);
+    }
+}
+
+/* the frames of the answer are kept until the last: then the client gets
+ * the confirmation */
+static void
+ICAFinishReply(void)
+{
+    word client = iasClient.ICFI_requestingClient, i, n = iasClient.ICFI_nReply;
+    byte control;
+
+    control = IUGetControlByte(&iasClient.ICFI_reply[0]);
+    iasClient.ICFI_requestingClient = 0;
+    iasClient.ICFI_nReply = 0;
+    IasClientChangeState(ICFS_MAKE_CALL);
+    ICCallConfirm(control, client, iasClient.ICFI_reply, n);
+    for (i = 0; i < n; i++)
+	IUFreeDataArgs(&iasClient.ICFI_reply[i]);
+}
+
+static void
+ICAReplyFrame(IrlmpDataArgs *args)
+{
+    byte control = IUGetControlByte(args);
+
+    if (control & IICB_ACK) {
+	IUFreeDataArgs(args);
+	return;
+    }
+    if (iasClient.ICFI_nReply == IAS_MAX_PACKETS) {
+	/* too long an answer: the client gets the error */
+	word i, client = iasClient.ICFI_requestingClient;
+
+	IUFreeDataArgs(args);
+	for (i = 0; i < iasClient.ICFI_nReply; i++)
+	    IUFreeDataArgs(&iasClient.ICFI_reply[i]);
+	iasClient.ICFI_nReply = 0;
+	iasClient.ICFI_requestingClient = 0;
+	IasClientChangeState(ICFS_MAKE_CALL);
+	if (client)
+	    IrlmpGetValueByClassConfirm(client, 0, IGVBCRC_IRLMP_ERROR);
+	return;
+    }
+    iasClient.ICFI_reply[iasClient.ICFI_nReply++] = *args;
+    if (control & IICB_LAST) {
+	ICAFinishReply();
+    } else {
+	IUSendAck(iasClient.ICFI_clientHandle, (byte) (control & IICB_OPCODE));
+	IasClientChangeState(ICFS_REPLYING);
+    }
+}
+
+/* ICAOutstandingRecv: the first frame of the answer (the acknowledgement
+ * of the last frame of the request has no data) */
+void
+ICAOutstandingRecv(IrlmpDataArgs *args)
+{
+    ICAReplyFrame(args);
+}
+
+void
+ICAReplyingRecv(IrlmpDataArgs *args)
+{
+    ICAReplyFrame(args);
+}

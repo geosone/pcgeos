@@ -19549,9 +19549,7 @@ except `IrlmpCallbackData` below.
   `IrlmpConnectArgs` / `IrlmpDataArgs`, or a pointer to the optr of the cache (an optr has 64 bits, a
   pointer on a 32-bit host does not hold it); the status word is the reason, the status or the discovery
   status as before.
-- **Not in this stage**: the IAS server (a Connect PDU to the LSAP of the
-  IAS gets the Disconnect PDU of a PDU without endpoint; `IUStartIasServer`
-  fails), the address
+- **Not in this stage**: the address
   conflicts of the discovery (the asm does nothing either), the IAS client
   FSM, the shutdown control list.  `IrlmpStatusRequest` etc. as in the asm.
 - Data PDUs have a 2-byte header (the LSAP-Sels), the control PDUs 4
@@ -19618,3 +19616,72 @@ indication; with M bit: data); a queued disconnect behind a queued data
 request (data PDU, then the Disconnect PDU); a Connect PDU with credit 5
 and data from the peer, `TTPConnectResponse`, the Disconnect PDU,
 `TTPUnregister`.
+
+### 13ih, stage 3: IAS (Library/Irlmp/Ias, Irlmp/irlmpIas, Irdb GetValueByClass)
+
+The information access service: a client asks a peer for the values of an
+attribute of a class (`IrlmpGetValueByClassRequest`), and the library
+answers such a question of a peer from the Irdb.  The asm objects
+`IasClientFsmClass` and `IasServerFsmClass` (the latter on a thread of its
+own) are structures here, called on the library's server thread under the
+library lock; what the asm sent with `MF_FORCE_QUEUE` and had to happen after
+the current callback went into the queue (`IM_IAS_*`).
+
+- Exports appended to `irlmp32.gp` after `TTPAdvanceCredit` (56):
+  `IrlmpGetValueByClassRequest` 57, `IrlmpDisconnectIas` 58.
+  `IrlmpGetValueByClassRequestArgs` is `{dword irlapAddr; const byte
+  *className; const byte *attributeName}`, the two names pointing to the
+  size byte of an `IrlmpIasNameHeader` followed by the name.
+- Frames: the frame header of the Data PDU (2 bytes), the control byte
+  (`IICB_LAST` 0x80, `IICB_ACK` 0x40, op code `IIOC_GET_VALUE_BY_CLASS` 4),
+  the arguments.  The answer: return code, the count (a big-endian word),
+  and for each object its id (BE word), the type and the value: integer
+  4 bytes BE, octet sequence a BE word and the bytes, user string the
+  character set, the size and the bytes.
+- Client: `IrlmpGetValueByClassRequest` makes the request frame and calls
+  `ICFCallRequest`: DISCONNECTED registers an endpoint (any LSAP) and
+  connects to the IAS LSAP 0 of the peer (CONNECTING; the request goes with
+  the Connect Confirm: MAKE_CALL); MAKE_CALL with the same address sends it
+  (another address: `IE_IAS_CONNECTED_TO_ANOTHER_ADDRESS`); in other states
+  it waits in a secondary queue of 8 and goes to the front of the main queue
+  with the next change of state.  A request that does not fit into the
+  frame size of the connection goes in several frames, each with the
+  control byte, the last with `IICB_LAST`; the peer acknowledges each but the
+  last (CALLING); the asm sends the first frame only.  The answer in
+  several frames is read too (REPLYING, each but the last acknowledged; the
+  asm does not read it).  The client gets `IIC_GET_VALUE_BY_CLASS_CONFIRMATION`
+  (0x12) with the pointer to an optr of a chunk array of `IrlmpIasIdAndValue`
+  (id and integer in host order, packed: id word, type byte, value; variable
+  elements) valid during the call, and the return code as status; an
+  error (the connection lost, a short answer, a request that could not be
+  sent) is status `IGVBCRC_IRLMP_ERROR` 0xff and no array (the IrlmpError of
+  the asm's ThreadGetError is not given).  `IrlmpDisconnectIas`: the last of
+  the requesting clients takes the connection down (a message, as in the
+  asm; the Disconnect PDU of the LSAP FSM always has `IDR_USER_REQUEST`).
+- Server: a Connect PDU for LSAP 0 starts a server (`IasStartServer`,
+  `IUStartIasServer` of the Isap): an `IasServerFsm` (8 at most; no room: the
+  Disconnect PDU of a PDU without endpoint) with an endpoint on LSAP 0
+  whose extra word is the number of the server.  The connect indication is
+  answered at once (WAITING); the request is read (the first frame without
+  `IICB_LAST`: kept and acknowledged: RECEIVING; at most 16 frames, a
+  request over 520 bytes is answered with the error code); the last frame
+  executes it: GetValueByClass is answered from the Irdb (`IrdbGetValueByClass`,
+  new in `irdbGetValueInternal.goc`: the class names are compared byte by
+  byte, the objects in the order of the object array; no database yet:
+  `IGVBCRC_NO_SUCH_CLASS`; `IGVBCRC_NO_SUCH_ATTRIBUTE` if the class exists
+  without that attribute), any other op code with `IGVBCRC_IRLMP_ERROR`.  The
+  answer is made in a buffer of the server (the asm: a HugeLMem buffer the
+  size of a packet) and goes as one data request; what does not fit is not
+  written, as in the asm.  The disconnect indication frees the server and
+  unregisters its endpoint with a message after the callback.
+
+Test: `library.irlmp.stack`, `ScenarioIasServer` (the peer asks the
+library: two objects of one class with a user string and an integer, an
+octet sequence, no such attribute, no such class, an op code that is not
+supported, a request in three frames each acknowledged, an acknowledgement
+without request, the Disconnect PDU) and `ScenarioIasClient` (the library
+asks the peer: IrLAP connect, Connect/Confirm PDU, the request frame, the
+answer with an integer and a string, another address, the answer in two
+frames with the acknowledgement, two names of 60 bytes in two frames,
+`IGVBCRC_NO_SUCH_CLASS`, `IrlmpDisconnectIas` and its Disconnect PDU, the peer
+disconnecting during a request).

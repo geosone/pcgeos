@@ -77,3 +77,5 @@ export TTPTxQueueGetFreeCount
 export TTPDisconnectRequest
 export TTPStatusRequest
 export TTPAdvanceCredit
+export IrlmpGetValueByClassRequest
+export IrlmpDisconnectIas

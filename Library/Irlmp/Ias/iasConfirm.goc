@@ -1,0 +1,151 @@
+/***********************************************************************
+ * iasConfirm.goc -- after iasConfirm.asm: the IAS call confirmations.  The
+ * answer of a GetValueByClass (the return code, the count and the objects
+ * with their attribute value, in the byte order of IrLMP) becomes a chunk
+ * array of IrlmpIasIdAndValue (the id and the integer in the order of the
+ * host, the octet sequence size too), in a block of its own that the
+ * client sees during the callback.  Port32/ABI.md 13ih.
+ ***********************************************************************/
+@include "irlmpInt.goh"
+#include <string.h>
+
+/* the answer is in frames (HugeLMem buffers, locked while it is read):
+ * the bytes after each control byte are a stream */
+typedef struct {
+    const byte	*seg[IAS_MAX_PACKETS];
+    word	len[IAS_MAX_PACKETS];
+    word	n, cur, pos;
+} IasReader;
+
+static Boolean
+IRTake(IasReader *r, void *to, word n)
+{
+    byte *d = to;
+
+    while (n) {
+	word avail;
+
+	while (r->cur < r->n && r->pos == r->len[r->cur]) {
+	    r->cur++;
+	    r->pos = 0;
+	}
+	if (r->cur == r->n)
+	    return FALSE;
+	avail = r->len[r->cur] - r->pos;
+	if (avail > n)
+	    avail = n;
+	memcpy(d, r->seg[r->cur] + r->pos, avail);
+	r->pos += avail;
+	d += avail;
+	n -= avail;
+    }
+    return TRUE;
+}
+
+/* ICMakeArray: the objects of the answer in a chunk array (in *mh); FALSE
+ * if the answer is cut short */
+static Boolean
+ICMakeArray(IasReader *r, MemHandle mh, optr arr)
+{
+    byte be[4], el[2 + 1 + 4 + 255 + 2], type;
+    word count, i, size;
+
+    if (!IRTake(r, be, 2))
+	return FALSE;
+    count = (word) ((be[0] << 8) | be[1]);
+    for (i = 0; i < count; i++) {
+	word id;
+
+	if (!IRTake(r, be, 2))
+	    return FALSE;
+	id = (word) ((be[0] << 8) | be[1]);
+	memcpy(el, &id, 2);
+	if (!IRTake(r, &type, 1))
+	    return FALSE;
+	el[2] = type;
+	size = 3;
+	if (type == IIVT_INTEGER) {
+	    dword v;
+
+	    if (!IRTake(r, be, 4))
+		return FALSE;
+	    v = ((dword) be[0] << 24) | ((dword) be[1] << 16) |
+		((dword) be[2] << 8) | be[3];
+	    memcpy(el + 3, &v, 4);
+	    size += 4;
+	} else if (type == IIVT_OCTET_SEQUENCE) {
+	    word n;
+
+	    if (!IRTake(r, be, 2))
+		return FALSE;
+	    n = (word) ((be[0] << 8) | be[1]);
+	    if (n > 255)
+		return FALSE;		/* what the element has room for */
+	    memcpy(el + 3, &n, 2);
+	    if (!IRTake(r, el + 5, n))
+		return FALSE;
+	    size += 2 + n;
+	} else if (type == IIVT_USER_STRING) {
+	    if (!IRTake(r, el + 3, 2) || !IRTake(r, el + 5, el[4]))
+		return FALSE;
+	    size += 2 + el[4];
+	}
+	memcpy(ChunkArrayAppend(arr, size), el, size);
+    }
+    (void) mh;
+    return TRUE;
+}
+
+/* ICGetValueByClassConfirm: the client gets the objects, or the error */
+static void
+ICGetValueByClassConfirm(word client, const IrlmpDataArgs *frames, word n)
+{
+    IasReader r;
+    MemHandle blk[IAS_MAX_PACKETS], mh = 0;
+    word i, k = 0;
+    byte code = IGVBCRC_IRLMP_ERROR;
+    Boolean ok = FALSE;
+    optr arr = 0;
+
+    memset(&r, 0, sizeof(r));
+    for (i = 0; i < n; i++) {
+	if (frames[i].IDA_dataSize < 1)
+	    continue;
+	blk[k] = OptrToHandle(frames[i].IDA_data);
+	HugeLMemLock(blk[k]);
+	r.seg[r.n] = (byte *) LMemDeref(frames[i].IDA_data) +
+		     frames[i].IDA_dataOffset + 1;	/* past the control byte */
+	r.len[r.n] = frames[i].IDA_dataSize - 1;
+	r.n++;
+	k++;
+    }
+    if (IRTake(&r, &code, 1)) {
+	if (code != IGVBCRC_SUCCESS) {
+	    ok = TRUE;			/* the error code of the peer */
+	} else {
+	    mh = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+	    if (mh) {
+		MemLock(mh);
+		arr = ConstructOptr(mh, ChunkArrayCreate(mh, 0, 0, 0));
+		ok = ICMakeArray(&r, mh, arr);
+		MemUnlock(mh);
+	    }
+	}
+    }
+    for (i = 0; i < k; i++)
+	HugeLMemUnlock(blk[i]);
+    if (!ok)
+	code = IGVBCRC_IRLMP_ERROR;
+    IrlmpGetValueByClassConfirm(client, (ok && code == IGVBCRC_SUCCESS) ? arr
+							    : 0, code);
+    if (mh)
+	MemFree(mh);
+}
+
+/* ICCallConfirm: the answer to the request of the op code */
+void
+ICCallConfirm(byte control, word client, const IrlmpDataArgs *frames, word n)
+{
+    if ((control & IICB_OPCODE) == IIOC_GET_VALUE_BY_CLASS)
+	ICGetValueByClassConfirm(client, frames, n);
+}

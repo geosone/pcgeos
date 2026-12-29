@@ -89,7 +89,7 @@ static void Call(IrlapCtl *c)
 
 typedef struct {
     int nConnInd, nConnConf, nDisc, nData, nUnit, lastCondition;
-    unsigned long indDev;
+    unsigned long indDev, libDev;
     unsigned char rx[4000];
     int rxLen;
 } Node;
@@ -100,8 +100,10 @@ static void EnvIndicate(void *ctx, const IrlapIndication *ind)
     Node *n = ctx;
 
     if (ind->type == NII_CONNECT_INDICATION || ind->type == NII_CONNECT_CONFIRMATION) {
-	if (ind->type == NII_CONNECT_INDICATION)
+	if (ind->type == NII_CONNECT_INDICATION) {
 	    n->nConnInd++;
+	    n->libDev = ind->devAddr;	/* the library's address */
+	}
 	else
 	    n->nConnConf++;
 	n->indDev = ind->devAddr;
@@ -228,7 +230,14 @@ typedef struct {
 #define E_TTPDISC	54
 #define E_TTPSTAT	55
 #define E_TTPADV	56
+#define E_IASREQ	57
+#define E_IASDISC	58
+#define E_IRDBOPEN	0
+#define E_IRDBCLOSE	1
+#define E_IRDBCREATE	2
+#define E_IRDBADD	4
 static void *fn[64];
+static void Quiet(void);
 static void *nuCreate, *nuAllocLock, *nuFree, *nuLock, *nuUnlock;
 
 typedef void CbProc(word client, word type, word extra, void *data,
@@ -252,8 +261,9 @@ static struct {
     unsigned char connData[64];
     int connLen;
     word lastClient;
-    int nTtp;
-    word lastStatus;
+    int nTtp, nIas, iasCount;
+    word lastStatus, iasStatus, iasLen[4];
+    unsigned char iasEl[4][64];
 } L;
 static MemHandle huge;
 
@@ -334,6 +344,27 @@ static void Cb(word client, word type, word extra, void *data, word status)
 	else
 	    L.nUData++;
 	break;
+    case 0x12: {			/* IIC_GET_VALUE_BY_CLASS_CONFIRMATION */
+	L.nIas++;
+	L.iasStatus = status;
+	if (status == 0 && data) {
+	    optr arr = *(optr *) data;
+	    MemHandle mh = OptrToHandle(arr);
+	    int i;
+
+	    MemLock(mh);
+	    L.iasCount = ChunkArrayGetCount(arr);
+	    for (i = 0; i < L.iasCount && i < 4; i++) {
+		word sz = 0;
+		unsigned char *e = ChunkArrayElementToPtr(arr, i, &sz);
+
+		L.iasLen[i] = sz;
+		memcpy(L.iasEl[i], e, sz < 64 ? sz : 64);
+	    }
+	    MemUnlock(mh);
+	}
+	break;
+    }
     case IIC_STATUS_CONFIRMATION:
 	L.lastStatus = status;
 	L.nStatusConf++;
@@ -365,10 +396,23 @@ static void SendPdu(const unsigned char *pdu, int n)
 
 static int RxIs(const unsigned char *want, int n)
 {
-    return b.rxLen == n && memcmp(b.rx, want, n) == 0;
+    int ok = b.rxLen == n && memcmp(b.rx, want, n) == 0, i;
+
+    if (!ok) {
+	printf("  rx %d bytes:", b.rxLen);
+	for (i = 0; i < b.rxLen && i < 40; i++)
+	    printf(" %02x", b.rx[i]);
+	printf("\n  want %d bytes:", n);
+	for (i = 0; i < n && i < 40; i++)
+	    printf(" %02x", want[i]);
+	printf("\n");
+    }
+    return ok;
 }
 
 static void ScenarioTtp(void);
+static void ScenarioIasServer(void);
+static void ScenarioIasClient(void);
 
 static void Scenario(void)
 {
@@ -493,7 +537,7 @@ static void Scenario(void)
     }
     /* the peer connects: IrLAP is answered by the library itself */
     memset(&q, 0, sizeof(q));
-    q.QOS_devAddr = b.indDev;
+    q.QOS_devAddr = b.libDev;
     q.QOS_flags = QOSF_DEFAULT_PARAMS;
     b.nConnConf = 0;
     StationPost(sb, (ILE_REQUEST << 8) | IRV_CONNECT, 0, &q, sizeof(q));
@@ -536,7 +580,9 @@ static void Scenario(void)
     WAIT(b.nDisc >= 2);
     TimerSleep(30);
 
+    ScenarioIasServer();
     ScenarioTtp();
+    ScenarioIasClient();
 
     ((void (*)(word)) fn[E_UNREGISTER])(client);
     ((void (*)(word)) fn[E_UNREGISTER])(client2);
@@ -723,7 +769,7 @@ static void ScenarioTtp(void)
     memset(&L, 0, sizeof(L));
     b.rxLen = 0;
     memset(&q, 0, sizeof(q));
-    q.QOS_devAddr = b.indDev;
+    q.QOS_devAddr = b.libDev;
     q.QOS_flags = QOSF_DEFAULT_PARAMS;
     b.nConnConf = 0;
     StationPost(sb, (ILE_REQUEST << 8) | IRV_CONNECT, 0, &q, sizeof(q));
@@ -753,6 +799,334 @@ static void ScenarioTtp(void)
     TimerSleep(30);
     r = ((int (*)(word)) fn[E_TTPUNREG])(tc);
     CHECK(r == 0);
+}
+
+/* ---- IAS: the library as the server and as the client ---- */
+
+typedef struct {
+    unsigned long irlapAddr;
+    const unsigned char *className, *attributeName;
+} GvbcArgs;			/* IrlmpGetValueByClassRequestArgs */
+
+static word IrdbCreate(const char *cls, word *id)
+{
+    return ((word (*)(const char *, word, word, word, word *))
+	    fn[E_IRDBCREATE])(cls, 0, 0x55, 0, id);
+}
+
+static word IrdbAdd(word id, const char *name, word type, const void *data,
+		    word len)
+{
+    word count;
+
+    return ((word (*)(word, const char *, word, word, const void *, word,
+		      word *)) fn[E_IRDBADD])(id, name, 0, type, data, len,
+					      &count);
+}
+
+/* the IAS server: the peer is a client of it */
+static void ScenarioIasServer(void)
+{
+    unsigned char pdu[200], want[200];
+    word id1, id2;
+    unsigned long five = 0x01020304UL;
+    IrlapQos q;
+    int n, i;
+
+
+    Quiet();
+    memset(&L, 0, sizeof(L));
+    b.rxLen = 0;
+    memset(&q, 0, sizeof(q));
+    q.QOS_devAddr = b.libDev;
+    q.QOS_flags = QOSF_DEFAULT_PARAMS;
+    b.nConnConf = 0;
+    StationPost(sb, (ILE_REQUEST << 8) | IRV_CONNECT, 0, &q, sizeof(q));
+    WAIT(b.nConnConf >= 1);
+    CHECK(b.nConnConf >= 1);
+    CHECK(((word (*)(void)) fn[E_IRDBOPEN])() == 0);
+    CHECK(IrdbCreate("Device", &id1) == 0);
+    CHECK(IrdbAdd(id1, "DeviceName", 3, "ab", 2) == 0);	/* a user string, ASCII */
+    CHECK(IrdbCreate("Device", &id2) == 0);
+    CHECK(IrdbAdd(id2, "DeviceName", 1, &five, 0) == 0);	/* an integer */
+    CHECK(IrdbAdd(id2, "Blob", 2, "\x09\x08\x07", 3) == 0);	/* an octet sequence */
+    /* the Connect PDU to the IAS LSAP 0: the library makes a server for it */
+    pdu[0] = 0x80; pdu[1] = 0x0c; pdu[2] = 0x01; pdu[3] = 0x00;
+    SendPdu(pdu, 4);
+    WAIT(b.rxLen >= 4);
+    {
+	static const unsigned char w[4] = { 0x8c, 0x00, 0x81, 0x00 };
+
+	CHECK(RxIs(w, 4));
+    }
+    b.rxLen = 0;
+    /* GetValueByClass "Device" "DeviceName": two objects */
+    pdu[0] = 0x00; pdu[1] = 0x0c; pdu[2] = 0x84;
+    pdu[3] = 6; memcpy(pdu + 4, "Device", 6);
+    pdu[10] = 10; memcpy(pdu + 11, "DeviceName", 10);
+    SendPdu(pdu, 21);
+    n = 0;
+    want[n++] = 0x0c; want[n++] = 0x00; want[n++] = 0x84; want[n++] = 0;
+    want[n++] = 0; want[n++] = 2;
+    want[n++] = (unsigned char) (id1 >> 8); want[n++] = (unsigned char) id1;
+    want[n++] = 3; want[n++] = 0; want[n++] = 2; want[n++] = 'a'; want[n++] = 'b';
+    want[n++] = (unsigned char) (id2 >> 8); want[n++] = (unsigned char) id2;
+    want[n++] = 1; want[n++] = 1; want[n++] = 2; want[n++] = 3; want[n++] = 4;
+    WAIT(b.rxLen >= n);
+    TimerSleep(10);
+    CHECK(RxIs(want, n));
+    b.rxLen = 0;
+    /* an octet sequence */
+    pdu[3] = 6; pdu[10] = 4; memcpy(pdu + 11, "Blob", 4);
+    SendPdu(pdu, 15);
+    n = 0;
+    want[n++] = 0x0c; want[n++] = 0x00; want[n++] = 0x84; want[n++] = 0;
+    want[n++] = 0; want[n++] = 1;
+    want[n++] = (unsigned char) (id2 >> 8); want[n++] = (unsigned char) id2;
+    want[n++] = 2; want[n++] = 0; want[n++] = 3; want[n++] = 9; want[n++] = 8;
+    want[n++] = 7;
+    WAIT(b.rxLen >= n);
+    TimerSleep(10);
+    CHECK(RxIs(want, n));
+    b.rxLen = 0;
+    /* no such attribute, no such class */
+    pdu[10] = 3; memcpy(pdu + 11, "Zzz", 3);
+    SendPdu(pdu, 14);
+    {
+	static const unsigned char w[6] = { 0x0c, 0x00, 0x84, 0x02, 0, 0 };
+
+	WAIT(b.rxLen >= 6);
+	CHECK(RxIs(w, 6));
+    }
+    b.rxLen = 0;
+    pdu[3] = 4; memcpy(pdu + 4, "Nope", 4); pdu[8] = 3; memcpy(pdu + 9, "Zzz", 3);
+    SendPdu(pdu, 12);
+    {
+	static const unsigned char w[6] = { 0x0c, 0x00, 0x84, 0x01, 0, 0 };
+
+	WAIT(b.rxLen >= 6);
+	CHECK(RxIs(w, 6));
+    }
+    b.rxLen = 0;
+    /* an op code the server does not know: the error return code */
+    pdu[2] = 0x81;
+    SendPdu(pdu, 12);
+    {
+	static const unsigned char w[4] = { 0x0c, 0x00, 0x81, 0xff };
+
+	WAIT(b.rxLen >= 4);
+	CHECK(RxIs(w, 4));
+    }
+    b.rxLen = 0;
+    /* a request in two frames: the first is acknowledged, the second is
+     * executed (two names of 60 bytes) */
+    pdu[0] = 0x00; pdu[1] = 0x0c; pdu[2] = 0x04;
+    pdu[3] = 60; memset(pdu + 4, 'X', 60);
+    pdu[64] = 60; memset(pdu + 65, 'Y', 60);
+    SendPdu(pdu, 3 + 40);		/* the first 40 bytes of the arguments */
+    {
+	static const unsigned char w[3] = { 0x0c, 0x00, 0x44 };
+
+	WAIT(b.rxLen >= 3);
+	CHECK(RxIs(w, 3));
+    }
+    b.rxLen = 0;
+    {
+	unsigned char f2[200];
+
+	f2[0] = 0x00; f2[1] = 0x0c; f2[2] = 0x04;
+	memcpy(f2 + 3, pdu + 3 + 40, 40);
+	SendPdu(f2, 3 + 40);		/* the second, acknowledged too */
+	WAIT(b.rxLen >= 3);
+	CHECK(b.rxLen == 3 && b.rx[2] == 0x44);
+	b.rxLen = 0;
+	f2[2] = 0x84;
+	memcpy(f2 + 3, pdu + 3 + 80, 42);
+	SendPdu(f2, 3 + 42);
+    }
+    {
+	static const unsigned char w[6] = { 0x0c, 0x00, 0x84, 0x01, 0, 0 };
+
+	WAIT(b.rxLen >= 6);
+	CHECK(RxIs(w, 6));
+    }
+    b.rxLen = 0;
+    /* an acknowledgement frame with no request is not one */
+    pdu[0] = 0x00; pdu[1] = 0x0c; pdu[2] = 0x44;
+    SendPdu(pdu, 3);
+    TimerSleep(10);
+    CHECK(b.rxLen == 0);
+    /* a second server for a second connection is not needed: the peer
+     * disconnects the LSAP and then IrLAP */
+    pdu[0] = 0x80; pdu[1] = 0x0c; pdu[2] = 0x02; pdu[3] = 0x01;
+    SendPdu(pdu, 4);
+    TimerSleep(20);
+    CHECK(b.rxLen == 0);
+    StationPost(sb, (ILE_REQUEST << 8) | IRV_DISCONNECT, 0, NULL, 0);
+    WAIT(b.nDisc >= 3);
+    TimerSleep(30);
+    (void) i;
+}
+
+/* the IAS client: the peer is the server */
+static void ScenarioIasClient(void)
+{
+    unsigned char sel = 0xff, pdu[200], src, want[200];
+    word client;
+    IrlapQos q;
+    GvbcArgs a;
+    int r, n, l1, total;
+    unsigned char cn[62], an[62];
+
+    Quiet();
+    memset(&L, 0, sizeof(L));
+    b.rxLen = 0;
+    b.nConnInd = 0;
+    b.nDisc = 0;
+    CHECK(Register(&sel, 21, Cb, &client) == 0);
+    a.irlapAddr = 0x22222222UL;
+    a.className = (const unsigned char *) "\x04" "Test";
+    a.attributeName = (const unsigned char *) "\x04" "Attr";
+    r = ((int (*)(word, GvbcArgs *)) fn[E_IASREQ])(client, &a);
+    CHECK(r == 0);
+    WAIT(b.nConnInd >= 1);
+    memset(&q, 0, sizeof(q));
+    q.QOS_flags = QOSF_DEFAULT_PARAMS;
+    StationPost(sb, (ILE_RESPONSE << 8) | IRSV_CONNECT, 0, &q, sizeof(q));
+    WAIT(b.rxLen >= 4);
+    CHECK(b.rxLen == 4 && b.rx[0] == 0x80 && b.rx[2] == 0x01 && b.rx[3] == 0x00);
+    src = b.rx[1];
+    b.rxLen = 0;
+    pdu[0] = (unsigned char) (src | 0x80); pdu[1] = 0x00; pdu[2] = 0x81; pdu[3] = 0x00;
+    SendPdu(pdu, 4);
+    n = 0;
+    want[n++] = 0x00; want[n++] = src; want[n++] = 0x84;
+    want[n++] = 4; memcpy(want + n, "Test", 4); n += 4;
+    want[n++] = 4; memcpy(want + n, "Attr", 4); n += 4;
+    WAIT(b.rxLen >= n);
+    TimerSleep(10);
+    CHECK(RxIs(want, n));
+    b.rxLen = 0;
+    /* the answer: an integer and a string */
+    n = 0;
+    pdu[n++] = src; pdu[n++] = 0x00; pdu[n++] = 0x84; pdu[n++] = 0;
+    pdu[n++] = 0; pdu[n++] = 2;
+    pdu[n++] = 0; pdu[n++] = 7; pdu[n++] = 1; pdu[n++] = 0; pdu[n++] = 0;
+    pdu[n++] = 0; pdu[n++] = 5;
+    pdu[n++] = 0; pdu[n++] = 8; pdu[n++] = 3; pdu[n++] = 0; pdu[n++] = 3;
+    pdu[n++] = 'a'; pdu[n++] = 'b'; pdu[n++] = 'c';
+    SendPdu(pdu, n);
+    WAIT(L.nIas >= 1);
+    CHECK(L.nIas == 1 && L.iasStatus == 0 && L.iasCount == 2 && L.extra == 21);
+    CHECK(L.iasLen[0] == 7 && L.iasEl[0][0] == 7 && L.iasEl[0][1] == 0 &&
+	  L.iasEl[0][2] == 1 && L.iasEl[0][3] == 5 && L.iasEl[0][4] == 0);
+    CHECK(L.iasLen[1] == 8 && L.iasEl[1][0] == 8 && L.iasEl[1][2] == 3 &&
+	  L.iasEl[1][3] == 0 && L.iasEl[1][4] == 3 &&
+	  memcmp(L.iasEl[1] + 5, "abc", 3) == 0);
+    /* another address while this connection is in use */
+    a.irlapAddr = 0x33333333UL;
+    CHECK(((int (*)(word, GvbcArgs *)) fn[E_IASREQ])(client, &a) == 0x12);
+    a.irlapAddr = 0x22222222UL;
+    /* a second request on the connection: the answer in two frames, the
+     * first acknowledged */
+    memset(&L.nIas, 0, sizeof(int));
+    b.rxLen = 0;
+    CHECK(((int (*)(word, GvbcArgs *)) fn[E_IASREQ])(client, &a) == 0);
+    WAIT(b.rxLen >= 13);
+    CHECK(b.rxLen == 13 && b.rx[0] == 0x00 && b.rx[1] == src && b.rx[2] == 0x84);
+    b.rxLen = 0;
+    n = 0;
+    pdu[n++] = src; pdu[n++] = 0x00; pdu[n++] = 0x04; pdu[n++] = 0;
+    pdu[n++] = 0; pdu[n++] = 1; pdu[n++] = 0; pdu[n++] = 9; pdu[n++] = 2;
+    pdu[n++] = 0; pdu[n++] = 3;
+    SendPdu(pdu, n);
+    {
+	static const unsigned char w[3] = { 0x00, 0x00, 0x44 };
+
+	WAIT(b.rxLen >= 3);
+	CHECK(b.rxLen == 3 && b.rx[0] == 0x00 && b.rx[1] == src && b.rx[2] == 0x44);
+	(void) w;
+    }
+    b.rxLen = 0;
+    CHECK(L.nIas == 0);
+    pdu[0] = src; pdu[1] = 0x00; pdu[2] = 0x84; pdu[3] = 1; pdu[4] = 2; pdu[5] = 3;
+    SendPdu(pdu, 6);
+    WAIT(L.nIas >= 1);
+    CHECK(L.nIas == 1 && L.iasStatus == 0 && L.iasCount == 1 && L.iasLen[0] == 8 &&
+	  L.iasEl[0][0] == 9 && L.iasEl[0][2] == 2 && L.iasEl[0][3] == 3 &&
+	  L.iasEl[0][4] == 0 && L.iasEl[0][5] == 1 && L.iasEl[0][7] == 3);
+    /* a request of two long names: two frames, each but the last acknowledged */
+    L.nIas = 0;
+    memset(cn, 'C', sizeof(cn));
+    memset(an, 'A', sizeof(an));
+    cn[0] = 60;
+    an[0] = 60;
+    a.className = cn;
+    a.attributeName = an;
+    CHECK(((int (*)(word, GvbcArgs *)) fn[E_IASREQ])(client, &a) == 0);
+    WAIT(b.rxLen >= 8);
+    TimerSleep(10);
+    l1 = b.rxLen;
+    CHECK(l1 > 8 && l1 < 125 && b.rx[0] == 0x00 && b.rx[1] == src &&
+	  (b.rx[2] & 0x80) == 0 && (b.rx[2] & 0x3f) == 4);
+    pdu[0] = src; pdu[1] = 0x00; pdu[2] = 0x44;
+    SendPdu(pdu, 3);
+    WAIT(b.rxLen > l1);
+    TimerSleep(10);
+    total = b.rxLen;
+    CHECK(total > l1 && b.rx[l1 + 2] == 0x84);
+    CHECK(total - 6 == 122 && memcmp(b.rx + 3, cn, 61) == 0);
+    CHECK(l1 - 3 + total - l1 - 3 == 122);
+    {
+	unsigned char all[130];
+
+	memcpy(all, b.rx + 3, l1 - 3);
+	memcpy(all + l1 - 3, b.rx + l1 + 3, total - l1 - 3);
+	CHECK(memcmp(all, cn, 61) == 0 && memcmp(all + 61, an, 61) == 0);
+    }
+    b.rxLen = 0;
+    pdu[0] = src; pdu[1] = 0x00; pdu[2] = 0x84; pdu[3] = 1;	/* no such class */
+    SendPdu(pdu, 4);
+    WAIT(L.nIas >= 1);
+    CHECK(L.nIas == 1 && L.iasStatus == 1);
+    /* the client has no more use of the IAS connection: the Disconnect PDU
+     * and IrLAP */
+    L.nIas = 0;
+    CHECK(((int (*)(word)) fn[E_IASDISC])(client) == 0);
+    WAIT(b.nDisc >= 1);
+    {
+	unsigned char w[4];
+
+	w[0] = 0x80; w[1] = src; w[2] = 0x02; w[3] = 0x01;	/* IDR_USER_REQUEST: what the LSAP FSM sends */
+	CHECK(RxIs(w, 4));
+    }
+    b.rxLen = 0;
+    TimerSleep(30);
+    /* the peer takes the connection away while a request is outstanding */
+    Quiet();
+    a.className = (const unsigned char *) "\x04" "Test";
+    a.attributeName = (const unsigned char *) "\x04" "Attr";
+    b.nConnInd = 0;
+    b.nDisc = 0;
+    CHECK(((int (*)(word, GvbcArgs *)) fn[E_IASREQ])(client, &a) == 0);
+    WAIT(b.nConnInd >= 1);
+    StationPost(sb, (ILE_RESPONSE << 8) | IRSV_CONNECT, 0, &q, sizeof(q));
+    WAIT(b.rxLen >= 4);
+    src = b.rx[1];
+    b.rxLen = 0;
+    pdu[0] = (unsigned char) (src | 0x80); pdu[1] = 0x00; pdu[2] = 0x81; pdu[3] = 0x00;
+    SendPdu(pdu, 4);
+    WAIT(b.rxLen >= 13);
+    b.rxLen = 0;
+    pdu[0] = (unsigned char) (src | 0x80); pdu[1] = 0x00; pdu[2] = 0x02; pdu[3] = 0x01;
+    SendPdu(pdu, 4);
+    WAIT(L.nIas >= 1);
+    CHECK(L.nIas == 1 && L.iasStatus == 0xff);
+    StationPost(sb, (ILE_REQUEST << 8) | IRV_DISCONNECT, 0, NULL, 0);
+    WAIT(b.nDisc >= 1);
+    TimerSleep(30);
+    ((void (*)(word)) fn[E_UNREGISTER])(client);
+    CHECK(((word (*)(void)) fn[E_IRDBCLOSE])() == 0);
 }
 
 int main(int argc, char **argv)
@@ -846,7 +1220,9 @@ int main(int argc, char **argv)
     {
 	int i;
 
-	for (i = E_REGISTER; i <= E_TTPADV; i++) {
+	for (i = 0; i <= E_IASDISC; i++) {
+	    if (i > E_IRDBADD && i < E_REGISTER)
+		continue;
 	    fn[i] = ProcGetLibraryEntry(lib, i);
 	    CHECK(fn[i] != 0);
 	}

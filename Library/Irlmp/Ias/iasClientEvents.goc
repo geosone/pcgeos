@@ -1,0 +1,173 @@
+/***********************************************************************
+ * iasClientEvents.goc -- after iasClientEvents.asm: the events of the IAS
+ * Client FSM: the call request of a client (IrlmpGetValueByClassRequest),
+ * what the IrLMP connection to the IAS LSAP of the peer tells, and
+ * IrlmpDisconnectIas.  Port32/ABI.md 13ih.
+ ***********************************************************************/
+@include "irlmpInt.goh"
+#include <string.h>
+
+/* ICELeavePending: the request waits for the next change of state */
+static word
+ICELeavePending(word client, dword addr, const IrlmpDataArgs *da)
+{
+    IasPendingCall *p;
+
+    if (iasClient.ICFI_nPending == IAS_MAX_PENDING)
+	return IE_NO_FREE_LSAP_SEL;	/* the secondary queue is full */
+    p = &iasClient.ICFI_pending[iasClient.ICFI_nPending++];
+    p->client = client;
+    p->addr = addr;
+    p->da = *da;
+    iasClient.ICFI_pendingFlag = TRUE;
+    return IE_SUCCESS;
+}
+
+static void
+ICFSaveCallRequestArgs(word client, const IrlmpDataArgs *da)
+{
+    iasClient.ICFI_requestingClient = client;
+    iasClient.ICFI_dataSize = da->IDA_dataSize;
+    iasClient.ICFI_dataOffset = da->IDA_dataOffset;
+    iasClient.ICFI_data = da->IDA_data;
+}
+
+/* ICFCallRequest: the request (a control byte and the arguments in the
+ * buffer) of the client.  DISCONNECTED: connect to the IAS LSAP first;
+ * MAKE_CALL: connected, send it; else it waits.  On an error the caller
+ * still owns the buffer. */
+word
+ICFCallRequest(word client, dword addr, IrlmpDataArgs *da)
+{
+    word err;
+
+    if (iasClient.ICFI_state == ICFS_MAKE_CALL &&
+	iasClient.ICFI_clientHandle != 0) {
+	if (addr != iasClient.ICFI_irlapAddr)
+	    return IE_IAS_CONNECTED_TO_ANOTHER_ADDRESS;
+	IUAddRequestingEndpoint(client);
+	ICFSaveCallRequestArgs(client, da);
+	ICACallRequestMakeCall();
+	return IE_SUCCESS;
+    }
+    if (iasClient.ICFI_state == ICFS_DISCONNECTED) {
+	IUAddRequestingEndpoint(client);
+	ICFSaveCallRequestArgs(client, da);
+	iasClient.ICFI_irlapAddr = addr;
+	err = ICACallRequestDisconnected(addr);
+	if (err) {
+	    word remaining;
+
+	    IURemoveRequestingEndpoint(client, &remaining);
+	    iasClient.ICFI_requestingClient = 0;
+	    iasClient.ICFI_data = 0;
+	    iasClient.ICFI_dataSize = 0;
+	}
+	return err;
+    }
+    return ICELeavePending(client, addr, da);
+}
+
+/* ICFLmDisconnectIndication: the connection is gone: the clients that
+ * wait get the error, the endpoint is unregistered after the callback is
+ * over (a message) */
+void
+ICFLmDisconnectIndication(void)
+{
+    word h = iasClient.ICFI_clientHandle, i;
+
+    IUNotifyAndRemoveRequestingEndpoints();
+    if (iasClient.ICFI_data && iasClient.ICFI_dataSize)
+	HugeLMemFree(iasClient.ICFI_data);
+    iasClient.ICFI_data = 0;
+    iasClient.ICFI_dataSize = 0;
+    iasClient.ICFI_requestingClient = 0;
+    for (i = 0; i < iasClient.ICFI_nReply; i++)
+	IUFreeDataArgs(&iasClient.ICFI_reply[i]);
+    iasClient.ICFI_nReply = 0;
+    if (h == 0)
+	return;
+    iasClient.ICFI_clientHandle = 0;
+    MainSendMsg(IM_IAS_CLIENT_DISCONNECTED, h, 0);
+}
+
+/* ICFLmConnectConfirm: connected to the IAS LSAP: the request goes */
+void
+ICFLmConnectConfirm(IrlmpConnectArgs *args)
+{
+    if (iasClient.ICFI_state != ICFS_CONNECTING)
+	return;
+    iasClient.ICFI_frameSize = args->ICA_QoS.QOS_param.ICP_dataSize;
+    ICACallRequestMakeCall();
+}
+
+/* ICFLmDataIndication: the args are consumed (given on or freed) */
+void
+ICFLmDataIndication(IrlmpDataArgs *args)
+{
+    switch (iasClient.ICFI_state) {
+    case ICFS_CALLING:
+	ICACallingRecv(args);
+	break;
+    case ICFS_OUTSTANDING:
+	ICAOutstandingRecv(args);
+	break;
+    case ICFS_REPLYING:
+	ICAReplyingRecv(args);
+	break;
+    default:
+	IUFreeDataArgs(args);
+	break;
+    }
+}
+
+/* ICFDisconnectIas: a client has no more use for the IAS connection; the
+ * last one takes it down */
+void
+ICFDisconnectIas(word client)
+{
+    word remaining = 0, h, i;
+    IrlmpDataArgs none;
+
+    if (IURemoveRequestingEndpoint(client, &remaining) || remaining)
+	return;			/* not a member, or the others need it */
+    h = iasClient.ICFI_clientHandle;
+    if (h == 0)
+	return;
+    iasClient.ICFI_clientHandle = 0;
+    none.IDA_dataSize = 0;
+    none.IDA_dataOffset = 0;
+    none.IDA_data = 0;
+    IrlmpDisconnectRequest(h, &none, IDR_UNSPECIFIED);
+    IrlmpUnregister(h);
+    if (iasClient.ICFI_data && iasClient.ICFI_dataSize)
+	HugeLMemFree(iasClient.ICFI_data);
+    iasClient.ICFI_data = 0;
+    iasClient.ICFI_dataSize = 0;
+    for (i = 0; i < iasClient.ICFI_nReply; i++)
+	IUFreeDataArgs(&iasClient.ICFI_reply[i]);
+    iasClient.ICFI_nReply = 0;
+    IasClientChangeState(ICFS_DISCONNECTED);
+}
+
+/* the messages of the queue for the IAS */
+void
+IasClientHandle(IrlmpQMsg *m)
+{
+    switch (m->msg) {
+    case IM_IAS_CALL_REQUEST:
+	if (ICFCallRequest(m->ep, m->a, &m->da)) {
+	    IUFreeDataArgs(&m->da);
+	    IrlmpGetValueByClassConfirm(m->ep, 0, IGVBCRC_IRLMP_ERROR);
+	}
+	break;
+    case IM_IAS_CLIENT_DISCONNECTED:
+	IrlmpUnregister(m->ep);
+	if (iasClient.ICFI_clientHandle == 0)
+	    IasClientChangeState(ICFS_DISCONNECTED);
+	break;
+    case IM_IAS_DISCONNECT_IAS:
+	ICFDisconnectIas(m->ep);
+	break;
+    }
+}

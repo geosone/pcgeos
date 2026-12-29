@@ -1,0 +1,153 @@
+/***********************************************************************
+ * iasUtils.goc -- after iasUtils.asm: the helpers of the IAS client and
+ * server FSMs: the control byte of an IAS frame in a HugeLMem buffer, the
+ * frame size check, the set of the clients that wait for the answer, the
+ * confirmations to them.  The FSMs are structures here and run under the
+ * library lock on the server thread: IasClientFsmSend and IasServerFsmSend
+ * (messages to the objects of the asm) are calls or entries of the queue.
+ * Port32/ABI.md 13ih.
+ ***********************************************************************/
+@include "irlmpInt.goh"
+#include <string.h>
+
+/* IUGetControlByte: the first byte of the data of the args */
+byte
+IUGetControlByte(const IrlmpDataArgs *a)
+{
+    MemHandle blk = OptrToHandle(a->IDA_data);
+    byte b;
+
+    HugeLMemLock(blk);
+    b = *((byte *) LMemDeref(a->IDA_data) + a->IDA_dataOffset);
+    HugeLMemUnlock(blk);
+    return b;
+}
+
+/* IUFreeDataArgs: the buffer, if there is data */
+void
+IUFreeDataArgs(const IrlmpDataArgs *a)
+{
+    if (a->IDA_dataSize && a->IDA_data)
+	HugeLMemFree(a->IDA_data);
+}
+
+/* IUSetControlBits: IUMakeLastNoAckFrame (set IICB_LAST, clear IICB_ACK)
+ * and IUMakeNoLastNoAckFrame (clear both) for the control byte at the
+ * offset */
+void
+IUSetControlBits(optr data, word offset, byte set, byte clear)
+{
+    MemHandle blk = OptrToHandle(data);
+    byte *p;
+
+    HugeLMemLock(blk);
+    p = (byte *) LMemDeref(data) + offset;
+    *p = (byte) ((*p | set) & ~clear);
+    HugeLMemUnlock(blk);
+}
+
+/* IUCheckIfLastFrame: *bytes is the size of the control byte and the
+ * arguments; TRUE if they go into one frame with the frame header, else
+ * *bytes is what goes into this frame */
+Boolean
+IUCheckIfLastFrame(word frameSize, word *bytes)
+{
+    word packet = IrlmpGetPacketSize(frameSize);
+
+    if (packet < (word) (*bytes + IRLMP_FRAME_HEADER_SIZE)) {
+	*bytes = packet - IRLMP_FRAME_HEADER_SIZE;
+	return FALSE;
+    }
+    return TRUE;
+}
+
+/* IUIrlmpDataRequestLooseArgs: a data request for a buffer */
+word
+IUIrlmpDataRequestLooseArgs(word client, optr data, word offset, word size)
+{
+    IrlmpDataArgs a;
+
+    a.IDA_data = data;
+    a.IDA_dataOffset = offset;
+    a.IDA_dataSize = size;
+    return IrlmpDataRequest(client, &a);
+}
+
+/* IUSendAck: an acknowledgement frame, the control byte only */
+void
+IUSendAck(word client, byte opCode)
+{
+    optr b = UtilsAllocHugeLMemDataLocked(IIF_ARGS);
+    MemHandle blk = OptrToHandle(b);
+
+    if (b == 0)
+	return;
+    memset(LMemDeref(b), 0, IIF_ARGS);
+    *((byte *) LMemDeref(b) + IIF_CONTROL) = (byte) (opCode | IICB_ACK);
+    HugeLMemUnlock(blk);
+    if (IUIrlmpDataRequestLooseArgs(client, b, IIF_CONTROL, 1))
+	HugeLMemFree(b);
+}
+
+/* the clients that wait for the answer of the IAS connection */
+void
+IUAddRequestingEndpoint(word client)
+{
+    if (!UtilsMemberpSet(iasClient.ICFI_requestingSet, client))
+	UtilsAddToSet(iasClient.ICFI_requestingSet, client);
+}
+
+/* TRUE if the client is not a member; else it is removed and *remaining
+ * is the number of the others */
+Boolean
+IURemoveRequestingEndpoint(word client, word *remaining)
+{
+    if (!UtilsMemberpSet(iasClient.ICFI_requestingSet, client))
+	return TRUE;
+    UtilsRemoveFromSet(iasClient.ICFI_requestingSet, client);
+    *remaining = UtilsCountSet(iasClient.ICFI_requestingSet);
+    return FALSE;
+}
+
+#define IAS_MAX_REQUESTING	32
+typedef struct {
+    word	n;
+    word	client[IAS_MAX_REQUESTING];
+} IasClientList;
+
+static Boolean
+IUCollect(void *elt, void *data)
+{
+    IasClientList *l = data;
+
+    if (l->n < IAS_MAX_REQUESTING)
+	l->client[l->n++] = *(word *) elt;
+    return FALSE;
+}
+
+/* IUNotifyAndRemoveRequestingEndpoints: the IrLAP connection is lost: each
+ * of them gets the error confirmation, the set is empty (the clients are
+ * called with the set not locked) */
+void
+IUNotifyAndRemoveRequestingEndpoints(void)
+{
+    IasClientList l;
+    word i;
+
+    l.n = 0;
+    UtilsEnumSet(iasClient.ICFI_requestingSet, IUCollect, &l);
+    UtilsClearSet(iasClient.ICFI_requestingSet);
+    for (i = 0; i < l.n; i++)
+	IrlmpGetValueByClassConfirm(l.client[i], 0, IGVBCRC_IRLMP_ERROR);
+}
+
+/* IrlmpGetValueByClassConfirm: the client gets the results, a chunk array
+ * of IrlmpIasIdAndValue (its optr is passed by pointer) valid during the
+ * call, or the error */
+void
+IrlmpGetValueByClassConfirm(word ep, optr arr, byte status)
+{
+    optr a = arr;
+
+    IUCallEndpoint(ep, IIC_GET_VALUE_BY_CLASS_CONFIRMATION, &a, status);
+}
