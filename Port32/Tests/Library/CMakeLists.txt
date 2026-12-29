@@ -1338,3 +1338,10 @@ if(TARGET geode_irlmp)
   geos_test_program(test_irlmp EMBED irlmp netutils ansic math ui)
   geos_add_test(library.irlmp test_irlmp)
 endif()
+
+# the IRLAP driver's wire layer and event dispatch (Port32/ABI.md 13ig)
+if(TARGET geode_irlap)
+  geos_test_program(test_irlap EMBED irlap
+                    INCLUDES ${PROJECT_SOURCE_DIR}/Driver/Socket/IRLAP)
+  geos_add_test(library.irlap test_irlap)
+endif()

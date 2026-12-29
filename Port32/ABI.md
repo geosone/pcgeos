@@ -19155,3 +19155,90 @@ The 16-bit GeoManager made a DOS launcher by copying the master launcher geode (
 - **Test** `app.geomanager` (steps 60 to 65 of `gmtest.goc`): `PROG.BAT` selected, Create Launcher: the box with the name `prog`, icons present, "arguments: given"/"ask before returning: yes" as the defaults; a name, the arguments `-x one` and no question set, OK; the file `MYPROG` read back (flags, program `\DOCUMENT\PROG.BAT`, arguments, working directory, disk save, data type, creator `LAUN`, token `DLCH`/5); Edit Launcher on it (box filled from the file, the arguments changed to `-y two`, OK, the file read again); then the file's program removed by the test and `File > Open` on it: `launcher.app` starts, runs the command interpreter (`dxshell`, `SHELL` of the test) and `dxshell` writes the arguments of the file into its mark file (not on dos32: no DosExec run there yet).
 - The 16-bit reader is tested on `Port32/Tests/Data/launcher16.geo` (a 16-bit build of our own `Appl/Launcher`, 8768 bytes, with its GEOS header): `app.geomanager` reads it (flags `LDF_PROMPT_USER|LDF_NO_ARGS`, all strings empty, no disk save).
 - Open: a launcher made by the 16-bit GeoManager (strings filled) is not read by a test; the DOS16 launchers of a real installation not read; `FolderCreateEditDosLauncher` (`cfolderMisc.goc`, the launcher of a folder window) not tested; `ERROR_MASTER_LAUNCHER_MISSING` is no longer reachable from Create Launcher.
+
+## 13ig: IRLAP driver, stage 1: the wire layer, the event tables and the event dispatch (`Driver/Socket/IRLAP`)
+
+The IRLAP socket driver (`irlap.geo`, the IrDA link layer under Irlmp) in
+C beside the asm (`CMakeLists.txt`, `irlap32.gp`; the 16-bit build keeps
+`irlap.gp`).  The driver is ~27700 asm lines; this stage is the part that
+does not need the state machine's actions or the serial driver, with the
+asm's data layout and byte values (`irlapInt.h` has the constants of
+`irlap.def` and `irlapInt.def`):
+
+- `irlapUtil.c` (irlapUtil.asm): `IrlapCalcFcs` (CalcFcs; the table is the
+  asm's `fcsTable`, computed from the polynomial 0x8408 at the first
+  call: the test checks its entries against the asm's), `IrlapEncodeFrame`
+  (IrlapSendPacket: numBof+1 BOFs, address and control field, for a socket
+  client the sequence word of an I frame or a UI frame, the data, the
+  inverted check sequence low byte first, EOF; everything between the BOFs
+  and the EOF with the BOF/EOF/0x7d escapes, the check sequence over the
+  unescaped bytes), `IrlapReadFrame` (HandleDataPacket with
+  ProcessFrameHeader: leading BOFs skipped, an unescaped EOF where the
+  address belongs aborts the frame, the address must be ours or the
+  broadcast address with the command bit ignored, the buffer of the frame
+  by its kind: an I frame, a UI/test frame `IS_maxIFrameSizeIn + 4`, other
+  U frames `IRLAP_U_FRAME_MAX_SIZE`, an S frame the check sequence only;
+  BOF inside the frame, too small, too large and check sequence errors are
+  the asm's `IC_*` conditions) and the random numbers
+  (`IrlapGenerateRandom8/32`, `IrlapGenConnAddr`) with the asm's 16 bit
+  arithmetic (the 32 bit address is built as the asm does: the third
+  byte read is the high byte).  The asm read and wrote the serial stream
+  byte by byte; here the frame is a buffer and the input a byte source
+  (`IrlapByteSource`), the serial side comes with the driver's socket
+  functions.
+- `irlapTables.c` (irlapTables.asm): the tables as arrays of the asm's
+  16 bit event words: `IrlapStateLocalEventTable` (which local events a
+  state accepts), `IrlapStateLookupTable` (147 events, per state the local
+  ones, then the external ones, in the asm's order: the position is the
+  number of the action) and `IrlapHandlerTable` (start and number of local
+  events of each state).  The asm's `IrlapStateActionTable` (the actions'
+  addresses) comes with the actions.
+- `irlapEvent.c` (irlapEvent.asm): `IrlapEventHandlerIndex` is the search of
+  `IrlapCheckStateEvent`: a local event is checked against the state's row
+  (a data request is refused while the remote is busy), an external one
+  gets Ns and Nr stripped and is searched in the state's externals;
+  `IrlapDetectInvalidControlField` (Ns must be Vr or in the window, Nr Vs or
+  an unacked window; else the event becomes the SEQINVALID event, the
+  control field cleared, `ISS_XMIT_FLAG` follows the P/F bit; the RR counter
+  `IS_rr` is counted for S frames and cleared for I frames) and
+  `IrlapCheckForInvalidFrame` (the known control fields).  A frame whose
+  control field the state's table lacks is `IRLAP_DEFAULT_HANDLING` (the
+  default handler or the FRMR frame of a secondary, with the actions).
+- `irlapEntry.c`: the driver table (`SDPO_ADDRESS | SDPO_UNIT |
+  SDPO_CUSTOM_UI`) and a strategy with the standard driver functions and a
+  control hook (`IRLAP_CONTROL`, `irlapCtl.h`) that a test calls the above
+  with; the socket driver functions answer `SDE_UNSUPPORTED_FUNCTION` until
+  the state machine is there.
+
+Found in the asm tables, kept as they are: the states `IMS_POUT`,
+`IMS_SNIFF` and `IMS_SLEEP` accept the timer bits `ITEV_SENSE`, `ITEV_SNIFF`
+and `ITEV_SLEEP` in `IrlapStateLocalEventTable`, but their events in the
+lookup table are `ITEV_P`, which is also what `irlapSniff.asm` posts
+(lines 741, 775): the row refuses the event, the timer events of the sniff
+states are dropped.  A real `ITEV_SENSE` is accepted by the row and found by
+no event (a fatal error in the EC asm, "not recognized"); the port answers
+"not applicable" for it.  (Sniffing has never run on a station that this
+could matter on; it should be settled when the sniff actions are ported.)
+
+Test: `library.irlap` (`Tests/Library/test_irlap.c`): the check sequence
+against the asm's table entries, a bitwise reference and the good residue;
+frames written by the driver against the test's own writer byte for byte
+(numBof, socket and native clients, UI, test and S frames, all escapes, 700
+data bytes, a buffer one byte too small), read back (broadcast and
+connection addresses, expedited UI, misdelivered, too large by kind, bad
+check sequence, BOF inside, EOF in the address, too small, closed stream, an
+escaped BOF before the frame); the random generator against a reference
+with 32 bit arithmetic (300 numbers, connection and device addresses);
+the tables: counts and starts per state (147 events), every local event is
+in its state's row and every bit of a row has an event (but the sniff
+states), the external events are frames; the dispatch in NDM, XMIT_P,
+RECV_P (I and S frames with and without the P/F bit, the sequence check
+with the window flags, the RR counter) and the sniff states, and
+`IrlapCheckForInvalidFrame` for all 256 control fields.  Passes x10 on
+amd64, i686, arm64 and armhf.
+
+Not yet: the actions (irlapActions, Connect, Discovery, Xchg, Sniff, SXfer,
+PXfer), the station, the event thread and timers (irlapInitExit, the rest
+of irlapEvent), the serial side and the socket driver functions
+(irlapSocket.asm), the address controller and the preferences controller
+(UI), the DOS16 compatibility of nothing (the driver keeps no file).

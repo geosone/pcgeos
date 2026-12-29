@@ -1,0 +1,752 @@
+/*
+ * test_irlap.c -- the IRLAP driver's wire layer and event dispatch
+ * (Driver/Socket/IRLAP: irlapUtil.c, irlapTables.c, irlapEvent.c;
+ * Port32/ABI.md 13ig).  The driver is loaded as a geode and driven through
+ * the control hook of its strategy (irlapCtl.h); the test has its own
+ * bitwise CRC and its own frame writer to check the driver's frames byte
+ * by byte, reads them back, and goes through the tables of the asm: the
+ * redundancy between the local event table and the lookup table, the
+ * counts, the lookup of the events of the states.
+ */
+#define _GNU_SOURCE
+#include "kernelC.h"
+#include "ghal.h"
+#include <heap.h>
+#include <file.h>
+#include <initfile.h>
+#include <driver.h>
+#include <geosdriver.h>
+#include <Internal/socketDr.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "irlapInt.h"
+#include "irlapCtl.h"
+
+extern const unsigned char irlap_geode[];
+extern const unsigned long irlap_geode_size;
+
+static int fails;
+#define CHECK(c) \
+    do { if (!(c)) { fails++; printf("FAIL line %d: %s\n", __LINE__, #c); } \
+    } while (0)
+
+static char top[260], sep = '/';
+static DriverStrategy *irlap;
+
+static void Put(const char *rel, const void *data, unsigned long size)
+{
+    char path[300], *p;
+    ghal_file *f;
+    size_t done = 0;
+
+    sprintf(path, "%s%c%s", top, sep, rel);
+    for (p = path; *p; p++)
+	if (*p == '/')
+	    *p = sep;
+    if (!size) {
+	ghal_fs_mkdir(path);
+	return;
+    }
+    CHECK(ghal_fs_open(path, GHAL_FS_WRITE | GHAL_FS_CREATE |
+				 GHAL_FS_TRUNCATE, &f) == GHAL_OK);
+    ghal_fs_write(f, data, size, &done);
+    CHECK(done == size);
+    ghal_fs_close(f);
+}
+
+static void Call(IrlapCtl *c)
+{
+    DriverRegs r;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_farPtr = c;
+    irlap(IRLAP_CONTROL, &r);
+}
+
+/* ---- the references of the test ---- */
+
+/* the check sequence bit by bit (reflected CRC-16, polynomial 0x8408) */
+static unsigned RefFcs(unsigned fcs, const unsigned char *d, int n)
+{
+    int i, j;
+
+    for (i = 0; i < n; i++) {
+	fcs ^= d[i];
+	for (j = 0; j < 8; j++)
+	    fcs = (fcs & 1) ? (fcs >> 1) ^ 0x8408 : fcs >> 1;
+    }
+    return fcs & 0xffff;
+}
+
+static int RefEsc(unsigned char *o, const unsigned char *d, int n)
+{
+    int i, k = 0;
+
+    for (i = 0; i < n; i++) {
+	if (d[i] == 0xc0 || d[i] == 0xc1 || d[i] == 0x7d) {
+	    o[k++] = 0x7d;
+	    o[k++] = d[i] ^ 0x20;
+	} else
+	    o[k++] = d[i];
+    }
+    return k;
+}
+
+/* the frame as the spec says: BOFs, the escaped A C [seq] data fcs, EOF */
+static int RefFrame(unsigned char *o, int numBof, int socket, int addr, int ctrl,
+		    unsigned seq, const unsigned char *data, int len)
+{
+    unsigned char raw[1200];
+    int n = 0, k = 0, i;
+    unsigned fcs;
+
+    raw[n++] = addr;
+    raw[n++] = ctrl;
+    if (socket && ((ctrl & 1) == 0 || (ctrl & ~0x10) == 0x03)) {
+	raw[n++] = seq & 0xff;
+	raw[n++] = seq >> 8;
+    }
+    memcpy(raw + n, data, len);
+    n += len;
+    fcs = ~RefFcs(0xffff, raw, n) & 0xffff;
+    raw[n++] = fcs & 0xff;
+    raw[n++] = fcs >> 8;
+    for (i = 0; i < numBof + 1; i++)
+	o[k++] = 0xc0;
+    k += RefEsc(o + k, raw, n);
+    o[k++] = 0xc1;
+    return k;
+}
+
+static word DrvEncode(unsigned char *out, word size, int numBof, int socket,
+		      int addr, int ctrl, unsigned seq, const unsigned char *data,
+		      int len)
+{
+    IrlapCtl c;
+
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_ENCODE;
+    c.p[0] = out;
+    c.n[0] = size;
+    c.n[1] = numBof;
+    c.n[2] = socket;
+    c.n[3] = addr;
+    c.n[4] = ctrl;
+    c.n[5] = seq;
+    c.p[1] = (void *) data;
+    c.n[6] = len;
+    Call(&c);
+    return (word) c.n[7];
+}
+
+typedef struct {
+    const unsigned char *d;
+    int n, at;
+} MemSrc;
+
+static int MemGet(void *ctx)
+{
+    MemSrc *m = ctx;
+
+    return m->at < m->n ? m->d[m->at++] : -1;
+}
+
+/* a station that has the address connAddr and takes I frames of maxIn */
+static void StationInit(IrlapStation *st, int connAddr, int maxIn)
+{
+    memset(st, 0, sizeof(*st));
+    st->IS_connAddr = connAddr;
+    st->IS_maxIFrameSizeIn = maxIn;
+}
+
+/* reads a frame through the driver; returns 0 or the condition + 1 */
+static int DrvRead(IrlapStation *st, const unsigned char *in, int n,
+		   unsigned char *data, word max, IrlapRxFrame *fr)
+{
+    IrlapCtl c;
+    MemSrc m;
+    IrlapByteSource src;
+
+    m.d = in;
+    m.n = n;
+    m.at = 0;
+    src.getByte = MemGet;
+    src.ctx = &m;
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_READ;
+    c.p[0] = st;
+    c.p[1] = &src;
+    c.p[2] = data;
+    c.n[0] = max;
+    c.p[3] = fr;
+    Call(&c);
+    return c.n[1] ? (int) c.n[2] + 1 : 0;
+}
+
+static unsigned DrvFcs(unsigned init, const unsigned char *d, int n)
+{
+    IrlapCtl c;
+
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_FCS;
+    c.p[0] = (void *) d;
+    c.n[0] = n;
+    c.n[1] = init;
+    Call(&c);
+    return (unsigned) c.n[2];
+}
+
+static void TestFcs(void)
+{
+    /* the first entries of the asm's fcsTable and its last one: the
+     * check sequence of one byte from 0 is the table's entry */
+    static const unsigned short asmTable[] = {
+	0x0000, 0x1189, 0x2312, 0x329b, 0x4624, 0x57ad, 0x6536, 0x74bf,
+	0x8c48, 0x9dc1, 0xaf5a, 0xbed3, 0xca6c, 0xdbe5, 0xe97e, 0xf8f7,
+	0x1081, 0x0108 };
+    unsigned i;
+    unsigned char b;
+    unsigned char ref[2] = { 0xff, 0xff };
+
+    for (i = 0; i < sizeof(asmTable) / sizeof(asmTable[0]); i++) {
+	b = i;
+	CHECK(DrvFcs(0, &b, 1) == asmTable[i]);
+    }
+    b = 255;
+    CHECK(DrvFcs(0, &b, 1) == 0x0f78);
+    for (i = 0; i < 256; i++) {
+	b = i;
+	CHECK(DrvFcs(0xffff, &b, 1) == RefFcs(0xffff, &b, 1));
+    }
+    /* the check sequence of CRC-16/X25 of "123456789" is 0x906e inverted */
+    CHECK(DrvFcs(0xffff, (const unsigned char *) "123456789", 9) == 0x6f91);
+    /* the good residue: data and its inverted sequence */
+    {
+	unsigned char f[12];
+	unsigned s;
+
+	memcpy(f, "123456789", 9);
+	s = ~DrvFcs(0xffff, f, 9) & 0xffff;
+	f[9] = s & 0xff;
+	f[10] = s >> 8;
+	CHECK(DrvFcs(0xffff, f, 11) == IRLAP_PPP_GOOD_FCS);
+    }
+    (void) ref;
+}
+
+static void TestFrames(void)
+{
+    static const struct {
+	int numBof, socket, addr, ctrl, len;
+	unsigned seq;
+	const char *name;
+    } cases[] = {
+	/* a discovery XID command (broadcast, P), no data */
+	{ 0, 0, 0xff, 0x3f, 0, 0, "xid" },
+	/* SNRM with 4 extra BOFs and some data */
+	{ 4, 0, 0xff, 0x93, 30, 0, "snrm" },
+	/* an RR response of a connection */
+	{ 0, 0, 0x7e, 0x11, 0, 0, "rr" },
+	/* an I frame of a socket client: the sequence word, data with the
+	 * bytes that need an escape */
+	{ 1, 1, 0x7e, 0x24, 40, 0x1234, "i socket" },
+	/* an I frame of a native client: no sequence word */
+	{ 1, 0, 0x7e, 0x24, 40, 0x1234, "i native" },
+	/* UI frames: with the sequence word for a socket client */
+	{ 0, 1, 0xff, 0x13, 20, 0xc0c1, "ui socket" },
+	{ 0, 1, 0x7e, 0x03, 20, 0x7d7d, "ui socket 2" },
+	/* a TEST command is a U frame without the sequence word */
+	{ 0, 1, 0xff, 0xf3, 20, 0x1111, "test socket" },
+	/* a frame of 700 data bytes */
+	{ 2, 1, 0x7e, 0x00, 700, 0x0001, "big" },
+    };
+    unsigned i;
+
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+	unsigned char data[800], out[2000], ref[2000];
+	int j, rl;
+	word n;
+
+	for (j = 0; j < cases[i].len; j++)
+	    data[j] = (unsigned char) (j * 31 + 5);
+	if (cases[i].len > 8) {
+	    data[2] = 0xc0;
+	    data[5] = 0xc1;
+	    data[7] = 0x7d;
+	}
+	rl = RefFrame(ref, cases[i].numBof, cases[i].socket, cases[i].addr,
+		      cases[i].ctrl, cases[i].seq, data, cases[i].len);
+	n = DrvEncode(out, sizeof(out), cases[i].numBof, cases[i].socket,
+		      cases[i].addr, cases[i].ctrl, cases[i].seq, data,
+		      cases[i].len);
+	if (n != rl || memcmp(out, ref, rl)) {
+	    printf("frame %s: %d bytes, expected %d\n", cases[i].name, n, rl);
+	}
+	CHECK(n == rl);
+	CHECK(n == rl && !memcmp(out, ref, rl));
+	/* too small a buffer */
+	CHECK(DrvEncode(out, n - 1, cases[i].numBof, cases[i].socket,
+			cases[i].addr, cases[i].ctrl, cases[i].seq, data,
+			cases[i].len) == 0);
+	CHECK(DrvEncode(out, n, cases[i].numBof, cases[i].socket,
+			cases[i].addr, cases[i].ctrl, cases[i].seq, data,
+			cases[i].len) == n);
+    }
+}
+
+static void TestRead(void)
+{
+    IrlapStation st;
+    IrlapRxFrame fr;
+    unsigned char data[300], out[900], in[900], rd[900];
+    word n;
+    int i, r;
+
+    for (i = 0; i < 100; i++)
+	data[i] = (unsigned char) (i * 3 + (i % 5 == 0 ? 0xc0 : 0));
+    data[10] = 0x7d;
+    data[11] = 0xc1;
+
+    /* our address 0x22 (command bit clear): a response frame to us, I frame,
+     * socket: the sequence word is the first two data bytes */
+    StationInit(&st, 0x22, 128);
+    n = DrvEncode(out, sizeof(out), 2, 1, 0x22 | 1, 0x24, 0xabcd, data, 100);
+    CHECK(n > 100);
+    r = DrvRead(&st, out, n, rd, sizeof(rd), &fr);
+    CHECK(r == 0);
+    CHECK(fr.addr == 0x23 && fr.ctrl == 0x24);
+    CHECK(fr.dataSize == 102);
+    CHECK(rd[0] == 0xcd && rd[1] == 0xab);
+    CHECK(!memcmp(rd + 2, data, 100));
+    CHECK(st.IS_lastCField == 0x2324);
+    CHECK(!fr.expedited);
+    CHECK(fr.bufferSize == 128 + 4);
+
+    /* broadcast address: accepted by any station; UI of a broadcast is not
+     * expedited, UI of a connection is */
+    n = DrvEncode(out, sizeof(out), 0, 1, 0xff, 0x13, 0x0102, data, 20);
+    r = DrvRead(&st, out, n, rd, sizeof(rd), &fr);
+    CHECK(r == 0 && !fr.expedited && fr.dataSize == 22);
+    n = DrvEncode(out, sizeof(out), 0, 1, 0x23, 0x03, 0x0102, data, 20);
+    r = DrvRead(&st, out, n, rd, sizeof(rd), &fr);
+    CHECK(r == 0 && fr.expedited);
+
+    /* a frame for another station */
+    n = DrvEncode(out, sizeof(out), 0, 0, 0x44 | 1, 0x11, 0, NULL, 0);
+    r = DrvRead(&st, out, n, rd, sizeof(rd), &fr);
+    CHECK(r == IC_MISDELIVERED_FRAME + 1);
+
+    /* an S frame with data is too big (the buffer of an S frame is the
+     * check sequence) */
+    n = DrvEncode(out, sizeof(out), 0, 0, 0x23, 0x11, 0, data, 3);
+    r = DrvRead(&st, out, n, rd, sizeof(rd), &fr);
+    CHECK(r == IC_FRAME_TOO_LARGE + 1);
+    n = DrvEncode(out, sizeof(out), 0, 0, 0x23, 0x11, 0, NULL, 0);
+    r = DrvRead(&st, out, n, rd, sizeof(rd), &fr);
+    CHECK(r == 0 && fr.dataSize == 0 && fr.bufferSize == IRLAP_S_FRAME_MAX_SIZE);
+
+    /* a U frame (SNRM) of 101 - 2 bytes fits, 100 more does not */
+    n = DrvEncode(out, sizeof(out), 0, 0, 0xff, 0x93, 0, data, 90);
+    r = DrvRead(&st, out, n, rd, sizeof(rd), &fr);
+    CHECK(r == 0 && fr.dataSize == 90 && fr.bufferSize == IRLAP_U_FRAME_MAX_SIZE);
+    n = DrvEncode(out, sizeof(out), 0, 0, 0xff, 0x93, 0, data, 100);
+    r = DrvRead(&st, out, n, rd, sizeof(rd), &fr);
+    CHECK(r == IC_FRAME_TOO_LARGE + 1);
+
+    /* an I frame larger than the negotiated size: 128 + 2 + 2 is the limit
+     * (data 128 + the sequence word, the check sequence) */
+    memset(in, 0x55, sizeof(in));
+    n = DrvEncode(out, sizeof(out), 0, 1, 0x23, 0x24, 1, in, 128);
+    r = DrvRead(&st, out, n, rd, sizeof(rd), &fr);
+    CHECK(r == 0 && fr.dataSize == 130);
+    n = DrvEncode(out, sizeof(out), 0, 1, 0x23, 0x24, 1, in, 129);
+    r = DrvRead(&st, out, n, rd, sizeof(rd), &fr);
+    CHECK(r == IC_FRAME_TOO_LARGE + 1);
+
+    /* a bad check sequence */
+    n = DrvEncode(out, sizeof(out), 0, 0, 0x23, 0x24, 0, data, 20);
+    memcpy(in, out, n);
+    in[8] ^= 0x01;
+    r = DrvRead(&st, in, n, rd, sizeof(rd), &fr);
+    CHECK(r == IC_CRC_CORRUPT_FRAME + 1);
+
+    /* a BOF inside the frame, an EOF where the address belongs, no
+     * check sequence, a closed stream */
+    memcpy(in, out, n);
+    in[6] = 0xc0;
+    r = DrvRead(&st, in, n, rd, sizeof(rd), &fr);
+    CHECK(r == IC_BAD_FRAMING + 1);
+    in[0] = 0xc1;
+    r = DrvRead(&st, in, n, rd, sizeof(rd), &fr);
+    CHECK(r == IC_FRAME_ABORTED + 1);
+    in[0] = 0xc0;
+    in[1] = 0x23;
+    in[2] = 0x24;
+    in[3] = 0xc1;
+    r = DrvRead(&st, in, 4, rd, sizeof(rd), &fr);
+    CHECK(r == IC_FRAME_TOO_SMALL + 1);
+    r = DrvRead(&st, out, n - 3, rd, sizeof(rd), &fr);
+    CHECK(r == IC_PORT_CLOSED + 1);
+    r = DrvRead(&st, out, 0, rd, sizeof(rd), &fr);
+    CHECK(r == IC_PORT_CLOSED + 1);
+
+    /* an escaped address is data (0x7d 0xe3 is 0xc3?): 0x7d, 0xe0 is 0xc0
+     * an escaped BOF, which the reader skips like a BOF */
+    {
+	unsigned char f[40];
+	int k = 0;
+	unsigned char hdr[2] = { 0xfe, 0x93 }, tl[2];
+	unsigned s = ~RefFcs(0xffff, hdr, 2) & 0xffff;
+
+	f[k++] = 0x7d;
+	f[k++] = 0xe0;		/* escaped BOF: skipped */
+	f[k++] = 0xc0;
+	f[k++] = hdr[0];
+	f[k++] = hdr[1];
+	tl[0] = s & 0xff;
+	tl[1] = s >> 8;
+	k += RefEsc(f + k, tl, 2);
+	f[k++] = 0xc1;
+	r = DrvRead(&st, f, k, rd, sizeof(rd), &fr);
+	CHECK(r == 0 && fr.addr == 0xfe && fr.ctrl == 0x93 && fr.dataSize == 0);
+    }
+}
+
+/* the xorshift-free reference of IrlapGenerateRandom8: the algorithm of
+ * the asm with 32 bit arithmetic */
+static unsigned RefSeed;
+static unsigned RefRand8(unsigned max)
+{
+    unsigned x, dx;
+    int more;
+
+    if (!max)
+	return 0;
+    RefSeed = (RefSeed * 0x4e6d) & 0xffff;
+    x = RefSeed;
+    x = ((x >> 4) | (x << 12)) & 0xffff;
+    dx = (255 * max) & 0xffff;
+    do {
+	more = x > dx;
+	x = (x - dx) & 0xffff;
+    } while (more);
+    x = (x + dx) & 0xffff;
+    return x % max;
+}
+
+static void TestRandom(void)
+{
+    IrlapCtl c;
+    int i;
+
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_SEED;
+    c.n[0] = 0x1234;
+    Call(&c);
+    RefSeed = 0x1234;
+    for (i = 0; i < 300; i++) {
+	unsigned max = (i % 13) ? (unsigned) (i * 7 % 255) : 255;
+
+	memset(&c, 0, sizeof(c));
+	c.op = IRC_RANDOM8;
+	c.n[0] = max;
+	Call(&c);
+	CHECK(c.n[1] == RefRand8(max));
+	CHECK(c.n[1] <= max || max == 0);
+    }
+    /* the connection addresses: 7 bits, not null, not broadcast */
+    for (i = 0; i < 300; i++) {
+	memset(&c, 0, sizeof(c));
+	c.op = IRC_CONNADDR;
+	Call(&c);
+	CHECK(c.n[0] > 0 && c.n[0] < 128);
+    }
+    for (i = 0; i < 100; i++) {
+	memset(&c, 0, sizeof(c));
+	c.op = IRC_RANDOM32;
+	Call(&c);
+	CHECK((c.n[0] & 0xffffffffUL) != 0 && (c.n[0] & 0xffffffffUL) != 0xffffffffUL);
+    }
+    /* the same seed gives the same device addresses */
+    {
+	unsigned long a[4], b[4];
+
+	for (i = 0; i < 2; i++) {
+	    int k;
+
+	    memset(&c, 0, sizeof(c));
+	    c.op = IRC_SEED;
+	    c.n[0] = 777;
+	    Call(&c);
+	    for (k = 0; k < 4; k++) {
+		memset(&c, 0, sizeof(c));
+		c.op = IRC_RANDOM32;
+		Call(&c);
+		if (i == 0)
+		    a[k] = c.n[0];
+		else
+		    b[k] = c.n[0];
+	    }
+	}
+	CHECK(!memcmp(a, b, sizeof(a)));
+	CHECK(a[0] != a[1]);
+    }
+}
+
+static int Lookup(IrlapStation *st, unsigned ev, unsigned *evOut)
+{
+    IrlapCtl c;
+
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_EVENT;
+    c.p[0] = st;
+    c.n[0] = ev;
+    Call(&c);
+    if (evOut)
+	*evOut = (unsigned) c.n[2];
+    return (int) (long) c.n[1];
+}
+
+static void TestTables(void)
+{
+    IrlapCtl c;
+    unsigned s, i, total = 0, sniffState;
+    const word *lookup = NULL;
+    const byte *localTab = NULL;
+
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_EVENT_COUNTS;
+    c.n[0] = 0;
+    Call(&c);
+    CHECK(c.n[5] == 147);
+    lookup = c.p[1];
+    localTab = c.p[2];
+    for (s = 0; s < IMS_COUNT; s++) {
+	unsigned start, nlocal, nall;
+
+	memset(&c, 0, sizeof(c));
+	c.op = IRC_EVENT_COUNTS;
+	c.n[0] = s;
+	Call(&c);
+	start = c.n[3];
+	nlocal = c.n[4];
+	nall = c.n[2];
+	CHECK(c.n[1] == nlocal);
+	CHECK(start == total);
+	total += nall;
+	/* the local events: each one is accepted by the state's row (the
+	 * redundancy in the asm's tables), none twice.  The exception are the
+	 * sniff states IMS_POUT, IMS_SNIFF and IMS_SLEEP of the asm: their rows
+	 * accept the timer bits SENSE, SNIFF and SLEEP, their lookup events are
+	 * ITEV_P, which is what irlapSniff.asm posts; the row refuses it, the
+	 * timer events of these states are dropped (checked in TestEvents) */
+	sniffState = (s == IMS_POUT || s == IMS_SNIFF || s == IMS_SLEEP);
+	for (i = 0; i < (sniffState ? 0 : nlocal); i++) {
+	    unsigned ev = lookup[start + i], hi = ev >> 8, lo = ev & 0xff;
+	    unsigned j;
+
+	    CHECK(hi & 0x80);
+	    CHECK((hi & 0x7f) <= 3);
+	    if (!(localTab[s * 4 + (hi & 0x7f)] & lo))
+		printf("state %u: local event %04x not in its row\n", s, ev);
+	    CHECK(localTab[s * 4 + (hi & 0x7f)] & lo);
+	    for (j = i + 1; j < nlocal; j++)
+		CHECK(lookup[start + j] != ev);
+	}
+	/* and every bit the row accepts has an event, but for those the asm
+	 * lists without one (the state does not use it) */
+	for (i = 0; i < (sniffState ? 0 : 4); i++) {
+	    unsigned bit, row = localTab[s * 4 + i];
+
+	    for (bit = 0x80; bit; bit >>= 1) {
+		unsigned j, found = 0;
+
+		if (!(row & bit))
+		    continue;
+		for (j = 0; j < nlocal; j++)
+		    if (lookup[start + j] == ((0x80u | i) << 8 | bit))
+			found = 1;
+		/* ILBV_SXCHG_REQ, IRV_STATUS and the one of IMS_NDM/FLUSH are
+		 * accepted by the row, and have an event too */
+		if (!found)
+		    printf("state %u: row %u bit %02x without event\n", s, i, bit);
+		CHECK(found);
+	    }
+	}
+	/* the external events: a received frame, command or response */
+	for (i = nlocal; i < nall; i++) {
+	    unsigned hi = lookup[start + i] >> 8;
+
+	    CHECK(!(hi & 0x80) && (hi & ~0x41) == 0);
+	}
+    }
+    CHECK(total == 147);
+}
+
+static void TestEvents(void)
+{
+    IrlapStation st;
+    unsigned ev;
+
+    StationInit(&st, 0x22, 128);
+    /* NDM: the requests are accepted; the first one of the table */
+    st.IS_state = IMS_NDM;
+    CHECK(Lookup(&st, (ILE_REQUEST << 8) | IRV_DISCOVERY, NULL) == 0);
+    CHECK(Lookup(&st, (ILE_REQUEST << 8) | IRV_CONNECT, NULL) == 1);
+    CHECK(Lookup(&st, (ILE_REQUEST << 8) | IRV_DATA, NULL) == 5);
+    CHECK(Lookup(&st, (ILE_LOCAL_BUSY << 8) | ILBV_CLEARED, NULL) == 6);
+    /* not a request of NDM, not a local event of NDM */
+    CHECK(Lookup(&st, (ILE_REQUEST << 8) | IRV_RESET, NULL) == IRLAP_NOT_APPLICABLE);
+    CHECK(Lookup(&st, (ILE_TIME_EXPIRE << 8) | ITEV_P, NULL) == IRLAP_NOT_APPLICABLE);
+    /* a data request is refused while the remote is busy, unless the
+     * station is going away in NDM */
+    st.IS_status = ISS_REMOTE_BUSY;
+    CHECK(Lookup(&st, (ILE_REQUEST << 8) | IRV_DATA, NULL) == IRLAP_NOT_APPLICABLE);
+    st.IS_status = ISS_REMOTE_BUSY | ISS_GOING_AWAY;
+    CHECK(Lookup(&st, (ILE_REQUEST << 8) | IRV_DATA, NULL) == 5);
+    st.IS_state = IMS_XMIT_P;
+    CHECK(Lookup(&st, (ILE_REQUEST << 8) | IRV_DATA, NULL) == IRLAP_NOT_APPLICABLE);
+    st.IS_status = 0;
+    CHECK(Lookup(&st, (ILE_REQUEST << 8) | IRV_DATA, NULL) == 26);
+    CHECK(Lookup(&st, (ILE_TIME_EXPIRE << 8) | ITEV_P, NULL) == 30);
+    /* the control events are the driver's */
+    CHECK(Lookup(&st, (ILE_CONTROL << 8) | 0, NULL) == IRLAP_NOT_APPLICABLE);
+
+    /* external events of NDM: a XID command with the P bit (0x2f | 0x10),
+     * the broadcast command */
+    st.IS_state = IMS_NDM;
+    CHECK(Lookup(&st, (IEE_RECV_CMD << 8) | 0x3f, NULL) == 7);
+    CHECK(Lookup(&st, (IEE_RECV_RSP << 8) | 0xbf, NULL) == 8);
+    CHECK(Lookup(&st, (IEE_RECV_CMD << 8) | 0x93, NULL) == 9);
+    /* a XID command without the P bit is nothing NDM knows */
+    CHECK(Lookup(&st, (IEE_RECV_CMD << 8) | 0x2f, NULL) == IRLAP_DEFAULT_HANDLING);
+    /* a state without external events */
+    st.IS_state = IMS_XMIT_P;
+    CHECK(Lookup(&st, (IEE_RECV_RSP << 8) | 0x11, NULL) == IRLAP_DEFAULT_HANDLING);
+
+    /* RECV_P (events 33..48: the externals from 35): an I frame response
+     * with Ns = Vr is event 35 (no P/F) or 36; Ns and Nr are stripped */
+    st.IS_state = IMS_RECV_P;
+    st.IS_vr = 3 << 5;			/* Vr = 3 */
+    st.IS_vs = 2 << 1;			/* Vs = 2 */
+    CHECK(Lookup(&st, (IEE_RECV_RSP << 8) | (3 << 1) | (2 << 5), &ev) == 35);
+    CHECK(Lookup(&st, (IEE_RECV_RSP << 8) | (3 << 1) | (2 << 5) | 0x10, &ev) == 36);
+    /* an RR response with Nr = Vs and P/F */
+    CHECK(Lookup(&st, (IEE_RECV_RSP << 8) | ISR_RR_RSP | 0x10 | (2 << 5), &ev) == 40);
+    /* an I frame with Ns != Vr outside the window: the invalid-sequence
+     * event (RECV_P's 46), the event word changed */
+    st.IS_status = 0;
+    CHECK(Lookup(&st, (IEE_RECV_RSP << 8) | (5 << 1) | (2 << 5) | 0x10, &ev) == 47);
+    CHECK(ev == (unsigned) ((IEE_RECV_RSP | IEI_SEQINVALID) << 8));
+    CHECK(st.IS_status & ISS_XMIT_FLAG);
+    /* ... within the window it is the frame's own event */
+    st.IS_store[5].IW_flags = IWF_NS_RANGE;
+    CHECK(Lookup(&st, (IEE_RECV_RSP << 8) | (5 << 1) | (2 << 5), &ev) == 35);
+    /* an RR response with Nr that is neither Vs nor an unacked window */
+    st.IS_status = 0;
+    CHECK(Lookup(&st, (IEE_RECV_RSP << 8) | ISR_RR_RSP | (6 << 5), &ev) ==
+	  IRLAP_DEFAULT_HANDLING);
+    CHECK(!(st.IS_status & ISS_XMIT_FLAG));
+    CHECK(Lookup(&st, (IEE_RECV_RSP << 8) | ISR_RR_RSP | 0x10 | (6 << 5), &ev) == 47);
+    CHECK(st.IS_status & ISS_XMIT_FLAG);
+    st.IS_store[6].IW_flags = IWF_VALID;
+    CHECK(Lookup(&st, (IEE_RECV_RSP << 8) | ISR_RR_RSP | 0x10 | (6 << 5), &ev) == 40);
+    /* the RR counter: counted for S frames, cleared by an I frame */
+    st.IS_rr = 0;
+    Lookup(&st, (IEE_RECV_RSP << 8) | ISR_RR_RSP | 0x10 | (6 << 5), &ev);
+    CHECK(st.IS_rr == 1);
+    Lookup(&st, (IEE_RECV_RSP << 8) | (3 << 1) | (2 << 5), &ev);
+    CHECK(st.IS_rr == 0);
+
+    /* the sniff states: the asm drops their timer events (see TestTables) */
+    st.IS_state = IMS_POUT;
+    CHECK(Lookup(&st, (ILE_TIME_EXPIRE << 8) | ITEV_P, NULL) == IRLAP_NOT_APPLICABLE);
+    CHECK(Lookup(&st, (ILE_TIME_EXPIRE << 8) | ITEV_SENSE, NULL) == IRLAP_NOT_APPLICABLE);
+    st.IS_state = IMS_SNIFF;
+    CHECK(Lookup(&st, (ILE_TIME_EXPIRE << 8) | ITEV_P, NULL) == IRLAP_NOT_APPLICABLE);
+    CHECK(Lookup(&st, (IEE_RECV_CMD << 8) | 0x93, NULL) == 139);
+
+    /* an unknown control field */
+    {
+	IrlapCtl c;
+	static const unsigned char known[] = {
+	    0x83, 0x43, 0x03, 0x2f, 0xe3, 0x4f, 0xcf, 0x63, 0x87, 0x0f, 0xaf,
+	    0x01, 0x05, 0x09, 0x0d, 0x00 };
+	unsigned k;
+
+	for (k = 0; k < 256; k++) {
+	    unsigned j, isKnown = 0;
+
+	    for (j = 0; j < sizeof(known); j++)
+		if (known[j] == (k & ~0x10u))
+		    isKnown = 1;
+	    memset(&c, 0, sizeof(c));
+	    c.op = IRC_CHECK_FRAME;
+	    c.n[0] = k;
+	    Call(&c);
+	    CHECK(!!c.n[1] == !isKnown);
+	}
+    }
+}
+
+int main(int argc, char **argv)
+{
+    char *slash;
+    GeodeLoadError e;
+    GeodeHandle drv;
+
+    (void) argc;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    strncpy(top, argv[0], sizeof(top) - 12);
+    top[sizeof(top) - 12] = 0;
+    slash = strrchr(top, '/');
+    if (!slash || (strrchr(top, '\\') && strrchr(top, '\\') > slash))
+	slash = strrchr(top, '\\');
+    if (slash) {
+	sep = *slash;
+	slash[1] = 0;
+    } else
+	top[0] = 0;
+    strcat(top, "IRLTOP");
+    ghal_fs_mkdir(top);
+    Put("PRIVDATA", NULL, 0);
+    Put("SYSTEM", NULL, 0);
+    Put("SYSTEM/SOCKET", NULL, 0);
+    Put("SYSTEM/SOCKET/irlap.geo", irlap_geode, irlap_geode_size);
+    {
+	char ini[300];
+
+	sprintf(ini, "%s%cgeos.ini", top, sep);
+	remove(ini);
+    }
+    CHECK(KernelBoot(top, "", &e) == 0 && e == GLE_OK);
+    FileSetStandardPath(SP_SYSTEM);
+    FilePushDir();
+    CHECK(FileSetCurrentPath(SP_SYSTEM, "socket") != 0);
+    drv = GeodeUseDriver("irlap.geo", SOCKET_PROTO_MAJOR, SOCKET_PROTO_MINOR, &e);
+    FilePopDir();
+    CHECK(drv != 0);
+    if (!drv) {
+	printf("irlap.geo: GeodeLoadError %d\n", (int) e);
+	return 1;
+    }
+    irlap = DriverStrategyOf(GeodeInfoDriver(drv));
+    FileSetStandardPath(SP_TOP);
+
+    TestFcs();
+    TestFrames();
+    TestRead();
+    TestRandom();
+    TestTables();
+    TestEvents();
+
+    if (fails) {
+	printf("%d FAILED\n", fails);
+	return 1;
+    }
+    printf("irlap: ok\n");
+    return 0;
+}

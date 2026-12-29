@@ -1,0 +1,35 @@
+/*
+ * irlapCtl.h -- the control hook of the IRLAP driver (Port32/ABI.md 13ig):
+ * the strategy function IRLAP_CONTROL takes the pointer to an IrlapCtl in
+ * DR_farPtr; a test calls the wire layer and the event dispatch of the
+ * driver with it.  What each op takes and returns is at its place in
+ * irlapEntry.c (p[] pointers, n[] numbers).
+ */
+#ifndef _IRLAPCTL_H_
+#define _IRLAPCTL_H_
+
+#define IRLAP_CONTROL	0x100
+
+enum {
+    IRC_FCS,		/* p0 data, n0 len, n1 init -> n2 fcs */
+    IRC_ENCODE,		/* p0 out, n0 size, n1 numBof, n2 socket, n3 addr,
+			   n4 ctrl, n5 seq, p1 data, n6 len -> n7 length */
+    IRC_READ,		/* p0 station, p1 byte source, p2 data, n0 max,
+			   p3 frame -> n1 failed, n2 condition */
+    IRC_EVENT,		/* p0 station, n0 event -> n1 index, n2 event */
+    IRC_CHECK_FRAME,	/* n0 control -> n1 invalid */
+    IRC_SEED,		/* n0 seed */
+    IRC_RANDOM8,	/* n0 max -> n1 */
+    IRC_RANDOM32,	/* -> n0 */
+    IRC_CONNADDR,	/* -> n0 */
+    IRC_EVENT_COUNTS	/* n0 state -> n1 local, n2 all, n3 start, n4 handler
+			   locals, n5 table size, p1 lookup table, p2 local table */
+};
+
+typedef struct {
+    unsigned short	op;
+    void		*p[4];
+    unsigned long	n[10];
+} IrlapCtl;
+
+#endif

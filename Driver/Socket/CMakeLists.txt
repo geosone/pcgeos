@@ -3,3 +3,4 @@
 add_subdirectory(Loopback)
 add_subdirectory(TCPIP)
 add_subdirectory(PPP)
+add_subdirectory(IRLAP)

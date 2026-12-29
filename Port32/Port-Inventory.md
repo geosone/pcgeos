@@ -55,6 +55,7 @@ includes geodes that are obsolete for Port32 by design (marked *obsolete*).
 | net | Library/Net | 6027 | both |
 | netutils | Library/NetUtils | 4832 | C port (13cw), both |
 | irlmp | Library/Irlmp | 24395 | C port in progress (13hz, 13ia): Irdb (IR object database), the library entry and Utils; Irlmp, Isap, Ttp, state machines, Ias next; needs the IRLAP driver (Driver/Socket/IRLAP, 25.6k asm) for a real link |
+| irlap | Driver/Socket/IRLAP | 27724 | C port in progress (13ig), stage 1: the wire layer (irlapUtil.c: FCS, escapes, frame writer and reader, random numbers), the event tables (irlapTables.c) and the event dispatch (irlapEvent.c: lookup of the action of an event, sequence number check); `irlap.geo` with a control hook; test `library.irlap`. The actions (Actions, Connect, Discovery, Xchg, Sniff, SXfer, PXfer ~15k lines), the station and event thread, the serial side and `irlapSocket.asm` come next |
 | ppp | Driver/Socket/PPP | 12658 / 21997 C | C port (13dm, 13dn): protocol core, MS-CHAP, socket link driver + serial side; address controller, passive mode, counters, CCP Predictor 1; manual login (13ed), modem, password dialog done; PAD, ECI open |
 | modem | Driver/Modem | 5320 / 1480 C | C port (13ds): Hayes dialer, response parser, notifiers; PPP dials over it; PAD, ECI open |
 | modemc | Library/ModemC | 1046 | both |
@@ -222,7 +223,7 @@ Transport/SpoolTD}` (need the mailbox library), `Mouse/{AbsGen, GDIPointer,
 KBMouse, LogiBus, MSBus}`, `Net/{Comm, NW, Standalone}`, the blocked
 printers (CanonRGB, Escp2, Gemini9, Iwriter9, Nike56, Red64, PSB: ABI.md
 13ev), `Printer/Fax/*` (4), `Socket/{EtherLink, EtherODI, EtherPKT,
-HstTCPIP, IRLAP, SLIP}`, `Sound/{Tandy, WinNT}`, `Stream/{IrCOMM, IRPort,
+HstTCPIP, SLIP}` (IRLAP: stage 1, 13ig), `Sound/{Tandy, WinNT}`, `Stream/{IrCOMM, IRPort,
 Netstr}`, `Swap/{Disk, EMS/EMM, EMS/HWEMS, ExtMem, XMS}`, `Task/{BNF,
 DOS5, NonTS, TaskMax}`, `Video/Dumb/{Null, Simp2Bit, Simp2or4,
 Simp4Bit}`, `Video/VGAlike/Cyber16`.

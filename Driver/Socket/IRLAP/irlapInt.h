@@ -1,0 +1,233 @@
+/*
+ * irlapInt.h -- the IRLAP driver in C (Port32/ABI.md 13ig): the constants,
+ * frame formats and the station of irlap.def and irlapInt.def.  The 16-bit
+ * build keeps the asm; the values are those of the .def files.
+ *
+ * Stage 1: the wire layer (irlapUtil.c: FCS, escapes, frame writer and
+ * reader), the event tables (irlapTables.c) and the event dispatch
+ * (irlapEvent.c).  The station keeps the fields of IrlapStation the stage
+ * uses; the state machine's actions come with the next stages.
+ */
+#ifndef _IRLAPINT_H_
+#define _IRLAPINT_H_
+
+#include <geos.h>
+
+/* irlap.def */
+#define IRLAP_BOF			0xc0
+#define IRLAP_EOF			0xc1
+#define IRLAP_CONTROL_ESCAPE		0x7d
+#define IRLAP_ESCAPE_COMPLEMENT		0x20
+#define IRLAP_PPP_INIT_FCS		0xffff
+#define IRLAP_PPP_GOOD_FCS		0xf0b8
+#define IRLAP_NULL_CONNECTION_ADDR	0x00
+/* a broadcast address: 0xf7 shifted left by 1 */
+#define IRLAP_BROADCAST_CONNECTION_ADDR	0xfe
+#define IRLAP_NULL_DEV_ADDR		0x00000000UL
+#define IRLAP_BROADCAST_DEV_ADDR	0xffffffffUL
+#define IRLAP_MAX_WINDOWS		8
+
+/* the address field and the connection address: the address in bits 1-7,
+ * the command/response bit in bit 0 (IAF_CRBIT, ICA_CR) */
+#define IAF_CRBIT			0x01
+
+/* the control field */
+#define IUC_SNRM_CMD	0x83
+#define IUC_DISC_CMD	0x43
+#define IUC_UI_CMD	0x03
+#define IUC_XID_CMD	0x2f
+#define IUC_TEST_CMD	0xe3
+#define IUC_XCHG	0x4f
+#define IUC_DXCHG	0xcf
+#define IUR_RNRM_RSP	0x83
+#define IUR_UA_RSP	0x63
+#define IUR_FRMR_RSP	0x87
+#define IUR_DM_RSP	0x0f
+#define IUR_RD_RSP	0x43
+#define IUR_UI_RSP	0x03
+#define IUR_XID_RSP	0xaf
+#define IUR_TEST_RSP	0xe3
+#define IUR_RXCHG	0xcf
+#define ISC_RR_CMD	0x01
+#define ISC_RNR_CMD	0x05
+#define ISC_REJ_CMD	0x09
+#define ISC_SREJ_CMD	0x0d
+#define ISR_RR_RSP	0x01
+#define ISR_RNR_RSP	0x05
+#define ISR_REJ_RSP	0x09
+#define ISR_SREJ_RSP	0x0d
+#define IUCF_PFBIT	0x10	/* also ISCF_PFBIT, IICF_PFBIT */
+#define ISCF_PFBIT	0x10
+#define IICF_PFBIT	0x10
+#define IICF_NS		0x0e	/* bits 1-3 */
+#define IICF_NR		0xe0	/* bits 5-7 */
+#define ISCF_NR		0xe0
+
+/* the events (IrlapEventID, IrlapLocalEvent, IrlapExternalEvent) */
+#define IEE_RECV_RSP	0x00
+#define IEE_RECV_CMD	0x01
+#define IEI_LOCAL	0x80
+#define IEI_SEQINVALID	0x40
+#define IEI_BITCR	0x01
+#define ILE_REQUEST	(0 | IEI_LOCAL)
+#define ILE_RESPONSE	(1 | IEI_LOCAL)
+#define ILE_LOCAL_BUSY	(2 | IEI_LOCAL)
+#define ILE_TIME_EXPIRE	(3 | IEI_LOCAL)
+#define ILE_CONTROL	(4 | IEI_LOCAL)
+
+/* IrlapRequestVector */
+#define IRV_DATA	0x80
+#define IRV_RESET	0x40
+#define IRV_CONNECT	0x20
+#define IRV_DISCONNECT	0x10
+#define IRV_DISCOVERY	0x08
+#define IRV_SNIFF	0x04
+#define IRV_UNIT_DATA	0x02
+#define IRV_STATUS	0x01
+/* IrlapResponseVector */
+#define IRSV_RESET	0x80
+#define IRSV_CONNECT	0x40
+#define IRSV_DISCOVERY	0x20
+#define IRSV_STOP_FLUSH	0x10
+#define IRSV_SXCHG	0x08
+/* IrlapLocalBusyVector */
+#define ILBV_DETECTED	0x80
+#define ILBV_CLEARED	0x40
+#define ILBV_SXCHG_REQ	0x20
+/* IrlapTimerExpiredVector */
+#define ITEV_P		0x80
+#define ITEV_F		0x40
+#define ITEV_WD		0x20
+#define ITEV_SLOT	0x10
+#define ITEV_QUERY	0x08
+#define ITEV_SENSE	0x04
+#define ITEV_SNIFF	0x02
+#define ITEV_SLEEP	0x01
+
+/* IrlapMachineState */
+typedef enum {
+    IMS_NDM, IMS_QUERY, IMS_REPLY, IMS_CONN, IMS_SETUP, IMS_XMIT_P,
+    IMS_RECV_P, IMS_RESET_WAIT_P, IMS_RESET_CHECK_P, IMS_RESET_P,
+    IMS_BUSY_P, IMS_BUSY_WAIT_P, IMS_PCLOSE, IMS_XCHG_P, IMS_XWAIT_P,
+    IMS_XMIT_S, IMS_RECV_S, IMS_ERROR_S, IMS_RESET_CHECK_S, IMS_RESET_S,
+    IMS_BUSY_S, IMS_BUSY_WAIT_S, IMS_SCLOSE, IMS_RXWAIT_S, IMS_XWAIT_S,
+    IMS_POUT, IMS_SNIFF, IMS_SLEEP, IMS_SCONN, IMS_SSETUP, IMS_FLUSH_DATA,
+    IMS_COUNT
+} IrlapMachineState;
+
+/* IrlapStationStatus (irlapInt.def): the flags are not in the asm's bit
+ * positions, they are plain bits of a word here */
+#define ISS_REMOTE_BUSY		0x0001
+#define ISS_FRAME_SENT		0x0002
+#define ISS_DISC_FLAG		0x0004
+#define ISS_GOING_AWAY		0x0008
+#define ISS_PENDING_DISCONNECT	0x0010
+#define ISS_YIELD_DATA_XMIT	0x0020
+#define ISS_CONNECTION_CONFIRMED 0x0040
+#define ISS_MEDIA_BUSY		0x0080
+#define ISS_SOCKET_CLIENT	0x0100
+#define ISS_IRLAP_CONNECT_PROGRESS 0x0200
+#define ISS_CONNECT_REQ_TIMED_OUT 0x0400
+#define ISS_SOCKET_LINK_OPEN	0x0800
+#define ISS_DISCOVERY_ERROR	0x1000
+#define ISS_XMIT_FLAG		0x2000
+#define ISS_WARNED_USER		0x4000
+
+/* IrlapExtendedStatus */
+#define IES_MIN_TURNAROUND	0x0001
+#define IES_HANDLED_1ST_PKT	0x0002
+#define IES_DETACHED		0x0004
+#define IES_MEMORY_SHORT	0x0008
+
+/* IrlapWindowFlags */
+#define IWF_ACK			0x0001
+#define IWF_VALID		0x0002
+#define IWF_NS_RANGE		0x0004
+#define IWF_LAST_FRAGMENT	0x0008
+#define IWF_URGENT_EVENT	0x0010
+
+/* IrlapCondition (Include/Internal/irlapDr.def) */
+typedef enum {
+    IC_PRIMARY_CONFLICT, IC_MEDIA_BUSY, IC_CONNECTION_FAILURE,
+    IC_SNIFF_CONNECTION_FAILURE, IC_CONNECTION_TIMEOUT_P,
+    IC_CONNECTION_TIMEOUT_S, IC_REMOTE_DISCONNECTION,
+    IC_INSUFFICIENT_MEMORY, IC_REMOTE_RESET, IC_LOG, IC_DISCOVERY_ABORTED,
+    IC_REMOTE_QUERY, IC_MISDELIVERED_FRAME, IC_CRC_CORRUPT_FRAME,
+    IC_FRAME_ABORTED, IC_BAD_FRAMING, IC_FRAME_TOO_LARGE,
+    IC_FRAME_TOO_SMALL, IC_PORT_CLOSED
+} IrlapCondition;
+
+/* the frame buffer sizes (irlapInt.def): a U frame is a discovery XID
+ * frame (35 bytes: format, two device addresses, flags, slot, version and
+ * the 23 bytes of DiscoveryInfo), the check sum and 64 bytes more; an S
+ * frame is the check sum; an I frame the negotiated size, the check sum
+ * and the sequence word of the socket interface */
+#define IRLAP_DISCOVERY_XID_FRAME_SIZE	35
+#define EXTRA_U_FRAME_SIZE		64
+#define IRLAP_U_FRAME_MAX_SIZE		(IRLAP_DISCOVERY_XID_FRAME_SIZE + 2 + \
+					 EXTRA_U_FRAME_SIZE)
+#define IRLAP_S_FRAME_MAX_SIZE		2
+#define IRLAP_DEFAULT_IFRAME_SIZE	128
+
+/* one window of the sliding window (IrlapWindow): the data buffer is the
+ * glue's, an index here */
+typedef struct {
+    word	IW_flags;
+    word	IW_size;
+    word	IW_seqInfo;
+} IrlapWindow;
+
+/* the station: what stage 1 uses of IrlapStation */
+typedef struct {
+    IrlapMachineState	IS_state;
+    word		IS_status;
+    word		IS_extStatus;
+    byte		IS_connAddr;	/* ICA_ADDR in bits 1-7, ICA_CR bit 0 */
+    byte		IS_vs;		/* Vs in bits 1-3 */
+    byte		IS_vr;		/* Vr in bits 5-7 */
+    byte		IS_rr;		/* consecutive RRs */
+    byte		IS_numBof;	/* extra BOFs before a frame */
+    word		IS_maxIFrameSizeIn;
+    word		IS_cField;	/* the control byte of the last sent frame */
+    word		IS_lastCField;	/* address (high) and control (low) of the last frame received */
+    word		IS_recvCount;
+    IrlapWindow		IS_store[IRLAP_MAX_WINDOWS];
+} IrlapStation;
+
+/* irlapUtil.c */
+extern word IrlapCalcFcs(word fcs, const byte *data, word len);
+extern word IrlapEncodeFrame(byte *out, word outSize, byte numBof,
+			     Boolean socketClient, byte addr, byte ctrl,
+			     word seqInfo, const byte *data, word len);
+typedef struct {
+    int		(*getByte)(void *ctx);	/* byte 0-255, or -1: the stream is closed */
+    void	*ctx;
+} IrlapByteSource;
+typedef struct {
+    byte	addr;		/* the address field as received */
+    byte	ctrl;		/* the control field as received */
+    Boolean	expedited;	/* UI of a connection (PH_reserved IDRT_EXPEDITED) */
+    word	dataSize;	/* the bytes after the control field, without the check sum */
+    word	bufferSize;	/* the buffer allocated for the frame */
+} IrlapRxFrame;
+extern Boolean IrlapReadFrame(IrlapStation *st, IrlapByteSource *src,
+				     byte *data, word dataMax,
+				     IrlapRxFrame *frame, IrlapCondition *err);
+extern dword IrlapGenerateRandom32(void);
+extern byte IrlapGenerateRandom8(byte max);
+extern byte IrlapGenConnAddr(void);
+extern void IrlapSeedRandom(word seed);
+
+/* irlapTables.c, irlapEvent.c */
+#define IRLAP_NOT_APPLICABLE	(-1)
+#define IRLAP_DEFAULT_HANDLING	(-2)
+extern int IrlapEventHandlerIndex(IrlapStation *st, word *ev);
+extern const byte *IrlapStateEventCounts(IrlapMachineState s);
+extern Boolean IrlapDetectInvalidControlField(IrlapStation *st, word *ev);
+extern Boolean IrlapCheckForInvalidFrame(byte ctrl);
+extern word IrlapEventTableSize(void);
+extern const byte IrlapStateLocalEventTable[IMS_COUNT * 4];
+extern const word IrlapStateLookupTable[];
+extern const byte IrlapHandlerTable[];
+
+#endif
