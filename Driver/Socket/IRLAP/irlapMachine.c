@@ -306,6 +306,9 @@ IrlapInitStation(IrlapStation *st, const IrlapEnv *env, dword devAddr)
     IrlapApplyDefaultConnectionParams(st);
     IrlapInitConnectionState(st);
     st->IS_sleepTime = IRLAP_SLEEP_TIMEOUT_TICKS;
+    /* nothing was received yet: the line is not busy */
+    st->IS_lastReceiptTime = (dword) (st->IS_env.getCount(st->IS_env.ctx) -
+				      IRLAP_CHECK_BUSY_TICKS);
     st->IS_state = IMS_NDM;
 }
 
@@ -654,4 +657,32 @@ IrlapDisconnectIndication(IrlapStation *st, word condition)
 	ind.unacked = un;
     }
     st->IS_env.indicate(st->IS_env.ctx, &ind);
+}
+
+/* IrlapFreeStation: what the station holds (the frames of the window, the
+ * kept SNRM, the discovery log, the events still in the queue) */
+void
+IrlapFreeStation(IrlapStation *st)
+{
+    int i;
+
+    if (st->IS_remoteSnrmFrame) {
+	free(st->IS_remoteSnrmFrame);
+	st->IS_remoteSnrmFrame = NULL;
+    }
+    if (st->IS_discoveryLogBlock) {
+	free(st->IS_discoveryLogBlock);
+	st->IS_discoveryLogBlock = NULL;
+    }
+    for (i = 0; i < IRLAP_MAX_WINDOWS; i++) {
+	if (st->IS_store[i].IW_buf) {
+	    free(st->IS_store[i].IW_buf);
+	    st->IS_store[i].IW_buf = NULL;
+	}
+    }
+    while (st->IS_queue.count) {
+	IrlapEvent ev = PopEvent(st);
+
+	IrlapFreeEvent(&ev);
+    }
 }

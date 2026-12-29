@@ -33,6 +33,12 @@ enum {
     IRC_ST_TIMER,	/* p0 station, n0 kind: post a timer expiry */
     IRC_ST_RUN,		/* p0 station -> n0 events handled */
     IRC_ST_FREE,	/* p0 station: free what it holds */
+    IRC_PORT_CREATE,	/* p0 line, p1 indicate function, p2 its context, n0 device address -> p3 port */
+    IRC_PORT_STATION,	/* p0 port -> p3 its station */
+    IRC_PORT_TICK,	/* p0 port: input, timers, events */
+    IRC_PORT_DESTROY,	/* p0 port */
+    IRC_SERIAL_OPEN,	/* p0 line to fill, n0 port (0 = COM1), n1 SerialBaud -> n2 success */
+    IRC_SERIAL_CLOSE,	/* p0 line */
     IRC_EVENT_COUNTS	/* n0 state -> n1 local, n2 all, n3 start, n4 handler
 			   locals, n5 table size, p1 lookup table, p2 local table */
 };

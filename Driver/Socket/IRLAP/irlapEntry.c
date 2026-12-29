@@ -114,19 +114,29 @@ Control(IrlapCtl *c)
     case IRC_ST_RUN:
 	c->n[0] = IrlapRunEvents((IrlapStation *) c->p[0]);
 	break;
-    case IRC_ST_FREE: {
-	IrlapStation *s = (IrlapStation *) c->p[0];
-
-	if (s->IS_remoteSnrmFrame) {
-	    free(s->IS_remoteSnrmFrame);
-	    s->IS_remoteSnrmFrame = NULL;
-	}
-	if (s->IS_discoveryLogBlock) {
-	    free(s->IS_discoveryLogBlock);
-	    s->IS_discoveryLogBlock = NULL;
-	}
+    case IRC_ST_FREE:
+	IrlapFreeStation((IrlapStation *) c->p[0]);
 	break;
-    }
+    case IRC_PORT_CREATE:
+	c->p[3] = IrlapPortCreate((const IrlapLine *) c->p[0], (dword) c->n[0],
+				  (void (*)(void *, const IrlapIndication *)) c->p[1],
+				  c->p[2]);
+	break;
+    case IRC_PORT_STATION:
+	c->p[3] = IrlapPortStation((IrlapPort *) c->p[0]);
+	break;
+    case IRC_PORT_TICK:
+	IrlapPortTick((IrlapPort *) c->p[0]);
+	break;
+    case IRC_PORT_DESTROY:
+	IrlapPortDestroy((IrlapPort *) c->p[0]);
+	break;
+    case IRC_SERIAL_OPEN:
+	c->n[2] = IrlapSerialOpen((IrlapLine *) c->p[0], (word) c->n[0], (word) c->n[1]);
+	break;
+    case IRC_SERIAL_CLOSE:
+	IrlapSerialClose((IrlapLine *) c->p[0]);
+	break;
     case IRC_EVENT_COUNTS: {
 	const byte *e = IrlapStateEventCounts((IrlapMachineState) c->n[0]);
 

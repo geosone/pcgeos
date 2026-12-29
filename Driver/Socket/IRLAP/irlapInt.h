@@ -307,6 +307,15 @@ typedef struct {
 
 /* what the station needs of its host (the asm's serial driver, timers,
  * client callback and thread); the test or the glue provides it */
+/* the line of a station: the serial driver (irlapSerial.c) or a file of a test */
+typedef struct {
+    void	*ctx;
+    int		(*write)(void *ctx, const byte *buf, word len);	/* 0 = ok */
+    int		(*read)(void *ctx, byte *buf, word max);	/* bytes, 0 = none */
+    void	(*setBaud)(void *ctx, word baud);
+} IrlapLine;
+typedef struct IrlapPort IrlapPort;
+
 typedef struct {
     void	*ctx;
     /* write the bytes of a frame to the line; TRUE = failed */
@@ -524,5 +533,16 @@ extern word IrlapEventTableSize(void);
 extern const byte IrlapStateLocalEventTable[IMS_COUNT * 4];
 extern const word IrlapStateLookupTable[];
 extern const byte IrlapHandlerTable[];
+
+
+extern Boolean IrlapSerialOpen(IrlapLine *line, word port, word baud);
+extern void IrlapSerialClose(IrlapLine *line);
+extern IrlapPort *IrlapPortCreate(const IrlapLine *line, dword devAddr,
+				  void (*indicate)(void *ctx, const IrlapIndication *ind),
+				  void *ictx);
+extern IrlapStation *IrlapPortStation(IrlapPort *p);
+extern void IrlapPortTick(IrlapPort *p);
+extern void IrlapPortDestroy(IrlapPort *p);
+extern void IrlapFreeStation(IrlapStation *st);
 
 #endif

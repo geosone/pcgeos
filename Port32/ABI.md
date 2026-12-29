@@ -19441,3 +19441,28 @@ first; none after `IC_CONNECTION_FAILURE` or `IC_MEDIA_BUSY`), as the asm's
 `IrlapUnackedData` block; the scan back from Vs is bounded by the window count.
 Tests `TestSniff` (indication, connect to a sniffer, failure after the P timer)
 and `TestUnacked` (a frame never acknowledged is reported at the link timeout).
+
+### 13ig, stage 9: the station on a line, the serial side (`irlapPort.c`, `irlapSerial.c`)
+
+`IrlapPort` is a station with a line (`IrlapLine`: write, read, setBaud), an
+input buffer cut into frames at the EOF byte (`IrlapReadFrame`), 16 timers of
+the station's env (ticks of `TimerGetCount`) and the event loop;
+`IrlapPortTick` (input, expired timers, events) is called by the owner
+regularly (no thread of its own here: the driver thread will do it every 3
+ticks, as the PPP driver polls its serial input, 13dn).  `IrlapSerialOpen`
+gives the line on `serial.geo` as the PPP driver does: loaded by name from
+SP_SYSTEM, `DR_SERIAL_OPEN_FOR_DRIVER` (buffers 2400), 8N1 at the given
+SerialBaud, `DR_STREAM_WRITE` (block), `DR_STREAM_QUERY`/`READ` (no block) for the
+input, `DR_SERIAL_SET_FORMAT` for a baud change.  Difference to PPP: serial
+mode `SM_RAW`, not `SM_RARE`: RARE obeys XON/XOFF, which eats bytes 0x11 and 0x13
+of binary frames (found by discovery frames with the address 0x11111111).
+The control hook has `IRC_PORT_*` and `IRC_SERIAL_*`.  `IrlapFreeStation` frees
+the window frames, the kept SNRM, the discovery log and the queued events;
+a new station starts with its line not busy (`IS_lastReceiptTime` one busy
+interval back; with a real tick counter that starts at 0 the first discovery
+had been answered with media busy).
+Test `TestSerial`: two stations, A on the serial driver (COM1 = a pty), B on
+the master side of the pty (host read/write in non-blocking mode), over the
+real clock: discovery, connect, 40 bytes both ways, disconnect.  Not yet: the
+thread of the driver, the strategy functions of the clients (`irlap.asm`),
+`irlapSocket.asm`, `irlapInitExit.asm` (the .ini), the address controller, Irlmp.

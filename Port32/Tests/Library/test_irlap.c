@@ -21,14 +21,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pty.h>
+#include <termios.h>
+#include <unistd.h>
+#include <timer.h>
 
 #include "irlapInt.h"
 #include "irlapCtl.h"
 
 extern const unsigned char irlap_geode[], ansic_geode[], math_geode[], ui_geode[],
-    config_geode[], color_geode[];
+    config_geode[], color_geode[], stream_geode[], serial_geode[];
 extern const unsigned long irlap_geode_size, ansic_geode_size, math_geode_size,
-    ui_geode_size, config_geode_size, color_geode_size;
+    ui_geode_size, config_geode_size, color_geode_size, stream_geode_size,
+    serial_geode_size;
 
 static int fails;
 #define CHECK(c) \
@@ -1742,14 +1749,207 @@ static void TestUnacked(void)
     StPost(&b, IRC_ST_FREE, 0, 0, 0, NULL);
 }
 
+/* ---- two stations over a pseudo terminal: A on the serial driver, B on the
+ * master side of the pty (no hardware) ---- */
+
+static int ptySlave, ptyMaster, hostRead, hostWritten, serWrites, serBytes;
+static int (*serWriteOrig)(void *ctx, const byte *buf, word len);
+static int CountWrite(void *ctx, const byte *buf, word len)
+{
+    serWrites++;
+    serBytes += len;
+    return serWriteOrig(ctx, buf, len);
+}
+
+static int HostWrite(void *ctx, const byte *buf, word len)
+{
+    word at = 0;
+    int spins = 0;
+
+    (void) ctx;
+    while (at < len && spins < 100000) {
+	ssize_t n = write(ptyMaster, buf + at, len - at);
+
+	if (n > 0) {
+	    at = (word) (at + n);
+	    hostWritten += (int) n;
+	} else {
+	    spins++;
+	}
+    }
+    return at == len ? 0 : -1;
+}
+
+static int HostRead(void *ctx, byte *buf, word max)
+{
+    ssize_t n = read(ptyMaster, buf, max);
+
+    (void) ctx;
+    if (n > 0) {
+	hostRead += (int) n;
+    }
+    return n > 0 ? (int) n : 0;
+}
+
+static IrlapStation *PortStation(void *port)
+{
+    IrlapCtl c;
+
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_PORT_STATION;
+    c.p[0] = port;
+    Call(&c);
+    return c.p[3];
+}
+
+static void PortTickBoth(void *pa, void *pb)
+{
+    IrlapCtl c;
+
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_PORT_TICK;
+    c.p[0] = pa;
+    Call(&c);
+    c.p[0] = pb;
+    Call(&c);
+}
+
+#define SERWAIT(cond) \
+    do { int n_; for (n_ = 0; n_ < 1500 && !(cond); n_++) { \
+	PortTickBoth(pa, pb); TimerSleep(1); } } while (0)
+
+static void StationPost(IrlapStation *st, unsigned code, unsigned cx,
+			const void *data, int len)
+{
+    IrlapCtl c;
+
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_ST_LOCAL_DATA;
+    c.p[0] = st;
+    c.n[0] = code;
+    c.n[1] = cx;
+    c.p[1] = (void *) data;
+    c.n[3] = len;
+    Call(&c);
+}
+
+static void TestSerial(void)
+{
+    static Node a, b;
+    IrlapLine la, lb;
+    IrlapCtl c;
+    void *pa, *pb;
+    IrlapStation *sa, *sb;
+    IrlapQos q;
+    unsigned char msg[40];
+    int i;
+
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    memset(&la, 0, sizeof(la));
+    memset(&lb, 0, sizeof(lb));
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_SERIAL_OPEN;
+    c.p[0] = &la;
+    c.n[0] = 0;				/* COM1 */
+    c.n[1] = IRLAP_SB_115200;
+    Call(&c);
+    CHECK(c.n[2] != 0);
+    if (!c.n[2]) {
+	return;
+    }
+    serWriteOrig = la.write;
+    la.write = CountWrite;
+    lb.write = HostWrite;
+    lb.read = HostRead;
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_PORT_CREATE;
+    c.p[0] = &la;
+    c.p[1] = (void *) EnvIndicate;
+    c.p[2] = &a;
+    c.n[0] = 0x11111111UL;
+    Call(&c);
+    pa = c.p[3];
+    c.p[0] = &lb;
+    c.p[2] = &b;
+    c.n[0] = 0x22222222UL;
+    Call(&c);
+    pb = c.p[3];
+    CHECK(pa && pb);
+    /* the serial driver set the line: raw again (no XON/XOFF, the frames have any byte) */
+    {
+	struct termios t2;
+
+	tcgetattr(ptySlave, &t2);
+	cfmakeraw(&t2);
+	tcsetattr(ptySlave, TCSANOW, &t2);
+    }
+    sa = PortStation(pa);
+    sb = PortStation(pb);
+
+    /* discovery over the line */
+    StationPost(sa, (ILE_REQUEST << 8) | IRV_DISCOVERY, 0, NULL, 0);
+    SERWAIT(a.nDiscConf >= 1);
+    CHECK(a.nDiscConf == 1 && a.confEntries == 1);
+
+    /* connect, data both ways, disconnect */
+    memset(&q, 0, sizeof(q));
+    q.QOS_devAddr = 0x22222222UL;
+    q.QOS_flags = QOSF_DEFAULT_PARAMS;
+    StationPost(sa, (ILE_REQUEST << 8) | IRV_CONNECT, 0, &q, sizeof(q));
+    SERWAIT(b.nConnInd >= 1);
+    CHECK(b.nConnInd == 1);
+    memset(&q, 0, sizeof(q));
+    q.QOS_flags = QOSF_DEFAULT_PARAMS;
+    StationPost(sb, (ILE_RESPONSE << 8) | IRSV_CONNECT, 0, &q, sizeof(q));
+    SERWAIT(a.nConnConf >= 1);
+    CHECK(a.nConnConf == 1);
+    for (i = 0; i < 40; i++) {
+	msg[i] = (unsigned char) (i * 3 + 1);
+    }
+    StationPost(sa, (ILE_REQUEST << 8) | IRV_DATA, 40, msg, 40);
+    SERWAIT(b.rxLen >= 40);
+    CHECK(b.rxLen == 40 && memcmp(b.rx, msg, 40) == 0);
+    StationPost(sb, (ILE_REQUEST << 8) | IRV_DATA, 40, msg, 40);
+    SERWAIT(a.rxLen >= 40);
+    CHECK(a.rxLen == 40 && memcmp(a.rx, msg, 40) == 0);
+    StationPost(sa, (ILE_REQUEST << 8) | IRV_DISCONNECT, 0, NULL, 0);
+    SERWAIT(b.nDisc >= 1);
+    CHECK(b.nDisc == 1 && b.lastCondition == IC_REMOTE_DISCONNECTION);
+
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_PORT_DESTROY;
+    c.p[0] = pa;
+    Call(&c);
+    c.p[0] = pb;
+    Call(&c);
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_SERIAL_CLOSE;
+    c.p[0] = &la;
+    Call(&c);
+}
+
 int main(int argc, char **argv)
 {
     char *slash;
     GeodeLoadError e;
     GeodeHandle drv;
+    char ptyName[128];
+    int slave;
+    struct termios t;
 
     (void) argc;
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (openpty(&ptyMaster, &slave, ptyName, NULL, NULL) != 0) {
+	printf("FAIL: no pseudo terminal (%s)\n", strerror(errno));
+	return 1;
+    }
+    CHECK(tcgetattr(slave, &t) == 0);
+    cfmakeraw(&t);
+    CHECK(tcsetattr(slave, TCSANOW, &t) == 0);
+    ptySlave = slave;
+    (void) fcntl(ptyMaster, F_SETFL, fcntl(ptyMaster, F_GETFL) | O_NONBLOCK);
+
     strncpy(top, argv[0], sizeof(top) - 12);
     top[sizeof(top) - 12] = 0;
     slash = strrchr(top, '/');
@@ -1771,6 +1971,8 @@ int main(int argc, char **argv)
     Put("SYSTEM/ui.geo", ui_geode, ui_geode_size);
     Put("SYSTEM/config.geo", config_geode, config_geode_size);
     Put("SYSTEM/color.geo", color_geode, color_geode_size);
+    Put("SYSTEM/stream.geo", stream_geode, stream_geode_size);
+    Put("SYSTEM/serial.geo", serial_geode, serial_geode_size);
     {
 	char ini[300];
 
@@ -1778,6 +1980,8 @@ int main(int argc, char **argv)
 	remove(ini);
     }
     CHECK(KernelBoot(top, "", &e) == 0 && e == GLE_OK);
+    InitFileWriteString("serial", "device1", ptyName);
+    InitFileCommit();
     FileSetStandardPath(SP_SYSTEM);
     {
 	GeodeHandle ansic = GeodeUseLibrary("ansic.geo", 0, 0, &e);
@@ -1811,6 +2015,7 @@ int main(int argc, char **argv)
     TestXchg();
     TestSniff();
     TestUnacked();
+    TestSerial();
 
     if (fails) {
 	printf("%d FAILED\n", fails);
