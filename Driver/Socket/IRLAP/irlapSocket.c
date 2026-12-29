@@ -10,7 +10,8 @@
  * Not ported yet: datagrams (DR_SOCKET_SEND_DATAGRAM, the unit data
  * indication), the duplicate device address check of the discovery, the
  * medium notifications, the message boxes (they become warnings), the
- * address dialog (IrlapAddressDialog is a hook, see below).
+ * address dialog (IrlapAddressDialog is a hook, see below); the address
+ * controller is irlapAddrCtrl.goc.
  */
 #include <geos.h>
 #include <stdlib.h>
@@ -391,6 +392,44 @@ DoDiscovery(IrlapStation *st)
 	return 0;
     }
     return (word) (st->IS_discoveryLogBlock->DLB_lastIndex);
+}
+
+/* the address controller (irlapAddrCtrl.goc): is there a socket client */
+Boolean
+IrlapSocketHasClient(void)
+{
+    return sock.used && IrlapNativeStation(sock.native) != NULL;
+}
+
+/* the address controller: a discovery; the names of the devices found, one
+ * after the other of IRLAP_ADDRESS_LEN + 1 bytes, in a new block (the caller
+ * frees it); the number of them (0: none, no block) */
+word
+IrlapSocketCtrlDiscovery(MemHandle *names)
+{
+    IrlapStation *st = IrlapNativeStation(sock.native);
+    word count, i;
+    byte *p;
+
+    *names = 0;
+    if (!sock.used || !st) {
+	return 0;
+    }
+    count = DoDiscovery(st);
+    if (!count) {
+	return 0;
+    }
+    *names = MemAlloc(count * (IRLAP_ADDRESS_LEN + 1), HF_SWAPABLE,
+		      HAF_STANDARD_NO_ERR);
+    p = MemLock(*names);
+    for (i = 0; i < count; i++) {
+	memset(p, 0, IRLAP_ADDRESS_LEN + 1);
+	memcpy(p, st->IS_discoveryLogBlock->DLB_log[i].DL_info,
+	       IRLAP_ADDRESS_LEN);
+	p += IRLAP_ADDRESS_LEN + 1;
+    }
+    MemUnlock(*names);
+    return count;
 }
 
 /* ResolveConnectionAddress: the device address of the string */
@@ -795,12 +834,16 @@ SendData(DriverRegs *r)
     return FALSE;
 }
 
+extern Boolean IrlapSocketAddrCtrl(DriverRegs *r);
+
 static Boolean
 GetInfo(DriverRegs *r)
 {
     IrlapStation *st = IrlapNativeStation(sock.native);
 
     switch ((word) r->DR_ax) {
+    case SGIT_ADDR_CTRL:
+	return IrlapSocketAddrCtrl(r);
     case SGIT_ADDR_SIZE:
 	r->DR_ax = IRLAP_ADDRESS_LEN;
 	return FALSE;

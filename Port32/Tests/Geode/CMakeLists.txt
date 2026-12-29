@@ -539,6 +539,10 @@ geos_geode(ipactest GP ipactest.gp GOC ipactest.goc)
 # the application of app.pppactest: the PPP driver's address controller
 # (Driver/Socket/PPP), as the link controller of the TCP/IP controller
 geos_geode(pppactest GP pppactest.gp GOC pppactest.goc)
+# the application of app.irlapact: the IRLAP driver's address controller
+# (Driver/Socket/IRLAP), as the socket library hands it out for the domain irlap
+geos_geode(irlapactest GP irlapactest.gp GOC irlapactest.goc
+           INCLUDES ${PROJECT_SOURCE_DIR}/Driver/Socket/IRLAP)
 # the application of app.mctest: the message composer of the Internet
 # message library (Library/Breadbox/INetMsg)
 geos_geode(mctest GP mctest.gp GOC mctest.goc)

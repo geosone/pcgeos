@@ -228,6 +228,10 @@ static void Shot(void)
 /* the TCP/IP domain, over the PPP driver */
 #define APP_INI_EXTRA "[socket]\r\ndomains = tcpip\r\ndriverCloseDelay = 1\r\n" \
     "[tcpip]\r\ndriver = tcpip\r\ndriverType = 0\r\nlink = ppp\r\n"
+#elif defined(APP_IRLAPINI)
+/* the IRLAP domain: a link driver, which the socket library loads */
+#define APP_INI_EXTRA "[socket]\r\ndomains = irlap\r\ndriverCloseDelay = 1\r\n" \
+    "[irlap]\r\ndriver = irlap\r\n"
 #elif defined(APP_IDIALINI)
 /* the TCP/IP domain over the PPP driver, and the access points the dial-up
  * application lists (accessPoint0001 is the one it protects) */
@@ -306,7 +310,7 @@ int main(int argc, char **argv)
     }
     Put("SYSTEM", NULL, 0);
     Put("SYSTEM/VIDEO", NULL, 0);
-#if defined(APP_SOCKINI) || defined(APP_PPPINI) || defined(APP_IDIALINI)
+#if defined(APP_SOCKINI) || defined(APP_IRLAPINI) || defined(APP_PPPINI) || defined(APP_IDIALINI)
     Put("SYSTEM/SOCKET", NULL, 0);	/* where the socket library loads drivers from */
 #endif
     Put("SYSTEM/VIDEO/vidmem.geo", vidmem_geode, vidmem_geode_size);

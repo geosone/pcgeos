@@ -1,0 +1,274 @@
+/*
+ * irlapAddrCtrl.goc -- after irlapAddressControl.asm: IrlapAddressControlClass,
+ * the IRLAP address controller (its box is irlapAddressControl.ui, uic -g):
+ * a text with the address of the device (what the IrDA device calls
+ * itself), and a dialog that lists the devices a discovery found, to choose
+ * one of.
+ *
+ * An address it hands out is one SACAddress whose opaque part is the text
+ * with its null and whose user readable part is the same text (the
+ * socket driver looks for it in its discovery log).  Port32/ABI.md 13ig.
+ *
+ * The discovery is done by the socket side of the driver
+ * (irlapSocket.c: IrlapSocketCtrlDiscovery), on the thread of the object
+ * as in the asm: the dialog waits for the answer.
+ */
+@include "irlapAddrCtrl.goh"
+@include "irlapUI.goh"
+@include "irlapUIClasses.goh"
+#include <chunkarr.h>
+#include <driver.h>
+#include <geosdriver.h>
+#include <Ansi/string.h>
+
+@classdecl IrlapAddressControlClass;
+
+#define IRLAP_ADDRESS_LEN	16
+#define IRLAP_NONE		0xffff
+
+/* irlapSocket.c */
+extern Boolean IrlapSocketHasClient(void);
+extern word IrlapSocketCtrlDiscovery(MemHandle *names);
+
+static MemHandle
+ChildBlockOf(optr self)
+{
+    TempGenControlInstance *t = ObjVarFindData(self, TEMP_GEN_CONTROL_INSTANCE);
+
+    return t ? t->TGCI_childBlock : 0;
+}
+
+static GenControlChildInfo irlapChildren[1];
+static GenControlFeaturesInfo irlapFeatures[1];
+
+/* static tables of optrs are not relocated: set at run time */
+static void
+InitTables(void)
+{
+    static Boolean done;
+
+    if (done)
+	return;
+    done = TRUE;
+    irlapChildren[0].GCCI_object = OptrToChunk(@IrlapAddrCtrlBox);
+    irlapChildren[0].GCCI_featureMask = 0;
+    irlapChildren[0].GCCI_flags = GCCF_IS_DIRECTLY_A_FEATURE | GCCF_ALWAYS_ADD;
+    irlapFeatures[0].GCFI_object = OptrToChunk(@IrlapAddrCtrlBox);
+    irlapFeatures[0].GCFI_flags = 1;
+}
+
+/* the text object or other child of the box, by its chunk */
+static optr
+Child(optr self, ChunkHandle ch)
+{
+    return ConstructOptr(ChildBlockOf(self), ch);
+}
+
+static void
+FreeNames(IrlapAddressControlInstance *pself)
+{
+    if (pself->IACI_names) {
+	MemFree(pself->IACI_names);
+	pself->IACI_names = 0;
+    }
+    pself->IACI_count = 0;
+    pself->IACI_selection = IRLAP_NONE;
+}
+
+/* IrlapSocketAddrCtrl, SGIT_ADDR_CTRL: the class of the address
+ * controller; the driver stays loaded for as long as an object of it does
+ * (a reference, given back when the object is freed: SACI_geode) */
+Boolean
+IrlapSocketAddrCtrl(DriverRegs *r)
+{
+    GeodeAddReference(GeodeGetCodeProcessHandle());
+    r->DR_farPtr = &IrlapAddressControlClass;
+    return FALSE;
+}
+
+/* our geode in the instance data (it is let go of when the object is) */
+@method IrlapAddressControlClass, MSG_META_INITIALIZE
+{
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    pself->SACI_geode = GeodeGetCodeProcessHandle();
+}
+
+@method IrlapAddressControlClass, MSG_GEN_CONTROL_GET_INFO
+{
+    (void) pself;
+    InitTables();
+    memset(info, 0, sizeof(*info));
+    info->GCBI_flags = GCBF_NOT_REQUIRED_TO_BE_ON_SELF_LOAD_OPTIONS_LIST;
+    info->GCBI_dupBlock = OptrToHandle(@IrlapAddrCtrlBox);
+    info->GCBI_childList = irlapChildren;
+    info->GCBI_childCount = 1;
+    info->GCBI_featuresList = irlapFeatures;
+    info->GCBI_featuresCount = 1;
+    info->GCBI_features = 1;
+}
+
+/* the box is made: the text object tells us when it is empty (or not) */
+@method IrlapAddressControlClass, MSG_GEN_CONTROL_GENERATE_UI
+{
+    @callsuper();
+    if (ChildBlockOf(oself))
+	@call Child(oself, OptrToChunk(@IrlapAddrCtrlPrompt))::
+	    MSG_VIS_TEXT_SET_OUTPUT(oself);
+}
+
+/* the box goes (not in the FINAL_OBJ_FREE: the superclass gives back the
+ * reference to the driver, whose code this is) */
+@method IrlapAddressControlClass, MSG_GEN_CONTROL_DESTROY_UI
+{
+    @callsuper();
+    pself = ObjDerefGen(oself);
+    FreeNames(pself);
+}
+
+/*
+ * the address of the text: one SACAddress, the text (null added) as its
+ * opaque part and as the readable part; 0 if the array cannot be made
+ */
+@method IrlapAddressControlClass, MSG_SOCKET_ADDRESS_CONTROL_GET_ADDRESSES
+{
+    char text[256];
+    MemHandle blk = OptrToHandle(oself);
+    word len, arr;
+    SACAddress *sa;
+    byte *p;
+
+    if (!ChildBlockOf(oself))
+	return 0;
+    memset(text, 0, sizeof(text));
+    len = @call Child(oself, OptrToChunk(@IrlapAddrCtrlPrompt))::
+	MSG_VIS_TEXT_GET_ALL_PTR(text);
+    if (len > IRLAP_ADDRESS_LEN)
+	len = IRLAP_ADDRESS_LEN;
+    text[len] = 0;
+    arr = ChunkArrayCreate(blk, 0, 0, 0);
+    if (!arr)
+	return 0;
+    sa = ChunkArrayAppend(ConstructOptr(blk, arr),
+			  sizeof(SACAddress) + 2 * (len + 1));
+    if (!sa) {
+	LMemFree(ConstructOptr(blk, arr));
+	return 0;
+    }
+    sa->SACA_opaqueSize = len + 1;
+    p = (byte *) (sa + 1);
+    memcpy(p, text, len + 1);
+    memcpy(p + len + 1, text, len + 1);
+    return arr;
+}
+
+/* the readable part of the first address goes to the text */
+@method IrlapAddressControlClass, MSG_SOCKET_ADDRESS_CONTROL_SET_ADDRESSES
+{
+    MemHandle ah = OptrToHandle(addr);
+    char text[IRLAP_ADDRESS_LEN + 1];
+    SACAddress *sa;
+    word size;
+    const char *s;
+    word n;
+
+    if (!ChildBlockOf(oself))
+	return;
+    ObjLockObjBlock(ah);
+    if (!ChunkArrayGetCount(addr)) {
+	MemUnlock(ah);
+	return;
+    }
+    sa = ChunkArrayElementToPtr(addr, 0, &size);
+    s = (const char *) (sa + 1) + sa->SACA_opaqueSize;
+    for (n = 0; n < IRLAP_ADDRESS_LEN && s[n]; n++)
+	text[n] = s[n];
+    text[n] = 0;
+    MemUnlock(ah);
+    @call Child(oself, OptrToChunk(@IrlapAddrCtrlPrompt))::
+	MSG_VIS_TEXT_REPLACE_ALL_PTR(text, 0);
+}
+
+/* the text became empty or not: the address is valid when it is not */
+@method IrlapAddressControlClass, MSG_META_TEXT_EMPTY_STATUS_CHANGED
+{
+    @call oself::MSG_SOCKET_ADDRESS_CONTROL_SET_VALID_STATE(hasTextFlag ? TRUE : FALSE);
+}
+
+/* the discovery: the names of the devices found, the list told how many */
+static void
+Discover(optr self, IrlapAddressControlInstance *pself)
+{
+    MemHandle names;
+    word count;
+
+    FreeNames(pself);
+    @call Child(self, OptrToChunk(@IrlapAddrCtrlDiscoverySelect))::
+	MSG_GEN_SET_NOT_ENABLED(VUM_NOW);
+    count = IrlapSocketCtrlDiscovery(&names);
+    pself = ObjDerefGen(self);
+    pself->IACI_names = count ? names : 0;
+    pself->IACI_count = count;
+    pself->IACI_selection = IRLAP_NONE;
+    @send, forceQueue Child(self, OptrToChunk(@IrlapAddrCtrlAddressList))::
+	MSG_GEN_DYNAMIC_LIST_INITIALIZE(count);
+}
+
+@method IrlapAddressControlClass, MSG_IRLAP_ADDR_START_DISCOVERY
+{
+    if (!IrlapSocketHasClient() || !ChildBlockOf(oself))
+	return;
+    @send Child(oself, OptrToChunk(@IrlapAddrCtrlDiscoveryDialog))::
+	MSG_GEN_INTERACTION_INITIATE();
+    Discover(oself, pself);
+}
+
+@method IrlapAddressControlClass, MSG_IRLAP_ADDR_DO_DISCOVERY
+{
+    if (!ChildBlockOf(oself))
+	return;
+    Discover(oself, pself);
+}
+
+@method IrlapAddressControlClass, MSG_IRLAP_ADDR_SET_ADDR
+{
+    pself->IACI_selection = item;
+    @call Child(oself, OptrToChunk(@IrlapAddrCtrlDiscoverySelect))::
+	MSG_GEN_SET_ENABLED(VUM_NOW);
+}
+
+/* the name of the device selected is the address; the dialog goes */
+@method IrlapAddressControlClass, MSG_IRLAP_ADDR_CONFIRM_ADDR
+{
+    optr text;
+
+    if (!pself->IACI_names || pself->IACI_selection >= pself->IACI_count)
+	return;
+    text = Child(oself, OptrToChunk(@IrlapAddrCtrlPrompt));
+    @call text::MSG_VIS_TEXT_REPLACE_ALL_PTR(
+	(char *) MemLock(pself->IACI_names) +
+	pself->IACI_selection * (IRLAP_ADDRESS_LEN + 1), 0);
+    MemUnlock(pself->IACI_names);
+    @call text::MSG_VIS_TEXT_SELECT_ALL();
+    @send, forceQueue Child(oself, OptrToChunk(@IrlapAddrCtrlDiscoveryDialog))::
+	MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}
+
+/* the list wants the text of an item */
+@method IrlapAddressControlClass, MSG_IRLAP_ADDR_GET_ADDR_STR
+{
+    if (!pself->IACI_names || item >= pself->IACI_count)
+	return;
+    @call list::MSG_GEN_DYNAMIC_LIST_REPLACE_ITEM_TEXT(
+	item, (char *) MemLock(pself->IACI_names) +
+	item * (IRLAP_ADDRESS_LEN + 1));
+    MemUnlock(pself->IACI_names);
+}
+
+@method IrlapAddressControlClass, MSG_IRLAP_ADDR_DISCOVERY_DISMISS
+{
+    if (!ChildBlockOf(oself))
+	return;
+    @send, forceQueue Child(oself, OptrToChunk(@IrlapAddrCtrlDiscoveryDialog))::
+	MSG_GEN_GUP_INTERACTION_COMMAND(IC_DISMISS);
+}

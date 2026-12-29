@@ -19685,3 +19685,39 @@ answer with an integer and a string, another address, the answer in two
 frames with the acknowledgement, two names of 60 bytes in two frames,
 `IGVBCRC_NO_SUCH_CLASS`, `IrlmpDisconnectIas` and its Disconnect PDU, the peer
 disconnecting during a request).
+
+### 13ig, stage 13: the IRLAP address controller (Driver/Socket/IRLAP/irlapAddrCtrl.goc)
+
+`IrlapAddressControlClass` (irlapAddressControl.asm; class in `irlapAddrCtrl.goh`)
+with its box `irlapAddressControl.ui`, the file of the 16-bit build, as goc
+source by `geos_uic(irlapUI ...)`; the driver gets a GOC part and `library ui`
+(`irlap32.gp`).  `SGIT_ADDR_CTRL` hands out the class with a reference to
+the driver (`GeodeAddReference`, given back by the superclass through
+`SACI_geode`, as in the PPP driver).
+
+- The address is the text of the box (at most 16 characters): one `SACAddress`
+  whose opaque part is the text with its null and whose readable part is the
+  same text; `SET_ADDRESSES` takes the readable part of the first one; the
+  empty-status message tells the valid state (`SET_VALID_STATE`).
+- The Discover trigger opens the dialog and runs a discovery on the thread
+  of the object, as the asm does (the dialog waits for the answer): new in
+  `irlapSocket.c`, `IrlapSocketHasClient` (no socket client: nothing
+  happens) and `IrlapSocketCtrlDiscovery` (the names of the devices found,
+  `IRLAP_ADDRESS_LEN + 1` bytes each, in a block the controller frees; they
+  are the `DL_info` of the log).  The list takes the names by its query
+  message, Select puts the one selected into the text and dismisses the
+  dialog, Retry runs the discovery again.  The block of names is freed with
+  the box (`MSG_GEN_CONTROL_DESTROY_UI`, not in the object's FINAL_OBJ_FREE
+  after the superclass: that gives back the reference to the driver, whose
+  code this is).
+- Not the address dialog of the socket side (`IrlapAddressDialog` hook,
+  irlapSocket.asm `LaunchAddressDialog`, irlap.ui): it stays a hook.
+
+Test: `app.irlapactest` (display, `Port32/Tests/Geode/irlapactest.goc`): the
+class from the driver (loaded with `GeodeUseDriver`; the socket library
+would need a serial line to open the domain), the box built, the address of
+a typed text and of one of 16 characters, an address set, the discovery
+without a socket client, the item selected and Select enabled; the quit
+(the references given back, the driver unloaded, the UI ends).  The
+discovery dialog with devices is not tested (needs an IrDA peer on the
+line).
