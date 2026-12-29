@@ -556,6 +556,14 @@ void
 IrlapPostLocalData(IrlapStation *st, word code, word cx, dword dxbp,
 		   const void *data, word len)
 {
+    IrlapPostLocalDataEx(st, code, cx, dxbp, data, len, FALSE);
+}
+
+/* urgent: at the front of the queue */
+void
+IrlapPostLocalDataEx(IrlapStation *st, word code, word cx, dword dxbp,
+		     const void *data, word len, Boolean front)
+{
     IrlapEvent ev;
 
     memset(&ev, 0, sizeof(ev));
@@ -577,7 +585,11 @@ IrlapPostLocalData(IrlapStation *st, word code, word cx, dword dxbp,
 	memcpy(ev.data, data, len);
     }
     ev.dataSize = len;
-    IrlapPostEvent(st, &ev);
+    if (front) {
+	IrlapPostEventFront(st, &ev);
+    } else {
+	IrlapPostEvent(st, &ev);
+    }
 }
 
 /* the F timer (StartFTimer, StopFTimer of irlapActions.asm): 500 ms */

@@ -13,6 +13,7 @@
 #include "irlapInt.h"
 #include "irlapCtl.h"
 
+extern Boolean IrlapNativeStrategy(word function, DriverRegs *r);
 static Boolean IrlapStrategy(word function, DriverRegs *r);
 
 /* SDPO_ADDRESS | SDPO_UNIT | SDPO_CUSTOM_UI */
@@ -165,6 +166,9 @@ IrlapStrategy(word function, DriverRegs *r)
     case DR_UNSUSPEND:
 	return FALSE;
     default:
+	if (function >= 0x4000) {
+	    return IrlapNativeStrategy(function, r);
+	}
 	/* the socket driver functions: with the stages of the state machine */
 	r->DR_ax = SDE_UNSUPPORTED_FUNCTION;
 	return TRUE;

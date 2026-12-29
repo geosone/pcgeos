@@ -30,6 +30,7 @@
 
 #include "irlapInt.h"
 #include "irlapCtl.h"
+#include "irlapNative.h"
 
 extern const unsigned char irlap_geode[], ansic_geode[], math_geode[], ui_geode[],
     config_geode[], color_geode[], stream_geode[], serial_geode[];
@@ -1929,6 +1930,116 @@ static void TestSerial(void)
     Call(&c);
 }
 
+/* ---- the native interface: a client registers with the driver and has a
+ * station on COM1 (the pty), the peer is a station on the master side ---- */
+
+static void NativeCb(void *ctx, word client, const IrlapIndication *ind)
+{
+    (void) client;
+    EnvIndicate(ctx, ind);
+}
+
+#define NWAIT(cond) \
+    do { int n_; for (n_ = 0; n_ < 1500 && !(cond); n_++) { \
+	IrlapCtl c_; memset(&c_, 0, sizeof(c_)); c_.op = IRC_PORT_TICK; \
+	c_.p[0] = pb; Call(&c_); TimerSleep(1); } } while (0)
+
+static Boolean Nir(unsigned fn, DriverRegs *r)
+{
+    return irlap((word) fn, r);
+}
+
+static void TestNative(void)
+{
+    static Node a, b;
+    IrlapLine lb;
+    IrlapCtl c;
+    void *pb;
+    IrlapStation *sb;
+    DriverRegs r;
+    unsigned char info[23], msg[30];
+    IrlapQos q;
+    unsigned client;
+    int i;
+
+    memset(&a, 0, sizeof(a));
+    memset(&b, 0, sizeof(b));
+    memset(&lb, 0, sizeof(lb));
+    memset(info, 0x5a, sizeof(info));
+    lb.write = HostWrite;
+    lb.read = HostRead;
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_PORT_CREATE;
+    c.p[0] = &lb;
+    c.p[1] = (void *) EnvIndicate;
+    c.p[2] = &b;
+    c.n[0] = 0x22222222UL;
+    Call(&c);
+    pb = c.p[3];
+    sb = PortStation(pb);
+
+    memset(&r, 0, sizeof(r));
+    r.DR_ax = 0;
+    r.DR_farPtr = (void *) NativeCb;
+    r.DR_esDi = &a;
+    r.DR_dsSi = info;
+    CHECK(!Nir(NIR_REGISTER_NATIVE_CLIENT, &r));
+    client = (unsigned) r.DR_bx;
+    CHECK(client == 1);
+
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = client;
+    r.DR_cx = 0;
+    CHECK(!Nir(NIR_DISCOVERY_REQUEST, &r));
+    NWAIT(a.nDiscConf >= 1);
+    CHECK(a.nDiscConf == 1 && a.confEntries == 1);
+
+    memset(&q, 0, sizeof(q));
+    q.QOS_devAddr = 0x22222222UL;
+    q.QOS_flags = QOSF_DEFAULT_PARAMS;
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = client;
+    r.DR_dsSi = &q;
+    CHECK(!Nir(NIR_CONNECT_REQUEST, &r));
+    NWAIT(b.nConnInd >= 1);
+    CHECK(b.nConnInd == 1);
+    memset(&q, 0, sizeof(q));
+    q.QOS_flags = QOSF_DEFAULT_PARAMS;
+    StationPost(sb, (ILE_RESPONSE << 8) | IRSV_CONNECT, 0, &q, sizeof(q));
+    NWAIT(a.nConnConf >= 1);
+    CHECK(a.nConnConf == 1);
+
+    for (i = 0; i < 30; i++) {
+	msg[i] = (unsigned char) (0x40 + i);
+    }
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = client;
+    r.DR_cx = 30;
+    r.DR_dsSi = msg;
+    CHECK(!Nir(NIR_DATA_REQUEST, &r));
+    NWAIT(b.rxLen >= 30);
+    CHECK(b.rxLen == 30 && memcmp(b.rx, msg, 30) == 0);
+    /* too big, too small */
+    r.DR_cx = 0;
+    CHECK(Nir(NIR_DATA_REQUEST, &r) && r.DR_di == IE_DATA_FRAME_TOO_SMALL);
+    r.DR_cx = 4000;
+    CHECK(Nir(NIR_DATA_REQUEST, &r) && r.DR_di == IE_DATA_FRAME_TOO_BIG);
+
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = client;
+    CHECK(!Nir(NIR_DISCONNECT_REQUEST, &r));
+    NWAIT(b.nDisc >= 1);
+    CHECK(b.nDisc == 1 && b.lastCondition == IC_REMOTE_DISCONNECTION);
+    NWAIT(a.nDisc >= 1);
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = client;
+    CHECK(!Nir(NIR_UNREGISTER, &r));
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_PORT_DESTROY;
+    c.p[0] = pb;
+    Call(&c);
+}
+
 int main(int argc, char **argv)
 {
     char *slash;
@@ -2016,6 +2127,7 @@ int main(int argc, char **argv)
     TestSniff();
     TestUnacked();
     TestSerial();
+    TestNative();
 
     if (fails) {
 	printf("%d FAILED\n", fails);

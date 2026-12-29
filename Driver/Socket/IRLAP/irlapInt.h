@@ -420,6 +420,7 @@ extern Boolean IrlapReadFrame(IrlapStation *st, IrlapByteSource *src,
 				     byte *data, word dataMax,
 				     IrlapRxFrame *frame, IrlapCondition *err);
 extern dword IrlapGenerateRandom32(void);
+extern void IrlapSeedRandom(word seed);
 extern byte IrlapGenerateRandom8(byte max);
 extern byte IrlapGenConnAddr(void);
 extern void IrlapSeedRandom(word seed);
@@ -484,6 +485,8 @@ extern void RecvRdRspRECV_P(IrlapStation *st, IrlapEvent *ev);
 extern void PTimerExpiredXMIT_P(IrlapStation *st, IrlapEvent *ev);
 extern void DisconnectRequestXMIT_P(IrlapStation *st, IrlapEvent *ev);
 extern void IrlapPostEventFront(IrlapStation *st, const IrlapEvent *ev);
+extern void IrlapPostLocalDataEx(IrlapStation *st, word code, word cx, dword dxbp,
+				 const void *data, word len, Boolean front);
 #define PXF_DENIED	0x8000
 #define PXF_TIMEOUT	0x4000
 #define MIN_RANDOM_BACKOFF	5
