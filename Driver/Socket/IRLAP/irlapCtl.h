@@ -42,6 +42,7 @@ enum {
     IRC_HUGE_CREATE,	/* -> n0 a HugeLMem handle */
     IRC_HUGE_DESTROY,	/* n0 handle */
     IRC_HUGE_PACKET,	/* n0 handle, p0 data, n1 size -> n2 han, n3 chunk: a sequenced packet of the data */
+    IRC_HUGE_DGRAM,	/* n0 handle, p0 data, n1 size, p1 address, n4 local port, n5 remote port -> n2 han, n3 chunk: a datagram packet */
     IRC_HUGE_TAKE,	/* n0 han, n1 chunk, p0 buffer -> n2 size: copy the data out, free the packet */
     IRC_EVENT_COUNTS	/* n0 state -> n1 local, n2 all, n3 start, n4 handler
 			   locals, n5 table size, p1 lookup table, p2 local table */

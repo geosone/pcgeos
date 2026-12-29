@@ -2048,7 +2048,7 @@ static void TestNative(void)
  * side by its name, sends a packet in fragments, gets one and disconnects ---- */
 
 static struct {
-    int linkOpened, linkClosed, packets, size;
+    int linkOpened, linkClosed, packets, size, flags, lport, rport;
     unsigned char data[1000];
     unsigned domain;
 } lib;
@@ -2072,6 +2072,9 @@ static Boolean LibStrategy(word op, DriverRegs *r)
 	c.p[0] = lib.data;
 	Call(&c);
 	lib.size = (int) c.n[2];
+	lib.flags = (int) c.n[3];
+	lib.lport = (int) c.n[4];
+	lib.rport = (int) c.n[5];
 	lib.packets++;
 	break;
     }
@@ -2240,6 +2243,128 @@ static void TestSocket(void)
     Call(&c);
 }
 
+/* ---- datagrams: A (the socket client, address UNKNOWN) sends one to the
+ * station GEOSB and gets one from it ---- */
+
+static volatile int dgDone, dgFail;
+static unsigned dgClient;
+static unsigned long dgHan, dgChunk;
+
+static word DgThread(word arg)
+{
+    DriverRegs r;
+
+    (void) arg;
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = dgClient;
+    r.DR_dx = dgHan;
+    r.DR_bp = dgChunk;
+    dgFail = irlap(DR_SOCKET_SEND_DATAGRAM, &r);
+    dgDone = 1;
+    return 0;
+}
+
+static void TestDatagram(void)
+{
+    static Node b;
+    IrlapLine lb;
+    IrlapCtl c;
+    void *pb;
+    IrlapStation *sb;
+    DriverRegs r;
+    unsigned client;
+    unsigned char pay[20], frame[64];
+    unsigned long huge;
+    int i;
+
+    for (i = 0; i < 20; i++) {
+	pay[i] = (unsigned char) (0x80 + i);
+    }
+    lib.packets = 0;
+    memset(&b, 0, sizeof(b));
+    memset(&lb, 0, sizeof(lb));
+    lb.write = HostWrite;
+    lb.read = HostRead;
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_PORT_CREATE;
+    c.p[0] = &lb;
+    c.p[1] = (void *) EnvIndicate;
+    c.p[2] = &b;
+    c.n[0] = 0x44444444UL;
+    Call(&c);
+    pb = c.p[3];
+    sb = PortStation(pb);
+    strcpy((char *) sb->IS_discoveryXIDFrame.IDXF_discoveryInfo, "GEOSB");
+    sb->IS_status |= ISS_SOCKET_CLIENT;
+
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = 77;
+    r.DR_farPtr = (void *) LibStrategy;
+    r.DR_dsSi = (void *) "IRLAP";
+    CHECK(!irlap(DR_SOCKET_REGISTER, &r));
+    client = (unsigned) r.DR_bx;
+    CHECK((r.DR_cx & 0xff) == 14 + 28);
+
+    /* the datagram packet: DatagramHeader (14 bytes), the address, the data */
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_HUGE_CREATE;
+    Call(&c);
+    huge = c.n[0];
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_HUGE_DGRAM;
+    c.n[0] = huge;
+    c.p[0] = pay;
+    c.n[1] = 20;
+    c.p[1] = (void *) "GEOSB";
+    c.n[4] = 0x1234;		/* local port */
+    c.n[5] = 0x5678;		/* remote port */
+    Call(&c);
+    dgHan = c.n[2];
+    dgChunk = c.n[3];
+    CHECK(dgHan != 0);
+    dgClient = client;
+    dgDone = 0;
+    CHECK(ThreadCreate(PRIORITY_STANDARD, 0, DgThread, 8192,
+		       GeodeGetProcessHandle()) != 0);
+    NWAIT(dgDone && b.nUnit >= 1);
+    CHECK(dgDone && !dgFail);
+    CHECK(b.nUnit >= 1);
+    /* UI frame: seqInfo, the info (28 bytes) and the data */
+    CHECK(b.rxLen == 2 + 28 + 20);
+    CHECK(b.rx[2] == 0x64 && b.rx[3] == 0x69 && b.rx[4] == 0x67 && b.rx[5] == 0x73);
+    CHECK(memcmp(b.rx + 2 + 28, pay, 20) == 0);
+    CHECK(b.rx[2 + 28 - 16] == 'G');		/* the address in the info */
+    CHECK((b.rx[2 + 8] | (b.rx[2 + 9] << 8)) == 0x5678);	/* ports crossed */
+
+    /* a datagram to us: info with the address UNKNOWN */
+    memset(frame, 0, sizeof(frame));
+    frame[0] = 0x64; frame[1] = 0x69; frame[2] = 0x67; frame[3] = 0x73;
+    frame[4] = 28; frame[5] = 0;		/* data offset */
+    frame[6] = 7;				/* address size */
+    frame[7] = 12;				/* address offset */
+    frame[8] = 0x11; frame[9] = 0x22;		/* local port */
+    frame[10] = 0x33; frame[11] = 0x44;		/* remote port */
+    memcpy(frame + 12, "UNKNOWN", 7);
+    memcpy(frame + 28, pay, 20);
+    PostSeq(sb, (ILE_REQUEST << 8) | IRV_UNIT_DATA, 48, 48, frame, 48);
+    NWAIT(lib.packets >= 1);
+    CHECK(lib.packets == 1);
+    CHECK(lib.size == 20 && memcmp(lib.data, pay, 20) == 0);
+    CHECK(lib.flags == 1 && lib.lport == 0x2211 && lib.rport == 0x4433);
+
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_HUGE_DESTROY;
+    c.n[0] = huge;
+    Call(&c);
+    memset(&r, 0, sizeof(r));
+    r.DR_bx = client;
+    CHECK(!irlap(DR_SOCKET_UNREGISTER, &r));
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_PORT_DESTROY;
+    c.p[0] = pb;
+    Call(&c);
+}
+
 int main(int argc, char **argv)
 {
     char *slash;
@@ -2330,6 +2455,7 @@ int main(int argc, char **argv)
     TestSerial();
     TestNative();
     TestSocket();
+    TestDatagram();
 
     if (fails) {
 	printf("%d FAILED\n", fails);

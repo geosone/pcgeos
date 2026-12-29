@@ -15,6 +15,7 @@
 #include <geos.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stddef.h>
 #include <ec.h>
 #include <geode.h>
 #include <heap.h>
@@ -39,14 +40,36 @@
 #define IUTS_6_SLOT		1
 
 typedef struct {
+    optr	packet;		/* 0 = none */
+    word	bound, cur;	/* the end of the buffer, the next byte */
+} Assembly;
+
+#define PT_FIRST_FRAGMENT	0x80	/* a flag of Reassemble */
+#define IRLAP_DATAGRAM_SIG1	0x6964	/* "id" */
+#define IRLAP_DATAGRAM_SIG2	0x7367	/* "sg" */
+
+/* IrlapDatagramInfo: behind the DatagramHeader of a datagram packet */
+#pragma pack(push, 1)
+typedef struct {
+    word	IDI_sig1, IDI_sig2;
+    word	IDI_dataOffset;	/* from the info to the data */
+    byte	IDI_addrSize;
+    byte	IDI_addrOffset;	/* from the info to the address */
+    word	IDI_localPort, IDI_remotePort;
+    byte	IDI_userAddr[IRLAP_ADDRESS_LEN];
+} IrlapDatagramInfo;
+#pragma pack(pop)
+
+typedef struct {
     Boolean		used;
     word		native;			/* the native client handle */
     word		domain;
     SocketClientStrategy *strat;
     SemaphoreHandle	connectSem, discoverySem, mutex;
     HugeLMemHandle	huge;
-    optr		packet;			/* reassembly: 0 = none */
-    word		bound, cur;
+    Assembly		seq, dgram;		/* the packets in reassembly */
+    byte		alias[2][IRLAP_ADDRESS_LEN];	/* IS_addressAlias: key, value */
+    Boolean		hasAlias;
     word		chosen;			/* index of the remote in the log */
     Boolean		timedOut;
     byte		failures;
@@ -112,10 +135,11 @@ Reconnect(IrlapStation *st)
 }
 
 /* IrlapReassemblePacket: a fragment is seqInfo (the bytes still to come
- * including this fragment's) and the data; returns TRUE (error) if out of
- * sequence, *done = the packet is complete */
+ * including this fragment's) and the data; the packet of a datagram is made
+ * with the same room in front as one of a connection (DatagramHeader).
+ * Returns TRUE (error) if out of sequence, *done = the packet is complete */
 static Boolean
-Reassemble(IrlapStation *st, const IrlapIndication *ind, Boolean *done)
+Reassemble(Assembly *a, const IrlapIndication *ind, byte flags, Boolean *done)
 {
     word size = (word) (ind->dataSize - 2);
     const byte *frag = ind->data + 2;
@@ -123,62 +147,121 @@ Reassemble(IrlapStation *st, const IrlapIndication *ind, Boolean *done)
     byte *p;
 
     *done = FALSE;
-    if (!sock.packet) {
-	/* the first fragment: seqInfo is the size of the packet */
-	if (HugeLMemAllocLock(sock.huge, (word) (seq + sizeof(SequencedHeader)),
-			      IRLAP_HUGELMEM_WAIT, &sock.packet)) {
-	    sock.packet = 0;
+    if (flags & PT_FIRST_FRAGMENT) {
+	if (a->packet) {
+	    HugeLMemFree(a->packet);	/* one in reassembly is dropped */
+	    a->packet = 0;
+	}
+	if (HugeLMemAllocLock(sock.huge, (word) (seq + sizeof(DatagramHeader)),
+			      IRLAP_HUGELMEM_WAIT, &a->packet)) {
+	    a->packet = 0;
 	    return TRUE;
 	}
-	p = LMemDeref(sock.packet);
+	p = LMemDeref(a->packet);
+	memset(p, 0, sizeof(DatagramHeader));
 	((MbufHeader *) p)->MH_dataSize = seq;
-	((MbufHeader *) p)->MH_dataOffset = sizeof(SequencedHeader);
+	((MbufHeader *) p)->MH_dataOffset = sizeof(DatagramHeader);
 	((MbufHeader *) p)->MH_flags = PT_SEQUENCED;
 	((MbufHeader *) p)->MH_domain = sock.domain;
 	((SequencedHeader *) p)->SH_link = sock.native;
-	sock.cur = sizeof(SequencedHeader);
-	sock.bound = (word) (seq + sizeof(SequencedHeader));
+	a->cur = sizeof(DatagramHeader);
+	a->bound = (word) (seq + sizeof(DatagramHeader));
     } else {
-	if (size > seq || sock.cur + seq != sock.bound) {
+	if (!a->packet || size > seq || a->cur + seq != a->bound) {
 	    return TRUE;
 	}
-	HugeLMemLock(OptrToHandle(sock.packet));
-	p = LMemDeref(sock.packet);
+	HugeLMemLock(OptrToHandle(a->packet));
+	p = LMemDeref(a->packet);
     }
-    memcpy(p + sock.cur, frag, size);
-    sock.cur = (word) (sock.cur + size);
-    HugeLMemUnlock(OptrToHandle(sock.packet));
-    (void) st;
+    memcpy(p + a->cur, frag, size);
+    a->cur = (word) (a->cur + size);
+    HugeLMemUnlock(OptrToHandle(a->packet));
     *done = (size == seq);
     return FALSE;
 }
 
 static void
-DataIndication(IrlapStation *st, const IrlapIndication *ind)
+DataIndication(const IrlapIndication *ind)
 {
     Boolean done;
     DriverRegs r;
     optr pkt;
+    Assembly *a = &sock.seq;
 
     if (ind->dataSize < 2) {
 	return;
     }
-    if (sock.packet && ind->seqInfo > sock.bound - sock.cur &&
-	ind->seqInfo != ind->dataSize - 2) {
-	/* not the next fragment; a new packet starts only with a first one */
+    /* a first fragment is the one that starts when nothing is in reassembly */
+    if (Reassemble(a, ind, a->packet ? 0 : PT_FIRST_FRAGMENT, &done)) {
+	return;			/* out of sequence: dropped */
     }
-    if (Reassemble(st, ind, &done)) {
-	/* out of sequence (the packets repeated over a disconnection) */
-	if (sock.packet && (sock.cur == 0)) {
-	    sock.packet = 0;
-	}
+    if (!done) {
+	return;
+    }
+    pkt = a->packet;
+    a->packet = 0;
+    memset(&r, 0, sizeof(r));
+    r.DR_cx = OptrToHandle(pkt);
+    r.DR_dx = OptrToChunk(pkt);
+    Notify(SCO_RECEIVE_PACKET, &r);
+}
+
+/*
+ * UnitdataIndication: the datagrams.  The first fragment is the one with the
+ * signature behind the seqInfo.  The complete packet is [DatagramHeader]
+ * [IrlapDatagramInfo][address and data]; it is passed up (as a datagram
+ * packet with the ports as the sender gave them) if the address is ours.
+ */
+static void
+UnitdataIndication(IrlapStation *st, const IrlapIndication *ind)
+{
+    Assembly *a = &sock.dgram;
+    Boolean done, first;
+    DriverRegs r;
+    optr pkt;
+    byte *p;
+    IrlapDatagramInfo *info;
+    DatagramHeader *h;
+    word dataOffset;
+
+    if (ind->dataSize < 2) {
+	return;
+    }
+    first = ind->dataSize >= 2 + 4 &&
+	(ind->data[2] | (ind->data[3] << 8)) == IRLAP_DATAGRAM_SIG1 &&
+	(ind->data[4] | (ind->data[5] << 8)) == IRLAP_DATAGRAM_SIG2;
+    if (Reassemble(a, ind, first ? PT_FIRST_FRAGMENT : 0, &done)) {
 	return;
     }
     if (!done) {
 	return;
     }
-    pkt = sock.packet;
-    sock.packet = 0;
+    pkt = a->packet;
+    a->packet = 0;
+    HugeLMemLock(OptrToHandle(pkt));
+    p = LMemDeref(pkt);
+    h = (DatagramHeader *) p;
+    info = (IrlapDatagramInfo *) (p + sizeof(DatagramHeader));
+    if (h->DH_common.MH_dataSize < sizeof(IrlapDatagramInfo) ||
+	strncmp((char *) p + sizeof(DatagramHeader) + info->IDI_addrOffset,
+		(char *) st->IS_discoveryXIDFrame.IDXF_discoveryInfo,
+		info->IDI_addrSize > IRLAP_ADDRESS_LEN ? IRLAP_ADDRESS_LEN :
+		info->IDI_addrSize) != 0 ||
+	info->IDI_addrSize != strlen((char *) st->IS_discoveryXIDFrame.IDXF_discoveryInfo)) {
+	/* misdelivered */
+	HugeLMemUnlock(OptrToHandle(pkt));
+	HugeLMemFree(pkt);
+	return;
+    }
+    dataOffset = info->IDI_dataOffset;
+    h->DH_addrSize = info->IDI_addrSize;
+    h->DH_addrOffset = (byte) (info->IDI_addrOffset + sizeof(DatagramHeader));
+    h->DH_lport = info->IDI_localPort;
+    h->DH_rport = info->IDI_remotePort;
+    h->DH_common.MH_dataSize = (word) (h->DH_common.MH_dataSize - dataOffset);
+    h->DH_common.MH_dataOffset = (word) (h->DH_common.MH_dataOffset + dataOffset);
+    h->DH_common.MH_flags = PT_DATAGRAM;
+    HugeLMemUnlock(OptrToHandle(pkt));
     memset(&r, 0, sizeof(r));
     r.DR_cx = OptrToHandle(pkt);
     r.DR_dx = OptrToChunk(pkt);
@@ -235,7 +318,10 @@ SocketIndication(void *ctx, word client, const IrlapIndication *ind)
 	st->IS_connFailureCount = 0;
 	break;
     case NII_DATA_INDICATION:
-	DataIndication(st, ind);
+	DataIndication(ind);
+	break;
+    case NII_UNITDATA_INDICATION:
+	UnitdataIndication(st, ind);
 	break;
     case NII_RESET_INDICATION:
 	memset(&r, 0, sizeof(r));
@@ -343,6 +429,141 @@ ResolveAddress(IrlapStation *st, word count, const byte *addr, dword *dev)
     return FALSE;
 }
 
+/* ResolveDatagramAddress: addr is the address string (16 bytes and a null);
+ * FALSE when the datagram can go (to the address the call leaves in it) */
+static Boolean
+ResolveDatagramAddress(IrlapStation *st, byte *addr)
+{
+    IrlapDiscoveryLogBlock *b;
+    word i, count, sel;
+
+    if (memcmp(addr, IRLAP_CURRENT_LINK_ADDR, IRLAP_CURRENT_ADDR_LEN) == 0) {
+	return FALSE;			/* broadcast */
+    }
+    if (st->IS_state == IMS_NDM && !st->IS_discoveryLogBlock) {
+	DoDiscovery(st);
+    }
+    b = st->IS_discoveryLogBlock;
+    if (addr[0] != IRLAP_INDEFINITE_ADDR_CHAR) {
+	if (!b) {
+	    return FALSE;		/* to the address the user gave */
+	}
+	count = (b->DLB_flags & DBF_LOG_RCVD) ? b->DLB_lastIndex : 0;
+	for (i = 0; i < count; i++) {
+	    if (strncmp((const char *) addr, (const char *) b->DLB_log[i].DL_info,
+			IRLAP_ADDRESS_LEN) == 0) {
+		return FALSE;
+	    }
+	}
+	if (sock.hasAlias &&
+	    strncmp((const char *) addr, (const char *) sock.alias[0],
+		    IRLAP_ADDRESS_LEN) == 0) {
+	    memcpy(addr, sock.alias[1], IRLAP_ADDRESS_LEN);
+	    addr[IRLAP_ADDRESS_LEN] = 0;
+	    return FALSE;
+	}
+    }
+    count = (b && (b->DLB_flags & DBF_LOG_RCVD)) ? b->DLB_lastIndex : 0;
+    if (!IrlapAddressDialog || !b) {
+	return TRUE;
+    }
+    sel = IrlapAddressDialog(b, count, addr);
+    if (sel == (word) IRLAP_SOCKET_ADDRESS_NOT_SELECTED || sel >= count) {
+	return TRUE;
+    }
+    /* the alias: what the user gave stands for the device chosen */
+    memcpy(sock.alias[0], addr, IRLAP_ADDRESS_LEN);
+    memcpy(sock.alias[1], b->DLB_log[sel].DL_info, IRLAP_ADDRESS_LEN);
+    sock.hasAlias = TRUE;
+    memcpy(addr, b->DLB_log[sel].DL_info, IRLAP_ADDRESS_LEN);
+    addr[IRLAP_ADDRESS_LEN] = 0;
+    return FALSE;
+}
+
+/* DR_SOCKET_SEND_DATAGRAM: the packet is [DatagramHeader][...][address]
+ * [data]; what goes out is the IrlapDatagramInfo (the ports crossed, the
+ * address, the offsets from the info) and the data, as UI frames of the
+ * negotiated size with the bytes left as seqInfo.  The packet is freed. */
+static Boolean
+SendDatagram(DriverRegs *r)
+{
+    IrlapStation *st = IrlapNativeStation((word) r->DR_bx);
+    MemHandle han = (MemHandle) r->DR_dx;
+    ChunkHandle ch = (ChunkHandle) r->DR_bp;
+    DatagramHeader *h;
+    byte addr[IRLAP_ADDRESS_LEN + 1];
+    byte *out;
+    IrlapDatagramInfo *info;
+    word size, total, left, off, n, asize;
+    int tries;
+    DriverRegs d;
+    Boolean fail = FALSE;
+
+    if (!st) {
+	r->DR_ax = SDE_INVALID_CONNECTION_HANDLE;
+	return TRUE;
+    }
+    HugeLMemLock(han);
+    h = LMemDeref(ConstructOptr(han, ch));
+    asize = h->DH_addrSize > IRLAP_ADDRESS_LEN ? IRLAP_ADDRESS_LEN : h->DH_addrSize;
+    memset(addr, 0, sizeof(addr));
+    memcpy(addr, (byte *) h + h->DH_addrOffset, asize);
+    size = h->DH_common.MH_dataSize;
+    total = (word) (sizeof(IrlapDatagramInfo) + size);
+    out = malloc(total);
+    if (!out) {
+	HugeLMemUnlock(han);
+	r->DR_ax = SDE_INSUFFICIENT_MEMORY;
+	return TRUE;
+    }
+    info = (IrlapDatagramInfo *) out;
+    memset(info, 0, sizeof(*info));
+    info->IDI_sig1 = IRLAP_DATAGRAM_SIG1;
+    info->IDI_sig2 = IRLAP_DATAGRAM_SIG2;
+    info->IDI_dataOffset = sizeof(IrlapDatagramInfo);
+    info->IDI_localPort = h->DH_rport;
+    info->IDI_remotePort = h->DH_lport;
+    memcpy(out + sizeof(IrlapDatagramInfo),
+	   (byte *) h + h->DH_common.MH_dataOffset, size);
+    HugeLMemUnlock(han);
+    HugeLMemFree(ConstructOptr(han, ch));
+    if (ResolveDatagramAddress(st, addr)) {
+	free(out);
+	r->DR_ax = SDE_DESTINATION_UNREACHABLE;
+	return TRUE;
+    }
+    for (asize = 0; asize < IRLAP_ADDRESS_LEN && addr[asize]; asize++) {
+	;
+    }
+    memcpy(info->IDI_userAddr, addr, asize);
+    info->IDI_addrSize = (byte) asize;
+    info->IDI_addrOffset = offsetof(IrlapDatagramInfo, IDI_userAddr);
+    left = total;
+    off = 0;
+    while (left && !fail) {
+	n = left > st->IS_maxIFrameSize ? st->IS_maxIFrameSize : left;
+	memset(&d, 0, sizeof(d));
+	d.DR_bx = sock.native;
+	d.DR_cx = n;
+	d.DR_si = left;
+	d.DR_dsSi = out + off;
+	for (tries = 0; IrlapNativeStrategy(NIR_UNITDATA_REQUEST, &d); tries++) {
+	    if (d.DR_di != IE_SHORT_OF_RESOURCE || tries > 600) {
+		fail = TRUE;
+		break;
+	    }
+	    TimerSleep(1);
+	}
+	left = (word) (left - n);
+	off = (word) (off + n);
+    }
+    free(out);
+    if (fail) {
+	r->DR_ax = SDE_INSUFFICIENT_MEMORY;
+    }
+    return fail;
+}
+
 /* DR_SOCKET_REGISTER */
 static Boolean
 Register(DriverRegs *r)
@@ -379,7 +600,7 @@ Register(DriverRegs *r)
     sock.mutex = NewSem(1);
     sock.used = TRUE;
     r->DR_bx = sock.native;
-    r->DR_cx = (word) ((sizeof(SequencedHeader) << 8) | sizeof(DatagramHeader));
+    r->DR_cx = (word) ((sizeof(SequencedHeader) << 8) | (sizeof(DatagramHeader) + sizeof(IrlapDatagramInfo)));
     r->DR_ax = SDE_NO_ERROR;
     return FALSE;
 }
@@ -399,8 +620,11 @@ Unregister(DriverRegs *r)
     memset(&n, 0, sizeof(n));
     n.DR_bx = sock.native;
     IrlapNativeStrategy(NIR_UNREGISTER, &n);
-    if (sock.packet) {
-	HugeLMemFree(sock.packet);
+    if (sock.seq.packet) {
+	HugeLMemFree(sock.seq.packet);
+    }
+    if (sock.dgram.packet) {
+	HugeLMemFree(sock.dgram.packet);
     }
     HugeLMemDestroy(sock.huge);
     r->DR_bx = n.DR_bx;
@@ -636,6 +860,7 @@ IrlapSocketStrategy(word function, DriverRegs *r)
     case DR_SOCKET_LINK_CONNECT_REQUEST: return ConnectRequest(r);
     case DR_SOCKET_DISCONNECT_REQUEST:	return DisconnectRequest(r);
     case DR_SOCKET_SEND_DATA:		return SendData(r);
+    case DR_SOCKET_SEND_DATAGRAM:	return SendDatagram(r);
     case DR_SOCKET_RESET_REQUEST: {
 	DriverRegs n;
 

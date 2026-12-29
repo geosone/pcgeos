@@ -163,6 +163,33 @@ Control(IrlapCtl *c)
 	c->n[3] = OptrToChunk(o);
 	break;
     }
+    case IRC_HUGE_DGRAM: {
+	optr o;
+	DatagramHeader *h;
+	word asize = (word) strlen((char *) c->p[1]);
+	word hdr = sizeof(DatagramHeader) + 28;
+
+	if (HugeLMemAllocLock((HugeLMemHandle) c->n[0],
+			      (word) (hdr + asize + c->n[1]), 60, &o)) {
+	    c->n[2] = c->n[3] = 0;
+	    break;
+	}
+	h = LMemDeref(o);
+	memset(h, 0, hdr);
+	h->DH_common.MH_flags = 1;
+	h->DH_common.MH_dataSize = (word) c->n[1];
+	h->DH_common.MH_dataOffset = (word) (hdr + asize);
+	h->DH_addrSize = (byte) asize;
+	h->DH_addrOffset = (byte) hdr;
+	h->DH_lport = (word) c->n[4];
+	h->DH_rport = (word) c->n[5];
+	memcpy((byte *) h + hdr, c->p[1], asize);
+	memcpy((byte *) h + hdr + asize, c->p[0], c->n[1]);
+	HugeLMemUnlock(OptrToHandle(o));
+	c->n[2] = OptrToHandle(o);
+	c->n[3] = OptrToChunk(o);
+	break;
+    }
     case IRC_HUGE_TAKE: {
 	MemHandle han = (MemHandle) c->n[0];
 	ChunkHandle ch = (ChunkHandle) c->n[1];
@@ -171,6 +198,10 @@ Control(IrlapCtl *c)
 	HugeLMemLock(han);
 	h = LMemDeref(ConstructOptr(han, ch));
 	c->n[2] = h->MH_dataSize;
+	c->n[3] = h->MH_flags;
+	c->n[4] = ((DatagramHeader *) h)->DH_lport;
+	c->n[5] = ((DatagramHeader *) h)->DH_rport;
+	c->n[6] = ((DatagramHeader *) h)->DH_addrSize;
 	memcpy(c->p[0], (byte *) h + h->MH_dataOffset, h->MH_dataSize);
 	HugeLMemUnlock(han);
 	HugeLMemFree(ConstructOptr(han, ch));
