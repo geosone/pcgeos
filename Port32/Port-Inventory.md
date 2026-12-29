@@ -204,7 +204,7 @@ X10DRVR}`, `CoProcessor/{Int8087, Intx87}`, `dil/bbxmail`,
 `Math/Compiler/{BorlandC, WatcomC}`, `ModemC`, `PCCom`,
 `Pref/{Preffax, Preffax2, Prefui (the old
 predecessor of Preflvl, stays)}`, `Safari`, `Swap`,
-`Trans/Graphics/Bitmap/Pcx/Redwood`. (`SpecUI/BBoxUI`, `Pcx/Redwood`, `Swap` and the gauge: looked at, not ported, ABI.md 13ic.) (Wmf and Lotus123 are ported, ABI.md 13ez and 13ey.) The next ones that
+`Trans/Graphics/Bitmap/Pcx/Redwood`. (`SpecUI/BBoxUI`, `Pcx/Redwood`, `Swap` and the gauge: looked at, not ported, ABI.md 13ie.) (Wmf and Lotus123 are ported, ABI.md 13ez and 13ey.) The next ones that
 predecessor of Preflvl, stays)}`, `SpecUI/BBoxUI`, `Swap`,
 `Trans/Graphics/Bitmap/Pcx/Redwood`. (Wmf and Lotus123 are ported, ABI.md 13ez and 13ey; `Safari`: 13ib.) The next ones that
 need only what is built already: (CSV, DBase3 and DBase4 are ported, ABI.md 13ex)
