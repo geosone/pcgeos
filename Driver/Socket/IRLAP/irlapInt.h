@@ -146,6 +146,13 @@ typedef enum {
 #define IWF_LAST_FRAGMENT	0x0008
 #define IWF_URGENT_EVENT	0x0010
 
+/* a data frame the other side did not acknowledge (IrlapUnackedData) */
+typedef struct IrlapUnackedFrame {
+    const byte	*data;
+    word	size;
+    word	seqInfo;
+} IrlapUnackedFrame;
+
 /* IrlapCondition (Include/Internal/irlapDr.def) */
 typedef enum {
     IC_PRIMARY_CONFLICT, IC_MEDIA_BUSY, IC_CONNECTION_FAILURE,
@@ -294,6 +301,8 @@ typedef struct {
     word		dataSize;
     word		seqInfo;
     word		resetType;	/* IRIT_LOCAL, IRIT_REMOTE */
+    word		nUnacked;	/* the frames not acknowledged (disconnect indication) */
+    const struct IrlapUnackedFrame *unacked;
 } IrlapIndication;
 
 /* what the station needs of its host (the asm's serial driver, timers,
@@ -458,6 +467,9 @@ extern void IrlapRegisterPXfer(void);
 extern void IrlapRegisterSXfer(void);
 extern void IrlapRegisterSXfer2(void);
 extern void IrlapRegisterXchg(void);
+extern void IrlapRegisterSniff(void);
+extern void IrlapConnectConfirm(IrlapStation *st);
+extern void RecvDiscoveryXidCmdNDM(IrlapStation *st, IrlapEvent *ev);
 extern void RecvDiscCmdRECV_S(IrlapStation *st, IrlapEvent *ev);
 extern void RecvRdRspRECV_P(IrlapStation *st, IrlapEvent *ev);
 extern void PTimerExpiredXMIT_P(IrlapStation *st, IrlapEvent *ev);

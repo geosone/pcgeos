@@ -40,7 +40,7 @@ IrlapDiscoveryIndication(IrlapStation *st, word flags,
     memset(&ind, 0, sizeof(ind));
     ind.type = NII_DISCOVERY_INDICATION;
     ind.flags = flags;
-    if ((flags & DLF_REMOTE) && frame) {
+    if ((flags & (DLF_REMOTE | DLF_SNIFF)) && frame) {
 	log.DL_flags = flags;
 	log.DL_devAddr = frame->IDXF_srcDevAddr;
 	memcpy(log.DL_info, frame->IDXF_discoveryInfo, sizeof(log.DL_info));
@@ -166,7 +166,7 @@ DiscoveryRequestNDM(IrlapStation *st, IrlapEvent *ev)
 
 /* RecvDiscoveryXidCmdNDM: a remote primary's discovery frame: pick a slot,
  * answer if it is the first, wait for the end of the discovery */
-static void
+void
 RecvDiscoveryXidCmdNDM(IrlapStation *st, IrlapEvent *ev)
 {
     IrlapDiscoveryXidFrame f;

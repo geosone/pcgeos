@@ -19422,3 +19422,22 @@ cannot take for a response.  Known asm flaws kept: `FTimerExpiredXWAIT_S` sends
 0xc0/0xc1 (address 0x60) loses every frame (the test picks another address).
 Test `TestXchg`: grant (roles switch, data from the new primary) and denial.
 Not yet: Sniff, `RenegotiateConnection`, the unacked-data list.
+
+### 13ig, stage 8: sniff, the unacknowledged data (`irlapSniff.c`, `irlapMachine.c`)
+
+`irlapSniff.c`: `SniffRequestNDM`, POUT, SNIFF, SLEEP, SCONN, SSETUP actions,
+`RecvSniffXidRspNDM` (a `NII_DISCOVERY_INDICATION` with `DLF_SNIFF`, the log
+from the frame), the connect to a sniffer (SNRM as primary, UA, first poll).  The
+asm starts the sense/sniff/sleep timers with `ITEV_P`, which the tables of
+POUT/SNIFF/SLEEP do not take: those three timer actions can never run (as
+in the asm).  No receiver switch yet (`IrlapDisableReceiver`/`EnableReceiver`
+come with the serial side).  `RecvSnrmCmdSNIFF` takes the connection address
+from the SNRM frame (the asm's station has no address there).
+`RenegotiateConnection` is empty in the asm ("no way to initiate a renegotiation
+in the spec"), so nothing was left to port.
+`NII_DISCONNECT_INDICATION` carries `nUnacked` / `unacked[]` (data, size,
+seqInfo of the frames of the window that were never acknowledged, oldest
+first; none after `IC_CONNECTION_FAILURE` or `IC_MEDIA_BUSY`), as the asm's
+`IrlapUnackedData` block; the scan back from Vs is bounded by the window count.
+Tests `TestSniff` (indication, connect to a sniffer, failure after the P timer)
+and `TestUnacked` (a frame never acknowledged is reported at the link timeout).

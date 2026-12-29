@@ -912,6 +912,7 @@ struct Node {
     int nInd, nDiscInd, nDiscConf, lastFlags;
     IrlapDiscoveryLog lastLog;
     int confEntries;
+    int nUnacked, unackedSize, unackedFirst;
     unsigned char rx[4000];
     int rxLen, nData, nUnit, nReset;
     int drop, nTx, nConnInd, nConnConf, nDisc, lastCondition, nStatus;
@@ -1001,6 +1002,11 @@ static void EnvIndicate(void *ctx, const IrlapIndication *ind)
 	}
     } else if (ind->type == NII_DISCONNECT_INDICATION) {
 	n->nDisc++;
+	n->nUnacked = ind->nUnacked;
+	if (ind->nUnacked) {
+	    n->unackedSize = ind->unacked[0].size;
+	    n->unackedFirst = ind->unacked[0].data[0];
+	}
 	n->lastCondition = ind->condition;
     } else if (ind->type == NII_STATUS_INDICATION) {
 	n->nStatus++;
@@ -1679,6 +1685,63 @@ static void TestXchg(void)
     StPost(&b, IRC_ST_FREE, 0, 0, 0, NULL);
 }
 
+static void TestSniff(void)
+{
+    static Node a, b;
+    unsigned char xid[35];
+
+    memset(xid, 0, sizeof(xid));
+    xid[0] = 0x22; xid[1] = xid[2] = xid[3] = 0x22;	/* the sniffer's address */
+    /* a sniff response in NDM goes to the client with the sniff flag */
+    ConnReset(&a, &b);
+    StPost(&a, IRC_ST_FRAME, 0xfe, 0xbf, sizeof(xid), xid);
+    Pump(&a, &b);
+    CHECK(a.nDiscInd == 1 && (a.lastFlags & DLF_SNIFF));
+    CHECK(a.st.IS_state == IMS_NDM);
+
+    /* connect to a sniffer: SCONN, the response, SNRM, UA from the sniffer */
+    a.st.IS_state = IMS_SCONN;
+    b.st.IS_state = IMS_SNIFF;
+    StPost(&a, IRC_ST_FRAME, 0xfe, 0xbf, sizeof(xid), xid);
+    Pump(&a, &b);
+    CHECK(b.st.IS_state == IMS_RECV_S);
+    CHECK(a.st.IS_state == IMS_XMIT_P);		/* the RR answer gave the turn back */
+    CHECK(a.nConnConf == 1 && b.nConnConf == 1);
+    CHECK((a.st.IS_connAddr & ~1) == b.st.IS_connAddr);
+
+    /* the sniffer is not found: the failure after the P timer */
+    ConnReset(&a, &b);
+    a.st.IS_state = IMS_SCONN;
+    StPost(&a, IRC_ST_FRAME, 0xfe, 0xbf, sizeof(xid), xid);
+    a.drop = 1;
+    Pump(&a, &b);
+    CHECK(a.st.IS_state == IMS_SSETUP);
+    a.drop = 0;
+    Advance(&a, &b, 100);
+    CHECK(a.st.IS_state == IMS_NDM && a.nDisc == 1 &&
+	  a.lastCondition == IC_SNIFF_CONNECTION_FAILURE);
+    StPost(&a, IRC_ST_FREE, 0, 0, 0, NULL);
+    StPost(&b, IRC_ST_FREE, 0, 0, 0, NULL);
+}
+
+static void TestUnacked(void)
+{
+    static Node a, b;
+    unsigned char buf[5] = { 0x77, 1, 2, 3, 4 };
+
+    Connected(&a, &b);
+    Advance(&a, &b, 10);
+    /* the frame never arrives: when the link times out it is reported */
+    a.drop = 1;
+    DataRequest(&a, buf, 5);
+    Advance(&a, &b, 3000);
+    CHECK(a.st.IS_state == IMS_NDM);
+    CHECK(a.nDisc == 1 && a.lastCondition == IC_CONNECTION_TIMEOUT_P);
+    CHECK(a.nUnacked == 1 && a.unackedSize == 5 && a.unackedFirst == 0x77);
+    StPost(&a, IRC_ST_FREE, 0, 0, 0, NULL);
+    StPost(&b, IRC_ST_FREE, 0, 0, 0, NULL);
+}
+
 int main(int argc, char **argv)
 {
     char *slash;
@@ -1746,6 +1809,8 @@ int main(int argc, char **argv)
     TestTransfer();
     TestSecondary();
     TestXchg();
+    TestSniff();
+    TestUnacked();
 
     if (fails) {
 	printf("%d FAILED\n", fails);

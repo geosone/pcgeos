@@ -210,6 +210,7 @@ IrlapRegisterActions(void)
     IrlapRegisterSXfer();
     IrlapRegisterSXfer2();
     IrlapRegisterXchg();
+    IrlapRegisterSniff();
 }
 
 void
@@ -623,8 +624,34 @@ IrlapDisconnectIndication(IrlapStation *st, word condition)
     IrlapStatusIndication(st, ISIT_DISCONNECTED);
     IrlapStopTimer(st, &st->IS_pTimer);
     IrlapStopTimer(st, &st->IS_fTimer);
+    IrlapUnackedFrame un[IRLAP_MAX_WINDOWS];
     memset(&ind, 0, sizeof(ind));
     ind.type = NII_DISCONNECT_INDICATION;
     ind.condition = condition;
+    /* the unacknowledged data (not after a failed set-up or a busy line):
+     * from the first valid window before Vs on up to Vs */
+    if (condition != IC_CONNECTION_FAILURE && condition != IC_MEDIA_BUSY) {
+	int i = ((st->IS_vs >> 1) - 1) & 7, first = -1, k, n = 0;
+
+	if (st->IS_store[i].IW_flags & IWF_VALID) {
+	    for (k = 0; k < IRLAP_MAX_WINDOWS; k++) {
+		first = i;
+		i = (i - 1) & 7;
+		if (!(st->IS_store[i].IW_flags & IWF_VALID)) {
+		    break;
+		}
+	    }
+	    i = first;
+	    while (n < IRLAP_MAX_WINDOWS && (st->IS_store[i].IW_flags & IWF_VALID)) {
+		un[n].data = st->IS_store[i].IW_buf;
+		un[n].size = st->IS_store[i].IW_size;
+		un[n].seqInfo = st->IS_store[i].IW_seqInfo;
+		n++;
+		i = (i + 1) & 7;
+	    }
+	}
+	ind.nUnacked = (word) n;
+	ind.unacked = un;
+    }
     st->IS_env.indicate(st->IS_env.ctx, &ind);
 }

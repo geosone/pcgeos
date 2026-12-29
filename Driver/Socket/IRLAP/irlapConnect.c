@@ -106,8 +106,8 @@ ConnectIndication(IrlapStation *st)
     st->IS_env.indicate(st->IS_env.ctx, &ind);
 }
 
-static void
-ConnectConfirm(IrlapStation *st)
+void
+IrlapConnectConfirm(IrlapStation *st)
 {
     IrlapIndication ind;
 
@@ -320,7 +320,7 @@ RecvSnrmCmdSETUP(IrlapStation *st, IrlapEvent *ev)
     IrlapApplyConnectionParameters(st);
     StartCWDTimer(st);
     st->IS_status &= ~ISS_CONNECTION_CONFIRMED;
-    ConnectConfirm(st);
+    IrlapConnectConfirm(st);
     StartCWDTimer(st);
     /* one turnaround before our data: the other side may send first */
     st->IS_status |= ISS_YIELD_DATA_XMIT;
@@ -338,7 +338,7 @@ RecvUaRspSETUP(IrlapStation *st, IrlapEvent *ev)
     IrlapInitConnectionState(st);
     IrlapApplyConnectionParameters(st);
     IrlapSendSFrame(st, (byte) (ISC_RR_CMD | 0x10));
-    ConnectConfirm(st);
+    IrlapConnectConfirm(st);
     IrlapStartFTimer(st);
     IrlapChangeState(st, IMS_RECV_P);
 }
