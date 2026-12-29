@@ -209,6 +209,7 @@ IrlapRegisterActions(void)
     IrlapRegisterPXfer();
     IrlapRegisterSXfer();
     IrlapRegisterSXfer2();
+    IrlapRegisterXchg();
 }
 
 void
@@ -397,6 +398,22 @@ IrlapPostEvent(IrlapStation *st, const IrlapEvent *ev)
 	return;
     }
     q->ev[(q->head + q->count) % IRLAP_QUEUE_SIZE] = *ev;
+    q->count++;
+}
+
+void
+IrlapPostEventFront(IrlapStation *st, const IrlapEvent *ev)
+{
+    IrlapEventQueue *q = &st->IS_queue;
+
+    if (q->count >= IRLAP_QUEUE_SIZE) {
+	IrlapEvent drop = *ev;
+
+	IrlapFreeEvent(&drop);
+	return;
+    }
+    q->head = (word) ((q->head + IRLAP_QUEUE_SIZE - 1) % IRLAP_QUEUE_SIZE);
+    q->ev[q->head] = *ev;
     q->count++;
 }
 

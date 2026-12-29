@@ -457,6 +457,16 @@ extern void IrlapSendSnrmPacket(IrlapStation *st, word flags);
 extern void IrlapRegisterPXfer(void);
 extern void IrlapRegisterSXfer(void);
 extern void IrlapRegisterSXfer2(void);
+extern void IrlapRegisterXchg(void);
+extern void RecvDiscCmdRECV_S(IrlapStation *st, IrlapEvent *ev);
+extern void RecvRdRspRECV_P(IrlapStation *st, IrlapEvent *ev);
+extern void PTimerExpiredXMIT_P(IrlapStation *st, IrlapEvent *ev);
+extern void DisconnectRequestXMIT_P(IrlapStation *st, IrlapEvent *ev);
+extern void IrlapPostEventFront(IrlapStation *st, const IrlapEvent *ev);
+#define PXF_DENIED	0x8000
+#define PXF_TIMEOUT	0x4000
+#define MIN_RANDOM_BACKOFF	5
+#define MAX_RANDOM_BACKOFF	20
 extern void IrlapPrepareFrmrFrame(IrlapStation *st, byte ctrl, byte explanation);
 extern void IrlapSendFrmrFrame(IrlapStation *st);
 extern void IrlapSendIFrame(IrlapStation *st, byte pf, const byte *data, word len, word seqInfo);

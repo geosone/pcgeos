@@ -1476,8 +1476,24 @@ static void DataRequest(Node *n, const void *data, int len)
 /* the stations connected and talking: a primary, b secondary */
 static void Connected(Node *a, Node *b)
 {
-    ConnReset(a, b);
-    ConnectRequest(a, 0x22222222UL);
+    int tries;
+
+    /* a connection address of 0xc0 (the address 0x60 with C/R clear) is read as
+     * a BOF by the asm, a frame to it is lost: the asm has the flaw, take
+     * another address */
+    for (tries = 0; tries < 20; tries++) {
+	IrlapCtl c;
+
+	ConnReset(a, b);
+	ConnectRequest(a, 0x22222222UL);
+	memset(&c, 0, sizeof(c));
+	c.op = IRC_ST_RUN;
+	c.p[0] = &a->st;
+	Call(&c);
+	if ((a->st.IS_connAddr & ~IAF_CRBIT) != 0xc0) {
+	    break;
+	}
+    }
     Pump(a, b);
     ConnectResponse(b);
     Pump(a, b);
@@ -1624,6 +1640,45 @@ static void TestSecondary(void)
     StPost(&b, IRC_ST_FREE, 0, 0, 0, NULL);
 }
 
+static void TestXchg(void)
+{
+    static Node a, b;
+    unsigned char buf[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+
+    /* the secondary asks for the primary role and gets it */
+    Connected(&a, &b);
+    Advance(&a, &b, 10);
+    a.st.IS_state = IMS_RECV_P;			/* a has polled */
+    b.st.IS_state = IMS_XMIT_S;			/* and b has the turn */
+    StLocal(&b, (ILE_LOCAL_BUSY << 8) | ILBV_SXCHG_REQ, 0, 0);
+    Pump(&a, &b);
+    CHECK(b.st.IS_state == IMS_RXWAIT_S);
+    CHECK(a.st.IS_state == IMS_XCHG_P);
+    StLocal(&a, (ILE_RESPONSE << 8) | IRSV_SXCHG, 0, 0);
+    Pump(&a, &b);
+    CHECK(a.st.IS_state == IMS_RECV_S && !(a.st.IS_connAddr & 1));
+    CHECK(b.st.IS_state == IMS_XMIT_P && (b.st.IS_connAddr & 1));
+
+    /* the roles work: data from the new primary b to the new secondary a */
+    DataRequest(&b, buf, 8);
+    Advance(&a, &b, 100);
+    CHECK(a.nData >= 1 && a.rxLen >= 8);
+
+    /* denied: the secondary stays secondary */
+    Connected(&a, &b);
+    Advance(&a, &b, 10);
+    a.st.IS_state = IMS_RECV_P;
+    b.st.IS_state = IMS_XMIT_S;
+    StLocal(&b, (ILE_LOCAL_BUSY << 8) | ILBV_SXCHG_REQ, 0, 0);
+    Pump(&a, &b);
+    StLocal(&a, (ILE_RESPONSE << 8) | IRSV_SXCHG, PXF_DENIED, 0);
+    Pump(&a, &b);
+    CHECK(b.st.IS_state == IMS_XMIT_S);
+    CHECK(a.st.IS_state == IMS_RECV_P && (a.st.IS_connAddr & 1));
+    StPost(&a, IRC_ST_FREE, 0, 0, 0, NULL);
+    StPost(&b, IRC_ST_FREE, 0, 0, 0, NULL);
+}
+
 int main(int argc, char **argv)
 {
     char *slash;
@@ -1690,6 +1745,7 @@ int main(int argc, char **argv)
     TestConnect();
     TestTransfer();
     TestSecondary();
+    TestXchg();
 
     if (fails) {
 	printf("%d FAILED\n", fails);

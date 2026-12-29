@@ -240,7 +240,7 @@ RecvRnrCmdRECV_S(IrlapStation *st, IrlapEvent *ev)
     SendRrRsp(st);
 }
 
-static void
+void
 RecvDiscCmdRECV_S(IrlapStation *st, IrlapEvent *ev)
 {
     (void) ev;

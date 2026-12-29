@@ -100,7 +100,7 @@ ResetRequestXMIT_P(IrlapStation *st, IrlapEvent *ev)
 }
 
 /* DisconnectRequestXMIT_P (also RESET_WAIT_P, RESET_CHECK_P, BUSY_P) */
-static void
+void
 DisconnectRequestXMIT_P(IrlapStation *st, IrlapEvent *ev)
 {
     (void) ev;
@@ -121,7 +121,7 @@ LocalBusyDetectedXMIT_P(IrlapStation *st, IrlapEvent *ev)
 }
 
 /* PTimerExpiredXMIT_P: nothing more to send: give the secondary the turn */
-static void
+void
 PTimerExpiredXMIT_P(IrlapStation *st, IrlapEvent *ev)
 {
     (void) ev;
@@ -282,7 +282,7 @@ RecvFrmrRspRECV_P(IrlapStation *st, IrlapEvent *ev)
 }
 
 /* RecvRdRspRECV_P (also BUSY_WAIT_P): the secondary asks to disconnect */
-static void
+void
 RecvRdRspRECV_P(IrlapStation *st, IrlapEvent *ev)
 {
     (void) ev;

@@ -19403,3 +19403,22 @@ also after the primary-conflict disconnect.  Not yet: Xchg (RXWAIT_S, XWAIT_*),
 Sniff, `RenegotiateConnection`.  Test `TestSecondary`: reset from the primary
 (RESET_CHECK_S, response, confirm), busy and cleared, the FRMR in ERROR_S on
 the poll, DISC in SCLOSE.
+
+### 13ig, stage 7: the exchange of the roles (`irlapXchg.c`)
+
+`PrimaryRequest` (XMIT_S, the local busy event `ILBV_SXCHG_REQ`), the primary's
+XCHG_P / XWAIT_P and the secondary's RXWAIT_S / XWAIT_S actions with their
+default handlers, `SwitchToPrimary`, `SwitchToSecondary` (the frame that
+caused the switch is handled again in the new role: `IrlapPostEventFront`),
+random backoff (`IS_env.sleep`), `NII_PRIMARY_INDICATION` / `NII_PRIMARY_CONFIRM`
+(`flags` = PrimaryXchgFlag: `PXF_DENIED` 0x8000, `PXF_TIMEOUT` 0x4000).
+Several names are the same action as elsewhere (`PTimerExpiredXCHG_P`,
+`RecvRdRspXWAIT_P`, `RecvRdCmdXWAIT_S`, `RecvDiscCmdXWAIT_P/S`).
+Deviation: `RecvRrCmdXWAIT_P` answers with the C/R bit cleared; the asm sends
+the RR response with the primary address (C/R set), which the new primary
+cannot take for a response.  Known asm flaws kept: `FTimerExpiredXWAIT_S` sends
+`ISC_RR_CMD or P` as a U frame control; after N2 retries it stays in the state;
+`IrlapReadFrame` skips an address byte equal to a BOF, so a connection address
+0xc0/0xc1 (address 0x60) loses every frame (the test picks another address).
+Test `TestXchg`: grant (roles switch, data from the new primary) and denial.
+Not yet: Sniff, `RenegotiateConnection`, the unacked-data list.
