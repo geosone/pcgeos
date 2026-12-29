@@ -22,6 +22,10 @@ enum {
     IRC_RANDOM8,	/* n0 max -> n1 */
     IRC_RANDOM32,	/* -> n0 */
     IRC_CONNADDR,	/* -> n0 */
+    IRC_NEGOTIATE,	/* p0 station, p1 parameters, n0 length -> n1 failed */
+    IRC_GET_PARAMS,	/* p0 station, p1 out (21 bytes) -> n0 length */
+    IRC_DEFAULT_PARAMS,	/* p0 station: IS_connectionParams = the defaults */
+    IRC_PARAM_MASK,	/* n0 table (0 data size, 1 window size, 2 baud), n1 value -> n2 mask, n3 found */
     IRC_EVENT_COUNTS	/* n0 state -> n1 local, n2 all, n3 start, n4 handler
 			   locals, n5 table size, p1 lookup table, p2 local table */
 };

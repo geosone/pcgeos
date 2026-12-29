@@ -11,7 +11,7 @@ endif()
 
 set(ir ${CMAKE_CURRENT_SOURCE_DIR})
 geos_geode(irlap TREE SYSTEM/SOCKET
-           irlapUtil.c irlapTables.c irlapEvent.c irlapEntry.c
+           irlapUtil.c irlapTables.c irlapEvent.c irlapNegotiate.c irlapEntry.c
            GP irlap32.gp PROTOCOL 7.2
            OPTIONS -std=gnu11 -fno-strict-aliasing -Wno-sign-compare
            INCLUDES ${ir})

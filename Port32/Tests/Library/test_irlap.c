@@ -692,6 +692,199 @@ static void TestEvents(void)
     }
 }
 
+/* ---- the negotiation ---- */
+
+static void ParamsInit(unsigned char *buf, int *n, int baud, int turn, int data,
+		       int win, int bof, int minTurn, int link)
+{
+    static const unsigned char ids[7] = { 0x01, 0x82, 0x83, 0x84, 0x85, 0x86, 0x08 };
+    int v[7], i;
+
+    v[0] = baud;
+    v[1] = turn;
+    v[2] = data;
+    v[3] = win;
+    v[4] = bof;
+    v[5] = minTurn;
+    v[6] = link;
+    for (i = 0; i < 7; i++) {
+	buf[i * 3] = ids[i];
+	buf[i * 3 + 1] = 1;
+	buf[i * 3 + 2] = v[i];
+    }
+    *n = 21;
+}
+
+static int DrvNegotiate(IrlapStation *st, const unsigned char *p, int n)
+{
+    IrlapCtl c;
+
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_NEGOTIATE;
+    c.p[0] = st;
+    c.p[1] = (void *) p;
+    c.n[0] = n;
+    Call(&c);
+    return !!c.n[1];
+}
+
+static void TestNegotiate(void)
+{
+    IrlapStation st;
+    IrlapCtl c;
+    unsigned char p[64], out[32];
+    int n, i;
+
+    /* A: the defaults against a remote that offers everything, at 9600 bps:
+     * the line capacity (360 bytes) takes the window to 4 frames of 64 */
+    StationInit(&st, 0, 128);
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_DEFAULT_PARAMS;
+    c.p[0] = &st;
+    Call(&c);
+    CHECK(st.IS_connectionParams.ICP_baudRate == 0x02);
+    CHECK(st.IS_connectionParams.ICP_numBof == 0x08);
+    ParamsInit(p, &n, 0x3f, 0x7f, 0x3f, 0x7f, 0xff, 0xff, 0xff);
+    CHECK(DrvNegotiate(&st, p, n) == 0);
+    CHECK(st.IS_baudRate == 12);
+    CHECK(st.IS_linkDisconnect == 180);
+    CHECK(st.IS_maxTurnAround == 30);
+    CHECK(st.IS_remoteMaxTurnAround == 30);
+    CHECK(st.IS_minTurnAround == 0);
+    CHECK(st.IS_remoteMinTurnAround == 2);
+    CHECK(st.IS_numBofComputed == 0);
+    CHECK(st.IS_remoteNumBofComputed == 0);
+    CHECK(st.IS_maxIFrameSize == 64);
+    CHECK(st.IS_connectionParams.ICP_dataSize == 0x01);
+    CHECK(st.IS_remoteMaxWindows == 4);
+    CHECK(st.IS_connectionParams.ICP_windowSize == 0x0f);
+    CHECK(st.IS_maxIFrameSizeIn == 64);
+    CHECK(st.IS_maxWindows == 1);
+    CHECK(st.IS_connectionParams.ICP_windowSizeIn == 0x01);
+    CHECK(st.IS_connectionParams.ICP_dataSizeIn == 0x01);
+    CHECK(st.IS_connectionParams.ICP_baudRate == 0x02);
+
+    /* with the command/response bit set (a primary) the remote's line
+     * capacity is not calculated: the window we accept stays */
+    StationInit(&st, 1, 128);
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_DEFAULT_PARAMS;
+    c.p[0] = &st;
+    Call(&c);
+    st.IS_connectionParams.ICP_windowSizeIn = 0x7f;
+    st.IS_connectionParams.ICP_dataSizeIn = 0x3f;
+    CHECK(DrvNegotiate(&st, p, n) == 0);
+    CHECK(st.IS_maxWindows == 7);
+    CHECK(st.IS_maxIFrameSizeIn == 2048);
+
+    /* B: 115200 bps: the maximum turnaround time decides the capacity */
+    StationInit(&st, 0, 128);
+    st.IS_connectionParams.ICP_baudRate = 0x22;
+    st.IS_connectionParams.ICP_maxTurnAround = 0x04;
+    st.IS_connectionParams.ICP_minTurnAround = 0x80;
+    st.IS_connectionParams.ICP_numBof = 0x20;
+    st.IS_connectionParams.ICP_dataSizeIn = 0x20;
+    st.IS_connectionParams.ICP_windowSizeIn = 0x40;
+    st.IS_connectionParams.ICP_linkDisconnect = 0xff;
+    ParamsInit(p, &n, 0x3f, 0x08, 0x3f, 0x7f, 0x02, 0x01, 0x80);
+    CHECK(DrvNegotiate(&st, p, n) == 0);
+    CHECK(st.IS_baudRate == 1);
+    CHECK(st.IS_linkDisconnect == 2400);
+    CHECK(st.IS_maxTurnAround == 3);
+    CHECK(st.IS_remoteMaxTurnAround == 6);
+    CHECK(st.IS_minTurnAround == 2);
+    CHECK(st.IS_remoteMinTurnAround == 0);
+    CHECK(st.IS_numBofComputed == 24);
+    CHECK(st.IS_remoteNumBofComputed == 2);
+    CHECK(st.IS_maxIFrameSize == 64);
+    CHECK(st.IS_remoteMaxWindows == 2);
+    CHECK(st.IS_connectionParams.ICP_windowSize == 0x03);
+    CHECK(st.IS_maxIFrameSizeIn == 64);
+    CHECK(st.IS_maxWindows == 7);
+    CHECK(st.IS_connectionParams.ICP_windowSizeIn == 0x7f);
+
+    /* a maximum turnaround time that is not in the table at 115200 bps
+     * (10 ms, 5 ms) becomes 3 ticks */
+    for (i = 0; i < 2; i++) {
+	StationInit(&st, 0, 128);
+	st.IS_connectionParams.ICP_baudRate = 0x22;
+	st.IS_connectionParams.ICP_maxTurnAround = 0x01;
+	st.IS_connectionParams.ICP_dataSizeIn = 0x01;
+	st.IS_connectionParams.ICP_windowSizeIn = 0x01;
+	st.IS_connectionParams.ICP_numBof = 0x08;
+	st.IS_connectionParams.ICP_minTurnAround = 0x01;
+	st.IS_connectionParams.ICP_linkDisconnect = 0x01;
+	ParamsInit(p, &n, 0x3f, i ? 0x40 : 0x20, 0x3f, 0x7f, 0xff, 0xff, 0xff);
+	CHECK(DrvNegotiate(&st, p, n) == 0);
+	CHECK(st.IS_baudRate == 1);
+	CHECK(st.IS_maxTurnAround == 3);
+    }
+
+    /* a parameter that the frame lacks: failed; other parameters in between
+     * with other lengths are skipped */
+    StationInit(&st, 0, 128);
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_DEFAULT_PARAMS;
+    c.p[0] = &st;
+    Call(&c);
+    ParamsInit(p, &n, 0x3f, 0x7f, 0x3f, 0x7f, 0xff, 0xff, 0xff);
+    CHECK(DrvNegotiate(&st, p, 18) == 1);	/* the link disconnect time is cut off */
+    CHECK(DrvNegotiate(&st, p, 20) == 1);	/* its value is cut off */
+    memmove(p + 5, p, 21);
+    p[0] = 0x10;
+    p[1] = 3;
+    p[2] = p[3] = p[4] = 0;
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_DEFAULT_PARAMS;
+    c.p[0] = &st;
+    Call(&c);
+    CHECK(DrvNegotiate(&st, p, 26) == 0);
+    CHECK(st.IS_baudRate == 12);
+
+    /* the parameters of the local side */
+    StationInit(&st, 0, 128);
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_DEFAULT_PARAMS;
+    c.p[0] = &st;
+    Call(&c);
+    st.IS_connectionParams.ICP_dataSize = 0x55;	/* the Out masks are not sent */
+    st.IS_connectionParams.ICP_windowSize = 0x66;
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_GET_PARAMS;
+    c.p[0] = &st;
+    c.p[1] = out;
+    Call(&c);
+    CHECK(c.n[0] == 21);
+    {
+	static const unsigned char want[21] = {
+	    0x01, 1, 0x02, 0x82, 1, 0x01, 0x83, 1, 0x01, 0x84, 1, 0x01,
+	    0x85, 1, 0x08, 0x86, 1, 0x01, 0x08, 1, 0x01
+	};
+
+	CHECK(memcmp(out, want, 21) == 0);
+    }
+
+    /* the mask of a value: the bit of its place and all below; the window
+     * sizes 7 appear twice (the first place counts) */
+    {
+	static const struct { int tab, val, mask, found; } t[] = {
+	    { 0, 64, 0x01, 1 }, { 0, 128, 0x03, 1 }, { 0, 2048, 0x3f, 1 },
+	    { 1, 1, 0x01, 1 }, { 1, 4, 0x0f, 1 }, { 1, 7, 0x7f, 1 },
+	    { 0, 100, 0xff, 0 }, { 1, 8, 0xff, 0 }
+	};
+
+	for (i = 0; i < 8; i++) {
+	    memset(&c, 0, sizeof(c));
+	    c.op = IRC_PARAM_MASK;
+	    c.n[0] = t[i].tab;
+	    c.n[1] = t[i].val;
+	    Call(&c);
+	    CHECK(!!c.n[3] == t[i].found);
+	    CHECK(c.n[2] == (unsigned) t[i].mask);
+	}
+    }
+}
+
 int main(int argc, char **argv)
 {
     char *slash;
@@ -742,6 +935,7 @@ int main(int argc, char **argv)
     TestRandom();
     TestTables();
     TestEvents();
+    TestNegotiate();
 
     if (fails) {
 	printf("%d FAILED\n", fails);

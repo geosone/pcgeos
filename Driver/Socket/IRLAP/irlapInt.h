@@ -177,7 +177,39 @@ typedef struct {
     word	IW_seqInfo;
 } IrlapWindow;
 
-/* the station: what stage 1 uses of IrlapStation */
+/* the parameter ids (irlap.def): the high bit is the negotiation type 1 */
+#define IRLAP_BAUD_RATE		0x01
+#define IRLAP_MAX_TURN_AROUND	0x82
+#define IRLAP_DATA_SIZE		0x83
+#define IRLAP_WINDOW_SIZE	0x84
+#define IRLAP_NUM_BOF		0x85
+#define IRLAP_MIN_TURN_AROUND	0x86
+#define IRLAP_LINK_DISCONNECT	0x08
+#define IRLAP_NUM_NEGOTIATION_PARAMS 7
+
+/* IrlapConnectionParams: the masks of the supported values (IPBR_, IPMTA_,
+ * IPDS_, IPWS_, IPNB_, IPMT_, IPLTT_ of irlapDr.h) */
+typedef struct {
+    byte	ICP_baudRate;
+    byte	ICP_maxTurnAround;
+    byte	ICP_dataSize;
+    byte	ICP_windowSize;
+    byte	ICP_numBof;
+    byte	ICP_minTurnAround;
+    byte	ICP_linkDisconnect;
+    byte	ICP_dataSizeIn;
+    byte	ICP_windowSizeIn;
+} IrlapConnectionParams;
+
+/* the baud rates of the negotiation as SerialBaud (serialDr.h) */
+#define IRLAP_SB_115200	1
+#define IRLAP_SB_57600	2
+#define IRLAP_SB_38400	3
+#define IRLAP_SB_19200	6
+#define IRLAP_SB_9600	12
+#define IRLAP_SB_2400	48
+
+/* the station: what the stages use of IrlapStation */
 typedef struct {
     IrlapMachineState	IS_state;
     word		IS_status;
@@ -192,6 +224,15 @@ typedef struct {
     word		IS_lastCField;	/* address (high) and control (low) of the last frame received */
     word		IS_recvCount;
     IrlapWindow		IS_store[IRLAP_MAX_WINDOWS];
+    /* the negotiated connection parameters (irlapNegotiate.c) */
+    IrlapConnectionParams IS_connectionParams;
+    word		IS_baudRate;		/* SerialBaud */
+    word		IS_linkDisconnect;	/* in ticks */
+    word		IS_maxTurnAround, IS_remoteMaxTurnAround;	/* ticks */
+    word		IS_minTurnAround, IS_remoteMinTurnAround;
+    byte		IS_numBofComputed, IS_remoteNumBofComputed;
+    word		IS_maxIFrameSize;	/* the remote's: what we send */
+    byte		IS_maxWindows, IS_remoteMaxWindows;
 } IrlapStation;
 
 /* irlapUtil.c */
@@ -217,6 +258,16 @@ extern dword IrlapGenerateRandom32(void);
 extern byte IrlapGenerateRandom8(byte max);
 extern byte IrlapGenConnAddr(void);
 extern void IrlapSeedRandom(word seed);
+
+/* irlapNegotiate.c */
+extern Boolean IrlapNegotiateConnectionParameters(IrlapStation *st,
+						  const byte *params, word len);
+extern word IrlapGetConnectionParams(const IrlapStation *st, byte *out);
+extern void IrlapDefaultConnectionParams(IrlapConnectionParams *p);
+extern Boolean IrlapParamValueToMask(const word *table, word value, byte *mask);
+extern int IrlapMostSignificantIndex(byte mask);
+extern Boolean IrlapLineCapacityCalculation(IrlapStation *st);
+extern Boolean IrlapRemoteLineCapacityCalculation(IrlapStation *st);
 
 /* irlapTables.c, irlapEvent.c */
 #define IRLAP_NOT_APPLICABLE	(-1)

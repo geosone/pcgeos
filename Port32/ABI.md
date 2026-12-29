@@ -19242,3 +19242,44 @@ PXfer), the station, the event thread and timers (irlapInitExit, the rest
 of irlapEvent), the serial side and the socket driver functions
 (irlapSocket.asm), the address controller and the preferences controller
 (UI), the DOS16 compatibility of nothing (the driver keeps no file).
+
+### 13ig, stage 2: the negotiation of the connection parameters (`irlapNegotiate.c`)
+
+`IrlapNegotiateConnectionParameters` is `NegotiateConnectionParameters` of
+irlapActions.asm with its parts (`NegotiateBaudRate`, `...LinkDisconnectTime`,
+`...MaxTurnaroundTime`, `...MinTurnaroundTime`, `...NumberOfBofs`,
+`...DataSize`, `...WindowSize`, `GetMostSignificantByteIndex`,
+`FindParameterInSnrmFrame`), the parameter tables (`BaudRateTable`,
+`MaxTurnAroundTable` ... `BaudRate_Bof_Table`) and the line capacity
+(`LineCapacityCalculation`, `RemoteLineCapacityCalculation`,
+`ReduceFrameSize`, `ComputeRequestedLineCapacity` with the tables at 9600 to
+57600 bps and `BytesAt115K`) with the station's fields as `IrlapStation`
+members (`IS_connectionParams` is the asm's `IrlapConnectionParams` with
+`ICP_dataSizeIn` and `ICP_windowSizeIn` as 9 bytes).  The asm's frame in a
+HugeLMem block is the list of parameters (id, length, value) behind the fixed
+fields of the SNRM or UA frame; `IrlapGetConnectionParams`
+(`GetConnectionParamsInBuffer`) writes the 21 bytes of the local side;
+`IrlapDefaultConnectionParams` are the defaults of
+`InitializeNegotiationParams` (the `.ini` keys come with the driver's glue).
+
+Details of the asm kept: the masks of a negotiated data and window size
+(`IrlapParamValueToMask`) have the bits of the place and all below; the
+negotiated maximum turnaround time of the local side is overwritten by the
+line capacity calculation at 9600 to 57600 bps with the first table entry
+(30 ticks) and at 115200 bps with 3 ticks if the value is not one of the
+four of `BytesAt115K` (30, 15, 6, 3); a baud rate that is not 9600, 19200,
+38400, 57600 or 115200 (only 2400 bps remains, never negotiated: the mask has
+9600 bps always) fails the capacity calculation, whose result the asm
+ignores (a `clc` follows the calls); `SYSTEM_OVERHEAD` is 0 because the driver
+build does not define `HARDWARE_TYPE` as PC; the window decrement stops at 1
+as in the non-EC build (the EC build is fatal).  The port's own addition:
+a parameter whose bytes are not within the frame is not found (the asm reads
+behind the frame).
+
+Test (`TestNegotiate` of `library.irlap`): the expected values were
+calculated by hand from the tables: all offered at 9600 bps (capacity 360:
+the remote window 7 comes down over the frame sizes 2048..64 to 4 frames of
+64), the primary's case, 115200 bps (maximum turnaround 3 ticks, capacity
+432, window 2; remote 864, frame 64, window 7), 10 ms and 5 ms at 115200 bps,
+cut-off frames, a foreign parameter of 3 bytes in front, the 21 bytes of
+`IrlapGetConnectionParams` and `IrlapParamValueToMask`.

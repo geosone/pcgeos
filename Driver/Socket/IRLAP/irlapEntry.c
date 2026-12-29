@@ -69,6 +69,28 @@ Control(IrlapCtl *c)
     case IRC_CONNADDR:
 	c->n[0] = IrlapGenConnAddr();
 	break;
+    case IRC_NEGOTIATE:
+	c->n[1] = IrlapNegotiateConnectionParameters(
+	    (IrlapStation *) c->p[0], (const byte *) c->p[1], (word) c->n[0]);
+	break;
+    case IRC_GET_PARAMS:
+	c->n[0] = IrlapGetConnectionParams((IrlapStation *) c->p[0],
+					   (byte *) c->p[1]);
+	break;
+    case IRC_DEFAULT_PARAMS:
+	IrlapDefaultConnectionParams(
+	    &((IrlapStation *) c->p[0])->IS_connectionParams);
+	break;
+    case IRC_PARAM_MASK: {
+	static const word data[8] = { 64, 128, 256, 512, 1024, 2048, 64, 64 };
+	static const word win[8] = { 1, 2, 3, 4, 5, 6, 7, 7 };
+	byte mask;
+
+	c->n[3] = IrlapParamValueToMask(c->n[0] ? win : data, (word) c->n[1],
+					&mask);
+	c->n[2] = mask;
+	break;
+    }
     case IRC_EVENT_COUNTS: {
 	const byte *e = IrlapStateEventCounts((IrlapMachineState) c->n[0]);
 
