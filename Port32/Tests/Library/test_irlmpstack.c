@@ -244,7 +244,7 @@ static struct {
     int connLen;
     word lastClient;
 } L;
-static unsigned short huge;
+static MemHandle huge;
 
 static void CopyData(const DataArgs *a, unsigned char *to, int max, int *len)
 {
@@ -253,13 +253,13 @@ static void CopyData(const DataArgs *a, unsigned char *to, int max, int *len)
     *len = 0;
     if (!a->size)
 	return;
-    base = ((unsigned char *(*)(unsigned short)) nuLock)(OptrToHandle(a->data));
+    base = ((unsigned char *(*)(MemHandle)) nuLock)(OptrToHandle(a->data));
     if (a->size <= max) {
 	memcpy(to, (unsigned char *) LMemDeref(a->data) + a->offset, a->size);
 	*len = a->size;
     }
     (void) base;
-    ((void (*)(unsigned short)) nuUnlock)(OptrToHandle(a->data));
+    ((void (*)(MemHandle)) nuUnlock)(OptrToHandle(a->data));
     ((unsigned char (*)(optr)) nuFree)(a->data);
 }
 
@@ -269,7 +269,7 @@ static void Cb(word client, word type, word extra, void *data, word status)
     L.extra = extra;
     switch (type) {
     case IIC_DISCOVER_DEVICES_CONFIRMATION: {
-	optr arr = (optr) (uintptr_t) data;
+	optr arr = *(optr *) data;
 	MemHandle mh = OptrToHandle(arr);
 
 	MemLock(mh);
@@ -328,12 +328,12 @@ static optr NewBuf(const void *data, int n, word offset)
 {
     optr buf = 0;
 
-    ((unsigned char (*)(unsigned short, unsigned short, unsigned short, optr *))
+    ((unsigned char (*)(MemHandle, unsigned short, unsigned short, optr *))
      nuAllocLock)(huge, (word) (offset + n), 0xffff, &buf);
     if (buf) {
 	memset(LMemDeref(buf), 0, offset + n);
 	memcpy((unsigned char *) LMemDeref(buf) + offset, data, n);
-	((void (*)(unsigned short)) nuUnlock)(OptrToHandle(buf));
+	((void (*)(MemHandle)) nuUnlock)(OptrToHandle(buf));
     }
     return buf;
 }
@@ -598,7 +598,7 @@ int main(int argc, char **argv)
     nuFree = ProcGetLibraryEntry(nu, 5);
     nuLock = ProcGetLibraryEntry(nu, 6);
     nuUnlock = ProcGetLibraryEntry(nu, 7);
-    huge = ((unsigned short (*)(unsigned short, unsigned short, unsigned short))
+    huge = ((MemHandle (*)(unsigned short, unsigned short, unsigned short))
 	    nuCreate)(25, 100, 7000);
     CHECK(huge != 0);
     lib = GeodeUseLibrary("irlmp.geo", 0, 0, &e);

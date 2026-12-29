@@ -19546,8 +19546,8 @@ except `IrlmpCallbackData` below.
   confirmation is its optr (the client locks the block).  **The callback of
   a client** gets a pointer (`IrlmpCallbackData`, `void *` under
   `GEOS_PORT32`, `dword` before: a dword cannot hold a pointer) to the
-  `IrlmpConnectArgs` / `IrlmpDataArgs`, or the optr of the cache cast to a
-  pointer; the status word is the reason, the status or the discovery
+  `IrlmpConnectArgs` / `IrlmpDataArgs`, or a pointer to the optr of the cache (an optr has 64 bits, a
+  pointer on a 32-bit host does not hold it); the status word is the reason, the status or the discovery
   status as before.
 - **Not in this stage**: the IAS server (a Connect PDU to the LSAP of the
   IAS gets the Disconnect PDU of a PDU without endpoint; `IUStartIasServer`
