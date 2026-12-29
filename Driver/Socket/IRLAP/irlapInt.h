@@ -209,6 +209,96 @@ typedef struct {
 #define IRLAP_SB_9600	12
 #define IRLAP_SB_2400	48
 
+/* the discovery XID frame (IrlapDiscoveryXidFrame, 35 bytes on the wire) */
+#define IRLAP_DISCOVERY_INFO_SIZE	23
+#define IRLAP_LAST_DISCOVERY_XID_SLOT	0xff
+#define IXFI_DISCOVERY_XID		0x01
+#define IXDF_GEN_NEW_DEV_ADDR		0x04
+#define IXDF_NUM_SLOTS			0x03
+typedef struct __attribute__((packed)) {
+    byte	IDXF_formatID;
+    dword	IDXF_srcDevAddr;
+    dword	IDXF_destDevAddr;
+    byte	IDXF_xidFlags;
+    byte	IDXF_slotNumber;
+    byte	IDXF_version;
+    byte	IDXF_discoveryInfo[IRLAP_DISCOVERY_INFO_SIZE];
+} IrlapDiscoveryXidFrame;
+
+/* DiscoveryLogFlags (irlapDr.def) as bits of a word */
+#define DLF_VALID	0x8000
+#define DLF_SOLICITED	0x4000
+#define DLF_SNIFF	0x2000
+#define DLF_MEDIA_BUSY	0x1000
+#define DLF_ABORTED	0x0800
+#define DLF_REMOTE	0x0400
+#define DLF_INFO_SIZE_SHIFT	4
+#define IDT_DISCOVERY		0
+#define IDT_ADDRESS_RESOLUTION	1
+typedef struct {
+    word	DL_flags;
+    dword	DL_devAddr;
+    byte	DL_info[IRLAP_DISCOVERY_INFO_SIZE];
+} IrlapDiscoveryLog;
+#define DBF_LOG_RCVD	0x01
+typedef struct {
+    byte		DLB_flags;
+    byte		DLB_lastIndex;
+    byte		DLB_maxLogs;
+    IrlapDiscoveryLog	DLB_log[1];	/* DLB_maxLogs entries */
+} IrlapDiscoveryLogBlock;
+
+/* the indications to the client (NativeIrlapIndication) */
+typedef enum {
+    NII_DISCOVERY_INDICATION, NII_DISCOVERY_CONFIRMATION,
+    NII_UNITDATA_INDICATION, NII_CONNECT_INDICATION,
+    NII_CONNECT_CONFIRMATION, NII_DATA_INDICATION, NII_STATUS_INDICATION,
+    NII_STATUS_CONFIRMATION, NII_QOS_INDICATION, NII_RESET_INDICATION,
+    NII_RESET_CONFIRMATION, NII_DISCONNECT_INDICATION,
+    NII_PRIMARY_INDICATION, NII_PRIMARY_CONFIRM
+} IrlapIndicationType;
+
+typedef struct {
+    IrlapIndicationType	type;
+    word		flags;		/* DiscoveryLogFlags of a discovery indication */
+    const IrlapDiscoveryLog *log;	/* the remote's log of an indication */
+    IrlapDiscoveryLogBlock *block;	/* the log of a confirmation */
+} IrlapIndication;
+
+/* what the station needs of its host (the asm's serial driver, timers,
+ * client callback and thread); the test or the glue provides it */
+typedef struct {
+    void	*ctx;
+    /* write the bytes of a frame to the line; TRUE = failed */
+    Boolean	(*write)(void *ctx, const byte *buf, word len);
+    /* start a timer (ITEV_* kind) of ticks (1/60 s); returns a token
+     * (not 0); when it runs out the host posts ILE_TIME_EXPIRE << 8 | kind */
+    dword	(*timerStart)(void *ctx, byte kind, word ticks);
+    void	(*timerStop)(void *ctx, dword token);
+    dword	(*getCount)(void *ctx);		/* the tick counter */
+    Boolean	(*mediaBusy)(void *ctx);	/* IrlapCheckMediaBusy */
+    void	(*indicate)(void *ctx, const IrlapIndication *ind);
+    void	(*sleep)(void *ctx, word ticks);
+    void	(*setBaud)(void *ctx, word baud);	/* DR_SERIAL_SET_FORMAT (SerialBaud) */
+} IrlapEnv;
+
+/* an event of the station's queue */
+typedef struct {
+    word	code;		/* ILE_* / IEE_* << 8 | the vector or control byte */
+    word	cx;		/* parameter (for external events: A << 8 | C) */
+    dword	dxbp;		/* parameter: a device address */
+    byte	*data;		/* the packet of an external event (owned), or NULL */
+    word	dataSize;
+    byte	expedited;
+} IrlapEvent;
+#define IRLAP_QUEUE_SIZE	64
+typedef struct {
+    IrlapEvent	ev[IRLAP_QUEUE_SIZE];
+    word	head, count;
+    IrlapEvent	pending[IRLAP_QUEUE_SIZE];
+    word	nPending;
+} IrlapEventQueue;
+
 /* the station: what the stages use of IrlapStation */
 typedef struct {
     IrlapMachineState	IS_state;
@@ -233,6 +323,25 @@ typedef struct {
     byte		IS_numBofComputed, IS_remoteNumBofComputed;
     word		IS_maxIFrameSize;	/* the remote's: what we send */
     byte		IS_maxWindows, IS_remoteMaxWindows;
+    /* the state machine (irlapMachine.c) */
+    IrlapMachineState	IS_savedState;
+    dword		IS_devAddr;	/* local device address */
+    dword		IS_destDevAddr;
+    byte		IS_retryCount;
+    byte		IS_connFailureCount;
+    byte		IS_retryN1, IS_retryN2, IS_retryN3, IS_retryN4;
+    dword		IS_pTimer;	/* an env token, 0 = none; the P, WD,
+					   slot, query, sense, sniff and sleep timers
+					   share it (as in the asm), the F timer is
+					   IS_fTimer */
+    dword		IS_fTimer;
+    dword		IS_lastReceiptTime;
+    IrlapDiscoveryXidFrame IS_discoveryXIDFrame;
+    IrlapDiscoveryLogBlock *IS_discoveryLogBlock;
+    IrlapEnv		IS_env;
+    IrlapEventQueue	IS_queue;
+    byte		IS_window;	/* available windows for outgoing frames */
+    word		IS_sleepTime;
 } IrlapStation;
 
 /* irlapUtil.c */
@@ -268,6 +377,47 @@ extern Boolean IrlapParamValueToMask(const word *table, word value, byte *mask);
 extern int IrlapMostSignificantIndex(byte mask);
 extern Boolean IrlapLineCapacityCalculation(IrlapStation *st);
 extern Boolean IrlapRemoteLineCapacityCalculation(IrlapStation *st);
+
+/* irlapMachine.c */
+#define IRLAP_NDM_TEST_FRAME_SIZE	388
+#define IRLAP_DISCOVERY_SLOT_TIMEOUT	3
+#define IRLAP_CHECK_BUSY_TICKS		(1 + (500 * 60 / 1000))
+#define IRLAP_SLEEP_TIMEOUT_TICKS	120
+typedef void (*IrlapAction)(IrlapStation *st, IrlapEvent *ev);
+typedef Boolean (*IrlapDefaultHandler)(IrlapStation *st, IrlapEvent *ev);
+extern void IrlapInitStation(IrlapStation *st, const IrlapEnv *env,
+			     dword devAddr);
+extern void IrlapApplyDefaultConnectionParams(IrlapStation *st);
+extern void IrlapApplyConnectionParameters(IrlapStation *st);
+extern void IrlapInitConnectionState(IrlapStation *st);
+extern void IrlapChangeState(IrlapStation *st, IrlapMachineState s);
+extern Boolean IrlapCheckMediaBusy(IrlapStation *st);
+extern Boolean IrlapSendPacket(IrlapStation *st, byte addr, byte ctrl,
+			       word seqInfo, const byte *data, word len);
+extern Boolean IrlapSendUFrame(IrlapStation *st, byte addr, byte ctrl,
+			       const byte *data, word len);
+extern Boolean IrlapSendSFrame(IrlapStation *st, byte cmd);
+extern void IrlapPostEvent(IrlapStation *st, const IrlapEvent *ev);
+extern void IrlapPostLocal(IrlapStation *st, word code, word cx, dword dxbp);
+extern void IrlapPostFrame(IrlapStation *st, byte addr, byte ctrl,
+			   const byte *data, word len);
+extern void IrlapPostTimer(IrlapStation *st, byte kind);
+extern word IrlapRunEvents(IrlapStation *st);
+extern int IrlapProcessEvent(IrlapStation *st, IrlapEvent *ev);
+extern IrlapAction IrlapActionTable[];
+extern IrlapDefaultHandler IrlapDefaultHandlerTable[IMS_COUNT];
+extern const char *const IrlapActionNames[];
+extern void IrlapRegisterActions(void);
+extern void IrlapRegisterAction(const char *name, IrlapAction fn);
+extern void IrlapFreeEvent(IrlapEvent *ev);
+extern void IrlapStartTimer(IrlapStation *st, dword *slot, byte kind, word ticks);
+extern void IrlapStopTimer(IrlapStation *st, dword *slot);
+
+/* irlapDiscovery.c */
+extern void IrlapDiscoveryIndication(IrlapStation *st, word flags,
+				     const IrlapDiscoveryXidFrame *frame);
+extern void IrlapDiscoveryConfirm(IrlapStation *st);
+extern void IrlapRegisterDiscovery(void);
 
 /* irlapTables.c, irlapEvent.c */
 #define IRLAP_NOT_APPLICABLE	(-1)

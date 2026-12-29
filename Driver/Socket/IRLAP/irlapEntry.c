@@ -6,6 +6,7 @@
  * come with the stages of the state machine.
  */
 #include <geos.h>
+#include <stdlib.h>
 #include <driver.h>
 #include <geosdriver.h>
 #include <Internal/socketDr.h>
@@ -89,6 +90,33 @@ Control(IrlapCtl *c)
 	c->n[3] = IrlapParamValueToMask(c->n[0] ? win : data, (word) c->n[1],
 					&mask);
 	c->n[2] = mask;
+	break;
+    }
+    case IRC_ST_INIT:
+	IrlapInitStation((IrlapStation *) c->p[0], (const IrlapEnv *) c->p[1],
+			 (dword) c->n[0]);
+	break;
+    case IRC_ST_LOCAL:
+	IrlapPostLocal((IrlapStation *) c->p[0], (word) c->n[0], (word) c->n[1],
+		       (dword) c->n[2]);
+	break;
+    case IRC_ST_FRAME:
+	IrlapPostFrame((IrlapStation *) c->p[0], (byte) c->n[0], (byte) c->n[1],
+		       (const byte *) c->p[1], (word) c->n[2]);
+	break;
+    case IRC_ST_TIMER:
+	IrlapPostTimer((IrlapStation *) c->p[0], (byte) c->n[0]);
+	break;
+    case IRC_ST_RUN:
+	c->n[0] = IrlapRunEvents((IrlapStation *) c->p[0]);
+	break;
+    case IRC_ST_FREE: {
+	IrlapStation *s = (IrlapStation *) c->p[0];
+
+	if (s->IS_discoveryLogBlock) {
+	    free(s->IS_discoveryLogBlock);
+	    s->IS_discoveryLogBlock = NULL;
+	}
 	break;
     }
     case IRC_EVENT_COUNTS: {

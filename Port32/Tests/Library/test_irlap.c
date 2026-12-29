@@ -25,8 +25,10 @@
 #include "irlapInt.h"
 #include "irlapCtl.h"
 
-extern const unsigned char irlap_geode[];
-extern const unsigned long irlap_geode_size;
+extern const unsigned char irlap_geode[], ansic_geode[], math_geode[], ui_geode[],
+    config_geode[], color_geode[];
+extern const unsigned long irlap_geode_size, ansic_geode_size, math_geode_size,
+    ui_geode_size, config_geode_size, color_geode_size;
 
 static int fails;
 #define CHECK(c) \
@@ -885,6 +887,397 @@ static void TestNegotiate(void)
     }
 }
 
+/* ---- the machine: two stations on a wire with a clock ---- */
+
+#define MAXWIRE 32
+#define MAXTIMER 16
+
+typedef struct Node Node;
+typedef struct {
+    Node *to;
+    unsigned char bytes[1200];
+    int n;
+} WireFrame;
+typedef struct {
+    int active;
+    unsigned long token;
+    unsigned kind;
+    unsigned long due;
+    Node *node;
+} VTimer;
+struct Node {
+    IrlapStation st;
+    Node *peer;
+    int id;
+    int nInd, nDiscInd, nDiscConf, lastFlags;
+    IrlapDiscoveryLog lastLog;
+    int confEntries;
+    IrlapDiscoveryLog confLog[16];
+};
+static WireFrame wire[MAXWIRE];
+static int nWire, wireSent;
+static VTimer timers[MAXTIMER];
+static unsigned long clockTicks, nextToken;
+static unsigned long sleptTicks;
+
+static Boolean EnvWrite(void *ctx, const byte *buf, word len)
+{
+    Node *n = ctx;
+
+    CHECK(nWire < MAXWIRE && len <= sizeof(wire[0].bytes));
+    wire[nWire].to = n->peer;
+    memcpy(wire[nWire].bytes, buf, len);
+    wire[nWire].n = len;
+    nWire++;
+    wireSent++;
+    return FALSE;
+}
+
+static dword EnvTimerStart(void *ctx, byte kind, word ticks)
+{
+    int i;
+
+    for (i = 0; i < MAXTIMER; i++) {
+	if (!timers[i].active) {
+	    timers[i].active = 1;
+	    timers[i].token = ++nextToken;
+	    timers[i].kind = kind;
+	    timers[i].due = clockTicks + ticks;
+	    timers[i].node = ctx;
+	    return timers[i].token;
+	}
+    }
+    CHECK(0);
+    return 0;
+}
+
+static void EnvTimerStop(void *ctx, dword token)
+{
+    int i;
+
+    (void) ctx;
+    for (i = 0; i < MAXTIMER; i++) {
+	if (timers[i].active && timers[i].token == token) {
+	    timers[i].active = 0;
+	}
+    }
+}
+
+static dword EnvCount(void *ctx)
+{
+    (void) ctx;
+    return (dword) clockTicks;
+}
+
+static Boolean EnvBusy(void *ctx)
+{
+    (void) ctx;
+    return FALSE;
+}
+
+static void EnvIndicate(void *ctx, const IrlapIndication *ind)
+{
+    Node *n = ctx;
+
+    n->nInd++;
+    if (ind->type == NII_DISCOVERY_INDICATION) {
+	n->nDiscInd++;
+	n->lastFlags = ind->flags;
+	if (ind->log) {
+	    n->lastLog = *ind->log;
+	}
+    } else if (ind->type == NII_DISCOVERY_CONFIRMATION) {
+	n->nDiscConf++;
+	n->confEntries = ind->block ? ind->block->DLB_lastIndex : -1;
+	if (ind->block) {
+	    memcpy(n->confLog, ind->block->DLB_log,
+		   sizeof(IrlapDiscoveryLog) * ind->block->DLB_lastIndex);
+	}
+    }
+}
+
+static void EnvSleep(void *ctx, word ticks)
+{
+    (void) ctx;
+    sleptTicks += ticks;
+}
+
+static void EnvBaud(void *ctx, word baud)
+{
+    (void) ctx;
+    (void) baud;
+}
+
+static void StPost(Node *n, int op, unsigned long a, unsigned long b,
+		   unsigned long c2, void *p1)
+{
+    IrlapCtl c;
+
+    memset(&c, 0, sizeof(c));
+    c.op = op;
+    c.p[0] = &n->st;
+    c.p[1] = p1;
+    c.n[0] = a;
+    c.n[1] = b;
+    c.n[2] = c2;
+    Call(&c);
+}
+
+static void NodeInit(Node *n, Node *peer, int id, unsigned long dev)
+{
+    IrlapEnv env;
+    IrlapCtl c;
+
+    memset(n, 0, sizeof(*n));
+    n->peer = peer;
+    n->id = id;
+    memset(&env, 0, sizeof(env));
+    env.ctx = n;
+    env.write = EnvWrite;
+    env.timerStart = EnvTimerStart;
+    env.timerStop = EnvTimerStop;
+    env.getCount = EnvCount;
+    env.mediaBusy = EnvBusy;
+    env.indicate = EnvIndicate;
+    env.sleep = EnvSleep;
+    env.setBaud = EnvBaud;
+    memset(&c, 0, sizeof(c));
+    c.op = IRC_ST_INIT;
+    c.p[0] = &n->st;
+    c.p[1] = &env;
+    c.n[0] = dev;
+    Call(&c);
+}
+
+/* delivers the frames on the wire and runs the stations until quiet */
+static void Pump(Node *a, Node *b)
+{
+    int rounds;
+
+    for (rounds = 0; rounds < 100; rounds++) {
+	int i, any = 0;
+	IrlapCtl c;
+
+	for (i = 0; i < 2; i++) {
+	    Node *n = i ? b : a;
+
+	    memset(&c, 0, sizeof(c));
+	    c.op = IRC_ST_RUN;
+	    c.p[0] = &n->st;
+	    Call(&c);
+	    if (c.n[0]) {
+		any = 1;
+	    }
+	}
+	if (nWire) {
+	    int k, count = nWire;
+	    WireFrame f[MAXWIRE];
+
+	    memcpy(f, wire, sizeof(f));
+	    nWire = 0;
+	    for (k = 0; k < count; k++) {
+		IrlapRxFrame fr;
+		unsigned char data[1100];
+
+		if (DrvRead(&f[k].to->st, f[k].bytes, f[k].n, data, 1100, &fr)) {
+		    CHECK(0);
+		    continue;
+		}
+		StPost(f[k].to, IRC_ST_FRAME, fr.addr, fr.ctrl, fr.dataSize, data);
+	    }
+	    any = 1;
+	}
+	if (!any) {
+	    return;
+	}
+    }
+    CHECK(0);	/* does not come to rest */
+}
+
+/* the clock: ticks later, the timers that run out post their events */
+static void Advance(Node *a, Node *b, unsigned ticks)
+{
+    while (ticks--) {
+	int i;
+
+	clockTicks++;
+	for (i = 0; i < MAXTIMER; i++) {
+	    if (timers[i].active && timers[i].due <= clockTicks) {
+		timers[i].active = 0;
+		StPost(timers[i].node, IRC_ST_TIMER, timers[i].kind, 0, 0, NULL);
+		Pump(a, b);
+	    }
+	}
+    }
+}
+
+static void StLocal(Node *n, unsigned code, unsigned cx, unsigned long dxbp)
+{
+    StPost(n, IRC_ST_LOCAL, code, cx, dxbp, NULL);
+}
+
+static void TestDiscovery(void)
+{
+    static Node a, b;
+    unsigned i;
+    unsigned char fake[1];
+
+    (void) fake;
+    clockTicks = 1000;
+    nextToken = 0;
+    memset(timers, 0, sizeof(timers));
+    nWire = 0;
+    NodeInit(&a, &b, 1, 0x11111111UL);
+    NodeInit(&b, &a, 2, 0x22222222UL);
+    CHECK(a.st.IS_state == IMS_NDM);
+    CHECK(a.st.IS_baudRate == IRLAP_SB_9600);
+    CHECK(a.st.IS_numBof == 10);
+    CHECK(a.st.IS_retryN1 == 3 && a.st.IS_retryN2 == 5 && a.st.IS_retryN3 == 4);
+    CHECK(a.st.IS_maxIFrameSizeIn == 388);
+    for (i = 0; i < 23; i++) {
+	a.st.IS_discoveryXIDFrame.IDXF_discoveryInfo[i] = (unsigned char) ('A' + i);
+	b.st.IS_discoveryXIDFrame.IDXF_discoveryInfo[i] = (unsigned char) ('a' + i);
+    }
+    {
+	IrlapCtl sc;
+
+	memset(&sc, 0, sizeof(sc));
+	sc.op = IRC_SEED;
+	sc.n[0] = 0x1234;
+	Call(&sc);
+    }
+
+    /* one slot: the query frame goes out, the other answers at once */
+    StLocal(&a, (ILE_REQUEST << 8) | IRV_DISCOVERY, 0, 0);
+    Pump(&a, &b);
+    CHECK(a.st.IS_state == IMS_QUERY);
+    CHECK(b.st.IS_state == IMS_REPLY);
+    CHECK(b.st.IS_status & ISS_FRAME_SENT);
+    CHECK(a.st.IS_discoveryLogBlock != NULL);
+    CHECK(a.st.IS_discoveryLogBlock->DLB_lastIndex == 1);
+    CHECK(a.st.IS_discoveryLogBlock->DLB_log[0].DL_devAddr == 0x22222222UL);
+    CHECK(a.st.IS_discoveryLogBlock->DLB_log[0].DL_flags ==
+	  (unsigned) (DLF_VALID | DLF_SOLICITED | DLF_REMOTE | (23 << 4)));
+    CHECK(memcmp(a.st.IS_discoveryLogBlock->DLB_log[0].DL_info,
+		 "abcdefghijklmnopqrstuvw", 23) == 0);
+    CHECK(a.st.IS_discoveryLogBlock->DLB_flags & DBF_LOG_RCVD);
+    Advance(&a, &b, 3);			/* the slot time is out: the last frame */
+    CHECK(a.st.IS_state == IMS_NDM);
+    CHECK(b.st.IS_state == IMS_NDM);
+    CHECK(a.nDiscConf == 1 && a.confEntries == 1);
+    CHECK(a.confLog[0].DL_devAddr == 0x22222222UL);
+    CHECK(b.nDiscInd == 1);
+    CHECK(b.lastFlags == (DLF_VALID | DLF_REMOTE));
+    CHECK(b.lastLog.DL_devAddr == 0x11111111UL);
+    CHECK(memcmp(b.lastLog.DL_info, "ABCDEFGHIJKLMNOPQRSTUVW", 23) == 0);
+
+    /* eight slots: the other picks one, answers in it, is logged once */
+    a.nDiscConf = b.nDiscInd = 0;
+    StLocal(&a, (ILE_REQUEST << 8) | IRV_DISCOVERY, 2, 0);
+    Pump(&a, &b);
+    CHECK(a.st.IS_state == IMS_QUERY);
+    CHECK(b.st.IS_state == IMS_REPLY);
+    CHECK(b.st.IS_discoveryXIDFrame.IDXF_slotNumber < 8);
+    Advance(&a, &b, 8 * 3 + 2);
+    CHECK(a.st.IS_state == IMS_NDM);
+    CHECK(a.nDiscConf == 1);
+    CHECK(a.confEntries == 1);
+    CHECK(b.st.IS_state == IMS_NDM);
+    CHECK(b.nDiscInd == 1);
+
+    /* a request while the machine is in QUERY waits until it is back in NDM */
+    a.nDiscConf = 0;
+    StLocal(&a, (ILE_REQUEST << 8) | IRV_DISCOVERY, 0, 0);
+    Pump(&a, &b);
+    CHECK(a.st.IS_state == IMS_QUERY);
+    StLocal(&a, (ILE_REQUEST << 8) | IRV_DISCOVERY, 0, 0);
+    Pump(&a, &b);
+    CHECK(a.st.IS_state == IMS_QUERY);
+    CHECK(a.st.IS_queue.nPending == 1);
+    Advance(&a, &b, 3);
+    CHECK(a.nDiscConf == 1);
+    CHECK(a.st.IS_state == IMS_QUERY);	/* the second request has begun */
+    CHECK(a.st.IS_queue.nPending == 0);
+    Advance(&a, &b, 3);
+    CHECK(a.nDiscConf == 2);
+    CHECK(a.st.IS_state == IMS_NDM);
+
+    /* the line is busy after a receipt: the media busy indication */
+    {
+	int before = a.nDiscInd;
+
+	a.st.IS_lastReceiptTime = clockTicks - 5;
+	a.st.IS_env.getCount = EnvCount;
+	StLocal(&a, (ILE_REQUEST << 8) | IRV_DISCOVERY, 0, 0);
+	Pump(&a, &b);
+	CHECK(a.st.IS_state == IMS_NDM);
+	CHECK(a.nDiscInd == before + 1);
+	CHECK(a.lastFlags == DLF_MEDIA_BUSY);
+	/* (an env that says nothing is busy: the check is by the time) */
+    }
+
+    /* address resolution: the addressed station takes a new address */
+    a.st.IS_lastReceiptTime = 0;
+    {
+	unsigned long old = b.st.IS_devAddr;
+
+	StLocal(&a, (ILE_REQUEST << 8) | IRV_DISCOVERY, (IDT_ADDRESS_RESOLUTION << 8) | 0, old);
+	Pump(&a, &b);
+	CHECK(b.st.IS_devAddr != old);
+	CHECK(a.st.IS_discoveryLogBlock->DLB_lastIndex == 1);
+	CHECK(a.st.IS_discoveryLogBlock->DLB_log[0].DL_devAddr == b.st.IS_devAddr);
+	Advance(&a, &b, 3);
+	CHECK(a.st.IS_state == IMS_NDM);
+    }
+
+    /* a test frame is answered with the addresses swapped */
+    {
+	unsigned char tf[20], data[1100];
+	unsigned long dev = b.st.IS_devAddr, src = 0xcafe0001UL;
+	IrlapRxFrame fr;
+
+	memcpy(tf, &src, 4);
+	memcpy(tf + 4, &dev, 4);
+	memcpy(tf + 8, "ping", 4);
+	sleptTicks = 0;
+	nWire = 0;
+	StPost(&b, IRC_ST_FRAME, 0xff, 0xf3, 12, tf);
+	{
+	    IrlapCtl c;
+
+	    memset(&c, 0, sizeof(c));
+	    c.op = IRC_ST_RUN;
+	    c.p[0] = &b.st;
+	    Call(&c);
+	}
+	CHECK(nWire == 1);
+	CHECK(sleptTicks >= 2);
+	CHECK(DrvRead(&a.st, wire[0].bytes, wire[0].n, data, 1100, &fr) == 0);
+	CHECK(fr.addr == 0xfe);
+	CHECK(fr.ctrl == 0xf3);
+	CHECK(fr.dataSize == 12);
+	CHECK(memcmp(data, &dev, 4) == 0);
+	CHECK(memcmp(data + 4, &src, 4) == 0);
+	CHECK(memcmp(data + 8, "ping", 4) == 0);
+	nWire = 0;
+	/* not for us: no answer */
+	dev = 0x99999999UL;
+	memcpy(tf + 4, &dev, 4);
+	StPost(&b, IRC_ST_FRAME, 0xff, 0xf3, 12, tf);
+	{
+	    IrlapCtl c;
+
+	    memset(&c, 0, sizeof(c));
+	    c.op = IRC_ST_RUN;
+	    c.p[0] = &b.st;
+	    Call(&c);
+	}
+	CHECK(nWire == 0);
+    }
+    StPost(&a, IRC_ST_FREE, 0, 0, 0, NULL);
+    StPost(&b, IRC_ST_FREE, 0, 0, 0, NULL);
+}
+
 int main(int argc, char **argv)
 {
     char *slash;
@@ -909,6 +1302,11 @@ int main(int argc, char **argv)
     Put("SYSTEM", NULL, 0);
     Put("SYSTEM/SOCKET", NULL, 0);
     Put("SYSTEM/SOCKET/irlap.geo", irlap_geode, irlap_geode_size);
+    Put("SYSTEM/ansic.geo", ansic_geode, ansic_geode_size);
+    Put("SYSTEM/math.geo", math_geode, math_geode_size);
+    Put("SYSTEM/ui.geo", ui_geode, ui_geode_size);
+    Put("SYSTEM/config.geo", config_geode, config_geode_size);
+    Put("SYSTEM/color.geo", color_geode, color_geode_size);
     {
 	char ini[300];
 
@@ -917,6 +1315,12 @@ int main(int argc, char **argv)
     }
     CHECK(KernelBoot(top, "", &e) == 0 && e == GLE_OK);
     FileSetStandardPath(SP_SYSTEM);
+    {
+	GeodeHandle ansic = GeodeUseLibrary("ansic.geo", 0, 0, &e);
+
+	CHECK(ansic != 0);
+	HandleModifyOwner(KernelThisThread(), ansic);
+    }
     FilePushDir();
     CHECK(FileSetCurrentPath(SP_SYSTEM, "socket") != 0);
     drv = GeodeUseDriver("irlap.geo", SOCKET_PROTO_MAJOR, SOCKET_PROTO_MINOR, &e);
@@ -936,6 +1340,7 @@ int main(int argc, char **argv)
     TestTables();
     TestEvents();
     TestNegotiate();
+    TestDiscovery();
 
     if (fails) {
 	printf("%d FAILED\n", fails);

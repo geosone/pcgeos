@@ -19283,3 +19283,46 @@ the remote window 7 comes down over the frame sizes 2048..64 to 4 frames of
 432, window 2; remote 864, frame 64, window 7), 10 ms and 5 ms at 115200 bps,
 cut-off frames, a foreign parameter of 3 bytes in front, the 21 bytes of
 `IrlapGetConnectionParams` and `IrlapParamValueToMask`.
+
+### 13ig, stage 3: the station, the event queue and the discovery (`irlapMachine.c`, `irlapDiscovery.c`)
+
+`irlapMachine.c` is the frame around the actions: `IrlapInitStation`
+(`IrlapInitStation`, `ApplyDefaultConnectionParams`, `InitConnectionState`,
+`ApplyConnectionParameters` of the asm: 9600 bps, 10 BOFs, N1-N3 3/5/4, test frame
+size 388, the retry counts from the link disconnect time), `IrlapSendPacket` /
+`IrlapSendUFrame` / `IrlapSendSFrame` (the minimum turnaround delay unless the
+frame sets `IES_MIN_TURNAROUND`, the frame by `IrlapEncodeFrame`),
+`IrlapCheckMediaBusy` (something received in the last 31 ticks), the event queue
+and the event loop (`IrlapPostEvent`, `IrlapRunEvents`: an event the state does not
+take is put aside and returns to the front of the queue after the next handled
+event, as in `IrlapEventLoop`; `IrlapProcessEvent` is `IrlapCheckStateEvent`) and the
+action table: `IrlapActionNames` are the 147 names of `IrlapStateActionTable` by
+position and `IrlapRegisterAction(name, fn)` puts a C action at all positions of its
+name (an unported action leaves its entry empty: the event is taken and does
+nothing).  An action is `void (*)(IrlapStation *, IrlapEvent *)`; an action that
+keeps the frame of an external event clears `ev->data` (the asm clears `dx`).
+
+The host of the station (the asm's serial driver, `TimerStart`/`TimerStop`/
+`TimerGetCount`, the client's callback, `TimerSleep`) is the `IrlapEnv` of the station
+(`write`, `timerStart`, `timerStop`, `getCount`, `mediaBusy`, `indicate`, `sleep`,
+`setBaud`); the timer posts `ILE_TIME_EXPIRE << 8 | kind` itself.  The asm's thread and
+HugeLMem are not needed: frames are `malloc`ed buffers of the event.
+
+`irlapDiscovery.c` has `DiscoveryRequestNDM`, `RecvDiscoveryXidCmdNDM`,
+`SlotTimerExpiredQUERY`, `DiscoveryAbortConditionQUERY`, `RecvDiscoveryXidRspQUERY`,
+`RecvDiscoveryXidCmdREPLY`, `RecvTestCmdNDM`, `QueryTimerExpiredREPLY`, the XID
+frames (35 bytes, the discovery info only in the last frame: 12 bytes before),
+`DiscoveryIndication` and `DiscoveryConfirm` with the log block; the query timer is
+3 slot times per slot (6 in the EC build, as the asm).  Kept from the asm: the checks
+of `RecvDiscoveryXidCmdREPLY` test the destination for NULL and the source for the
+broadcast address; a slot beyond the number of slots ends the reply silently;
+`IrlapGenerateRandom8(max)` gives 0 to max-1.  The port's additions: the log block does
+not take more answers than slots (the asm writes behind the block), frames shorter than
+the XID frame are read zero padded.
+
+Test (`TestDiscovery` of `library.irlap`, two stations on a wire with a virtual clock;
+frames go through the driver's `IrlapEncodeFrame` and `IrlapReadFrame`): one slot (the
+query frame, the answer, the end frame, both log the other with its info), eight
+slots, a request while in QUERY (put aside, handled after the return to NDM), media
+busy, address resolution (the answerer takes a new address), test frames (answered with
+the addresses exchanged after the 10 ms, not for others).  x10 on all four configs.

@@ -1341,7 +1341,7 @@ endif()
 
 # the IRLAP driver's wire layer and event dispatch (Port32/ABI.md 13ig)
 if(TARGET geode_irlap)
-  geos_test_program(test_irlap EMBED irlap
+  geos_test_program(test_irlap EMBED irlap ansic math ui config color
                     INCLUDES ${PROJECT_SOURCE_DIR}/Driver/Socket/IRLAP)
   geos_add_test(library.irlap test_irlap)
 endif()

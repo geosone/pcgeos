@@ -12,6 +12,7 @@ name irlap.drvr
 type driver, single
 
 library geos
+library ansic
 
 longname "IRLAP Driver"
 tokenchars "SKDR"
