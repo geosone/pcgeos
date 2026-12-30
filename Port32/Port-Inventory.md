@@ -380,7 +380,7 @@ Ratings for them:
   - `Appl/Startup/{Welcome,WinDemo}` (no source), `Appl/Saver/Hop.bak`,
     `Appl/EduApps/Oliner-OLD`, `Appl/Installers/hainstorig` (backup
     copies), `Library/Trans/Text/TextSetUp/Template`.
-- **E, samples:** `Appl/SDK_C` (97 not built), `Appl/SDK_Asm` (44, asm
+- **E, samples:** `Appl/SDK_C` (all but `no_go` and the 4 whose library is not built are in `goc_sdk.txt`; smoke tests `app.sdk_*` 81, ABI.md 13ik), `Appl/SDK_Asm` (44, asm
   samples with no C counterpart) and `Library/SDK_C`. 81 SDK_C samples
   are built already (`Port32/Tests/Geode/goc_sdk.txt`). `goc -cg`
   translates 102 of the 137 other `.goc` files in the directories above;

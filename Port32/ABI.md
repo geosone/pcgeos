@@ -19850,3 +19850,45 @@ Gaps: the GCM variant (`calcgcm.gp`) is not ported; the paper tape
 (`#if 0` in preferences.ui, as the asm) has nothing to test.
 
 The one failure of `driver.irport` seen in the integrated matrix (i686, once, 111 s instead of 38 s: the first connection to the peer's IAS got no connect indication, then every later scenario failed) could not be reproduced: 180 runs of `driver.irport`, `driver.ircomm` and `library.irlmp.stack` (90 each on i686 and amd64, two busy loops of CPU load) all passed.  `PeerAcceptIas` now prints, when the connect indication does not come, the time it waited and the peer's counters, so a repeat shows whether it is a timing problem (waited far less or more than the 400 ticks) or a lost frame (peer saw unit data but no SNRM).  No cause is known; the test is not called flaky for that, the failure is open.
+## 13ik. The SDK_C samples as applications: smoke tests `app.sdk_<name>`
+
+`Port32/Tests/Appl/CMakeLists.txt` makes a smoke test of every sample of
+`Port32/Tests/Geode/goc_sdk.txt` that is an application (`type appl` in its
+`.gp`): started as the UI starts an application, looked at by the generic
+driver `apptest` (application object attached, primary built and on the
+screen with a window), then `MSG_META_QUIT` (`test_apps.c`, the same program
+as for all small applications).  The permanent name and the libraries
+beyond the UI's come from the sample's `.gp`; the libraries those libraries
+need are listed by hand (Parser: cell, chart, ssmeta, spline, bitmap, grobj,
+impex; Wavsamp: sound, stream; DupGrObj: bitmap, spline, impex; MyEmail:
+netutils; Talk: the TCP/IP driver on the link driver, as `app.talk`).  The
+run trees are numbered (`ATSDK<n>`): the first characters of the names are
+the same. `Hello` stays with `geode.hello` (its geode is embedded under
+another symbol name).
+
+- **Fixed in the samples** (`GEOS_PORT32` only, the 16-bit goc output is
+  unchanged): `GeodeLoadDGroup` (segment register of the 16-bit geode, no
+  meaning in the flat address space) is empty in `Irlmp/ClientIR`,
+  `Irlmp/ServerIR`, `Ttp/TtpC`, `Ttp/TtpS` and `IrFaxMod` (the same way as
+  `AEL_LOAD_DGROUP` and `cdaudio.goc`).  `TokenDel` keeps the result of
+  `TokenListTokens` in a `TokenListResult` (64 bits, the count above the
+  handle).
+- **Not tested: libraries not built.** `InkTest` (pen, inkfix), `PCCom/PCCom1`
+  and `PCCom2` (pccom), `Benoit` (mset, `Library/SDK_C/MSet`).
+- **Open: stop with a fatal error or hang** (their tests are left out; each
+  is a port bug or a gap of the test environment to be found):
+  - `Dictionary`: `ICInit` gives no buffer without dictionary files, then
+    `ICBuildUserList(NULL)` locks an illegal handle (the sample does not
+    look at the result of `ICInit`; the test environment has no OpenSpell
+    dictionary).
+  - `TokenDel`: `ECCheckMemHandle` of the null handle of an empty token
+    list (the token database holds no gstring tokens in the test).
+  - `UICtrl`: `VM_BAD_FILE_HANDLE` in `MSG_GEN_CONTROL_GET_INFO` of the
+    text style controller (static tables with optrs `@Name`).
+  - `MultThrd/ProcThrd`: `HANDLE_FREE` in `MSG_META_DETACH` (semaphores of the
+    dynamic thread).
+  - `Mailbox/SongList` (`FatalError(184)`), `Tutorial/mchrt2`, `mchrt3`
+    (`ILLEGAL_HANDLE` in `MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST`, document
+    based).
+  - `Serial`, `Serial2` (serial port), `TextInk` (pen library), `IrFaxMod`
+    (IrDA fax module): hang until the 60 s watchdog.
