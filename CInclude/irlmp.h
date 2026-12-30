@@ -1025,9 +1025,14 @@ _pascal IrdbCloseDatabase();
  */
 
 /*  ------------------------------------------------- */
+#ifdef GEOS_PORT32
+/* Port32: the error is returned, the object ID is an out parameter (Library/Irlmp/irlmpInt.goh) */
+extern word _pascal IrdbCreateEntry(const char *classname, word length, word clientHandle, word flags, word *objectID);
+#else
 sword
 _pascal IrdbCreateEntry(char *classname, word length,
 			word clientHandle, word flags);
+#endif
 /*  -------------------------------------------------
  *  Add an entry to the database.  The information needed
  *  to establish an entry is a class name.
@@ -1065,9 +1070,13 @@ _pascal IrdbDeleteEntry(word objectID);
  */
 
 /*  ------------------------------------------------- */
+#ifdef GEOS_PORT32
+extern word _pascal IrdbAddAttribute(word objectID, const char *attrName, word attrNameSize, word dataType, const void *data, word dataLength, word *count);
+#else
 sword
 _pascal IrdbAddAttribute(word objectID, char *attrName, word attrNameSize,
 			word dataType, void *data, word dataLegth);
+#endif
 
 /*  -------------------------------------------------
  *  Add an attribute for an object.
