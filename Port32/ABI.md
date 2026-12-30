@@ -19896,10 +19896,25 @@ another symbol name).
     (`HANDLE_FREE`).  Whether the application is still on the field's list
     at that time in the asm (and why the field shuts its apps down when the
     only application quits) is not yet looked at.
-  - `Mailbox/SongList`: `GenFieldGEN_FIELD_APP_STARTUP_DONE` reaches
-    `FatalError(UI_STARTUP_DONE_MSG_RECEIVED_BEFORE_STARTUP_NOTIFY)`
-    (`GFI_numAttachingApps` is 0) from `MSG_GEN_FIELD_ADD_GEN_APPLICATION`:
-    the application reports its start to a field that did not count it.
+  - `Mailbox/SongList`: cause found and fixed in the port.
+    `GenFieldGEN_FIELD_APP_STARTUP_DONE` stopped at
+    `UI_STARTUP_DONE_MSG_RECEIVED_BEFORE_STARTUP_NOTIFY`
+    (`GFI_numAttachingApps` 0).  Counted with debug codes in the field:
+    two `MSG_GEN_FIELD_APP_STARTUP_NOTIFY` (UserLoadApplication, one per
+    application it loads) but three `MSG_GEN_FIELD_ADD_GEN_APPLICATION`,
+    each of which ends with `MSG_GEN_FIELD_APP_STARTUP_DONE` as in the asm;
+    the third application is `mailbox.lib` (`appl, library, process`): a
+    sample with `library mailbox` loads it as a library, not through the
+    UI, and the port lets its process attach as an application to the
+    default field (`MailboxProcessClass` `MSG_META_ATTACH`, the Port32 note
+    there).  The asm of the field has the same EC check, so any program
+    that loads the Mailbox with a UI stopped here.  `MSG_META_ATTACH` of
+    the Mailbox process now asks the default field for the startup count
+    first (a field that is detaching says no and the process stays idle).
+    With that the sample starts and quits; the test still fails at the end
+    (line 435, `ui` does not unload): the Mailbox application stays on the
+    field's list and the field's shutdown does not finish.  Open (not
+    looked at: how the asm Mailbox application leaves the field).
   - `Tutorial/mchrt2`, `mchrt3`: `ILLEGAL_HANDLE` in
     `GenProcessMETA_SHUTDOWN_ACK` (`MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST`),
     after the application is up: the shutdown ack of a document based
