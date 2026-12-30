@@ -608,6 +608,7 @@ if(TARGET geode_apptest)
   # application, started as the UI starts it (smoke test, ABI.md 13ik).  Its
   # permanent name and the libraries beyond the UI's come from its .gp; a
   # sample whose library is not built here gets no test.
+  option(GEOS_SDK_SMOKE_ALL "also the SDK_C samples that are still open (ABI.md 13ik)" OFF)
   set(_sdk_base geos ui motif hostvid vidmem styles text ruler color spool math
                 ansic compress apptest berkeley)
   set(_apps_sdk)
@@ -651,7 +652,7 @@ if(TARGET geode_apptest)
     endif()
     list(REMOVE_DUPLICATES _slibs)
     # (open, ABI.md 13ik: the samples that stop with a fatal error or hang)
-    if(_s MATCHES "^(Dictionary|TokenDel|Mailbox/SongList|MultThrd/ProcThrd|Tutorial/mchrt2|Tutorial/mchrt3|UICtrl|Serial|Serial2|TextInk|IrFaxMod)$")
+    if(NOT GEOS_SDK_SMOKE_ALL AND _s MATCHES "^(Dictionary|TokenDel|Mailbox/SongList|MultThrd/ProcThrd|Tutorial/mchrt2|Tutorial/mchrt3|Serial|Serial2|TextInk|IrFaxMod)$")
       continue()
     endif()
     # (Hello is embedded by Geode/CMakeLists.txt under its own symbol name: geode.hello)

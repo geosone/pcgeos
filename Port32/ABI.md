@@ -19875,20 +19875,43 @@ another symbol name).
   handle).
 - **Not tested: libraries not built.** `InkTest` (pen, inkfix), `PCCom/PCCom1`
   and `PCCom2` (pccom), `Benoit` (mset, `Library/SDK_C/MSet`).
-- **Open: stop with a fatal error or hang** (their tests are left out; each
-  is a port bug or a gap of the test environment to be found):
+- **Fixed, a defect of the sample:** `UICtrl` (`app.sdk_UICtrl`): the last
+  statement of `MSG_GEN_CONTROL_GET_INFO` of the text style controller is
+  `HugeArrayLock(NullHandle, NullHandle, 1, ...)`, a leftover that locks an
+  element of a huge array in no file (`elemPtr`, `size` are used nowhere
+  else).  The error checking of the VM code stops there
+  (`VM_BAD_FILE_HANDLE`); a null file has no meaning in the 16-bit VM code
+  either (not checked against the asm).  Left out with
+  `GEOS_PORT32`.
+- **Open, causes found** (the tests are built with
+  `-DGEOS_SDK_SMOKE_ALL=ON`, else left out):
+  - `MultThrd/ProcThrd`: the handler of `MSG_META_DETACH` frees the two
+    semaphores and only then calls the superclass, so it can run once.  It
+    runs twice here: the first detach comes from the quit
+    (`QL_DETACH`, no caller), the second has a caller that is not the
+    process, so the field's `MSG_GEN_FIELD_SHUTDOWN_APPS`
+    (`genField.goc:491`, the loop that sends a detach to the process of
+    each application in the field's list) reaches the process while the
+    quit is still in progress.  `HandleFree` of the freed semaphore stops
+    (`HANDLE_FREE`).  Whether the application is still on the field's list
+    at that time in the asm (and why the field shuts its apps down when the
+    only application quits) is not yet looked at.
+  - `Mailbox/SongList`: `GenFieldGEN_FIELD_APP_STARTUP_DONE` reaches
+    `FatalError(UI_STARTUP_DONE_MSG_RECEIVED_BEFORE_STARTUP_NOTIFY)`
+    (`GFI_numAttachingApps` is 0) from `MSG_GEN_FIELD_ADD_GEN_APPLICATION`:
+    the application reports its start to a field that did not count it.
+  - `Tutorial/mchrt2`, `mchrt3`: `ILLEGAL_HANDLE` in
+    `GenProcessMETA_SHUTDOWN_ACK` (`MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST`),
+    after the application is up: the shutdown ack of a document based
+    process finds an application object that is gone.
+- **Open, not looked at further** (fatal error or hang until the 60 s
+  watchdog; the first reasons only):
   - `Dictionary`: `ICInit` gives no buffer without dictionary files, then
     `ICBuildUserList(NULL)` locks an illegal handle (the sample does not
     look at the result of `ICInit`; the test environment has no OpenSpell
     dictionary).
   - `TokenDel`: `ECCheckMemHandle` of the null handle of an empty token
     list (the token database holds no gstring tokens in the test).
-  - `UICtrl`: `VM_BAD_FILE_HANDLE` in `MSG_GEN_CONTROL_GET_INFO` of the
-    text style controller (static tables with optrs `@Name`).
-  - `MultThrd/ProcThrd`: `HANDLE_FREE` in `MSG_META_DETACH` (semaphores of the
-    dynamic thread).
-  - `Mailbox/SongList` (`FatalError(184)`), `Tutorial/mchrt2`, `mchrt3`
-    (`ILLEGAL_HANDLE` in `MSG_GEN_PROCESS_SEND_TO_APP_GCN_LIST`, document
-    based).
   - `Serial`, `Serial2` (serial port), `TextInk` (pen library), `IrFaxMod`
-    (IrDA fax module): hang until the 60 s watchdog.
+    (IrDA fax module): hang.  Serial and Serial2 need a port, which was not
+    set up (a pty would do).
