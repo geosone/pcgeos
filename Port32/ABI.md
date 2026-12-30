@@ -19721,3 +19721,76 @@ without a socket client, the item selected and Select enabled; the quit
 (the references given back, the driver unloaded, the UI ends).  The
 discovery dialog with devices is not tested (needs an IrDA peer on the
 line).
+
+## 13ii. The IrDA stream drivers: IRPort and IrCOMM (Driver/Stream/IRPort, Driver/Stream/IrCOMM)
+
+Both are stream drivers whose port is an IrLMP connection (the IrLMP library
+of 13ih over the IRLAP driver of 13ig): IRPort is the IrLPT printer port,
+IrCOMM (with its PortEmulator) a serial port over IrDA.
+
+### 13ii, stage 1: IRPort (`irportMain.c`, `irport32.gp`)
+
+`irportMain.c` is `irportMain.asm`.  The driver is `irport.geo`, protocol
+4.0 (`IRPORT_PROTO`: stream 3.0 + 1.0), imports `stream`, `netutils` and
+`irlmp`.  `DR_STREAM_OPEN` takes the handle of the nickname block in `bx`
+and the buffer size in `dx`, and returns the unit in `bx`: discovery (a
+client on the discovery SAP, `IrlmpDiscoverDevicesRequest` with 6 slots),
+the first device whose service hint byte says printer and whose nickname
+matches; the IAS query for the LSAP (class `IrLPT`, attribute
+`IrDA:IrLMP:LsapSel`; then the attribute as the JetEye 9580 spells it,
+`IrDA:IrLMP:LSAPSel`; then class `IrDA:IrCOMM`); the connection to it (the
+IrLAP link of the IAS connection stays, the IAS is disconnected after the
+connect confirmation); a stream of the Stream driver whose reader
+notification is `SendData`, threshold the negotiated packet size minus
+`IRLMP_HEADER_SIZE`; a HugeLMem for the packets.  Write and write byte go to
+the stream, the writer's other calls too (as the writer, `ax` =
+`STREAM_WRITE`); `DR_STREAM_READ` fails.  `DR_STREAM_CLOSE` with
+`STREAM_LINGER` sends the partial packet, waits until the status says no data
+is unacknowledged (`IrlmpStatusRequest`, 2 s between asks), destroys the
+HugeLMem and the stream, disconnects the LSAP and unregisters.  A disconnect
+indication of an open port sets the error `PERROR_FATAL` on the stream.
+
+Where it differs from the asm (all of it is the 32-bit port, nothing of the
+behaviour):
+
+- The asm kept the state of a slot in `ISD_stream` (-1 free, 0 connecting, 1
+  connected, else the stream); the C code has a field `state`.  A disconnect
+  indication between the connect confirmation and the creation of the stream
+  made the asm call the Stream driver with the stream token 1; the C code
+  ignores it then.
+- The asm's `DR_STREAM_GET_DEVICE_MAP` goes to `IrportCallStreamDriver` with
+  `bx` the port number as an index of the slot array (a read behind the
+  array's used part); the C driver has no devices of its own (`ax` = 0), as
+  the file stream driver.
+- The nickname block: the asm compares the discovery information of the
+  frame (22 bytes after the hint) with the block and then wants a zero byte
+  behind them in the block, so the caller has to pad the block with zeros as
+  far as the frame goes; the C code reads zeros behind the end of a shorter
+  block.
+- `IrportIasCallback`: the object id and the value are read from the bytes of
+  the chunk array element as the library builds them (id word, type byte,
+  the integer's low byte at offset 3), no structure.
+- The negotiated data size mask: the asm shifts until the sign bit is set and
+  loops for ever on a mask of 0; the C code takes 64 bytes then.
+- `extra` of the IrLMP callbacks is the unit (a word); the nickname handle
+  is a variable (a 32-bit handle does not fit the word).
+
+Test: `driver.irport` (`Port32/Tests/Library/test_irport.c`, Linux hosts: a
+pseudo terminal, as `library.irlmp.stack`): the peer is a station of the
+IRLAP driver on the master side whose discovery information says "printer,
+Prn1"; the test is its IrLMP layer.  A nickname that is not there, one that
+is longer and a device that is no printer: `STREAM_NO_DEVICE` without a
+connection.  An IAS that knows nothing (class missing, attribute missing,
+`IrDA:IrCOMM` missing): the three queries in order, the Disconnect PDU and
+IrLAP, `STREAM_NO_DEVICE`.  A printer that answers the connect with a
+Disconnect: `STREAM_NO_DEVICE`.  The port opened (the answer to the first
+attribute "no such attribute", the misspelled one answered), the reads that
+fail, a unit that is not open, 130 bytes written (two packets of 60, the rest
+waits, the stream's room), a byte, the close with `STREAM_LINGER` (the rest
+as one packet, the Disconnect PDU, IrLAP); opened again, the peer
+disconnects the LSAP (`DR_STREAM_GET_ERROR` says `PERROR_FATAL`), written to
+and closed with `STREAM_DISCARD`.  The test holds a client of the library of
+its own: the library's thread ends with its last client and takes the IRLAP
+link down without a disconnect (the asm's `IAFExit` does the same: it only
+calls `IsapExitIrlap`), so a failing open of a single client leaves the
+peer's station connected.

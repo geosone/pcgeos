@@ -1351,3 +1351,13 @@ if(TARGET geode_irlap AND GEOS_HOST STREQUAL "linux")
                     INCLUDES ${PROJECT_SOURCE_DIR}/Driver/Socket/IRLAP)
   geos_add_test(library.irlap test_irlap)
 endif()
+
+# the IR port driver (Driver/Stream/IRPort, Port32/ABI.md 13ii): a port by
+# discovery and IAS over the IrLMP library on a pseudo terminal (Linux hosts
+# only)
+if(TARGET geode_irport AND TARGET geode_irlmp AND TARGET geode_irlap
+   AND GEOS_HOST STREQUAL "linux")
+  geos_test_program(test_irport EMBED irport irlmp irlap netutils ansic math ui config color stream serial
+                    INCLUDES ${PROJECT_SOURCE_DIR}/Driver/Socket/IRLAP)
+  geos_add_test(driver.irport test_irport)
+endif()
