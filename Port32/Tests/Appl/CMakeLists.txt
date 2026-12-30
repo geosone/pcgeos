@@ -264,6 +264,14 @@ if(TARGET geode_bigcalc)
                           berkeley led bison)
   geos_add_test(app.bigcalc test_bigcalc DISPLAY)
 endif()
+# The older Calculator (Appl/Calc) driven by calctest: sums typed and
+# clicked, the decimal places, the memory, RPN, quit
+if(TARGET geode_calc)
+  geos_test_program(test_calc
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic calc calctest compress berkeley)
+  geos_add_test(app.calcui test_calc DISPLAY)
+endif()
 # The arithmetic of the Calculator (Appl/Calc/calcMath.c, plain C) alone,
 # against known values
 if(TRUE)

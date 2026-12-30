@@ -239,6 +239,13 @@ if(TARGET geode_bigcalc)
                       ${CMAKE_BINARY_DIR}/Appl/BigCalc/goc/bigcalc32)
   geos_geode_depends(bctest geode_bigcalc)
 endif()
+# the driver of app.calcui, as bctest the BigCalc one
+if(TARGET geode_calc)
+  geos_geode(calctest GP calctest.gp GOC calctest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Calc
+                      ${CMAKE_BINARY_DIR}/Appl/Calc/goc/calc32)
+  geos_geode_depends(calctest geode_calc)
+endif()
 # the driver of app.charm, as tetest the Text File Editor's
 if(TARGET geode_charm)
   geos_geode(chtest GP chtest.gp GOC chtest.goc

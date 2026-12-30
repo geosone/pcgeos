@@ -337,10 +337,11 @@ Ratings for them:
 - **A, port now (small, no new dependency):**
   - `Appl/Breadbox/NView` + `Library/Breadbox/NViewLib` (2k C; the `.goh`
     include is missing, so it was never finished: rate C if not repaired);
-  - `Appl/Calc` (4.8k asm, 1.6k UI; an older Calculator beside BigCalc);
+  - (`Appl/Calc` is ported and tested, `app.calc`, `app.calcmath`, `app.calcui`, ABI.md 13ij;)
   - `Appl/Calendar/CDPlayer` (needs `Library/CDRom` only; ported 2026-12-15, see ABI.md 13cz);
   - `Appl/Test/KernelErrorTest`, `TestTextDir` (tests of the kernel);
-  - Pref modules with a C or small asm body: `Prefsndn` (1.1k C; the
+  - (the Pref modules `Prefsndn`, `Prefbrow`, `Prefpag`, `Prefint` are ported and tested: `library.pref.*`;)
+  - (old note:) Pref modules with a C or small asm body: `Prefsndn` (1.1k C; the
     `.goh` is missing), `Prefbrow`, `Prefpag`, `Prefint`;
   - the `Appl/Saver` leftovers `Album` and `Template` (about 1.7k asm
     each; `Template` is a sample, `Album` needs the PicAlbum format).
@@ -673,7 +674,7 @@ on Unix; "@start x, data" makes a plain LMem resource even if the .gp says
   `calcMath.c` (the 32.32 arithmetic, quirks kept: negative product that
   rounds to 0 is an overflow, "-0" and "-" are no numbers, ten decimals)
   is tested alone by `app.calcmath` (amd64 and djgpp pass).
-  NOT enabled: `add_subdirectory(Calc)` in Appl/CMakeLists.txt is commented
+  (Out of date: enabled, `app.calc` passes, `app.calcui` added, ABI.md 13ij.) Was: `add_subdirectory(Calc)` in Appl/CMakeLists.txt is commented
   out because `app.calc` (smoke test, entry `calc:calc:` for the `_apps`
   list) still fails: the application attaches but its primary is never
   realized.  To do: find why, then enable both and add a UI driver test.

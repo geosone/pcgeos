@@ -19815,3 +19815,36 @@ Differences from the asm (all deliberate; the asm is wrong or hangs):
 - `ControlProcessParams` only calls a parameter routine if the length is the one IrCOMM gives it.
 
 Test `driver.irport`-style, `driver.ircomm` (Linux hosts, pty, `test_ircomm.c`): no IrCOMM device, IAS without the service (six queries), refused connect, open with initial parameters (19200, 7E), packets of 58 data bytes with the 6 byte header, flush timer, credit given back on read, peer DTE/DCE to the modem notifier, break, parameters and data in one packet, poll, `SET_MODEM`, `SET_FORMAT`, flow control, role, close with `STREAM_LINGER` (the rest, then the disconnect), the peer's disconnect.  Gaps: the server side (passive open, IAS entry, `ConnectIndication`) is ported but not tested; no DOS test (no pty; a serial loopback would be needed).
+### 13ij: the Calculator (Appl/Calc) tested with the UI driver, `app.calcui`
+
+`Appl/Calc` was ported in C beside the asm earlier (`calcMath.c`,
+`calcEngine.goc`, `calcDisplay.goc`, `calcProcess.goc`, `calcTrigger.goc`,
+`calcManager.goc`, `calc32.gp`; the arithmetic alone in `app.calcmath`);
+it is built on every host and `app.calc` (the generic smoke test: attached,
+primary realized) passes.  The note "not enabled, the primary is never
+realized" of the I5 checkpoint is out of date: the application has been
+enabled in `Appl/CMakeLists.txt` for a long time.  What was missing was a
+test of the behaviour.
+
+New: the driver geode `calctest` (`Port32/Tests/Geode/calctest.goc`, a
+process of its own as `bctest` for BigCalc; it finds the Calculator's
+objects by `calc32_res.h`/`calc32_objs.h`) and `Port32/Tests/Appl/test_calc.c`,
+ctest `app.calcui` (display):
+
+- up: primary and display realized, the infix keys usable, the RPN ones
+  not, the display empty (as the asm: `MSG_VIS_TEXT_DELETE_ALL`);
+- `12 + 30 =` clicked: `42`; `1 / 3 =` with two decimal places (the
+  default, `CD_DEFAULT_PRECISION`) `0.33`, after Options > Decimal Places 8
+  (a new result only: `CD_resetCount`) `0.33333333`;
+- `2*(3+4)=` typed into the display: `14` (the shortcuts of
+  `CD_SHORTCUTS_INFIX`);
+- STO, C/CE (empty display), RCL: `5`; `7 +/-`: `-7`;
+- Options > RPN: the RPN keys there, the infix ones gone; `6 Enter 7 x`
+  is `42`, `9 Enter 3 /` is `3`; Options > Standard again; quit.
+
+No 16-bit comparison is possible: the asm Calculator uses the 2.0 API and
+was never in the 16-bit build (13cz notes); the layout of the screen shot
+(`CALC_SHOT=<file with %d>`) is that of the .ui files.  The moniker art
+(`mkrCalculator.ui`) is not in the tree: the text moniker stays.
+Gaps: the GCM variant (`calcgcm.gp`) is not ported; the paper tape
+(`#if 0` in preferences.ui, as the asm) has nothing to test.
