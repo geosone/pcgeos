@@ -57,6 +57,7 @@ includes geodes that are obsolete for Port32 by design (marked *obsolete*).
 | irlmp | Library/Irlmp | 24395 | C port in progress (13hz, 13ia, 13ih): Irdb (IR object database), the library entry, Utils, Isap, the IrLAP/Station/LSAP state machines as plain C with an event queue, the IrLMP API (stage 13ih 1), TinyTP (13ih 2), IAS client and server (13ih 3); the address controller next; needs the IRLAP driver (Driver/Socket/IRLAP, 25.6k asm) for a real link |
 | irlap | Driver/Socket/IRLAP | 27724 | C port in progress (13ig), stages 1-12 (datagrams too) (the socket functions irlapSocket.c, the .ini file irlapInitExit.c, the native interface irlapNative.c: client table, driver thread, NIR_* requests; serial side and station on a line: irlapPort.c, irlapSerial.c, sniff in irlapSniff.c, unacked-data list, secondary states, FRMR, exchange of roles in irlapXchg.c): the information transfer (irlapData.c, irlapPXfer.c: primary side, irlapSXfer.c: XMIT_S and RECV_S), the station and event loop (irlapMachine.c), discovery (irlapDiscovery.c), connection set-up (irlapConnect.c), the negotiation of the connection parameters (irlapNegotiate.c), the wire layer (irlapUtil.c: FCS, escapes, frame writer and reader, random numbers), the event tables (irlapTables.c) and the event dispatch (irlapEvent.c: lookup of the action of an event, sequence number check); `irlap.geo` with a control hook; test `library.irlap`. the address controller (irlapAddrCtrl.goc, box irlapAddressControl.ui, test `app.irlapactest`). Not yet: the preference controller, the address dialog of the socket side |
 | irport | Driver/Stream/IRPort | 1499 / 700 C | C port (13ii 1): the IrLPT printer port over the IrLMP library: discovery by nickname, IAS query (IrLPT, JetEye spelling, IrCOMM class), connect, packets from the stream notification, close with the status wait; test `driver.irport` (Linux hosts: pty) |
+| ircomm | Driver/Stream/IrCOMM | 6000 / 1500 C | C port (13ii 2): serial driver over IrCOMM/TinyTP (IrCOMM/*.c, PortEmulator/*.c, one C file per asm file); the process class is a thread; test `driver.ircomm` (Linux hosts: pty); server side (passive open, IAS entry) ported, not tested |
 | ppp | Driver/Socket/PPP | 12658 / 21997 C | C port (13dm, 13dn): protocol core, MS-CHAP, socket link driver + serial side; address controller, passive mode, counters, CCP Predictor 1; manual login (13ed), modem, password dialog done; PAD, ECI open |
 | modem | Driver/Modem | 5320 / 1480 C | C port (13ds): Hayes dialer, response parser, notifiers; PPP dials over it; PAD, ECI open |
 | modemc | Library/ModemC | 1046 | both |
@@ -224,7 +225,7 @@ Transport/SpoolTD}` (need the mailbox library), `Mouse/{AbsGen, GDIPointer,
 KBMouse, LogiBus, MSBus}`, `Net/{Comm, NW, Standalone}`, the blocked
 printers (CanonRGB, Escp2, Gemini9, Iwriter9, Nike56, Red64, PSB: ABI.md
 13ev), `Printer/Fax/*` (4), `Socket/{EtherLink, EtherODI, EtherPKT,
-HstTCPIP, SLIP}` (IRLAP: stage 1, 13ig), `Sound/{Tandy, WinNT}`, `Stream/{IrCOMM (IRPort: 13ii),
+HstTCPIP, SLIP}` (IRLAP: stage 1, 13ig), `Sound/{Tandy, WinNT}`, `Stream/{IrCOMM (13ii), IRPort (13ii),
 Netstr}`, `Swap/{Disk, EMS/EMM, EMS/HWEMS, ExtMem, XMS}`, `Task/{BNF,
 DOS5, NonTS, TaskMax}`, `Video/Dumb/{Null, Simp2Bit, Simp2or4,
 Simp4Bit}`, `Video/VGAlike/Cyber16`.

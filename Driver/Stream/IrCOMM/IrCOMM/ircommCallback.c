@@ -142,7 +142,7 @@ static void ControlBreak(IrSerialPortData *p, const byte *v, word len)
     if (!(v[0] & ICB_SET) || !p->ISPD_inStream)
 	return;
     memset(&r, 0, sizeof(r));
-    r.DR_ax = (dword) STREAM_READ;
+    r.DR_ax = STREAM_WRITE;			/* posted by the writer (the asm: READ) */
     r.DR_bx = p->ISPD_inStream;
     r.DR_cx = SERIAL_ERROR_BREAK;
     (void) StreamStrategy(DR_STREAM_SET_ERROR, &r);

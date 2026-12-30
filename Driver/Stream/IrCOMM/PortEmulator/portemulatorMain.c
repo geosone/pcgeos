@@ -67,7 +67,7 @@ static void IrCommExit(void)
 
 static Boolean CheckConnection(IrSerialPortData *p)
 {
-    return p->ISPD_state == ICFS_CONN;		/* TRUE: no connection */
+    return p->ISPD_state != ICFS_CONN;		/* TRUE: no connection */
 }
 
 /* a call passed to the stream driver with the stream's token */
@@ -110,6 +110,10 @@ static Boolean IrCommOpen(DriverRegs *r)
 	r->DR_ax = STREAM_DEVICE_IN_USE;
 	return TRUE;
     }
+    /* a new port: the settings of the last one are gone (the asm keeps
+     * them: a DTR only setting is sent again) */
+    InitPort(p);
+    (void) UtilsGetPortData((word) r->DR_bx);
     p->ISPD_procHandle = GeodeGetProcessHandle();
     p->ISPD_inStreamSize = inSize;
     p->ISPD_outStreamSize = outSize;

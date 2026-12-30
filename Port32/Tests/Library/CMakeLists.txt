@@ -1361,3 +1361,13 @@ if(TARGET geode_irport AND TARGET geode_irlmp AND TARGET geode_irlap
                     INCLUDES ${PROJECT_SOURCE_DIR}/Driver/Socket/IRLAP)
   geos_add_test(driver.irport test_irport)
 endif()
+
+# the IrCOMM driver (Driver/Stream/IrCOMM, Port32/ABI.md 13ii): a serial
+# port over TinyTP on the IrLMP library and a pseudo terminal (Linux hosts
+# only)
+if(TARGET geode_ircomm AND TARGET geode_irlmp AND TARGET geode_irlap
+   AND GEOS_HOST STREQUAL "linux")
+  geos_test_program(test_ircomm EMBED ircomm irlmp irlap netutils ansic math ui config color stream serial
+                    INCLUDES ${PROJECT_SOURCE_DIR}/Driver/Socket/IRLAP)
+  geos_add_test(driver.ircomm test_ircomm)
+endif()

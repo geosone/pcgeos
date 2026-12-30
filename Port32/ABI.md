@@ -19794,3 +19794,24 @@ its own: the library's thread ends with its last client and takes the IRLAP
 link down without a disconnect (the asm's `IAFExit` does the same: it only
 calls `IsapExitIrlap`), so a failing open of a single client leaves the
 peer's station connected.
+
+### 13ii, stage 2: IrCOMM
+
+`Driver/Stream/IrCOMM` (`ircomm.geo`, protocol 4.5 as the serial driver): `IrCOMM/ircommMain.c`, `ircommCallback.c`, `ircommUtils.c`, `ircommManager.c` and `PortEmulator/portemulator{Main,Open,Transmit,Close,Utils,Manager}.c`, one C file per asm file (`ircommUtils`/`Manager` hold only what the asm had in segment glue); `ircommInt.h` has the shared definitions.  The port is one TinyTP connection (`irPort`, the unit number is ignored but for `SERIAL_PASSIVE`).  `CInclude/irlmp.h` has the Port32 prototypes of `IrdbCreateEntry`/`IrdbAddAttribute` (error returned, out parameters) as the library has them.
+
+`IrCommProcessClass` (a process thread with `MSG_IRCOMM_SEND_DATA_NOW` from the flush timer and `MSG_IRCOMM_DISCONNECT` from the callback) is a plain thread that waits on a semaphore: the flush timer is the timeout of `ThreadPTimedSem` (`flushTime` ticks, [IrCOMM] flushTime), the disconnect a flag; it ends with the streams.
+
+Differences from the asm (all deliberate; the asm is wrong or hangs):
+- A refused connect (TTP disconnect indication while `WAITI`) never ends in the asm: the state is `IDLE` and the thread does not exist when the message is handled.  Here the callback V's `connectionSem` itself.
+- `streamSemaphore` is held by the asm for the whole call, a blocking read or write too: the thread that destroys the streams of a lost connection waits for the writer that waits for room.  Here reads and writes do not hold it while they transfer.
+- `STREAM_LINGER` on close: the asm ends the thread first, a rest smaller than a packet is sent by the flush timer only: it lingers for ever.  Here the output stream is flushed first.  The status wait loop sleeps 6 ticks per round; `IrCommDataRequest` sleeps a tick instead of spinning on `TTPTxQueueGetFreeCount` and ends if the connection is gone.
+- Data rate: the asm compares with 0x19200, 0x960 etc. (hex that is neither decimal nor the rate) and the high word as a divisor; here a table of bps <-> `SerialBaud`, 115200/divisor on sending.
+- Data format of the peer: the asm swaps even and mark parity, makes 7 bits 8 bits (6 OR 7), inverts the stop bit and never clears the old length.  The IrCOMM data format and the `SerialFormat` have the same bits (parity enable, parity, stop, length): copied.
+- `DR_SERIAL_SET_MODEM` (DTE) stores the bits that changed as the state of the modem lines; here the new state.
+- Flow control: DSR/DTR set RTS/CTS as signals in the asm (copy and paste); the output clause of `PortEmulatorSendFlowControl` clears `ICFC_DSR_DTR_INPUT`; `DR_SERIAL_SET_FLOW_CONTROL`/`ENABLE_FLOW_CONTROL` do nothing at all while not connected (here the state is kept).
+- A break of the peer is posted to the input stream as `STREAM_READ` (the writer's side gets it); the serial driver (and here) posts as `STREAM_WRITE`.
+- The settings of the last open (DTE setting, role, format) stay for the next open in the asm; here an open starts from the defaults.
+- The C `QualityOfService` has one data size: the packet size in and out are the same (the asm reads `ICP_dataSizeIn`).
+- `ControlProcessParams` only calls a parameter routine if the length is the one IrCOMM gives it.
+
+Test `driver.irport`-style, `driver.ircomm` (Linux hosts, pty, `test_ircomm.c`): no IrCOMM device, IAS without the service (six queries), refused connect, open with initial parameters (19200, 7E), packets of 58 data bytes with the 6 byte header, flush timer, credit given back on read, peer DTE/DCE to the modem notifier, break, parameters and data in one packet, poll, `SET_MODEM`, `SET_FORMAT`, flow control, role, close with `STREAM_LINGER` (the rest, then the disconnect), the peer's disconnect.  Gaps: the server side (passive open, IAS entry, `ConnectIndication`) is ported but not tested; no DOS test (no pty; a serial loopback would be needed).
