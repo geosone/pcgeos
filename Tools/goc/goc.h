@@ -265,6 +265,7 @@ extern void OutputGccMessage(MsgInvocType mit, Symbol *passMsg,
 			     Symbol *retMsg, ObjDest *od, char *args,
 			     int flags, char *msgOut);
 extern void OutputGccCallSuperInMethod(Method *meth);
+extern void OutputGccMethodEnd(void);
 extern void OutputGccCallSuper(Symbol *msg, ObjDest *od, char *args,
 			       char *className);
 extern void OutputGccDispatch(MsgInvocType mit, Symbol *msg, char *event,

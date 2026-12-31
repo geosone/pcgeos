@@ -3301,6 +3301,10 @@ Scan_OutputMultiByteString(char prefix, char *str)
 
 #define SCAN_NO_CONTEXT_BUFFER_CHAR(c)               \
     do{                                              \
+       if ((c) == '}' && compiler == COM_GCC) {            \
+	   SCAN_NO_CONTEXT_FLUSH_BUFFER();               \
+	   OutputGccMethodEnd();                         \
+       }                                             \
        (*bufP++ = (c));                              \
        if(SCAN_NO_CONTEXT_BUFFER_NEED_TO_FLUSH()){   \
          SCAN_NO_CONTEXT_FLUSH_BUFFER();      \

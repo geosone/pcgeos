@@ -1473,6 +1473,21 @@ OutputGccMessage(MsgInvocType mit, Symbol *passMsg, Symbol *retMsg,
     }
 }
 
+/* the return type of the method being written, "" if void (-g output) */
+static char gccMethodRet[256];
+static int gccMethodDepth;
+
+/* the closing brace of a method body: the value the handler leaves */
+void
+OutputGccMethodEnd(void)
+{
+    if (gccMethodRet[0] && gccLex.mode == GLM_CODE &&
+	gccLex.depth == gccMethodDepth) {
+	Output("return _goc_ret; ");
+	gccMethodRet[0] = '\0';
+    }
+}
+
 /* @callsuper() in a method: pass the method's own parameters on */
 void
 OutputGccCallSuperInMethod(Method *meth)
@@ -1489,10 +1504,14 @@ OutputGccCallSuperInMethod(Method *meth)
     }
     GccReplyType(rt, MIT_CALLSUPER, meth->message, FALSE);
     GccParamStruct(st, meth->message);
+    if (gccMethodRet[0])
+	Output("(_goc_ret = ");
     GccOutputReplyStart(rt);
     Output("CObjCallSuperP(&%s, oself, message, ", meth->class->name);
     GccOutputParams(meth->message, st, args, FALSE);
     GccOutputReplyEnd(rt);
+    if (gccMethodRet[0])
+	Output(")");
 }
 
 /* @callsuper obj::Class::MSG(args) */
@@ -3115,6 +3134,19 @@ void OutputMethodAntiWarningCode(Method *meth)
       }
     }
     Output("(void) oself; (void) message; ");
+    /*
+     * The value of @callsuper() falls out of the handler in a register in
+     * the 16-bit code (a handler that ends with a bare @callsuper() returns
+     * what the superclass returned); here the last result of @callsuper() is
+     * kept and returned at the closing brace (OutputGccMethodEnd).
+     */
+    GccReplyType(gccMethodRet, MIT_CALLSUPER, meth->message, FALSE);
+    if (!strcmp(gccMethodRet, "void")) {
+	gccMethodRet[0] = '\0';
+    } else {
+	Output("%s _goc_ret = {0}; (void) _goc_ret; ", gccMethodRet);
+	gccMethodDepth = gccLex.depth;
+    }
     break;
   default:
     assert(0);
