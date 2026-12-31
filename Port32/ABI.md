@@ -20097,3 +20097,48 @@ no stand-in is made.  They stay as the inventory had them (the README of
   deterministic was not found cheap (the window is the registration of a
   just launched application); the evidence is the repeated runs: 100 of 100
   on armhf (5 to 8 of 80 before), 30 of 30 on amd64, i686 and arm64.
+
+### 13in: FILE_NO_ERRORS is strict, the access of a handle is kept
+
+The open items of 13im on `FileRead`/`FileWrite` are done.
+
+- **FILE_NO_ERRORS** (`Library/Kernel/File/fileIO.c`, `Done`): with the flag
+  set (the asm tests bit 7 of the flag word only, so `TRUE` has it too) any
+  error is fatal (`FILE_ERROR_NOT_EXPECTED`), a short read or write too,
+  as `FileErrorCatchEnd` has it (its carry is set by
+  `FileCheckShortReadWrite`).  The kernel used to let `ERROR_SHORT_READ_WRITE`
+  through.
+- **The audit.**  Every C call of `FileRead`/`FileWrite` with a flag that
+  is not a literal `FALSE`/`0` was compared with the asm site it comes from
+  (`clr al` or `clr ax` there: errors are returned; `mov al, FILE_NO_ERRORS`:
+  fatal).  Where the C code checks the count it gets back, the asm gave 0,
+  so those calls now pass `FALSE`: `geodesLoad.c`, `geodesDriver.c`
+  (the host loader, no asm site; both check the count),
+  `graphicsChars.c`, `graphicsInit.c`, `graphicsString.c`,
+  `graphicsStringStore.c` (asm: `clr al`), Sokoban's level read
+  (`sokobanLevels.asm` `clr al`), `setupSysInfo.goc` (`clr ax`), and all
+  calls of the Localize tool (`Appl/Tools/Localize/Document/*.goc`;
+  the asm gave `clr al` and tested the carry).  These keep `TRUE`, as the asm
+  has `FILE_NO_ERRORS` there: `graphicsStringUtils.c` (write),
+  `printcomPScriptJob.c` (read), `exportMain.c` (EPS export, read),
+  Sokoban's level write, and the batch log write of Localize
+  (`mainBatch.goc`).  `FileClose(.., TRUE)` is as before.  The tests
+  `dmtrans.c`, `dmprog.c` read files of unknown size into a larger buffer
+  and passed `TRUE`: `FALSE` now.
+- **Not audited:** the C sources that came from the 16-bit build as they
+  are (Breadbox, Mail, Gopher, GClient, palmview, rsftool, ...): they pass
+  `TRUE` as their 16-bit originals did, and in the 16-bit build that is
+  strict too.  A call with a flag variable passes it on unchanged.
+- **The access of a handle** (`Driver/IFS/HostFS/hostfsDriver.c`): the host
+  file of a new file is opened for reading and writing whatever the access
+  asked for, so a read over a handle that `FileCreate` made for writing
+  only worked, one over an existing file's handle did not.  The asm
+  (DOS extended open, `dosPath.asm` `DOSAllocOpCreate`) gives the access
+  mode that was asked for.  `HFile` now keeps the access, `Read` and
+  `Write` return `ERROR_ACCESS_DENIED` (nothing moved) for the direction
+  that was not asked for, on every host; a write over a read-only handle
+  is the same.
+- **Tests** (`kernel.file`): a read over a write-only handle (an opened one,
+  a created new one, a created existing one), a write over a read-only
+  handle, `FILE_NO_ERRORS` with a short read (fatal), with a full read
+  (fine), with `TRUE`, with a write on a read-only handle (fatal).

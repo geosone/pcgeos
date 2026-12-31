@@ -266,7 +266,7 @@ gaps among them.
 - Flakes: arm64 `app.calendar.doc16` (twice, different checks); djgpp
   and amd64 `library.spool` and printer tests under load.
 - The Prefvid list on Linux is the host display only (P8a for more).
-- `FileRead`/`FileWrite` with the no errors flag let a short read through (the asm's `FileErrorCatchEnd` calls it unrecoverable); about 40 C callers rely on that, `app.sokoban` passes TRUE where the asm gave 0. An audit against the asm is open (ABI.md 13im).
+- `FileRead`/`FileWrite` with the no errors flag are strict as the asm (any error, a short transfer too, is fatal); the callers were audited against the asm (ABI.md 13in). Not done: the Breadbox, Mail, Gopher, GClient, palmview and rsftool C sources (16-bit originals, they pass TRUE as before), and calls that pass a variable flag.
 
 ## Proposed order (dependencies first)
 
