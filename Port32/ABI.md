@@ -20040,7 +20040,10 @@ the result: `kernelFatalHook`, `kernelSysNotifyHook`,
   al = 0 and reads a level file of unknown size) and
   `library.mailbox.transmit` (`Port32/Tests/Geode/dmtrans.c`); the other
   callers were not run through their short paths.  So the kernel stays as
-  it is, and the tester's trigger reads a file opened for writing only,
+  it is, and the tester's trigger reads a file opened for writing only (created,
+  closed and opened again: a read on the handle FileCreate returned for a new
+  file, opened for writing only, gave no error, one on an existing file did;
+  open, not looked into),
   an error of another kind.  Open: audit those callers against the asm
   (what flag each passes there) and then make `FileRead` as `FileErrorCatchEnd`
   is.  The fatal error stays `FILE_ERROR_NOT_EXPECTED` (the asm asks the
