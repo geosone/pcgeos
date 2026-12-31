@@ -19999,3 +19999,73 @@ every handler of the port.
   usable application makes the field lose its focus, the UI shuts down,
   `MSG_GEN_FIELD_SHUTDOWN_APPS`), so a race between the quit and the field's
   notification is the first suspect; the cause is not found.
+### 13im: the Kernel Error Tester (Appl/Test/KernelErrorTest), the two v1 savers
+
+**Kernel Error Tester** (`kerr.app`, `kerr.goc`, `kerrInt.goh`, `kerr32.gp`,
+`kerr.ui` unchanged through `uic -g`): the process class of `kerr.asm` in C,
+one method per trigger of the menus.  The tests are `app.kerr.*`
+(`Port32/Tests/Appl/test_kerr.c`, one run per trigger, the driver
+`Geode/kerrtest.goc` sends the message; the host hooks of the kernel see
+the result: `kernelFatalHook`, `kernelSysNotifyHook`,
+`ghal_fault_set_handler`):
+
+| trigger | what is seen | test |
+|---|---|---|
+| bad handle passed to system (`MemLock(0x1234)`) | fatal `ILLEGAL_HANDLE` | `illegalhandle` |
+| Fatal error (`FatalError(0x1234)`) | fatal `C_FATAL_ERROR` | `fatalerror` |
+| Unrecoverable error in FileRead | fatal `FILE_ERROR_NOT_EXPECTED` | `unrecoverable` |
+| SysNotify with 1 and 2 messages, the flag group | flags and strings as set | `notify1`, `notify2` |
+| overflow, bound, parity, single step, breakpoint | a SysNotify: the host has no such exception | `noexception`, `nobreakpoint` |
+| divide by zero (both menus) | GHAL fault DIVIDE (x86 hosts only) | `divide` |
+| illegal instruction (`__builtin_trap`) | fault ILLEGAL (x86, armhf) or BREAKPOINT (arm64) | `illegal` |
+| protection fault (a write to address 0, both menus) | fault ACCESS | `protection`, `emulatedprotection` |
+| stack exception (recursion) | fault ACCESS | `stack` |
+| handle table full, low on handles, memory full | not tested (they run until the host's memory is gone) | |
+
+- The 16-bit tester raised the "emulated" exceptions with software
+  interrupts (`int 0, 4, 5, 2, 1, 6, 13, 12`) and the "real" ones with
+  faulting instructions.  A host has no software interrupts: the emulated
+  ones that the host has a fault for (divide, illegal instruction,
+  protection, stack) cause that fault, as the real ones, the others tell
+  with a SysNotify that the host has no such exception.
+- **Unrecoverable error in FileRead:** the asm reads 1000 bytes of an empty
+  file; `FileCheckShortReadWrite` gives a short read carry set, and
+  `FileErrorCatchEnd` with `FILE_NO_ERRORS` then calls SysNotify (exit or
+  reboot).  The C `FileRead` (`Library/Kernel/File/fileIO.c`) lets a short
+  read through when the flag is set (only another error is fatal), and
+  about 40 callers in C check the count they get back after passing TRUE
+  (the kernel's own `graphicsString.c`, `geodesLoad.c`, `graphicsInit.c`,
+  the Localize tool, ...).  Made as the asm has it (any error fatal), the
+  suite breaks at `app.sokoban` (its C port passes TRUE where the asm gave
+  al = 0 and reads a level file of unknown size) and
+  `library.mailbox.transmit` (`Port32/Tests/Geode/dmtrans.c`); the other
+  callers were not run through their short paths.  So the kernel stays as
+  it is, and the tester's trigger reads a file opened for writing only,
+  an error of another kind.  Open: audit those callers against the asm
+  (what flag each passes there) and then make `FileRead` as `FileErrorCatchEnd`
+  is.  The fatal error stays `FILE_ERROR_NOT_EXPECTED` (the asm asks the
+  user with SysNotify).
+- **Low on handles** cannot be as the asm: `@send` neither takes
+  `MF_CAN_DISCARD_IF_DESPERATE` nor tells a refusal; the C method sends
+  65535 messages.
+- **A fault in a GEOS thread's stack** (the stack exception) did not reach
+  the handler of `ghal_fault_set_handler`: only the thread that set the
+  handler had the alternate signal stack, a GEOS thread (a host thread of
+  its own, `ctx_main`) crashed with the plain SIGSEGV.  `crash_thread_init`
+  (`Ghal/Posix/ghal_posix.c`) now sets the alternate stack (64 KiB per
+  context, as for the crash report) also when a fault handler is set.
+
+**Album and Template** (`Appl/Saver`, 1.1k and 0.7k asm) are not ported.
+Both are savers of the first model, a library (`type library, single`) with
+the entry points `<Name>Start`, `Stop`, `FetchUI`, `FetchHelp`, `SaveState`,
+`RestoreState`, `SaveOptions` in the order of `SaverFunctions`, and option
+objects that name entry points (`library options`, `FIRST_OPTION_ENTRY`).
+That host does not exist: `Include/saver.def` has no `SaverFunctions`,
+`Library/Saver` (asm and C) is the application model (`SaverApplicationClass`,
+the savers are `appl, process`), and the `options` library has only its
+`.def` and `.uih`, no source.  Template is the 1991 sample for that model
+(a timer drawing, one option), Album shows the bitmaps of a directory
+(`fileEnum`) with the same entry points.  Writing them again on
+`SaverApplicationClass` would be new savers, not the port of these two;
+no stand-in is made.  They stay as the inventory had them (the README of
+`Library/Saver` describes the first model).

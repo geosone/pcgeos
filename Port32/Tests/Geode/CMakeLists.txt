@@ -239,6 +239,13 @@ if(TARGET geode_bigcalc)
                       ${CMAKE_BINARY_DIR}/Appl/BigCalc/goc/bigcalc32)
   geos_geode_depends(bctest geode_bigcalc)
 endif()
+# the driver of app.kerr (the Kernel Error Tester, Appl/Test/KernelErrorTest)
+if(TARGET geode_kerr)
+  geos_geode(kerrtest GP kerrtest.gp GOC kerrtest.goc
+             INCLUDES ${PROJECT_SOURCE_DIR}/Appl/Test/KernelErrorTest
+                      ${CMAKE_BINARY_DIR}/Appl/Test/KernelErrorTest/goc/kerr32)
+  geos_geode_depends(kerrtest geode_kerr)
+endif()
 # the driver of app.calcui, as bctest the BigCalc one
 if(TARGET geode_calc)
   geos_geode(calctest GP calctest.gp GOC calctest.goc

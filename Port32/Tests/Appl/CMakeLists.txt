@@ -1190,3 +1190,30 @@ if(TARGET geode_mailbox AND TARGET geode_mbuitest AND TARGET geode_spooltd AND
   endforeach()
   geos_add_test(app.mbspool test_mbspool DISPLAY)
 endif()
+# The Kernel Error Tester (Appl/Test/KernelErrorTest) driven by kerrtest:
+# a trigger's message, and what the kernel does: its fatal error
+# (kernelFatalHook), the processor exception the GHAL reports
+# (ghal_fault_set_handler), the SysNotify it asks (kernelSysNotifyHook).
+# One run per trigger: <step> <fatal|fault|notify> <expected> [strings]
+# (ABI.md 13im)
+if(TARGET geode_kerrtest)
+  geos_test_program(test_kerr
+                    EMBED ui motif hostvid vidmem styles text ruler color
+                          spool math ansic kerr kerrtest compress berkeley)
+  geos_add_test(app.kerr.illegalhandle test_kerr DISPLAY 1 fatal ILLEGAL_HANDLE)
+  geos_add_test(app.kerr.fatalerror test_kerr DISPLAY 2 fatal C_FATAL_ERROR)
+  geos_add_test(app.kerr.unrecoverable test_kerr DISPLAY 3 fatal
+                FILE_ERROR_NOT_EXPECTED)
+  geos_add_test(app.kerr.notify1 test_kerr DISPLAY 4 notify a400 1)
+  geos_add_test(app.kerr.notify2 test_kerr DISPLAY 5 notify 5000 2)
+  geos_add_test(app.kerr.noexception test_kerr DISPLAY 10 notify 1000 9)
+  geos_add_test(app.kerr.nobreakpoint test_kerr DISPLAY 11 notify 1000 9)
+  # a division by zero faults only on the x86 hosts
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86|i[3-6]86|AMD64|amd64")
+    geos_add_test(app.kerr.divide test_kerr DISPLAY 6 fault DIVIDE)
+  endif()
+  geos_add_test(app.kerr.illegal test_kerr DISPLAY 7 fault ILLEGAL|BREAKPOINT)
+  geos_add_test(app.kerr.protection test_kerr DISPLAY 8 fault ACCESS)
+  geos_add_test(app.kerr.stack test_kerr DISPLAY 9 fault ACCESS)
+  geos_add_test(app.kerr.emulatedprotection test_kerr DISPLAY 12 fault ACCESS)
+endif()

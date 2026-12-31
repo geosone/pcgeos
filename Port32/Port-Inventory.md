@@ -193,7 +193,7 @@ NView, palmview, radio}`, `dil/bbxmail`,
 `Install/{Instc, Instf}`, `Launcher`, `NinFnt`, `NTaker`, `PDFViewer`,
 `Saver/Album`, `Saver/Letter/LetterPrefVM`,
 `Startup/{IStartup, JStartup, RStartup, Welcome,
-WinDemo}`, `Test/{KernelErrorTest, WebServ}`,
+WinDemo}`, `Test/WebServ`,
 `Tools/ProtoBiffer`. (`WClock` is ported: ABI.md 13fg; `Slides`: ABI.md 13fh; `GeoFile`: ABI.md 13fj; `FreeCell`: ABI.md 13fs; `NTaker`: ABI.md 13fu, tested on amd64 only for now; `Safari2`: 13ic; `SafBuild`: 13id.) Most of them are rated in the sources
 section below (A to E); the ones that are new to it: 
 `WClock` (12.7k asm),
@@ -266,6 +266,7 @@ gaps among them.
 - Flakes: arm64 `app.calendar.doc16` (twice, different checks); djgpp
   and amd64 `library.spool` and printer tests under load.
 - The Prefvid list on Linux is the host display only (P8a for more).
+- `FileRead`/`FileWrite` with the no errors flag let a short read through (the asm's `FileErrorCatchEnd` calls it unrecoverable); about 40 C callers rely on that, `app.sokoban` passes TRUE where the asm gave 0. An audit against the asm is open (ABI.md 13im).
 
 ## Proposed order (dependencies first)
 
@@ -339,12 +340,12 @@ Ratings for them:
     include is missing, so it was never finished: rate C if not repaired);
   - (`Appl/Calc` is ported and tested, `app.calc`, `app.calcmath`, `app.calcui`, ABI.md 13ij;)
   - `Appl/Calendar/CDPlayer` (needs `Library/CDRom` only; ported 2026-12-15, see ABI.md 13cz);
-  - `Appl/Test/KernelErrorTest`, `TestTextDir` (tests of the kernel);
+  - `Appl/Test/KernelErrorTest` (ported, 13im, `app.kerr.*`), `TestTextDir` (ported);
   - (the Pref modules `Prefsndn`, `Prefbrow`, `Prefpag`, `Prefint` are ported and tested: `library.pref.*`;)
   - (old note:) Pref modules with a C or small asm body: `Prefsndn` (1.1k C; the
     `.goh` is missing), `Prefbrow`, `Prefpag`, `Prefint`;
-  - the `Appl/Saver` leftovers `Album` and `Template` (about 1.7k asm
-    each; `Template` is a sample, `Album` needs the PicAlbum format).
+  - the `Appl/Saver` leftovers `Album` and `Template` (two v1 savers: the
+    old library-style model, blocked, see the saver notes below and 13im);
 - **B, needs a dependency first:**
   - (`Appl/GClient` 13fn and `Library/Navigate` 13fm are ported); `Appl/GServer` and `Library/Gopher` (7k C, ported 13fl) needed the
     socket stack;
@@ -409,7 +410,7 @@ build". Per group (asm and C lines, from the table above):
 | `Appl/Tools` | 5 | 55k asm | `sngen`, `WListGen` (plain goc) and `PrntScrn` (asm and .ui to goc) are ported (13en). `ProtoBiffer` is not: it patches the protocol numbers in the `ExecutableFileHeader` of 16-bit geodes, which the geodes of the port do not have. `Localize` (49k asm, the translation tool of the 16-bit build) is under way (13et): the translation file, the geode reader, the lists, texts, clipboard, mnemonics, build, Count, Search, the ASCII export/import, Update (merge and commit) Patch (`CREATE_PATCH_FILE`, `CREATE_NULL_PATCH_FILE`) and Print (into a gstring, tested headless) are ported and tested with a real 16-bit geode (`app.resedit`, `app.resedit.build`, `app.resedit.objects`; 13eu) |
 | `Driver/Video` | 4 | 7.7k asm | `Cyber16` (D), `Simp2Bit`, `Simp4Bit`, `Simp2or4` (small, but no device uses them) |
 | `Driver/IFS` | 4 | 35k asm | IFS/DOS family: decided not to port |
-| `Appl/Test` | 6 | 3k | `DocUI`, `Talk`, `TestTextDir`, `WatcomCFloat` ported (13em, `app.docui`, `app.talk`, `app.ttextdir`, `app.wccfloat`); `KernelErrorTest` (asm that forces kernel errors on purpose) and `WebServ` (650 lines asm web server sample) not ported |
+| `Appl/Test` | 6 | 3k | `DocUI`, `Talk`, `TestTextDir`, `WatcomCFloat` ported (13em, `app.docui`, `app.talk`, `app.ttextdir`, `app.wccfloat`); `KernelErrorTest` ported (13im, `app.kerr.*`: the errors of the kernel, the notifications and the host's faults); `WebServ` (650 lines asm web server sample) not ported |
 | `Appl/Games` | 4 | 14k asm, 10k C | Solitaire, Mine, Taipei, GeoLadder, Uki (13es), GWPoker (13er), BJack (13eq), Amateur Night (13ep) ported. |
 | `Driver/Sound` | 4 | 18k asm | `BSD16` (SB16) and `BSD8ST` (SB Pro), the BestSound drivers of Breadbox, are **ported** (13eo, `driver.bsd16`, `driver.bsd8st`): DAC through a secondary DMA buffer, mixer, recording, NewWave play, on ghal_io, GHAL_IRQ_HW and Driver/DMA; the BestSound library that calls the extensions is not in the tree, so only the driver side is tested, and QEMU's SB16 has no ADC (recording is started, no data comes back). `Tandy` (Tandy 1000 PSG and DAC, 1.4k) and `WinNT` (the NT console box, 1k) are D: no emulator has the Tandy chip, the NT driver is for a host that is not ours |
 | `Driver/Socket` | 3 | 36k asm | `socket`, `tcpip`, `ppp`: see networking below |
@@ -577,7 +578,7 @@ Fixes in shared sources (under GEOS_PORT32 or neutral): `unsigned long` -> `dwor
   modem dialog).  The tests do not yet check setting values.
 - **Done savers** (each `library.saver.<name>`, amd64 and djgpp): Logo (`logosavr`), Rotate, BlackHole (`blackhol`, options module `blackpf`), Hopalong (`hopalong`, options `hopapf`), Palette (`palette`, `paletpf`; a "still" saver: it changes the video driver's palette, not pixels; the driver call through `WinGetInfo(WIT_STRATEGY)` and `DR_VID_GET_PALETTE`/`DR_VID_SET_PALETTE`), Letter (`letter`, options `ltrpref` with the font control and its font-change notification), Pith & Moan (`pith`, options `pithpf`; the text object's paragraph attribute chunk comes from `pithUIClasses.goh` through `CHUNKS`, the test tree has a `USERDATA/GAME/MESSAGES.TXT`; the asm's lost last character of the file and off-by-one chunk growth are not kept), Eyes (`eyes`, `eyespf`; the 16-bit tree has no `eyes.gp`, `eyes32.gp` is new, the bare `ret` of `MSG_SAVER_APP_GET_WIN_COLOR` is the superclass's colour), Spotlight (`spotligh` -- the geode name is the gp name cut to 8 characters --, options `spotpf`; the screen grabbed into a huge bitmap of the clipboard file; the asm leaks the spotlight bitmap's gstate on unset, here it is destroyed).
 - **Pref modules done:** Prefsndn, Prefbrow, Prefint, Prefpag (`library.pref.prefpag`: load, dialog realised and closed; the add/remove path and the IACP messages to the Pager Watcher are not driven by the generic test, and the watcher itself is not in the tree: `CInclude/pagerwatcher.goh` has only its message numbers). Prefpag needed `UserAddAutoExec`/`UserRemoveAutoExec` in `Library/User/User/userUtils.goc` (+ `ui32.gp`), which the C `ui.geo` did not have.
-- **Blocked:** `Album` is a library-style (v1) saver: its `AlbumStart/Stop` entry points, `options.def` UI (`OptInteraction`, `METHOD_SAVER_CALL_SPECIFIC`) have no host in the C `saver.geo` and there is no `options` library source in the tree (only `Include/options.def`/`.uih`); it needs that library and a library-saver host first. `Appl/Calendar/CDPlayer` needs `Library/CDRom` (MSCDEX through `ghal_dos_int`, no CD primitive in GHAL/GAPI yet), which is class B above.
+- **Blocked:** `Album` and `Template` are library-style (v1) savers (`Template` is the 1991 sample for the same model, checked in 13im): its `AlbumStart/Stop` entry points, `options.def` UI (`OptInteraction`, `METHOD_SAVER_CALL_SPECIFIC`) have no host in the C `saver.geo` and there is no `options` library source in the tree (only `Include/options.def`/`.uih`); it needs that library and a library-saver host first. `Appl/Calendar/CDPlayer` needs `Library/CDRom` (MSCDEX through `ghal_dos_int`, no CD primitive in GHAL/GAPI yet), which is class B above.
 - **Keyboards:** every `kmap*.def` but the 5 Toshiba DBCS ones has a
   `geos_keyboard` entry.
 
