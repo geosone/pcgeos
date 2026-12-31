@@ -58,6 +58,7 @@ typedef struct {
     ghal_file	*f;
     dword	base;		/* GFH_SIZE in a GEOS file */
     FileAttrs	attrs;		/* FileCreate: set when it is closed */
+    unsigned	gf;		/* GHAL_FS_READ / GHAL_FS_WRITE: the access asked for */
     char	host[1];	/* its host path */
 } HFile;
 
@@ -611,7 +612,7 @@ static ghal_status AccessFlags(byte access, unsigned *flags)
 }
 
 /* an open host file, positioned at the start of its data */
-static word Finish(ghal_file *f, const char *host, FileAttrs attrs,
+static word Finish(ghal_file *f, unsigned gf, const char *host, FileAttrs attrs,
 		   Boolean geos, FSDFile *file)
 {
     size_t n = strlen(host) + 1;
@@ -622,6 +623,7 @@ static word Finish(ghal_file *f, const char *host, FileAttrs attrs,
 	return ERROR_INSUFFICIENT_MEMORY;
     }
     hf->f = f;
+    hf->gf = gf;
     hf->base = geos ? GFH_SIZE : 0;
     ghal_fs_seek(f, hf->base, GHAL_FS_SEEK_SET, NULL);
     /* a new read-only file can still be written over this handle, as
@@ -648,7 +650,7 @@ static word Open(FSDDisk *disk, const char *path, FileAccessFlags flags,
     s = ghal_fs_open(host, gf, &f);
     if (s != GHAL_OK)
 	return ErrorOf(s, host);
-    return Finish(f, host, 0, HasHeader(host), file);
+    return Finish(f, gf, host, 0, HasHeader(host), file);
 }
 
 /* without FCF_NATIVE a GEOS file: the GeosFileHeader (GFT_DATA) first,
@@ -693,7 +695,7 @@ static word Create(FSDDisk *disk, const char *path, FileCreateFlags flags,
 	    e = ErrorOf(s, t->host);
 	    goto done;
 	}
-	e = Finish(f, t->host, 0, geos, file);
+	e = Finish(f, gf, t->host, 0, geos, file);
 	goto done;
     }
     s = ghal_fs_open(t->host, GHAL_FS_READ | GHAL_FS_WRITE |
@@ -714,7 +716,7 @@ static word Create(FSDDisk *disk, const char *path, FileCreateFlags flags,
 	}
     }
     e = s != GHAL_OK ? ErrorOf(s, t->host)
-		     : Finish(f, t->host, attrs, geos, file);
+		     : Finish(f, gf, t->host, attrs, geos, file);
 done:
     ghal_mem_free(t);
     return e;
@@ -749,20 +751,35 @@ static ghal_file *AtData(HFile *hf)
     return hf->f;
 }
 
+/* A handle gives the access it was opened or created with, on every host
+ * (DOS, which FileCreate opens with the access mode asked for: extended
+ * open, dosPath.asm DOSAllocOpCreate): a read over a write-only handle,
+ * a write over a read-only one is ERROR_ACCESS_DENIED.  The host file of
+ * a new file is opened for both, so the check is here. */
 static word Read(FSDFile *file, void *buf, word count, word *done)
 {
+    HFile *hf = HFileOf(file);
     size_t n = 0;
-    ghal_status s = ghal_fs_read(AtData(HFileOf(file)), buf, count, &n);
+    ghal_status s;
 
+    *done = 0;
+    if (!(hf->gf & GHAL_FS_READ))
+	return ERROR_ACCESS_DENIED;
+    s = ghal_fs_read(AtData(hf), buf, count, &n);
     *done = (word) n;
     return ErrorOf(s, NULL);
 }
 
 static word Write(FSDFile *file, const void *buf, word count, word *done)
 {
+    HFile *hf = HFileOf(file);
     size_t n = 0;
-    ghal_status s = ghal_fs_write(AtData(HFileOf(file)), buf, count, &n);
+    ghal_status s;
 
+    *done = 0;
+    if (!(hf->gf & GHAL_FS_WRITE))
+	return ERROR_ACCESS_DENIED;
+    s = ghal_fs_write(AtData(hf), buf, count, &n);
     *done = (word) n;
     return ErrorOf(s, NULL);
 }

@@ -511,7 +511,7 @@ Boolean GrLoadBitmapFont(FileHandle fh, const PointSizeEntry *pse,
 	FilePos(fh, ((dword) pse->PSE_filePosHi << 16) | pse->PSE_filePosLo,
 		FILE_POS_START) ==
 	(((dword) pse->PSE_filePosHi << 16) | pse->PSE_filePosLo) &&
-	FileRead(fh, img, pse->PSE_dataSize, TRUE) == pse->PSE_dataSize)
+	FileRead(fh, img, pse->PSE_dataSize, FALSE) == pse->PSE_dataSize)
 	ok = GrConvertBitmapFont(img, pse->PSE_dataSize, mh);
     free(img);
     return ok;

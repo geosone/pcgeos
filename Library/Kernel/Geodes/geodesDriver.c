@@ -236,7 +236,7 @@ static byte *ReadWholeFile(FileHandle fh, dword *size)
     FilePos(fh, 0, FILE_POS_START);
     for (done = 0; done < n; done += chunk) {
 	chunk = n - done > 0x8000 ? 0x8000 : (word) (n - done);
-	if (FileRead(fh, buf + done, chunk, TRUE) != chunk) {
+	if (FileRead(fh, buf + done, chunk, FALSE) != chunk) {
 	    ghal_mem_free(buf);
 	    return NULL;
 	}

@@ -354,7 +354,7 @@ static Boolean ReadField(GStringBlock *g, FileHandle fh)
 	    g->GSS_elem = e;
 	    g->GSS_elemCap = (word) need;
 	}
-	if (FileRead(fh, g->GSS_elem + have, (word) (need - have), TRUE) !=
+	if (FileRead(fh, g->GSS_elem + have, (word) (need - have), FALSE) !=
 	    (word) (need - have))
 	    return FALSE;
 	have = need;
@@ -415,7 +415,7 @@ static Boolean ReadElement(GStringBlock *g)
 	word fixed, n;
 
 	FilePos(fh, g->GSS_curPos, FILE_POS_START);
-	if (FileRead(fh, head, 1, TRUE) != 1) {
+	if (FileRead(fh, head, 1, FALSE) != 1) {
 	    ok = Keep(g, &endElement, 1);
 	    break;
 	}
@@ -425,7 +425,7 @@ static Boolean ReadElement(GStringBlock *g)
 	}
 	fixed = FixedSize(head[0]);
 	if (!fixed || fixed > sizeof(head) ||
-	    (fixed > 1 && FileRead(fh, head + 1, (word) (fixed - 1), TRUE) !=
+	    (fixed > 1 && FileRead(fh, head + 1, (word) (fixed - 1), FALSE) !=
 	     (word) (fixed - 1)))
 	    break;
 	if (grGSElemInfo[head[0]].GSEI_var)
@@ -440,7 +440,7 @@ static Boolean ReadElement(GStringBlock *g)
 		break;
 	    g->GSS_elem = e;
 	    g->GSS_elemCap = n;
-	    if (FileRead(fh, e + fixed, (word) (n - fixed), TRUE) !=
+	    if (FileRead(fh, e + fixed, (word) (n - fixed), FALSE) !=
 		(word) (n - fixed))
 		break;
 	    g->GSS_lastSize = n;

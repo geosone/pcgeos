@@ -78,14 +78,14 @@ static void ProcessFont(const char *name)
     fh = FileOpen(name, FILE_ACCESS_R | FILE_DENY_W);
     if (!fh)
 	return;
-    if (FileRead(fh, ffi, sizeof(ffi), TRUE) != sizeof(ffi) ||
+    if (FileRead(fh, ffi, sizeof(ffi), FALSE) != sizeof(ffi) ||
 	memcmp(ffi, "BSWF", 4) || ffi[5] > MAX_MAJOR_VER) {
 	FileClose(fh, TRUE);
 	return;
     }
     size = Le16(ffi + 6);
     hdr = size >= DOS16_FONT_INFO_RESIDENT ? malloc(size) : NULL;
-    if (!hdr || FileRead(fh, hdr, size, TRUE) != size) {
+    if (!hdr || FileRead(fh, hdr, size, FALSE) != size) {
 	free(hdr);
 	FileClose(fh, TRUE);
 	return;

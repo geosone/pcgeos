@@ -81,7 +81,7 @@ Boolean GrGSStore(Handle gstring, const void *data, word size)
     }
     case GST_STREAM:
 	ok = (Boolean) (FileWrite((FileHandle) g->GSS_hString, data, size,
-				  TRUE) == size);
+				  FALSE) == size);
 	break;
     case GST_VMEM:
 	HugeArrayInsert((VMFileHandle) g->GSS_hString,

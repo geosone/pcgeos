@@ -198,7 +198,7 @@ static void *ReadGeodeFile(const char *fileName, dword *size,
     }
     for (done = 0; done < n; done += got) {
 	chunk = n - done > 0x8000 ? 0x8000 : (word) (n - done);
-	got = FileRead(fh, buf + done, chunk, TRUE);
+	got = FileRead(fh, buf + done, chunk, FALSE);
 	if (got != chunk) {
 	    FileClose(fh, TRUE);
 	    ghal_mem_free(buf);

@@ -223,8 +223,47 @@ int main(int argc, char **argv)
     CHECK(f && FileSize(f) == 6 && FileClose(f, FALSE) == 0);
     f = FileOpen("\\DOCUMENT\\SUB\\C.TXT", FILE_ACCESS_R | FILE_DENY_W);
     CHECK(f && FileRead(f, buf, 6, FALSE) == 6 && !memcmp(buf, "012345", 6));
-    CHECK(FileWrite(f, "x", 1, FALSE) == 0 && ThreadGetError() != 0);
+    CHECK(FileWrite(f, "x", 1, FALSE) == 0 &&
+	  ThreadGetError() == ERROR_ACCESS_DENIED);
+    /* FILE_NO_ERRORS (FileErrorCatchEnd): any error is fatal, a short
+     * transfer too; without errors it passes, the flag word is tested
+     * for bit 7 only (TRUE has it) */
+    caught = KFE_NONE;
+    if (setjmp(catcher) == 0)
+	FileRead(f, buf, 7, FILE_NO_ERRORS);
+    CHECK(caught == FILE_ERROR_NOT_EXPECTED);
+    FilePos(f, 0, FILE_POS_START);
+    caught = KFE_NONE;
+    CHECK(FileRead(f, buf, 6, FILE_NO_ERRORS) == 6 && caught == KFE_NONE &&
+	  !memcmp(buf, "012345", 6));
+    FilePos(f, 0, FILE_POS_START);
+    caught = KFE_NONE;
+    if (setjmp(catcher) == 0)
+	FileRead(f, buf, 40, TRUE);
+    CHECK(caught == FILE_ERROR_NOT_EXPECTED);
+    caught = KFE_NONE;
+    if (setjmp(catcher) == 0)
+	FileWrite(f, "x", 1, TRUE);	/* access denied on a read-only handle */
+    CHECK(caught == FILE_ERROR_NOT_EXPECTED);
     CHECK(FileClose(f, FALSE) == 0);
+    /* the access of a handle: write-only cannot read, and a new file
+     * created for writing only is no exception (DOS extended open) */
+    f = FileOpen("\\DOCUMENT\\SUB\\C.TXT", FILE_ACCESS_W);
+    CHECK(f && FileRead(f, buf, 1, FALSE) == 0 &&
+	  ThreadGetError() == ERROR_ACCESS_DENIED);
+    CHECK(FileWrite(f, "01", 2, FALSE) == 2 && FileClose(f, FALSE) == 0);
+    f = FileCreate("WO.TXT", FILE_CREATE_ONLY | FILE_ACCESS_W, 0);
+    CHECK(f && FileWrite(f, "wo", 2, FALSE) == 2 &&
+	  FileRead(f, buf, 1, FALSE) == 0 &&
+	  ThreadGetError() == ERROR_ACCESS_DENIED);
+    CHECK(FileClose(f, FALSE) == 0);
+    f = FileCreate("WO.TXT", FILE_CREATE_NO_TRUNCATE | FILE_ACCESS_W, 0);
+    CHECK(f && FileRead(f, buf, 1, FALSE) == 0 &&
+	  ThreadGetError() == ERROR_ACCESS_DENIED && FileClose(f, FALSE) == 0);
+    f = FileCreate("RD.TXT", FILE_CREATE_ONLY | FILE_ACCESS_R, 0);
+    CHECK(f && FileWrite(f, "x", 1, FALSE) == 0 &&
+	  ThreadGetError() == ERROR_ACCESS_DENIED && FileClose(f, FALSE) == 0);
+    CHECK(FileDelete("WO.TXT") == 0 && FileDelete("RD.TXT") == 0);
     f = FileCreate("C.TXT", FILE_CREATE_TRUNCATE | FILE_ACCESS_RW, 0);
     CHECK(f && FileSize(f) == 0 && FileClose(f, FALSE) == 0);
     CHECK(FileOpen("NONE.TXT", FILE_ACCESS_R) == 0 &&

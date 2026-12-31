@@ -4,7 +4,8 @@
  *
  * Every routine sets the error for ThreadGetError.  A read or write
  * that moves fewer bytes than asked is ERROR_SHORT_READ_WRITE (the end
- * of the file, a full disk).  With noErrorFlag set, an error is fatal.
+ * of the file, a full disk).  With noErrorFlag set (FILE_NO_ERRORS, as
+ * FileErrorCatchEnd) any error, a short transfer too, is fatal.
  * Positions and sizes are those of the data (in a GEOS file: after the
  * GeosFileHeader), as on DOS16.
  *
@@ -17,7 +18,7 @@
 
 static word Done(word e, Boolean noErrorFlag)
 {
-    if (e && e != ERROR_SHORT_READ_WRITE && noErrorFlag)
+    if (e && noErrorFlag)
 	KernelFatal(FILE_ERROR_NOT_EXPECTED);
     KernelSetError(e);
     return e;
