@@ -41,6 +41,7 @@
 #include <termios.h>
 #include <unistd.h>
 #include <stdint.h>
+#include <time.h>
 
 #include "irlapInt.h"
 #include "irlapCtl.h"
@@ -330,10 +331,18 @@ static void PeerAcceptIas(void)
 {
     IrlapQos q;
     unsigned char pdu[4];
+    struct timespec t0, t1;
 
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     b.rxLen = 0;
     WAIT(b.nConnInd >= 1);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
     CHECK(b.nConnInd >= 1);
+    if (b.nConnInd < 1)
+	printf("  diag: no connect indication after %ld ms; peer saw nUnit %d nData %d nDisc %d (cond %d) nConnConf %d rxLen %d working %d openFailed %d\n",
+	       (long) ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000),
+	       b.nUnit, b.nData, b.nDisc, b.lastCondition, b.nConnConf,
+	       b.rxLen, (int) working, (int) openFailed);
     memset(&q, 0, sizeof(q));
     q.QOS_flags = QOSF_DEFAULT_PARAMS;
     StationPost(sb, (ILE_RESPONSE << 8) | IRSV_CONNECT, 0, &q, sizeof(q));

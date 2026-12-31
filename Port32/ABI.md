@@ -19848,3 +19848,5 @@ was never in the 16-bit build (13cz notes); the layout of the screen shot
 (`mkrCalculator.ui`) is not in the tree: the text moniker stays.
 Gaps: the GCM variant (`calcgcm.gp`) is not ported; the paper tape
 (`#if 0` in preferences.ui, as the asm) has nothing to test.
+
+The one failure of `driver.irport` seen in the integrated matrix (i686, once, 111 s instead of 38 s: the first connection to the peer's IAS got no connect indication, then every later scenario failed) could not be reproduced: 180 runs of `driver.irport`, `driver.ircomm` and `library.irlmp.stack` (90 each on i686 and amd64, two busy loops of CPU load) all passed.  `PeerAcceptIas` now prints, when the connect indication does not come, the time it waited and the peer's counters, so a repeat shows whether it is a timing problem (waited far less or more than the 400 ticks) or a lost frame (peer saw unit data but no SNRM).  No cause is known; the test is not called flaky for that, the failure is open.
