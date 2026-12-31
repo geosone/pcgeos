@@ -916,7 +916,9 @@ static void crash_thread_init(void)
 {
     stack_t ss;
 
-    if (!crash_report_on)
+    /* (a GEOS thread has its own host stack: a stack overflow in it needs
+     * the alternate stack to reach a fault handler as well) */
+    if (!crash_report_on && !fault_handler)
         return;
     ss.ss_size = 64 * 1024;
     ss.ss_sp = malloc(ss.ss_size);
