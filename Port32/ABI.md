@@ -20072,3 +20072,28 @@ the savers are `appl, process`), and the `options` library has only its
 `SaverApplicationClass` would be new savers, not the port of these two;
 no stand-in is made.  They stay as the inventory had them (the README of
 `Library/Saver` describes the first model).
+- **`app.trayapps` on armhf (cause found, fixed):** the failure (`quit:
+  trayapps gone 0`, then `ui` stays; 5 of 80 runs before 13il, 8 of 80 with
+  it) was not a race in the field's shutdown chain.  With logging in the
+  field, the process and IACP code the failing run shows: the field sends
+  `MSG_META_DETACH` to the TrayApps process, which never handles it.  The
+  process thread is still inside `MSG_APP_TRIGGER_PRESSED`, in
+  `IACPConnect` -> `InstantiateServer`, in `ThreadPSem(iacpInstantiateWake)`:
+  it waits for the server of the geode it has launched (the reader) to
+  register.  The test (like a user) quits the reader as soon as the geode is
+  there (`Find("reader  ")`), which the qemu-user armhf timing lets happen
+  before the reader has registered its IACP server; the reader leaves
+  without registering, nobody wakes the waiter (`IACPRegisterServer` is
+  its only waker), the TrayApps process is blocked for ever, so its
+  `SHUTDOWN_COMPLETE` never comes, it stays on the field's list and the
+  field never loses its last application.  The asm waits on
+  `iacpInstantiateQueue` in the same way and has the same hole (it is not
+  reached there: no user quits an application in the milliseconds of its
+  launch).  Fix, in the port's `iacpConnect.goc` (no change in 16-bit goc
+  output, the file is Port32 only): the wait is `ThreadPTimedSem` of half
+  a second; on a timeout the waiter looks whether the server has registered
+  or the geode is still loaded (`GeodeForEach`), and else gives up with
+  `IACPCE_CANNOT_FIND_SERVER`.  A regression test that makes the race
+  deterministic was not found cheap (the window is the registration of a
+  just launched application); the evidence is the repeated runs: 100 of 100
+  on armhf (5 to 8 of 80 before), 30 of 30 on amd64, i686 and arm64.
