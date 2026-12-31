@@ -66,7 +66,7 @@ static int LogCount(char kind)
     fh = FileOpen("dmtrans.log", FILE_ACCESS_R | FILE_DENY_NONE);
     if (!fh)
 	return 0;
-    got = FileRead(fh, buf, sizeof(buf), TRUE);
+    got = FileRead(fh, buf, sizeof(buf), FALSE);
     FileClose(fh, FALSE);
     for (i = 0; i < got; i++) {
 	if (start && buf[i] == kind)
@@ -87,7 +87,7 @@ static char Mode(int line, int nth)
     fh = FileOpen("dmtrans.mode", FILE_ACCESS_R | FILE_DENY_NONE);
     if (!fh)
 	return 'o';
-    got = FileRead(fh, buf, sizeof(buf), TRUE);
+    got = FileRead(fh, buf, sizeof(buf), FALSE);
     FileClose(fh, FALSE);
     for (i = 0; i < got; i++) {
 	if (buf[i] == '\n') {

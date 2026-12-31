@@ -53,7 +53,7 @@ static char ModeChar(void)
     fh = FileOpen("dmprog.mod", FILE_ACCESS_R | FILE_DENY_NONE);
     if (!fh)
 	return c;
-    if (FileRead(fh, &c, 1, TRUE) != 1)
+    if (FileRead(fh, &c, 1, FALSE) != 1)
 	c = 'o';
     FileClose(fh, FALSE);
     return c;
