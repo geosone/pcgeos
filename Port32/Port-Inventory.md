@@ -388,7 +388,7 @@ Ratings for them:
   `clientir.goh`, `ttpc.goh`, ...), so they were never compilable.
   The translated ones are worth adding to `goc_sdk.txt` in groups
   (`UICtrl`, `View/*`, `Vis/*`, `Tutorial/*`, `MultThrd/*`,
-  `Mailbox/SongList`, `IACP`, `PCCom`). The asm samples are teaching
+  `Mailbox/SongList`, `IACP`, `PCCom`; ProcThrd, mchrt2, mchrt3 and SongList are tested since ABI.md 13il). The asm samples are teaching
   material for the 16-bit assembler; they only matter as test input for
   `esp`-free conversion, and are not ported.
 

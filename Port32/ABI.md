@@ -19930,3 +19930,63 @@ another symbol name).
   - `Serial`, `Serial2` (serial port), `TextInk` (pen library), `IrFaxMod`
     (IrDA fax module): hang.  Serial and Serial2 need a port, which was not
     set up (a pty would do).
+
+## 13il. Three of the open SDK samples: the value of a bare `@callsuper()` (goc -g), a sample that detaches twice, the Mailbox that stays
+
+The causes of `Tutorial/mchrt2`, `mchrt3`, `MultThrd/ProcThrd` and
+`Mailbox/SongList` (13ik).  None of the four was a defect of the field or
+of the process classes; one was a defect of the goc output that touches
+every handler of the port.
+
+- **`mchrt2`, `mchrt3` (`ILLEGAL_HANDLE` in `GenProcessMETA_SHUTDOWN_ACK`):
+  goc.**  `MSG_GEN_PROCESS_CLOSE_APPLICATION` returns the extra state
+  block, and the sample's handler ends with a bare `@callsuper();`.  In the
+  16-bit code the value of the superclass stays in `ax`, which is the
+  return value of the handler.  The C function of `goc -g` fell off its end
+  without a `return`, so the caller (`GenProcessMETA_DETACH`, which saves
+  the block with `SaveTempGenAppExtraStateBlock`) got garbage that
+  `GenProcessMETA_SHUTDOWN_ACK` took for a memory handle.  Any handler with
+  a return value that ends with a bare `@callsuper()` was affected (the
+  asm handlers of the port were converted with an explicit `return`, so
+  none of the port's own code was).  `goc -g` (Tools/goc: `output.c`,
+  `scan.c`) now declares `<type> _goc_ret = {0}` at the start of a handler
+  with a return value, stores the result of every `@callsuper()` of the
+  handler in it (`(_goc_ret = ...)`) and puts `return _goc_ret;` before the
+  closing brace of the method body (found by the brace depth of the output,
+  `gccLex.depth`, since the text of the body is copied in blocks).  The
+  value of a `@callsuper()` that is not the last statement is kept too, but
+  only a handler that falls off its end returns it.  Handlers with
+  an explicit `return` are unchanged in what they return.  The 16-bit goc
+  output is untouched (the code is `COM_GCC` only).  Test: `goc.resources`
+  is unchanged; `kernel.msg` has `MSG_KT_GET_BARE` (a handler of
+  `KTopImplClass` that ends with a bare `@callsuper()`), and `app.sdk_Tutorial_mchrt2` and
+  `app.sdk_Tutorial_mchrt3` are regular tests now.
+- **`ProcThrd`: a defect of the sample (not a defect of the port).**  The
+  sample's `MSG_META_DETACH` frees two semaphores, so it can run once.  It
+  ran twice: the quit of the only application of the UI makes the field
+  lose the focus, and the UI shuts down (`NotifyNoFocusWithinNode`, the
+  same code as in the asm; the test's UI has no launcher), so
+  `MSG_GEN_FIELD_SHUTDOWN_APPS` sends a detach to the process of each
+  application that is still on the field's list.  The application leaves
+  the list only at `MSG_META_SHUTDOWN_COMPLETE`, after the process went
+  through its detach.  The process class handles two detaches
+  (`GenProcessMETA_DETACH`: the second takes over or is acked), the sample
+  does not.  With `GEOS_PORT32` the handler returns to the superclass when
+  the semaphores are gone (the sample is changed, the 16-bit output is
+  not).  Seen with two fields in the test: the first with the sample, the
+  second with the process of the spooler (`spool.lib` attaches as an
+  application like the Mailbox).  `app.sdk_MultThrd_ProcThrd` is a regular
+  test.
+- **`SongList`: the Mailbox application stays on the field, as it does
+  in the system.**  The Mailbox library is an application too
+  (`MailboxProcessClass`, "not quit": `MSG_META_QUIT_PROCESS` is acked with
+  the abort flag), so when the sample quits there is still an application
+  with a window flag on the field and the field does not detach, `ui` stays
+  loaded.  In the system the UI goes with `SysShutdown`.  The test of the
+  sample does the same (`APP_SHUTDOWN` in `test_apps.c`:
+  `SysShutdown(SST_CLEAN_FORCED)` after the application is gone), as
+  `app.sclock` and `app.trayapps` end their runs.  `app.sdk_Mailbox_SongList`
+  is a regular test.  `SysShutdown` ends the Mailbox application as well
+  (`ui` and `spool` unload).
+- **Still open** (`GEOS_SDK_SMOKE_ALL`): `Dictionary`, `TokenDel`,
+  `Serial`, `Serial2`, `TextInk`, `IrFaxMod` (13ik, unchanged).
