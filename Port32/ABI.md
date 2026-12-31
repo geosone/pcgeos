@@ -19990,3 +19990,12 @@ every handler of the port.
   (`ui` and `spool` unload).
 - **Still open** (`GEOS_SDK_SMOKE_ALL`): `Dictionary`, `TokenDel`,
   `Serial`, `Serial2`, `TextInk`, `IrFaxMod` (13ik, unchanged).
+- **Found on the way, open (older than this section):** `app.trayapps`
+  fails on armhf without a trace of the new code: 5 runs of 80 on the
+  state before 13il (`968426510`) and 8 of 80 with it (`quit: trayapps gone
+  0`, then `ui` stays: the reader's quit does not take the UI with it, the
+  application TrayApps stays).  amd64, i686 and arm64: no failure in the
+  matrix runs.  It is the same chain as `ProcThrd` (the quit of the last
+  usable application makes the field lose its focus, the UI shuts down,
+  `MSG_GEN_FIELD_SHUTDOWN_APPS`), so a race between the quit and the field's
+  notification is the first suspect; the cause is not found.
