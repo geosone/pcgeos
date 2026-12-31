@@ -426,6 +426,12 @@ int main(int argc, char **argv)
     printf("geode checks: %u, failed %u (first at apptest.goc line %u)\n",
 	   st->ATS_checks, st->ATS_fails, st->ATS_failLine);
     CHECK(!st->ATS_fails);
+#ifdef APP_SHUTDOWN
+    /* the application is gone but the UI stays (a library with an
+     * application part, the Mailbox, is on its field): the system
+     * shutdown ends it */
+    SysShutdown(SST_CLEAN_FORCED, NullOptr, 0);
+#endif
 
     CObjMessageP(MF_FORCE_QUEUE, ConstructOptr(drv, 0), KMSG_META_DETACH,
 		 &dp, sizeof(dp), NULL, 0);
