@@ -86,7 +86,7 @@ extern void DMapStoreErrorMsg(DMapHandle map, dword token,
 			      const char *message);
 extern void DMapMarkDirChanged(DMapHandle map);
 /* the file change notification for the map's directory (Utils) */
-extern void DMapFileChange(word changeType, word disk, dword id);
+extern void DMapFileChange(word changeType, DiskHandle disk, dword id);
 
 
 
@@ -628,6 +628,21 @@ extern word MailboxGetFirstMediumUnit(MediumType mediumType,
 extern void MediaTransportNewMedium(MediumType medium);
 extern void OutboxNotifyMediumAvailable(const MailboxMediumDesc *unit);
 extern void OutboxNotifyMediumConnected(const MailboxMediumDesc *unit);
+/* The file change callbacks (Utils/utilsCode.c): registered by the parts that
+ * want to know (a new driver, a new application); the application object
+ * (UI/uiApplication.goc) calls them for every change of the GCN list
+ * GCNSLT_FILE_SYSTEM, a batch item by item (the asm: MSG_MA_REGISTER_FILE_CHANGE
+ * and MANotifyFileChange).  changeType is a FileChangeNotificationType
+ * (never FCNT_BATCH), id the ID of the affected file or the directory it is
+ * in, for FCNT_ADD_SP_DIRECTORY disk is the standard path. */
+typedef void (*UtilFileChangeFn)(word changeType, DiskHandle disk, dword id);
+extern void UtilRegisterFileChangeCallback(UtilFileChangeFn fn);
+extern void UtilNotifyFileChange(word changeType, DiskHandle disk, dword id);
+/* the FileChangeNotificationType values the parts use (gcnlist.goh; that file
+ * is not a C header) */
+#define MB_FCNT_CREATE			0
+#define MB_FCNT_ADD_SP_DIRECTORY	9
+
 extern void OutboxNotifyMediumNotConnected(const MailboxMediumDesc *unit);
 static inline void UtilSendToMailboxApp(word message)
 {
@@ -939,7 +954,10 @@ extern Boolean IATFindTokenInArray(const GeodeToken *token, word *element);
 extern word IATEnsureTokenExists(const GeodeToken *token);
 extern Boolean IATGetAppName(const GeodeToken *token, char *name, word size);
 extern Boolean IATUpdateTokenInArray(word element);
-extern void IATRebuildDirTree(StandardPath sp);	/* Port32: no tree yet */
+extern void IATRebuildDirTree(StandardPath sp);
+extern void IATMarkAllRescan(void);
+/* Inbox: a change of the file system (Utils registry, below) */
+extern void InboxNotifyFileChange(word changeType, DiskHandle disk, dword id);
 extern void IRSendRebuild(void);		/* the list of the UI layer */
 extern word IATAddReference(const GeodeToken *token, byte *flags, word *element,
 			     Boolean *newOne);

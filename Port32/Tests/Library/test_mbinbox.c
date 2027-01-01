@@ -13,6 +13,7 @@
 #include "kernelC.h"
 #include "ghal.h"
 #include <heap.h>
+#include <lmem.h>
 #include <file.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -165,6 +166,38 @@ static MemHandle ServerFor(const char *path)
     return mh;
 }
 
+static int fcCalls;
+static word fcLastType;
+static void CountFileChange(word type, DiskHandle disk, dword id)
+{
+    (void) disk;
+    (void) id;
+    fcCalls++;
+    fcLastType = type;
+}
+
+/* the ID of a directory (disk and ID as FileGetCurrentPathIDs gives them,
+ * the first one): the standard path, or a directory in it */
+static void PathIDOf(StandardPath sp, const char *sub, FilePathID *out)
+{
+    MemHandle blk = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+    ChunkHandle ch;
+
+    memset(out, 0, sizeof(*out));
+    FilePushDir();
+    FileSetStandardPath(sp);
+    if (!sub || FileSetCurrentPath(0, sub)) {
+	ch = FileGetCurrentPathIDs(blk);
+	if (ch) {
+	    MemLock(blk);
+	    *out = *(FilePathID *) LMemDerefHandles(blk, ch);
+	    MemUnlock(blk);
+	}
+    }
+    FilePopDir();
+    MemFree(blk);
+}
+
 int main(int argc, char **argv)
 {
     GeodeLoadError e;
@@ -192,6 +225,10 @@ int main(int argc, char **argv)
     Put("SYSTEM/MBTRANS", NULL, 0);
     Put("SYSTEM/MBDATA/dmbody.geo", dmbody_geode, dmbody_geode_size);
     Put("SYSTEM/MBTRANS/dmtrans.geo", dmtrans_geode, dmtrans_geode_size);
+    Remove("WORLD/NEWER");
+    Put("WORLD", NULL, 0);
+    Put("WORLD/SUBAPPS", NULL, 0);
+    Put("DOCUMENT", NULL, 0);
     Put("PRIVDATA", NULL, 0);
     Remove("PRIVDATA/MAILBOX/Mbox Admin File");
     Remove("PRIVDATA/MAILBOX/Messages 0");
@@ -281,6 +318,76 @@ int main(int argc, char **argv)
     CHECK(!IATGetAppName(&test, name, sizeof(name)));
     MemFree(serverBlock);
     serverBlock = 0;
+    /* the registry of the file change callbacks: a routine twice is one */
+    UtilRegisterFileChangeCallback(CountFileChange);
+    UtilRegisterFileChangeCallback(CountFileChange);
+    UtilNotifyFileChange(7, 0, 0);
+    CHECK(fcCalls == 1 && fcLastType == 7);
+
+    /* a file created in an application directory, a directory added to a
+     * standard path: the applications that were not found get another try */
+    {
+	static FilePathID appDir, subDir, docDir;
+	word el;
+	GeodeToken third;
+
+	PathIDOf(SP_APPLICATION, NULL, &appDir);
+	PathIDOf(SP_APPLICATION, "SUBAPPS", &subDir);
+	PathIDOf(SP_DOCUMENT, NULL, &docDir);
+	CHECK(appDir.FPID_id && subDir.FPID_id && docDir.FPID_id &&
+	      subDir.FPID_id != appDir.FPID_id);
+	IATRebuildDirTree(SP_APPLICATION);
+	/* a file in a directory that is not one of the applications': no */
+	InboxNotifyFileChange(MB_FCNT_CREATE, docDir.FPID_disk, docDir.FPID_id);
+	serverBlock = ServerFor("C:\\APPS\\MYAPP.GEO");
+	CHECK(!IATGetAppName(&test, name, sizeof(name)));
+	MemFree(serverBlock);
+	serverBlock = 0;
+	/* another kind of change: no */
+	InboxNotifyFileChange(FCNT_DELETE, appDir.FPID_disk, appDir.FPID_id);
+	serverBlock = ServerFor("C:\\APPS\\MYAPP.GEO");
+	CHECK(!IATGetAppName(&test, name, sizeof(name)));
+	MemFree(serverBlock);
+	serverBlock = 0;
+	/* a file in a subdirectory of the application directory: yes */
+	InboxNotifyFileChange(MB_FCNT_CREATE, subDir.FPID_disk, subDir.FPID_id);
+	serverBlock = ServerFor("C:\\APPS\\MYAPP.GEO");
+	CHECK(IATGetAppName(&test, name, sizeof(name)) &&
+	      !strcmp(name, "MYAPP.GEO"));
+	serverBlock = 0;
+	/* a directory made after the tree was built is not in it until the
+	 * tree is made again */
+	Put("WORLD/NEWER", NULL, 0);
+	PathIDOf(SP_APPLICATION, "NEWER", &subDir);
+	memcpy(third.GT_chars, "THRD", 4);
+	third.GT_manufID = MANUFACTURER_ID_GEOWORKS;
+	IATEnsureTokenExists(&third);
+	serverBlock = 0;
+	CHECK(!IATGetAppName(&third, name, sizeof(name)));
+	InboxNotifyFileChange(MB_FCNT_CREATE, subDir.FPID_disk, subDir.FPID_id);
+	serverBlock = ServerFor("C:\\APPS\\THIRD.GEO");
+	CHECK(!IATGetAppName(&third, name, sizeof(name)));
+	MemFree(serverBlock);
+	serverBlock = 0;
+	/* a directory added to SP_APPLICATION (the notification's disk is the
+	 * standard path): the tree is made again and the tokens tried again */
+	InboxNotifyFileChange(MB_FCNT_ADD_SP_DIRECTORY, SP_APPLICATION, 0);
+	serverBlock = ServerFor("C:\\APPS\\THIRD.GEO");
+	CHECK(IATGetAppName(&third, name, sizeof(name)) &&
+	      !strcmp(name, "THIRD.GEO"));
+	serverBlock = 0;
+	/* ... and the new directory is in the tree now */
+	CHECK(IATFindTokenInArray(&third, &el));
+	memcpy(third.GT_chars, "FRTH", 4);
+	IATEnsureTokenExists(&third);
+	CHECK(!IATGetAppName(&third, name, sizeof(name)));
+	InboxNotifyFileChange(MB_FCNT_CREATE, subDir.FPID_disk, subDir.FPID_id);
+	serverBlock = ServerFor("C:\\APPS\\FOURTH.GEO");
+	CHECK(IATGetAppName(&third, name, sizeof(name)) &&
+	      !strcmp(name, "FOURTH.GEO"));
+	serverBlock = 0;
+    }
+
     /* an application that was never asked */
     {
 	word el;

@@ -527,7 +527,7 @@ void DMapStoreErrorMsg(DMapHandle map, dword token, const char *message)
  * FilePathIDs of the directory; the directory of a map is the one name
  * under SP_SYSTEM, so any creation or added standard path marks every map.)
  */
-void DMapFileChange(word changeType, word disk, dword id)
+void DMapFileChange(word changeType, DiskHandle disk, dword id)
 {
     word i;
 

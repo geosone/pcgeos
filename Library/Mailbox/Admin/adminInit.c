@@ -194,6 +194,7 @@ Boolean AdminInit(void)
     VMUpdate(file);
     DMapInit(AdminGetDataDriverMap());
     DMapInit(AdminGetTransportDriverMap());
+    UtilRegisterFileChangeCallback(DMapFileChange);
     adminFile = file;
     AdminReady();
     {

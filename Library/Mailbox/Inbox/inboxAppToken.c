@@ -11,9 +11,9 @@
  * for (IACPLocateServer), once: a failure is remembered in
  * IAF_DONT_TRY_TO_LOCATE_SERVER_AGAIN until a new application is installed.
  *
- * Not ported yet: the tree of the directories of the application paths
- * (IATRebuildDirTree, InboxNotifyFileChange: to see when a new
- * application is installed), Port32: no tree yet, see ABI.md 13gh.
+ * The tree of the directories of the application paths (IATRebuildDirTree,
+ * InboxNotifyFileChange) is a flat table of IDs: a new application in one of
+ * them gives the tokens that were not found another try (ABI.md 13it).
  * _NO_UNKNOWN_APPS_ALLOWED and _ALWAYS_DELIVER_WHEN_FOREGROUND are FALSE.
  */
 #include <string.h>
@@ -504,4 +504,180 @@ word IATGetAppsWithMessages(GeodeToken *tokens, word max)
     ChunkArrayEnum(arr, &a, AppsCallback);
     IATUnlock(mh, FALSE);
     return a.count;
+}
+
+/* ---------------------------------------------------------------------
+ * The trees of the application directories
+ *
+ * To see when a new application is installed: the IDs of every directory
+ * under SP_APPLICATION and SP_SYS_APPLICATION (the asm kept a tree of
+ * InboxDirNode in the token block, rebuilt every session; the file change
+ * notification says the ID of the directory a file is created in, so the
+ * IDs of all the directories are enough: a flat table here).  A new file in
+ * one of them, or a new directory of one of the standard paths, gives the
+ * applications that were not found another try (IAF_DONT_TRY_TO_LOCATE_
+ * SERVER_AGAIN off).
+ * ------------------------------------------------------------------- */
+typedef struct {
+    DiskHandle	DI_disk;
+    FileID	DI_id;
+} DirID;
+
+static struct {
+    DirID	*ids;
+    word	count;
+    word	max;
+} dirTree[2];			/* SP_APPLICATION, SP_SYS_APPLICATION */
+
+static void TreeAdd(word t, DiskHandle disk, FileID id)
+{
+    if (dirTree[t].count == dirTree[t].max) {
+	word n = dirTree[t].max ? dirTree[t].max * 2 : 16;
+	DirID *p = MBRealloc(dirTree[t].ids, n * sizeof(DirID));
+
+	if (!p)
+	    return;
+	dirTree[t].ids = p;
+	dirTree[t].max = n;
+    }
+    dirTree[t].ids[dirTree[t].count].DI_disk = disk;
+    dirTree[t].ids[dirTree[t].count].DI_id = id;
+    dirTree[t].count++;
+}
+
+/* IATScanDir: the IDs of the current directory and, below it, of every
+ * subdirectory (the current directory is left as it was) */
+static void IATScanDir(word t)
+{
+    MemHandle blk = MemAllocLMem(LMEM_TYPE_GENERAL, 0);
+    ChunkHandle ch;
+    FileEnumParams params;
+    FileExtAttrDesc ret[2];
+    MemHandle names;
+    word notFit = 0, count, i;
+    char *list;
+
+    if (!blk)
+	return;
+    ch = FileGetCurrentPathIDs(blk);
+    if (ch) {
+	FilePathID *p;
+	word n;
+
+	MemLock(blk);
+	p = LMemDerefHandles(blk, ch);
+	n = LMemGetChunkSizeHandles(blk, ch) / sizeof(FilePathID);
+	for (i = 0; i < n; i++)
+	    TreeAdd(t, p[i].FPID_disk, p[i].FPID_id);
+	MemUnlock(blk);
+    }
+    MemFree(blk);
+    memset(&params, 0, sizeof(params));
+    ret[0].FEAD_attr = FEA_NAME;
+    ret[0].FEAD_value = (void *) 0;
+    ret[0].FEAD_size = FILE_LONGNAME_BUFFER_SIZE;
+    ret[1].FEAD_attr = FEA_END_OF_LIST;
+    params.FEP_searchFlags = FESF_DIRS;
+    params.FEP_returnAttrs = ret;
+    params.FEP_returnSize = FILE_LONGNAME_BUFFER_SIZE;
+    params.FEP_bufSize = FE_BUFSIZE_UNLIMITED;
+    count = FileEnum(&params, &names, &notFit);
+    if (!count)
+	return;			/* (an error: as no subdirectory) */
+    list = MemLock(names);
+    for (i = 0; i < count; i++) {
+	FilePushDir();
+	if (FileSetCurrentPath(0, list + i * FILE_LONGNAME_BUFFER_SIZE))
+	    IATScanDir(t);
+	FilePopDir();
+    }
+    MemFree(names);
+}
+
+/* IATRebuildDirTree: the tree of SP_APPLICATION or SP_SYS_APPLICATION
+ * made anew */
+void IATRebuildDirTree(StandardPath sp)
+{
+    word t = (sp == SP_APPLICATION) ? 0 : 1;
+
+    EC_ERROR_IF(sp != SP_APPLICATION && sp != SP_SYS_APPLICATION,
+		MAILBOX_ERROR_BASE);
+    MBFree(dirTree[t].ids);
+    dirTree[t].ids = NULL;
+    dirTree[t].count = dirTree[t].max = 0;
+    FilePushDir();
+    FileSetStandardPath(sp);
+    IATScanDir(t);
+    FilePopDir();
+}
+
+static Boolean TreeMatch(DiskHandle disk, FileID id)
+{
+    word t, i;
+
+    for (t = 0; t < 2; t++)
+	for (i = 0; i < dirTree[t].count; i++)
+	    if (dirTree[t].ids[i].DI_disk == disk &&
+		dirTree[t].ids[i].DI_id == id)
+		return TRUE;
+    return FALSE;
+}
+
+static Boolean MarkRescanCallback(void *element, void *data)
+{
+    InboxAppData *d = element;
+
+    if (d->IAD_meta.REH_refCount.WAAH_high != EA_FREE_ELEMENT &&
+	d->IAD_nameRef == IAD_UNKNOWN &&
+	(d->IAD_flags & IAF_DONT_TRY_TO_LOCATE_SERVER_AGAIN)) {
+	d->IAD_flags &= ~IAF_DONT_TRY_TO_LOCATE_SERVER_AGAIN;
+	*(Boolean *) data = TRUE;
+    }
+    return FALSE;
+}
+
+/* IATMarkAllRescan: every token of an application that was not found gets
+ * another try (IATMarkTokenRescan of the asm: the alias or not) */
+void IATMarkAllRescan(void)
+{
+    MemHandle mh;
+    optr arr = IATLock(&mh);
+    Boolean changed = FALSE;
+
+    ChunkArrayEnum(arr, &changed, MarkRescanCallback);
+    IATUnlock(mh, changed);
+}
+
+/* IATStandardPathAdded: a directory is added to the standard path (disk):
+ * if it is SP_APPLICATION or SP_SYS_APPLICATION or one of them is below
+ * it, there may be more applications (FileStdPathCheckIfSubDir: 0 if the
+ * second is below the first) */
+static void IATStandardPathAdded(StandardPath sp)
+{
+    Boolean rebuilt = FALSE;
+
+    if (sp == SP_APPLICATION || !FileStdPathCheckIfSubDir(sp, SP_APPLICATION)) {
+	IATRebuildDirTree(SP_APPLICATION);
+	rebuilt = TRUE;
+    }
+    if (sp == SP_SYS_APPLICATION ||
+	!FileStdPathCheckIfSubDir(sp, SP_SYS_APPLICATION)) {
+	IATRebuildDirTree(SP_SYS_APPLICATION);
+	rebuilt = TRUE;
+    }
+    if (rebuilt)
+	IATMarkAllRescan();
+}
+
+/*
+ * InboxNotifyFileChange: a file or directory created in one of the
+ * application directories (its directory's ID is the notification's), or a
+ * directory added to a standard path
+ */
+void InboxNotifyFileChange(word changeType, DiskHandle disk, dword id)
+{
+    if (changeType == MB_FCNT_ADD_SP_DIRECTORY)
+	IATStandardPathAdded((StandardPath) disk);
+    else if (changeType == MB_FCNT_CREATE && TreeMatch(disk, id))
+	IATMarkAllRescan();
 }

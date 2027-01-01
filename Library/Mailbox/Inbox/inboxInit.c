@@ -41,8 +41,8 @@ word InboxCreate(word *appTokens)
 }
 
 /*
- * InboxInit: every session: the trees of the application directories (no
- * tree yet), the registration of the add routine and the timer that has the
+ * InboxInit: every session: the trees of the application directories (IATRebuildDirTree),
+ * the registration of the add routine and the file change callback, the timer that has the
  * inbox checked (the ini file's mailbox/inboxCheckPeriod, minutes, 1 to
  * 18; 10 if there is none)
  */
@@ -53,6 +53,7 @@ void InboxInit(void)
     DBQRegisterRoutine(MBDBQR_INBOX_ADD, (void *) InboxMessageAdded);
     IATRebuildDirTree(SP_APPLICATION);
     IATRebuildDirTree(SP_SYS_APPLICATION);
+    UtilRegisterFileChangeCallback(InboxNotifyFileChange);
     if (InitFileReadInteger("mailbox", "inboxCheckPeriod", &minutes))
 	minutes = INBOX_CHECK_DEFAULT_PERIOD;
     if (minutes > 0xffff / 3600)
@@ -68,11 +69,6 @@ void InboxExit(void)
     MailboxAppMessage(MAM_STOP_INBOX_CHECK_TIMER, 0, 0, 0, 0);
 }
 
-/* the interim of the tree of the application directories */
-void IATRebuildDirTree(StandardPath sp)
-{
-    (void) sp;
-}
 
 /*
  * InboxFix: after a crash: the arrays of the token block are repaired and

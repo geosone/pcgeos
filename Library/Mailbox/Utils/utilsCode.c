@@ -194,3 +194,38 @@ void UtilNewDataDriver(const char *name, dword token, DMapHandle map)
 	DMapStoreErrorMsg(map, token, regs.DR_farPtr);
     DMapUnload(map, token);
 }
+
+/*
+ * UtilRegisterFileChangeCallback / UtilNotifyFileChange: the callbacks
+ * for the changes of the file system.  The asm kept them in a chunk array
+ * of the application object, registered again every session; here a table
+ * of the library (the same routine twice is called once: the asm's second
+ * registration of the driver maps' callback made the callback run twice for
+ * nothing).
+ */
+#define UTIL_MAX_FILE_CHANGE_CALLBACKS	8
+static UtilFileChangeFn fileChangeCallbacks[UTIL_MAX_FILE_CHANGE_CALLBACKS];
+
+void UtilRegisterFileChangeCallback(UtilFileChangeFn fn)
+{
+    word i;
+
+    for (i = 0; i < UTIL_MAX_FILE_CHANGE_CALLBACKS; i++)
+	if (fileChangeCallbacks[i] == fn)
+	    return;
+    for (i = 0; i < UTIL_MAX_FILE_CHANGE_CALLBACKS; i++)
+	if (!fileChangeCallbacks[i]) {
+	    fileChangeCallbacks[i] = fn;
+	    return;
+	}
+    EC_ERROR(MAILBOX_OUT_OF_MEMORY);
+}
+
+void UtilNotifyFileChange(word changeType, DiskHandle disk, dword id)
+{
+    word i;
+
+    for (i = 0; i < UTIL_MAX_FILE_CHANGE_CALLBACKS; i++)
+	if (fileChangeCallbacks[i])
+	    fileChangeCallbacks[i](changeType, disk, id);
+}
