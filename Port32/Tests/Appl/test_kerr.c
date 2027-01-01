@@ -64,7 +64,14 @@ static void Verdict(int ok)
 {
     printf(ok ? "all passed\n" : "FAILED\n");
     fflush(stdout);
+#ifdef __DJGPP__
+    /* _exit skips the atexit hooks that give the real-mode callbacks, the
+     * timer and the PIT back: on DOS the next interrupt then ran into a
+     * callback that was gone (a GPF in RMCB after "all passed") */
+    ghal_exit(ok ? GHAL_EXIT_NORMAL : GHAL_EXIT_ERROR);
+#else
     _exit(ok ? 0 : 1);
+#endif
 }
 
 /* the kernel's fatal error: the run ends here (the hook does not return) */
