@@ -214,10 +214,9 @@ extern word AdminGetReasons(void);
 extern word AdminGetAutoDeliveryTimeout(void);
 
 /*
- * The parts that Admin starts and that are not ported yet (Admin/
- * adminInterim.c, "Port32: no X yet"): each returns what an empty
- * structure has, and goes when its layer comes.  VMStore's is replaced
- * first.
+ * The parts that Admin starts (Media/mediaInit.c, VMStore/vmstoreCode.c,
+ * Inbox/inboxInit.c, Outbox/outboxInit.c, Admin/adminFix.c).
+ */
  */
 extern word MediaInit(word *mediaTrans, word media);
 extern word VMStoreInit(word vmStore);
@@ -862,7 +861,7 @@ extern void MainMediumNotifyDispatch(const MediumNotifyParams *p);
 /* mainProcess.goc: queue the parameters to the process thread */
 extern void MainQueueNotify(Boolean medium, const void *params, word size);
 
-/* the Inbox's reactions (Port32: no Inbox yet) */
+/* the Inbox's reactions (Inbox/inboxAppToken.c) */
 extern void InboxNotifyAppLoaded(dword ax, dword bx, dword cx, dword dx);
 extern void InboxNotifyAppNotLoaded(dword ax, dword bx, dword cx, dword dx);
 extern void InboxNotifyNewForegroundApp(dword ax, dword bx, dword cx,
@@ -870,9 +869,9 @@ extern void InboxNotifyNewForegroundApp(dword ax, dword bx, dword cx,
 extern void InboxNotifyNewIACPBinding(dword ax, dword bx, dword cx, dword dx);
 extern void InboxNotifyRemoveIACPBinding(dword ax, dword bx, dword cx,
 					 dword dx);
-/* the Outbox: a thread that is cancelled (Port32: no Outbox yet) */
+/* the Outbox: a thread that is cancelled (Outbox/outboxThread.c) */
 extern void OutboxThreadCancel(MainThreadData *d);
-/* the progress box of a thread (UI layer; Port32: no UI yet) */
+/* the progress box of a thread (UI/uiProgress.goc) */
 extern void MainProgressBoxRemove(optr progress);
 extern optr MailboxAppObject(void);
 

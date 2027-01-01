@@ -3,7 +3,7 @@
  * no UI and no application object: the admin file's update, the file time
  * some minutes and hours ahead, the filename of a pathname, chunk copies,
  * the repair of chunk arrays after a crash, the data drivers' custom error
- * strings.  Left for the layers that need them (Port32: no X yet): the
+ * strings.  Not here (they need the UI or the application object): the
  * monikers, the marker replacement and the date text (the UI's resource
  * strings), the dialogs and the messages to the application object
  * (Main, UI).

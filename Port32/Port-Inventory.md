@@ -239,8 +239,10 @@ Simp4Bit}`, `Video/VGAlike/Cyber16`.
 | Library/Kernel/Dosappl/dosapplMain.c | `DosExec` (run a DOS program, restart GEOS); dos32; decided not to port now: the asm shut GEOS down and had the 16-bit loader restart it after the program, which Loader32 does not do (it needs the video mode, keyboard, timer and mouse given back and taken again, ghal_cleanup in reverse, and the DJGPP image kept in memory); linux later: host programs (PLAN P8a) |
 | Appl/FileMgrs2/CommonDesktop/CMain/cmainLauncher.goc | DOS launchers (launcher files, ABI.md 13if) |
 | Appl/FileMgrs2/CommonDesktop/CMain/cmainZoomer.goc | RFSD (remote file system, Zoomer link) |
-| Library/Bitmap/tool.goc | `ToolCallBitmap` |
+| Library/Bitmap/tool.goc | `ToolCallBitmap`: not a gap (`if 0` in bitmapC.asm, "NOT SUPPORTED" in bitmapC.goh) |
 | Library/User/Help/helpHelp.goc | `ThreadBorrowStackSpace` (not needed) |
+| Library/User/Help/helpFile.goc | the `MULTI_LANGUAGE` help directory (`[system] systemLanguage` below `SP_HELP_FILES`): a product switch of the MULTILANG product, open with the languages (ABI.md 13it) |
+| Library/Mailbox/Inbox/inboxAppToken.c | the tree of the application directories and the file change callbacks: done, as a flat table of IDs (ABI.md 13it) |
 | Library/Text, SpecUI/CommonUI, GrObj, Spool, PScript, EPS export | single "no …" notes: TRT_SEGMENT_CHUNK, pen input, registers, MessageDataStruct (grep `Port32: no`) |
 
 The kernel has no geode of its own to port: `geos.geo` is the C kernel.

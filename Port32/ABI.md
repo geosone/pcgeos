@@ -20255,3 +20255,53 @@ The open items of 13im on `FileRead`/`FileWrite` are done.
   station is in NDM.
 - Not tested: the disconnect of an IRLAP link that the peer made as the
   primary (the scenario ends with the link as it is), and DOS (no pty).
+
+## 13it. The "Port32: no ..." notes: the file change notifications of the standard paths and the Mailbox file change callbacks
+
+The remaining "Port32: no X" notes in the sources were read one by one
+against the asm. Most are decisions, not gaps (no segments, no registers,
+`ToolCallBitmap` is `if 0` in bitmapC.asm and "NOT SUPPORTED" in
+bitmapC.goh, `ThreadBorrowStackSpace`, the EC-only clears). Two were real:
+
+- **FCNT_ADD_SP_DIRECTORY / FCNT_DELETE_SP_DIRECTORY were never sent.**
+  `FileAddStandardPathDirectory` and `FileDeleteStandardPathDirectory`
+  (filePath.c) now generate them as `FSP_GenerateNotify` did: the
+  StandardPath as `FCND_disk`, no ID, no name. The file selector, the
+  Express menu and the folder and tree windows already took them (each
+  with a local `#define ... 9`), the Mailbox now does too. kernelC.h has
+  `FCNT_ADD_SP_DIRECTORY` (9) and `FCNT_DELETE_SP_DIRECTORY` (10) as
+  macros, guarded (the enum of gcnlist.goh stops at `FCNT_BATCH`).
+- **Mailbox: the file change path was not wired.** `DMapFileChange` (C) and
+  `InboxNotifyFileChange` (the asm's tree of the application directories)
+  had nothing that called them: `UtilRegisterFileChangeCallback` and the
+  object's `MSG_NOTIFY_FILE_CHANGE` were missing. Now
+  - `UtilRegisterFileChangeCallback(fn)` / `UtilNotifyFileChange` (Utils)
+    are a table of the library (not a chunk array of the application
+    object: the callbacks are registered every session anyway; the same
+    routine twice is one entry);
+  - `MailboxApplicationClass` is on `GCNSLT_FILE_SYSTEM` from
+    `MailboxAppStart` to `MailboxAppStop` (and `MSG_META_DETACH`) and
+    hands every change to the table, a batch item by item (the asm's
+    `MANotifyFileChangeLow`), then calls the superclass;
+  - `AdminInit` registers `DMapFileChange` (a new file marks the driver
+    directory changed) and `InboxInit` registers `InboxNotifyFileChange`;
+  - `IATRebuildDirTree(sp)` builds the IDs of all the directories under
+    `SP_APPLICATION` and `SP_SYS_APPLICATION` (a flat table: the asm's tree
+    of `InboxDirNode` in the token block was only used to see whether the
+    directory a file is created in is one of them); a `FCNT_CREATE` in one
+    of them, or a `FCNT_ADD_SP_DIRECTORY` of `SP_APPLICATION`,
+    `SP_SYS_APPLICATION` or a path above them (the tree is made again),
+    clears `IAF_DONT_TRY_TO_LOCATE_SERVER_AGAIN` of every token whose
+    application is not known (`IATMarkTokenRescan`).
+- **Tests:** `library.mailbox.inbox` (the registry, a file in a
+  subdirectory of the application directory, one in another directory, a
+  delete, a directory added to the standard path and a directory that is
+  new only after the tree is made again). The hand-over through the GCN
+  list of the real application object has no test of its own (the tests
+  run the parts without the application object); the kernel side is
+  `FSDGenerateNotify` as for every other notification.
+- **Not ported, and why** (Port-Inventory): `MULTI_LANGUAGE` help directory
+  (`[system] systemLanguage` below `SP_HELP_FILES`; a product switch of
+  the MULTILANG product, off in the others: a design decision for the
+  languages that is open), pen `CheckForInk`, RFSD of the Zoomer link
+  (hardware), the DOS-only setup dumps.
