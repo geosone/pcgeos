@@ -584,6 +584,8 @@ static void KeepCb(word client, word type, word extra, void *data, word status)
     (void) client; (void) type; (void) extra; (void) data; (void) status;
 }
 
+static void ScenarioPassive(void);
+
 static void Scenario(void)
 {
     static unsigned char data[300], buf[300];
@@ -907,9 +909,133 @@ static void Scenario(void)
 	CHECK(closeDone);
 	TimerSleep(30);
     }
+    ScenarioPassive();
     CHECK(Port(DR_STREAM_GET_DEVICE_MAP, 0, 0, 0, NULL, &r) == FALSE &&
 	  r.DR_ax == (SERIAL_DEVICE_COM1 | SERIAL_DEVICE_COM2 |
 		      SERIAL_DEVICE_COM3 | SERIAL_DEVICE_COM4));
+}
+
+
+/*
+ * ScenarioPassive: the port opens passive (SERIAL_PASSIVE: IrCommPassiveOpen
+ * registers the TinyTP client and puts the service in the IAS), the peer
+ * connects over IRLAP, asks the IAS for the LSAP of "IrDA:IrCOMM" and connects
+ * to it with the control parameters (the library answers with the credit, the
+ * line settings follow), sends data, and the port closes.
+ */
+static void ScenarioPassive(void)
+{
+    unsigned char pdu[64];
+    static const unsigned char hello[5] = { 'h', 'e', 'l', 'l', 'o' };
+    static const unsigned char ctl[] = { 0x00, 0x01, 0x04 };	/* 9 wire */
+    unsigned char got[16];
+    IrlapQos q;
+    int n, k;
+    unsigned char lsap;
+    DriverRegs r;
+
+    /* the open does not wait for a peer */
+    Quiet();
+    b.rxLen = b.nConnInd = b.nDisc = 0;
+    openBx = SERIAL_PASSIVE;
+    Start(OpenWork);
+    Finish();
+    CHECK(!working && !openFailed);
+    openBx = 0;
+
+    /* IRLAP: the link of the scenarios before is still up (the library is the
+     * primary, IrLMP keeps it); when it is down, the peer connects to the
+     * address of the library */
+    if (sb->IS_state == IMS_NDM) {
+	memset(&q, 0, sizeof(q));
+	q.QOS_devAddr = b.libDev;
+	q.QOS_flags = QOSF_DEFAULT_PARAMS;
+	b.nConnConf = 0;
+	StationPost(sb, (ILE_REQUEST << 8) | IRV_CONNECT, 0, &q, sizeof(q));
+	WAIT(b.nConnConf >= 1);
+	CHECK(b.nConnConf >= 1);
+    }
+
+    /* the IAS of the library: the LSAP of the service (IrLMP Connect to LSAP 0) */
+    pdu[0] = 0x80; pdu[1] = 0x0c; pdu[2] = 0x01; pdu[3] = 0x00;
+    SendPdu(pdu, 4);
+    WAIT(b.rxLen >= 4);
+    CHECK(b.rxLen == 4 && b.rx[0] == 0x8c && b.rx[2] == 0x81);
+    b.rxLen = 0;
+    k = 0;
+    pdu[k++] = 0x00; pdu[k++] = 0x0c; pdu[k++] = 0x84;
+    memcpy(pdu + k, ircommQuery, sizeof(ircommQuery));
+    k += (int) sizeof(ircommQuery);
+    SendPdu(pdu, k);
+    WAIT(b.rxLen >= 13);
+    TimerSleep(10);
+    /* return code 0, one object, an integer: the LSAP selector */
+    n = b.rxLen;
+    CHECK(n == 13 && b.rx[0] == 0x0c && b.rx[1] == 0x00 && b.rx[2] == 0x84 &&
+	  b.rx[3] == 0 && b.rx[4] == 0 && b.rx[5] == 1 && b.rx[8] == 1);
+    if (n < 13)
+	Dump("IAS answer");
+    lsap = n >= 13 ? b.rx[12] : 0;
+    CHECK(lsap != 0 && lsap < 0x70);
+    b.rxLen = 0;
+    pdu[0] = 0x80; pdu[1] = 0x0c; pdu[2] = 0x02; pdu[3] = 0x01;
+    SendPdu(pdu, 4);			/* no more IAS */
+    TimerSleep(10);
+
+    /* connect to the service: TinyTP credit 5, the service type in the
+     * control parameters */
+    libLsap = lsap;
+    b.rxLen = 0;
+    k = 0;
+    pdu[k++] = (unsigned char) (lsap | 0x80);
+    pdu[k++] = PEER_LSAP;
+    pdu[k++] = 0x01;
+    pdu[k++] = 0x00;
+    pdu[k++] = 0x05;
+    pdu[k++] = (unsigned char) sizeof(ctl);
+    memcpy(pdu + k, ctl, sizeof(ctl));
+    k += (int) sizeof(ctl);
+    SendPdu(pdu, k);
+    WAIT(b.rxLen >= 5);
+    TimerSleep(10);
+    /* the confirmation to the peer's LSAP (no initial credit: the credit
+     * for the input stream follows as a packet of its own, then the line
+     * settings) */
+    WAIT(b.rxLen >= 5 + 3);
+    TimerSleep(10);
+    CHECK(b.rxLen >= 5 + 3 && b.rx[0] == (PEER_LSAP | 0x80) &&
+	  b.rx[1] == lsap && b.rx[2] == 0x81 && b.rx[3] == 0x00 &&
+	  b.rx[4] == 0x00);
+    CHECK(b.rxLen >= 8 && b.rx[5] == PEER_LSAP && b.rx[6] == lsap &&
+	  b.rx[7] != 0);
+    if (b.rxLen < 8 || b.rx[7] == 0)
+	Dump("connect response");
+    b.rxLen = 0;
+
+    /* data of the peer: the port reads it */
+    PeerData(0x00, NULL, 0, hello, 5);
+    WAIT(InBytes() >= 5);
+    CHECK(InBytes() == 5);
+    memset(got, 0, sizeof(got));
+    CHECK(ReadPort(got, 5) == 5 && memcmp(got, hello, 5) == 0);
+    b.rxLen = 0;
+
+    /* the second open of the same unit is refused while it is open */
+    openBx = SERIAL_PASSIVE;
+    Start(OpenWork);
+    Finish();
+    CHECK(openFailed && openError == STREAM_DEVICE_IN_USE);
+    openBx = 0;
+
+    /* close: the LSAP is disconnected */
+    closeHow = (word) STREAM_DISCARD;
+    closeDone = FALSE;
+    Start(CloseWork);
+    Finish();
+    CHECK(closeDone);
+    TimerSleep(30);
+    CHECK(Port(DR_STREAM_READ, STREAM_NO_BLOCK, 0, 1, got, &r) &&
+	  r.DR_ax == STREAM_CLOSED);
 }
 
 int main(int argc, char **argv)

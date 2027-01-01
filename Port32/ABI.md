@@ -19814,7 +19814,7 @@ Differences from the asm (all deliberate; the asm is wrong or hangs):
 - The C `QualityOfService` has one data size: the packet size in and out are the same (the asm reads `ICP_dataSizeIn`).
 - `ControlProcessParams` only calls a parameter routine if the length is the one IrCOMM gives it.
 
-Test `driver.irport`-style, `driver.ircomm` (Linux hosts, pty, `test_ircomm.c`): no IrCOMM device, IAS without the service (six queries), refused connect, open with initial parameters (19200, 7E), packets of 58 data bytes with the 6 byte header, flush timer, credit given back on read, peer DTE/DCE to the modem notifier, break, parameters and data in one packet, poll, `SET_MODEM`, `SET_FORMAT`, flow control, role, close with `STREAM_LINGER` (the rest, then the disconnect), the peer's disconnect.  Gaps: the server side (passive open, IAS entry, `ConnectIndication`) is ported but not tested; no DOS test (no pty; a serial loopback would be needed).
+Test `driver.irport`-style, `driver.ircomm` (Linux hosts, pty, `test_ircomm.c`): no IrCOMM device, IAS without the service (six queries), refused connect, open with initial parameters (19200, 7E), packets of 58 data bytes with the 6 byte header, flush timer, credit given back on read, peer DTE/DCE to the modem notifier, break, parameters and data in one packet, poll, `SET_MODEM`, `SET_FORMAT`, flow control, role, close with `STREAM_LINGER` (the rest, then the disconnect), the peer's disconnect.  Gaps: no DOS test (no pty; a serial loopback would be needed).
 ### 13ij: the Calculator (Appl/Calc) tested with the UI driver, `app.calcui`
 
 `Appl/Calc` was ported in C beside the asm earlier (`calcMath.c`,
@@ -20192,3 +20192,66 @@ The open items of 13im on `FileRead`/`FileWrite` are done.
   after `stack_ok`), i.e. a second exception while the stack overflow of a
   GEOS thread is being left. Not analysed yet (needs DOS runs; the
   qemu slot is shared).
+
+## 13iq. FileRead/FileWrite with a flag that is a variable: none is left
+
+- The only C or goc source that passes a **variable** as the no-errors flag
+  is `FileWriteNZ` of `Library/RabeSoft/rsftool/Main/ftmodi.goc` (a
+  wrapper that forwards its `noErrorFlag`).  All ten callers of
+  `FileWriteNZ` in that file pass `FALSE`, so the flag is FALSE everywhere
+  as in the 16-bit original (RabeSoft's C source, no asm counterpart).
+- Found by reading every `FileRead(` and `FileWrite(` call of the C and goc
+  sources (273 files, the tests and the Tools excluded, calls over several
+  lines joined) and keeping those whose last argument is not `TRUE`,
+  `FALSE`, `FILE_NO_ERRORS`, `0`, `1` or `NULL`: the only other hits are the
+  two definitions in `fileIO.c` and the declaration in `file.h`.  The
+  literal `TRUE` callers of the 16-bit C sources are strict now as in
+  their original (13in).
+- Nothing to change; the open item of 13in ("calls that pass a variable
+  flag") is closed.
+
+## 13ir. `driver.irport` once on i686: a peer that was not served during the discovery
+
+- The IRPort open discovers the printer first (`IrlmpDiscoverDevicesRequest`,
+  6 slots, the slot timer of the primary is real time).  The peer of the test
+  is a second IRLAP station that is served only while the test thread waits
+  (`WAIT` calls `IrlapPortTick` once per tick).  A peer that answers an XID
+  frame of the discovery after the primary sent the last one (slot 0xff,
+  then NDM) is not in the log: the open fails with `STREAM_NO_DEVICE`
+  without any connection, so the peer sees no connect indication, and the
+  following scenario steps are out of step (the "first IAS query got 0
+  bytes" of 13ii).  The test thread has to be away for longer than the
+  discovery (about 0.4 s) for that; on the failed i686 run (111 s instead of
+  38 s, a loaded machine) that is plausible.
+- New scenario in `test_irport.c`: the peer is not served for 1.5 s during an
+  open (`TimerSleep(90)`): the open fails with `STREAM_NO_DEVICE`, no
+  connect indication, no disconnect, and the next scenarios (IAS, printer,
+  data) pass as before.  That shows the failure mode of the matrix run and
+  that the driver recovers from it (the IRLAP peer in NDM again, the
+  discovery log empty).
+- Not proven: that the matrix failure was exactly that (the run was not
+  captured), and no repeat has happened in the loops since (the diagnostics of
+  `PeerAcceptIas` now print the discovery state: `openFailed` with
+  `STREAM_NO_DEVICE` and no connect indication is this case).  The IrLMP, IAS
+  and TinyTP state machines were not compared against the asm again for an
+  order dependency between the IAS and the LSAP connection; that stays open.
+
+## 13is. IrCOMM passive open (the server side) is tested
+
+- New scenario `ScenarioPassive` at the end of `test_ircomm.c`: the port
+  opens with `SERIAL_PASSIVE` (no wait for a peer: `TTPRegister` and the IAS
+  entry), the peer asks the IAS of the library (IrLMP Connect to LSAP 0,
+  `GetValueByClass "IrDA:IrCOMM" "IrDA:TinyTP:LsapSel"`): return code 0, one
+  object, the integer LSAP selector of the port.  The peer connects to that
+  LSAP with TinyTP credit 5 and the service type 9 wire as control
+  parameter: the library confirms (`94 01 81 00 00`: no initial credit), the
+  credit for its input stream follows as a packet of its own.  The peer
+  sends 5 bytes: the port reads them.  A second passive open of the same unit
+  is refused (`STREAM_DEVICE_IN_USE`), and a close (`STREAM_DISCARD`) leaves
+  the port closed (`STREAM_CLOSED`).
+- The IRLAP link of the scenarios before is still up (the library is the
+  primary; the peer station is in `IMS_RECV_S`), so the test uses it; the
+  peer connects itself (`IRV_CONNECT` to the address of the library) when the
+  station is in NDM.
+- Not tested: the disconnect of an IRLAP link that the peer made as the
+  primary (the scenario ends with the link as it is), and DOS (no pty).

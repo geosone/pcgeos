@@ -522,6 +522,22 @@ static void Scenario(void)
     CHECK(openFailed && openError == STREAM_NO_DEVICE);
     PeerInfo(0x08, "Prn1");
 
+    /* the peer is only served while the test waits (IrlapPortTick from WAIT):
+     * a peer that is not served for longer than the discovery (6 slots)
+     * answers the XID frames after the library ended it, so the library does
+     * not know the printer and the open fails without any connection.  This
+     * is what the one i686 failure of the matrix was (a starved test thread,
+     * 13ir): the open ends with no device, the peer is in NDM again and the
+     * next open works. */
+    Quiet();
+    nick = nickBlock("Prn1");
+    b.rxLen = b.nConnInd = b.nDisc = 0;
+    Start(OpenWork);
+    TimerSleep(90);			/* 1.5 s without serving the peer */
+    Finish();
+    CHECK(!working && openFailed && openError == STREAM_NO_DEVICE);
+    CHECK(b.nConnInd == 0 && b.nDisc == 0);
+
     /* the IAS knows nothing: three queries fail, then no device and the
      * connection to the IAS is given up (IrLMP and IRLAP) */
     {
