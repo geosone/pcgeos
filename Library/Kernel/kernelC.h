@@ -279,6 +279,11 @@ int HandleEnum(int (*fn)(Handle h, HandleEntry *he, void *ctx), void *ctx);
 /* handles in use (statistics, tests); in the table so far */
 dword HandleCountUsed(void);
 dword HandleCountTotal(void);
+/* handles that can still be made (the asm's KLV_handleFreeCount), and a
+ * limit on the handles in use to simulate a table that is nearly full
+ * (0: none); MF_CAN_DISCARD_IF_DESPERATE looks at the count */
+dword HandleCountFree(void);
+void HandleSetLimit(dword limit);
 
 /* ---------------------------------------------------------------------
  * Threads (Thread/threadThread.c, threadSem.c; after threadThread.asm,
@@ -526,6 +531,7 @@ GeodeHandle ObjOwnerProcess(MemHandle block);
 void KernelEventInit(void);
 /* events interrupt code could not send (no reserve left) */
 extern dword kernelEventsDropped;
+extern dword kernelMessagesDiscarded;
 /* the parameter structure of an event */
 const void *KernelEventParams(EventHandle event, dword *size);
 /* call the method of `dest' (run by the current thread) */

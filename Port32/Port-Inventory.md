@@ -267,6 +267,7 @@ gaps among them.
   and amd64 `library.spool` and printer tests under load.
 - The Prefvid list on Linux is the host display only (P8a for more).
 - `FileRead`/`FileWrite` with the no errors flag are strict as the asm (any error, a short transfer too, is fatal); the callers were audited against the asm (ABI.md 13in). Not done: the Breadbox, Mail, Gopher, GClient, palmview and rsftool C sources (16-bit originals, they pass TRUE as before), and calls that pass a variable flag.
+- `MF_CAN_DISCARD_IF_DESPERATE` refuses a message below 200 free handles as the asm (ABI.md 13io); `@send` cannot tell the caller. `app.cword.board` and `kernel.dosexec` on armhf could not be reproduced (ABI.md 13io).
 
 ## Proposed order (dependencies first)
 

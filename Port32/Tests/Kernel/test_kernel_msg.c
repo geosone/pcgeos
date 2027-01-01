@@ -73,6 +73,46 @@ static int CallRoutine(optr proc)
     }
     return fails;
 }
+
+/* MF_CAN_DISCARD_IF_DESPERATE: with fewer than 200 handles left the
+ * message is dropped (the asm's SendEvent: MESSAGE_NO_HANDLES), with
+ * more, or without the flag, it goes on */
+static int Desperate(optr proc)
+{
+    struct {
+	word di, si, dx, cx, bx, ax;
+	void (*routine)();
+    } p = { 0, 0, 0, 0, 0, 7, (void (*)()) Called };
+    int fails = 0, before = calls;
+    dword dropped = kernelMessagesDiscarded;
+
+    HandleSetLimit(HandleCountUsed() + 150);	/* nearly full */
+    (void) CObjMessageP(MF_FORCE_QUEUE | MF_CAN_DISCARD_IF_DESPERATE, proc,
+			KMSG_PROCESS_CALL_ROUTINE, &p, sizeof(p), NULL, 0);
+    (void) CObjMessageP(MF_CALL | MF_CAN_DISCARD_IF_DESPERATE, proc,
+			KMSG_PROCESS_CALL_ROUTINE, &p, sizeof(p), NULL, 0);
+    TimerSleep(10);
+    if (calls != before || kernelMessagesDiscarded != dropped + 2) {
+	fails++;
+	printf("FAIL desperate: %d calls run, %lu dropped\n", calls - before,
+	       (unsigned long) (kernelMessagesDiscarded - dropped));
+    }
+    (void) CObjMessageP(MF_CALL, proc, KMSG_PROCESS_CALL_ROUTINE, &p,
+			sizeof(p), NULL, 0);	/* no flag: goes on */
+    if (calls != before + 1) {
+	fails++;
+	printf("FAIL desperate: a message without the flag was dropped\n");
+    }
+    HandleSetLimit(HandleCountUsed() + 400);	/* room enough */
+    (void) CObjMessageP(MF_CALL | MF_CAN_DISCARD_IF_DESPERATE, proc,
+			KMSG_PROCESS_CALL_ROUTINE, &p, sizeof(p), NULL, 0);
+    HandleSetLimit(0);
+    if (calls != before + 2 || kernelMessagesDiscarded != dropped + 2) {
+	fails++;
+	printf("FAIL desperate: a message with room was dropped\n");
+    }
+    return fails;
+}
 static word Quitter(word code)
 {
     ThreadDestroy(code, ConstructOptr(t2, 0), 0x55);
@@ -105,6 +145,7 @@ int main(void)
     fails += KMsgTimer(ConstructOptr(t2, 0));
     fails += KMsgFlush(ConstructOptr(t2, 0), ConstructOptr(objects, KButton));
     fails += CallRoutine(ConstructOptr(t2, 0));
+    fails += Desperate(ConstructOptr(t2, 0));
     LMemValidate(remote);
 
     /* ThreadDestroy acknowledges to the process thread */

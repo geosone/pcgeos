@@ -20142,3 +20142,36 @@ The open items of 13im on `FileRead`/`FileWrite` are done.
   a created new one, a created existing one), a write over a read-only
   handle, `FILE_NO_ERRORS` with a short read (fatal), with a full read
   (fine), with `TRUE`, with a write on a read-only handle (fatal).
+
+## 13io. MF_CAN_DISCARD_IF_DESPERATE; app.cword.board and kernel.dosexec on armhf
+
+- **`MF_CAN_DISCARD_IF_DESPERATE`** was ignored.  The asm (`geodesEvent.asm`,
+  the continuation of `ObjMessage`) refuses a message that carries the flag
+  when `KLV_handleFreeCount` is below `FREE_HANDLE_DESPERATION_THRESHOLD`
+  (200): nothing is queued, `ObjMessage` returns `MESSAGE_NO_HANDLES`.
+  `@send` and `CObjMessageP` have no result for it (the asm `COBJMESSAGE`
+  drops the error too), so here the message is simply not sent
+  (`kernelMessagesDiscarded` counts them; `MF_CALL` returns at once, the
+  reply buffer is not written).  A message to the calling thread's own
+  object is a direct call and is never refused (as in the asm, which
+  checks after the routing).  The C handle table grows by pages, so the
+  free count is `HandleCountFree()`: the room up to the table's limit minus
+  the handles in use.  `HandleSetLimit(n)` (tests) lowers the limit to
+  simulate a table that is nearly full; 0 restores it.  `HandleAlloc` fails
+  when the limit is reached.  Test `kernel.msg` (`Desperate`): 150 handles
+  left: a queued and a called message with the flag are dropped (counted,
+  not run), one without the flag runs; 400 left: with the flag it runs.
+- **`app.cword.board` (armhf hang) and `kernel.dosexec` (armhf early
+  failure)**: not reproduced on the integrated tree.  `app.cword.board`
+  ran 30 times on an idle machine and 12 times with 8 busy loops beside it
+  (qemu-arm), `kernel.dosexec` 60 times idle and 100 times under the same
+  load: all passed.  A possible cause of the cword hang (not confirmed) is the wait for the Word Matcher's
+  IACP server (launched by the test), a hole that 13il closed
+  (`InstantiateServer` woke only on registration, a server that quit first
+  left the waiter for good); no cause was found for either and
+  none is claimed.  If `kernel.dosexec` fails again, the log shows which
+  step (it is its own program under qemu-user).
+- **Not done (chunk 4)**: the SDK samples without tests stay as listed
+  before: Dictionary (no dictionary files), TokenDel (empty token database),
+  Serial and Serial2 (need a port), TextInk (pen library), IrFaxMod (hangs
+  for 60 s).

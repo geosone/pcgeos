@@ -26,6 +26,9 @@
 #include <string.h>
 
 #define EVENT_RESERVE	32		/* events kept for interrupt code */
+/* kernelConstant.def: below this many free handles a message that can
+ * be discarded is refused (ObjMessage returned MESSAGE_NO_HANDLES) */
+#define FREE_HANDLE_DESPERATION_THRESHOLD 200
 
 typedef struct {
     Handle	Q_head, Q_tail;		/* events, via HE_next */
@@ -37,6 +40,7 @@ typedef struct {
 static KEvent *reserve;
 static word reserveCount;
 dword kernelEventsDropped;
+dword kernelMessagesDiscarded;	/* MF_CAN_DISCARD_IF_DESPERATE, low on handles */
 
 /* ---------------------------------------------------------------------
  * Events
@@ -561,6 +565,14 @@ void *CObjMessageLow(word flags, optr dest, Message message,
     if (!qh)
 	KernelFatal(NO_QUEUE_FOR_DESTINATION);
     q = QueueOf(qh);
+
+    /* low on handles, a message that may be dropped is (the asm's
+     * SendEvent: MESSAGE_NO_HANDLES; @send has no result to tell it) */
+    if ((flags & MF_CAN_DISCARD_IF_DESPERATE) &&
+	HandleCountFree() < FREE_HANDLE_DESPERATION_THRESHOLD) {
+	kernelMessagesDiscarded++;
+	return reply;
+    }
 
     if (flags & MF_CALL) {
 	KSem done;

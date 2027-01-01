@@ -19,6 +19,7 @@ static HandleEntry *pages[HANDLE_MAX_PAGES];
 static dword pageCount;
 static Handle freeList;				/* via HE_next */
 static dword used;
+static dword handleLimit = (dword) HANDLE_MAX_PAGES * HANDLE_PAGE - 1;
 
 static HandleEntry *Entry(dword index)
 {
@@ -54,6 +55,12 @@ Handle HandleAlloc(byte type, GeodeHandle owner)
     HandleEntry *he;
 
     ghal_crit_enter();
+    /* the table holds no more than handleLimit handles in use (tests
+     * simulate a table that is nearly full: HandleSetLimit) */
+    if (used >= handleLimit) {
+	ghal_crit_leave();
+	return 0;
+    }
     /* interrupt code takes only what is free (no memory allocation) */
     if (freeList == 0 && (ghal_irq_active() || !GrowTable())) {
 	ghal_crit_leave();
@@ -155,4 +162,20 @@ dword HandleCountUsed(void)
 dword HandleCountTotal(void)
 {
     return pageCount * HANDLE_PAGE;
+}
+
+/* handles that can still be made: the free ones and the table's room to
+ * grow (the asm's KLV_handleFreeCount; its table was fixed in size) */
+dword HandleCountFree(void)
+{
+    return used >= handleLimit ? 0 : handleLimit - used;
+}
+
+/* The most handles in use at a time; 0 restores the table's own limit
+ * (tests).  A limit below the handles in use makes every allocation fail
+ * until enough of them are freed. */
+void HandleSetLimit(dword limit)
+{
+    handleLimit = limit ? limit :
+		  (dword) HANDLE_MAX_PAGES * HANDLE_PAGE - 1;
 }
