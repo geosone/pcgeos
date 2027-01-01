@@ -20175,3 +20175,20 @@ The open items of 13im on `FileRead`/`FileWrite` are done.
   before: Dictionary (no dictionary files), TokenDel (empty token database),
   Serial and Serial2 (need a port), TextInk (pen library), IrFaxMod (hangs
   for 60 s).
+
+## 13ip. app.kerr on djgpp: the verdict leaves through ghal_exit
+
+- **Found by the DOS run at 403e8c7d8** (djgpp 624/630): six app.kerr tests
+  (illegalhandle, fatalerror, divide, protection, stack, emulatedprotection)
+  printed "all passed" and then died with a GPF in RMCB (a real-mode
+  callback) and exit code 1. Cause: `Verdict` in `test_kerr.c` left through
+  `_exit`, which skips the `atexit` cleanup of ghal_dos32 (real-mode
+  callbacks, IRQ 0 hook, PIT); the next timer interrupt entered a callback
+  that was gone.
+- **Fix**: under `__DJGPP__` the verdict leaves through `ghal_exit`.
+  Verified on DOS: 11 of 12 app.kerr tests pass.
+- **Open**: `app.kerr.stack` still ends with a GPF after "all passed":
+  `eip` is inside the libc `exception_handler` of DJGPP (dpmiexcp.c, just
+  after `stack_ok`), i.e. a second exception while the stack overflow of a
+  GEOS thread is being left. Not analysed yet (needs DOS runs; the
+  qemu slot is shared).
