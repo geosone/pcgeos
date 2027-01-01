@@ -1189,6 +1189,9 @@ word FileAddStandardPathDirectory(const char *path, StandardPath sp,
     nd[n + have] = 0;
     stdDirs[sp / 2] = nd;
     ghal_mem_free(old);
+    /* the asm: FSP_GenerateNotify, the standard path as the disk, no ID */
+    (void) FSDGenerateNotify((FileChangeNotificationType) FCNT_ADD_SP_DIRECTORY,
+			     (DiskHandle) sp, 0, NULL);
     KernelSetError(0);
     return 0;
 }
@@ -1216,6 +1219,8 @@ word FileDeleteStandardPathDirectory(const char *path, StandardPath sp)
 	ghal_mem_free(dirs);
 	stdDirs[sp / 2] = NULL;
     }
+    (void) FSDGenerateNotify((FileChangeNotificationType) FCNT_DELETE_SP_DIRECTORY,
+			     (DiskHandle) sp, 0, NULL);
     KernelSetError(0);
     return 0;
 }

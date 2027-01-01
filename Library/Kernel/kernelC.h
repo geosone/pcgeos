@@ -671,6 +671,15 @@ typedef enum {
     FCNT_CREATE, FCNT_RENAME, FCNT_OPEN, FCNT_DELETE, FCNT_CONTENTS,
     FCNT_ATTRIBUTES, FCNT_DISK_FORMAT, FCNT_CLOSE, FCNT_BATCH
 } FileChangeNotificationType;
+/* (gcnlist.def: FileAddStandardPathDirectory and FileDeleteStandardPathDirectory
+ * send them; FCND_disk is the StandardPath, no ID; the libraries that take
+ * them define the numbers themselves) */
+#ifndef FCNT_ADD_SP_DIRECTORY
+#define FCNT_ADD_SP_DIRECTORY		9
+#endif
+#ifndef FCNT_DELETE_SP_DIRECTORY
+#define FCNT_DELETE_SP_DIRECTORY	10
+#endif
 typedef struct {
     DiskHandle		FCND_disk;
     FileID		FCND_id;
