@@ -217,7 +217,6 @@ extern word AdminGetAutoDeliveryTimeout(void);
  * The parts that Admin starts (Media/mediaInit.c, VMStore/vmstoreCode.c,
  * Inbox/inboxInit.c, Outbox/outboxInit.c, Admin/adminFix.c).
  */
- */
 extern word MediaInit(word *mediaTrans, word media);
 extern word VMStoreInit(word vmStore);
 extern word InboxCreate(word *appTokens);
