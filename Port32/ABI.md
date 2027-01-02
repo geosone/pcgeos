@@ -20381,3 +20381,22 @@ peer made as primary: the peer connects, the library takes the Connect PDU,
 answers and disconnects the LSAP with force: the Disconnect PDU goes out, the
 secondary's IrLAP disconnect reaches the peer (`b.nDisc`) and the peer's
 station is in NDM again.  It passed at once (no deviation).
+
+### 13ip addendum 2: app.kerr.stack is a posix-only test
+
+- The fault handler of ghal_dos32 now runs on a 64 KiB stack of its own
+  (as the alternate signal stack of the posix host) and `GEOS_FAULT_DEBUG`
+  reaches DOS through `dosrun.sh`. The other five fault tests still pass on
+  DOS with it (11 of 12 app.kerr tests).
+- `app.kerr.stack` still fails on djgpp, and not in the handler: a stack
+  overflow on DOS has no guard page (DPMI 0.9 cannot protect pages). The
+  thread stack runs down through the heap (memory corruption), until
+  it reaches the null page or the end of memory, where the libc exception
+  handler writes its state on the same stack (`ss == ds`, only exception 12
+  uses libc's own stack) and faults again (a GPF in the handler, first at
+  `esp` 0x24e4, in other runs at 0x495970). The fault is reported before
+  the handler can run; how far down the stack goes is also not stable.
+- **Decision**: the test is not added on `GEOS_HOST=dos32` (it stays on
+  all Linux configurations); a guard on DOS would need a software stack
+  check (a probe in every function prologue), which the asm did not have
+  either (it used the segment limit of SS in real protected mode).

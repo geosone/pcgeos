@@ -1214,6 +1214,11 @@ if(TARGET geode_kerrtest)
   endif()
   geos_add_test(app.kerr.illegal test_kerr DISPLAY 7 fault ILLEGAL|BREAKPOINT)
   geos_add_test(app.kerr.protection test_kerr DISPLAY 8 fault ACCESS)
-  geos_add_test(app.kerr.stack test_kerr DISPLAY 9 fault ACCESS)
+  # a stack overflow is caught by a guard page (posix); DPMI 0.9 has none: the
+  # thread stack runs down into the heap and the DJGPP exception handler then
+  # writes its state below the null page (ABI.md 13ip)
+  if(NOT GEOS_HOST STREQUAL "dos32")
+    geos_add_test(app.kerr.stack test_kerr DISPLAY 9 fault ACCESS)
+  endif()
   geos_add_test(app.kerr.emulatedprotection test_kerr DISPLAY 12 fault ACCESS)
 endif()
