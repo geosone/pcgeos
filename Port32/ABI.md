@@ -20305,3 +20305,25 @@ bitmapC.goh, `ThreadBorrowStackSpace`, the EC-only clears). Two were real:
   the MULTILANG product, off in the others: a design decision for the
   languages that is open), pen `CheckForInk`, RFSD of the Zoomer link
   (hardware), the DOS-only setup dumps.
+
+### 13ip addendum: the DOS run at 0fd6421ff, app.kerr.stack
+
+- **Full DOS run at 0fd6421ff** (everything up to the mailbox file change
+  wiring): dos32 34/34, djgpp 629/630; the only failure is
+  `app.kerr.stack`.
+- **What the crash shows** (objdump of `test_kerr.exe`): the eip is in the
+  `stack_ok` block of the DJGPP exception handler, which copies its 0x5c
+  byte state onto the stack of the faulting context (`sub $0x5c,%edi;
+  rep movsl`). Only exception 12 (stack fault) switches to libc's own
+  exception stack; a page fault or GPF with `ss == ds` keeps the stack of
+  the faulting code. The register dump has `edi=0x204`, i.e. the state was
+  written below the null page: the stack pointer of the context that took
+  the second exception was about 0x260. So the first overflow is handled
+  (the test's own checks pass), and a later exception (after "all passed",
+  while leaving) finds a thread with a destroyed stack pointer and the
+  libc handler cannot even save its state.
+- **Not confirmed**: needs a DOS run with the exception number and the
+  thread in the report; idea: let the verdict leave through `ghal_exit`
+  before the test's thread runs on, or give each GEOS thread's fault a
+  known-good stack by a `__djgpp_exception_stack`-style switch in
+  `fault_signal`.
