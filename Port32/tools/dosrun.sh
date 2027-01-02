@@ -88,6 +88,9 @@ write_batch() {
         # DOS/32A: no warning 9004 when no mouse driver is loaded
         printf 'set DOS32A=/NOWARN:9004\r\n'
         printf 'set GEOS_STDERR_STDOUT=1\r\n'
+        if [ -n "${GEOS_FAULT_DEBUG:-}" ]; then
+            printf 'set GEOS_FAULT_DEBUG=1\r\n'
+        fi
         if [ -n "${GEOS_AUDIO:-}" ]; then
             printf 'set GEOS_AUDIO=%s\r\n' "$GEOS_AUDIO"
         fi

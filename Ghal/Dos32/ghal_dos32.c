@@ -1229,6 +1229,30 @@ static const int fault_signals[] = { SIGSEGV, SIGFPE, SIGILL, SIGTRAP };
 #define NSIG_FAULT (sizeof fault_signals / sizeof fault_signals[0])
 static int exc_installed;
 
+static ghal_ctx *fault_ctx;         /* the stack of the fault handler */
+static ghal_fault_info fault_pending;
+static uint32_t fault_n, fault_esp;
+static int fault_sig;
+#define FAULT_STACK_SIZE (64 * 1024)
+
+/* the handler of the fault; it does not return */
+static void fault_run(void)
+{
+    if (getenv("GEOS_FAULT_DEBUG"))
+        fprintf(stderr, "geos[fault]: sig %d exc %lu eip %p esp %lx\n",
+                fault_sig, (unsigned long)fault_n, fault_pending.pc,
+                (unsigned long)fault_esp);
+    if (fault_handler)
+        fault_handler(&fault_pending);
+    fault_fatal(fault_n, 0, fault_pending.pc);
+}
+
+static void fault_ctx_entry(void *arg)
+{
+    (void) arg;
+    fault_run();
+}
+
 static void fault_signal(int sig)
 {
     ghal_fault_info info;
@@ -1242,9 +1266,20 @@ static void fault_signal(int sig)
     info.kind = fault_kind(n);
     info.address = NULL;
     info.pc = __djgpp_exception_state_ptr ? (void *)__djgpp_exception_state->__eip : NULL;
-    if (fault_handler)
-        fault_handler(&info);
-    fault_fatal(n, 0, info.pc);
+    if (__djgpp_exception_state_ptr) {
+        fault_esp = (uint32_t)__djgpp_exception_state->__esp;
+        fault_sig = sig;
+    }
+    fault_pending = info;
+    fault_n = n;
+    /* A stack overflow leaves almost no stack: the handler (and the exit
+     * after it) must not run on it (the libc handler itself, and then
+     * exit(), ran below the null page: a GPF after "all passed",
+     * app.kerr.stack).  Like the alternate signal stack of the posix
+     * host: run on a stack of its own. */
+    if (fault_ctx)
+        ghal_ctx_switch(fault_ctx);
+    fault_run();
 }
 
 static void fault_uninstall(void)
@@ -1264,6 +1299,8 @@ ghal_status ghal_fault_set_handler(ghal_fault_handler fn)
     if (exc_installed)
         return GHAL_OK;
     ensure_cleanup();
+    if (!fault_ctx)
+        ghal_ctx_create(fault_ctx_entry, NULL, FAULT_STACK_SIZE, &fault_ctx);
     for (i = 0; i < NSIG_FAULT; i++)
         if (signal(fault_signals[i], fault_signal) == SIG_ERR) {
             while (i--)
