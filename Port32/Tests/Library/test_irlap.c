@@ -1710,6 +1710,22 @@ static void TestSniff(void)
     CHECK(a.nDiscInd == 1 && (a.lastFlags & DLF_SNIFF));
     CHECK(a.st.IS_state == IMS_NDM);
 
+    /* the client's connect request with ICF_SNIFF in NDM: ConnectRequestNDM
+     * calls SniffConnectRequestNDM and the state is SCONN (the C code
+     * returned without changing it); no SNRM is sent before the sniffer
+     * answers */
+    {
+	IrlapQos q;
+
+	ConnReset(&a, &b);
+	memset(&q, 0, sizeof(q));
+	q.QOS_flags = QOSF_DEFAULT_PARAMS;
+	StLocalData(&a, (ILE_REQUEST << 8) | IRV_CONNECT, ICF_SNIFF, &q,
+		    sizeof(q));
+	Pump(&a, &b);
+	CHECK(a.st.IS_state == IMS_SCONN);
+    }
+
     /* connect to a sniffer: SCONN, the response, SNRM, UA from the sniffer */
     a.st.IS_state = IMS_SCONN;
     b.st.IS_state = IMS_SNIFF;

@@ -115,7 +115,7 @@ RecvSniffXidRspNDM(IrlapStation *st, IrlapEvent *ev)
     IrlapDiscoveryIndication(st, DLF_VALID | DLF_SNIFF, &f);
 }
 
-static void
+void
 SniffConnectRequestNDM(IrlapStation *st, IrlapEvent *ev)
 {
     (void) ev;

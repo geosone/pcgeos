@@ -144,7 +144,8 @@ ConnectRequestNDM(IrlapStation *st, IrlapEvent *ev)
     dword dest = PrepareNegotiationParams(st, ev);
 
     if (ev->cx & ICF_SNIFF) {
-	return;		/* SniffConnectRequestNDM comes with the sniff states */
+	SniffConnectRequestNDM(st, ev);	/* state SCONN; the asm returns */
+	return;
     }
     if (IrlapCheckMediaBusy(st)) {
 	IrlapDisconnectIndication(st, IC_MEDIA_BUSY);

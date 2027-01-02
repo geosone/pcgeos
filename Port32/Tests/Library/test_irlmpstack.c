@@ -189,7 +189,7 @@ typedef struct {
     optr data;
 } DataArgs;			/* IrlmpDataArgs */
 typedef struct {
-    byte param[8];
+    byte param[10];		/* IrlapConnectionParams: 9 bytes + align */
     dword addr;
     word flags;
 } Qos;				/* QualityOfService */
@@ -255,6 +255,7 @@ static struct {
     unsigned long discAddr;
     int nConnInd, nConnConf, nDisc, nData, nUData, nStatusConf;
     word connSel, connSize, discReason, extra;
+    byte qosSizeOut, qosSizeIn, qosWinIn;
     unsigned long connAddr;
     unsigned char data[300];
     int dataLen;
@@ -320,6 +321,9 @@ static void Cb(word client, word type, word extra, void *data, word status)
 
 	L.connSel = a->lsapSel;
 	L.connAddr = a->irlapAddr;
+	L.qosSizeOut = a->qos.param[2];	/* ICP_dataSize */
+	L.qosSizeIn = a->qos.param[7];	/* ICP_dataSizeIn */
+	L.qosWinIn = a->qos.param[8];	/* ICP_windowSizeIn */
 	d.size = a->size;
 	d.offset = a->offset;
 	d.data = a->data;
@@ -475,6 +479,11 @@ static void Scenario(void)
     WAIT(L.nConnConf >= 1);
     CHECK(L.nConnConf == 1 && L.connSel == 9 && L.connAddr == 0x22222222UL);
     CHECK(L.extra == 7 && L.connSize == 0);
+    /* the negotiated parameters reach the client with both directions
+     * (the asm's IrlapConnectionParams has ICP_dataSizeIn and
+     * ICP_windowSizeIn; the C struct had neither): 64 bytes and one frame
+     * each way with the default parameters of both stations */
+    CHECK(L.qosSizeOut == 0x01 && L.qosSizeIn == 0x01 && L.qosWinIn == 0x01);
 
     /* data both ways */
     da.size = 20;
@@ -580,6 +589,35 @@ static void Scenario(void)
     WAIT(b.nDisc >= 2);
     TimerSleep(30);
 
+
+    /* the library ends a link the peer made as primary: the library is the
+     * secondary and IrLMP asks IrLAP to disconnect with the last LSAP
+     * (force); a secondary cannot send a DISC, it asks the primary
+     * (RD, then the primary's DISC; the asm's DisconnectRequestXMIT_S) */
+    memset(&q, 0, sizeof(q));
+    q.QOS_devAddr = b.libDev;
+    q.QOS_flags = QOSF_DEFAULT_PARAMS;
+    b.nConnConf = 0;
+    b.nDisc = 0;
+    StationPost(sb, (ILE_REQUEST << 8) | IRV_CONNECT, 0, &q, sizeof(q));
+    WAIT(b.nConnConf >= 1);
+    CHECK(b.nConnConf == 1 && sb->IS_state != IMS_NDM);
+    pdu[0] = 0x85; pdu[1] = 0x0b; pdu[2] = 0x01; pdu[3] = 0x00;
+    SendPdu(pdu, 4);
+    WAIT(L.nConnInd >= 2);
+    CHECK(L.nConnInd == 2);
+    b.rxLen = 0;
+    da.size = 0;
+    CHECK(((int (*)(word, DataArgs *)) fn[E_RESPONSE])(client, &da) == 0);
+    WAIT(b.rxLen >= 4);
+    b.rxLen = 0;
+    CHECK(((int (*)(word, DataArgs *, word)) fn[E_DISCONNECT])(client, &da, 1) == 0);
+    WAIT(b.rxLen >= 4 && b.nDisc >= 1);
+    CHECK(b.rxLen == 4 && b.rx[0] == 0x8b && b.rx[1] == 0x05 &&
+	  b.rx[2] == 0x02);
+    CHECK(b.nDisc == 1);
+    TimerSleep(30);
+    CHECK(sb->IS_state == IMS_NDM);
     ScenarioIasServer();
     ScenarioTtp();
     ScenarioIasClient();

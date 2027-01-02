@@ -19811,7 +19811,7 @@ Differences from the asm (all deliberate; the asm is wrong or hangs):
 - Flow control: DSR/DTR set RTS/CTS as signals in the asm (copy and paste); the output clause of `PortEmulatorSendFlowControl` clears `ICFC_DSR_DTR_INPUT`; `DR_SERIAL_SET_FLOW_CONTROL`/`ENABLE_FLOW_CONTROL` do nothing at all while not connected (here the state is kept).
 - A break of the peer is posted to the input stream as `STREAM_READ` (the writer's side gets it); the serial driver (and here) posts as `STREAM_WRITE`.
 - The settings of the last open (DTE setting, role, format) stay for the next open in the asm; here an open starts from the defaults.
-- The C `QualityOfService` has one data size: the packet size in and out are the same (the asm reads `ICP_dataSizeIn`).
+- The C `QualityOfService` had one data size (the packet size in and out were the same): fixed, ABI.md 13iu (the struct has `ICP_dataSizeIn` and `ICP_windowSizeIn` like the asm's).
 - `ControlProcessParams` only calls a parameter routine if the length is the one IrCOMM gives it.
 
 Test `driver.irport`-style, `driver.ircomm` (Linux hosts, pty, `test_ircomm.c`): no IrCOMM device, IAS without the service (six queries), refused connect, open with initial parameters (19200, 7E), packets of 58 data bytes with the 6 byte header, flush timer, credit given back on read, peer DTE/DCE to the modem notifier, break, parameters and data in one packet, poll, `SET_MODEM`, `SET_FORMAT`, flow control, role, close with `STREAM_LINGER` (the rest, then the disconnect), the peer's disconnect.  Gaps: no DOS test (no pty; a serial loopback would be needed).
@@ -20327,3 +20327,57 @@ bitmapC.goh, `ThreadBorrowStackSpace`, the EC-only clears). Two were real:
   before the test's thread runs on, or give each GEOS thread's fault a
   known-good stack by a `__djgpp_exception_stack`-style switch in
   `fault_signal`.
+## 13iu. The IrDA stack read against the asm: the two directions of the negotiated parameters, the connect request to a sniffer
+
+The IRLAP driver, IrLMP (station, LSAP and IrLAP FSMs), TinyTP, IAS, IRPort
+and IrCOMM were compared with the asm again for the things the earlier stages
+left as "deviation" or "not tested".  What was a deviation and is fixed:
+
+- **`IrlapConnectionParams` had one data size and one window size.**  The
+  asm's struct (`Include/Internal/irlapDr.def`) has `ICP_dataSizeIn` and
+  `ICP_windowSizeIn` behind `ICP_linkDisconnect` (9 bytes, aligned to 10);
+  `CInclude/Internal/irlapDr.h` (and so `QualityOfService`, `IrlmpConnectArgs`
+  of every client) stopped after `ICP_linkDisconnect` + one unused byte.  The
+  type 1 parameters (data size, window size) are negotiated for each direction
+  on its own, so the size of what the station receives was lost between the
+  driver (`NirConnectionParams` had it) and its clients: `SFSetQos`
+  (stationfsmUtils.goc) did not copy it, `IsapMakeQos` (isapRequest.goc)
+  filled the "in" fields from the "out" ones, and `IrCOMM` set
+  `ISPD_packetDataSizeIn` (the size of the packets the peer sends, for the
+  credits of the input stream) from the out size.  Now the struct is the asm's,
+  both functions copy the four fields and IrCOMM takes `ISPD_packetDataSize`
+  from `ICP_dataSize` and `ISPD_packetDataSizeIn` from `ICP_dataSizeIn` as
+  `IrCommConnectIndication`/`IrCommConnectConfirmation` do.  With the default
+  parameters of both stations (64 bytes, one frame) nothing changes on the
+  wire.  Test: the connect confirmation of `library.irlmp.stack` delivers
+  `ICP_dataSize`, `ICP_dataSizeIn` and `ICP_windowSizeIn` (the test's `Qos`
+  has the 10 parameter bytes now); a real asymmetry needs a peer with other
+  capabilities than the default .ini (the test station shares the process'
+  `.ini`), so it is not tested on the wire.
+- **`ConnectRequestNDM` with `ICF_SNIFF`** returned without calling
+  `SniffConnectRequestNDM` (the comment said the sniff states were not there;
+  they are since 13ig): the request did nothing.  The asm calls it (state
+  `SCONN`).  `SniffConnectRequestNDM` is exported from `irlapSniff.c`.  Test:
+  `TestSniff` in `library.irlap` posts the request in NDM and expects `SCONN`
+  (it failed before).
+
+Read against the asm and found equal: the 147 names of the action table
+(`IrlapActionNames` against `IrlapStateActionTable`, in order), the timer
+values (F timer 30 ticks, the P timer table, slot timer 3 ticks, query timer
+3 or, in the error checking build, 6 ticks per slot, the sleep and sense
+timers), `StartWDTimer` (the turnaround time), the IrLAP disconnect of the
+last LSAP.  What stays different on purpose:
+
+- `StartPTimer` in the asm reads one byte behind its 8-byte table when the
+  number of consecutive RRs is 8 (`ja` instead of `jae`: code bytes); the C
+  code uses the maximum turnaround time for 8 and more.
+- `RenegotiateConnection` is a stub of the asm (`not supported`), so the
+  missing renegotiation in `RecvXidRspRECV_P` is the asm's behaviour.
+- The library thread ends with the last client without an IRLAP disconnect:
+  the asm's `IAFExit` only calls `IsapExitIrlap` (13ii).
+
+**New test** (`library.irlmp.stack`, `Scenario`): the library ends a link the
+peer made as primary: the peer connects, the library takes the Connect PDU,
+answers and disconnects the LSAP with force: the Disconnect PDU goes out, the
+secondary's IrLAP disconnect reaches the peer (`b.nDisc`) and the peer's
+station is in NDM again.  It passed at once (no deviation).

@@ -431,6 +431,7 @@ extern void IrlapRegisterSXfer(void);
 extern void IrlapRegisterSXfer2(void);
 extern void IrlapRegisterXchg(void);
 extern void IrlapRegisterSniff(void);
+extern void SniffConnectRequestNDM(IrlapStation *st, IrlapEvent *ev);
 extern void IrlapConnectConfirm(IrlapStation *st);
 extern void RecvDiscoveryXidCmdNDM(IrlapStation *st, IrlapEvent *ev);
 extern void RecvDiscCmdRECV_S(IrlapStation *st, IrlapEvent *ev);

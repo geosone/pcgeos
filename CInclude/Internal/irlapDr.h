@@ -186,7 +186,9 @@ typedef struct {
     IrlapParamNumBof         	ICP_numBof;
     IrlapParamMinTurnaround	ICP_minTurnAround;
     IrlapParamLinkDisconnect	ICP_linkDisconnect;
-    byte                        ICP_unused;  /*	align	word */
+    IrlapParamDataSize	        ICP_dataSizeIn;   /* the size of what we receive */
+    IrlapParamWindowSize	ICP_windowSizeIn;
+    byte                        ICP_unused;  /*	align	word (9 bytes + 1) */
 } IrlapConnectionParams;
 
 

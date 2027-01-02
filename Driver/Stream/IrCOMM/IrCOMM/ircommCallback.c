@@ -306,11 +306,14 @@ static void CheckInitialControlParameters(IrSerialPortData *p,
 
 /* -------------------------------------------------------- the callback */
 
-static word PacketSize(const IrlmpConnectArgs *a)
+static void SetPacketSizes(IrSerialPortData *p, const IrlmpConnectArgs *a)
 {
-    /* (the asm has the size in and the size out of the connection: the
-     * C QualityOfService has the one) */
-    return IrlmpGetPacketSize(a->ICA_QoS.QOS_param.ICP_dataSize);
+    /* the size we send and the size we receive: the two data sizes the
+     * connection negotiated (ICP_dataSize and ICP_dataSizeIn) */
+    p->ISPD_packetDataSize =
+	IrlmpGetPacketSize(a->ICA_QoS.QOS_param.ICP_dataSize);
+    p->ISPD_packetDataSizeIn =
+	IrlmpGetPacketSize(a->ICA_QoS.QOS_param.ICP_dataSizeIn);
 }
 
 static void ConnectIndication(IrSerialPortData *p, IrlmpConnectArgs *a)
@@ -318,7 +321,7 @@ static void ConnectIndication(IrSerialPortData *p, IrlmpConnectArgs *a)
     word credits;
     IrlmpConnectArgs ca;
 
-    p->ISPD_packetDataSize = p->ISPD_packetDataSizeIn = PacketSize(a);
+    SetPacketSizes(p, a);
     CheckInitialControlParameters(p, a);
     p->ISPD_state = ICFS_WAITR;
     if (PortEmulatorStreamSetup(p, &credits)) {
@@ -336,7 +339,7 @@ static void ConnectIndication(IrSerialPortData *p, IrlmpConnectArgs *a)
 
 static void ConnectConfirmation(IrSerialPortData *p, IrlmpConnectArgs *a)
 {
-    p->ISPD_packetDataSize = p->ISPD_packetDataSizeIn = PacketSize(a);
+    SetPacketSizes(p, a);
     CheckInitialControlParameters(p, a);
     p->ISPD_state = ICFS_CONN;
     p->ISPD_irlapStatus = ISIT_OK;
